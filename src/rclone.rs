@@ -210,7 +210,8 @@ fn is_encrypted_conf(data: &[u8]) -> bool {
 /// address or the name it was for: storage_no_answer (nothing came back: the server is off,
 /// its packets are dropped on the way, or there is no way to it), storage_refused (nothing
 /// takes connections on that port), storage_host_unknown (the DNS does not know the name, or
-/// cannot be asked). None when it says something else.
+/// cannot be asked); and of the proxy it goes through, whichever of the three it is, that it
+/// cannot be reached, or wants a login. None when it says something else.
 fn connection_code(text: &str) -> Option<(&'static str, String)> {
     static DIAL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -222,6 +223,13 @@ fn connection_code(text: &str) -> Option<(&'static str, String)> {
     static LOOKUP: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"dial tcp: lookup (\S+?)(?: on \S+)?: |lookup (\S+?)(?: on \S+)?: no such host").expect("valid")
     });
+    if text.contains("proxyconnect tcp: ") {
+        return Some((crate::proxy::UNREACHABLE, crate::proxy::now().address()));
+    }
+    // Only a proxy answers so; some of rclone's kinds of storage tell the number alone.
+    if text.contains("Proxy Authentication Required") || text.contains("StatusCode: 407") {
+        return Some((crate::proxy::LOGIN, crate::proxy::now().address()));
+    }
     if let Some(found) = DIAL.captures(text) {
         let code = if &found[2] == "connection refused" {
             "storage_refused"
@@ -835,6 +843,20 @@ pub mod tests {
             Some("storage_auth")
         );
         assert_eq!(sftp_code("dial tcp 192.168.1.5:22: connect: connection refused"), None);
+    }
+
+    /// What goes wrong at the proxy is told of the proxy, with its address, and not of the storage.
+    #[tokio::test]
+    async fn failures_at_the_proxy() {
+        // As rclone 1.76 printed them behind a squid.
+        let down = "Failed to lsjson: Get \"https://a.invalid/\": proxyconnect tcp: dial tcp 10.0.0.7:3128: connect: connection refused";
+        let xml = "operation error S3: ListBuckets, https response error StatusCode: 407, RequestID: , XML syntax error";
+        let dav = "read metadata failed: Proxy Authentication Required: 407 Proxy Authentication Required";
+        let told = async { [down, xml, dav].map(connection_code) };
+        let told = crate::proxy::tests::within(&[("HTTPS_PROXY", "http://me:pw@proxy.example:3128")], told).await;
+        let at = |code: &'static str| Some((code, "proxy.example:3128".to_string()));
+        let login = at(crate::proxy::LOGIN);
+        assert_eq!(told, [at(crate::proxy::UNREACHABLE), login.clone(), login]);
     }
 
     /// A connection that failed says why, and the address it was for, from rclone's words.

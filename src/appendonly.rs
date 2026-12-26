@@ -14,8 +14,10 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::proxy::{self, Opened};
+
 /// The longest the question takes once connected, TLS included (the connection has the limit
-/// of reach::connect).
+/// of reach::Server::connect).
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 // ---------------------------
@@ -35,8 +37,8 @@ pub struct Login {
 // ---------------------------
 /// Whether the REST server at location (http or https, its certificates trusted as restic
 /// does, with pem) is append-only: true when it refuses the deletion, false when it would
-/// delete. The code and text of the failure otherwise: storage_auth for a wrong login,
-/// append_only_unknown for any other answer.
+/// delete. The code and text of the failure otherwise: storage_auth for a wrong login, those of
+/// proxy.rs for a proxy that does not lead there, append_only_unknown for any other answer.
 pub async fn probe(location: &str, pem: &str, login: &Login) -> Result<bool, (String, String)> {
     let invalid = || ("location_invalid".to_string(), String::new());
     let url = url::Url::parse(location).map_err(|_| invalid())?;
@@ -58,34 +60,51 @@ pub async fn probe(location: &str, pem: &str, login: &Login) -> Result<bool, (St
     } else {
         (login.user.clone(), login.password.clone())
     };
-    let mut request = Request::builder()
-        .method(Method::DELETE)
-        .uri(path)
-        .header(header::HOST, authority)
-        .header(header::USER_AGENT, "quickrest");
-    if !user.is_empty() {
-        let pair = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
-        request = request.header(header::AUTHORIZATION, format!("Basic {pair}"));
-    }
-    let request = request.body(Empty::<bytes::Bytes>::new()).map_err(|_| invalid())?;
-    let stream = crate::reach::connect(&bare_host, port).await?;
-    let work = async {
-        if https {
-            let server = ServerName::try_from(bare_host.clone()).map_err(|_| invalid())?;
-            let config: Arc<rustls::ClientConfig> = crate::certs::client_config(pem)?;
-            let stream = tokio_rustls::TlsConnector::from(config)
-                .connect(server, stream)
-                .await
-                .map_err(|err| ("tls_failed".to_string(), err.to_string()))?;
-            send(stream, request).await
-        } else {
-            send(stream, request).await
-        }
+    let server = crate::reach::Server {
+        https,
+        host: bare_host.clone(),
+        port,
     };
-    let status = tokio::time::timeout(TIMEOUT, work)
-        .await
-        .unwrap_or_else(|_| Err(("test_timeout".into(), String::new())))?;
+    // One question about that key: the status of the answer, and whether a proxy gave it in the server's place.
+    let ask = async |method: Method| -> Result<(StatusCode, bool), (String, String)> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(&path)
+            .header(header::HOST, &authority)
+            .header(header::USER_AGENT, "quickrest");
+        if !user.is_empty() {
+            let pair = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+            request = request.header(header::AUTHORIZATION, format!("Basic {pair}"));
+        }
+        let mut request = request.body(Empty::<bytes::Bytes>::new()).map_err(|_| invalid())?;
+        let Opened { stream, to } = server.connect().await?;
+        to.aim(&mut request, &authority);
+        let work = async {
+            if https {
+                let name = ServerName::try_from(bare_host.clone()).map_err(|_| invalid())?;
+                let config: Arc<rustls::ClientConfig> = crate::certs::client_config(pem)?;
+                let stream = tokio_rustls::TlsConnector::from(config)
+                    .connect(name, stream)
+                    .await
+                    .map_err(|err| ("tls_failed".to_string(), err.to_string()))?;
+                send(stream, request).await
+            } else {
+                send(stream, request).await
+            }
+        };
+        let status = tokio::time::timeout(TIMEOUT, work)
+            .await
+            .unwrap_or_else(|_| Err(("test_timeout".into(), String::new())))?;
+        Ok((status, to.is_proxy()))
+    };
+    let (status, by_proxy) = ask(Method::DELETE).await?;
+    let refused = |status: StatusCode| Err((proxy::REFUSED.to_string(), format!("the proxy answers {status}")));
     match status {
+        StatusCode::PROXY_AUTHENTICATION_REQUIRED => Err((proxy::LOGIN.into(), String::new())),
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT if by_proxy => refused(status),
+        // A proxy that lets nobody through says it with the same words: of a reading too, which such a server
+        // does not refuse.
+        StatusCode::FORBIDDEN if by_proxy && ask(Method::GET).await?.0 == status => refused(status),
         StatusCode::FORBIDDEN => Ok(true),
         StatusCode::NOT_FOUND | StatusCode::OK | StatusCode::NO_CONTENT => Ok(false),
         StatusCode::UNAUTHORIZED => Err(("storage_auth".into(), String::new())),
@@ -188,6 +207,63 @@ pub(crate) mod tests {
     }
 
     /// Over https, with a certificate of the storage's own.
+    /// Through a proxy: an http server is asked of it, with its whole address; the login of the server stays the
+    /// server's, and that of the proxy the proxy's. A proxy that answers in its place is not taken for it, nor for
+    /// a server that refuses deletions.
+    #[tokio::test]
+    async fn behind_a_proxy() {
+        use crate::proxy::tests::{proxy_to, within};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = vec![0u8; 4096];
+                let read = stream.read(&mut request).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&request[..read]).to_lowercase();
+                // As one that is append-only: it lets itself be read.
+                let status = if text.starts_with("delete ") {
+                    "403 Forbidden"
+                } else {
+                    "404 Not Found"
+                };
+                kept.lock().unwrap().push(text);
+                let answer = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        let login = Login {
+            user: "me".into(),
+            password: "secret".into(),
+        };
+        let through = async |answer: &'static str| {
+            let (proxy, asked) = proxy_to(port, answer).await;
+            let proxy = format!("http://him:his-password@127.0.0.1:{proxy}");
+            let probed = probe("http://nas.invalid:8000/backups/", "", &login);
+            let ended = within(&[("HTTP_PROXY", proxy.as_str())], probed).await;
+            let asked = asked.lock().unwrap().clone();
+            (ended.map_err(|(code, _)| code), asked)
+        };
+        let (ended, asked) = through("200 OK").await;
+        assert_eq!((ended, asked.len()), (Ok(true), 2));
+        assert!(
+            asked[0].starts_with("DELETE http://nas.invalid:8000/backups/keys/"),
+            "{asked:?}"
+        );
+        assert!(asked[0].to_lowercase().contains("| proxy-authorization: basic "), "{asked:?}");
+        let request = seen.lock().unwrap()[0].clone();
+        assert!(request.starts_with("delete /backups/keys/"), "{request}");
+        assert!(request.contains("host: nas.invalid:8000") && request.contains("\r\nauthorization: basic bwu6c2vjcmv0"));
+        for (answer, code) in [
+            ("403 Forbidden", proxy::REFUSED),
+            ("503 Service Unavailable", proxy::REFUSED),
+            ("407 Proxy Authentication Required", proxy::LOGIN),
+        ] {
+            assert_eq!(through(answer).await.0, Err(code.to_string()), "{answer}");
+        }
+    }
+
     #[tokio::test]
     async fn over_tls() {
         let (cert, key) = crate::certs::tests::self_signed("localhost");

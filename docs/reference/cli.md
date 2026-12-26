@@ -93,6 +93,7 @@ link, when something cannot be read, and when the count was cut.
 | `quickrest add-storage NAME FIELD=VALUE...` | makes a storage, and tests it |
 | `quickrest add-plan NAME FIELD=VALUE...` | makes a plan, and its repository |
 | `quickrest change-plan PLAN FIELD=VALUE...`, `quickrest change-storage STORAGE FIELD=VALUE...` | changes the fields written, and nothing else |
+| `quickrest use-copy PLAN STORAGE` | lets the copy of a plan on that storage take the place of its repository, when [the storage of that one is lost](../admin/troubleshooting.md#a-storage-that-is-lost). The repository of before stays as a copy, or with `--no-copy` is left out of the plan. Nothing is deleted |
 | `quickrest folders STORAGE [PATH]` | the folders in a storage, and whether one is a repository |
 | `quickrest repository STORAGE PATH` | looks at a repository that is there already, made by restic or by another install, and says the command that makes a plan of it |
 | `quickrest delete-plan PLAN`, `quickrest delete-storage STORAGE` | says what would go and what would stay, and does it only with `--yes`. The backups stay |
@@ -201,6 +202,7 @@ What the page asks the password again for, a command asks too, on the terminal:
 | `quickrest config delete-copy NAME` | deletes a copy |
 | `quickrest config seal FILE` | writes the whole state in a new file, sealed with a passphrase, for another install |
 | `quickrest config import FILE` | brings in the state of such a file |
+| `quickrest config recover KIT` | after a machine is lost, on a new install: every plan, storage and key again, with the file of the recovery kit; or with a storage that is here and the global key, `quickrest config recover STORAGE FOLDER`. `--paused` leaves the schedules off. See [Bring a configuration back](../admin/keys-and-recovery.md#bring-a-configuration-back) |
 | `quickrest install-update` | installs the newest release, as **Update now** does |
 
 - **Who**: the main account, or the person of `--as NAME`. It counts as theirs: their roles, their
@@ -210,8 +212,12 @@ What the page asks the password again for, a command asks too, on the terminal:
 - **In a script**, `--password @FILE` takes the password from a file, `--password @-` from another
   program. A person with a second factor needs `--code` too, so make one without for a script, and
   with no more roles than it needs.
-- **In a container** the question needs a terminal: `docker exec -it quickrest quickrest key`.
+- **In a container** the question needs a terminal: `docker exec -it quickrest quickrest key`. `config recover`
+  and `config import` take `-` in the place of their file, for one of the host:
+  `docker exec -i quickrest quickrest config recover - < kit.json`.
 - Where only single sign-on logs in, there is no password to give: it is done in the page.
+- Where there is no account yet there is none either: of these, `config recover` alone goes on, and the
+  first setup can come after it.
 - A file is written new, readable by its owner alone; one that is there is never written over.
 
 ### People and tokens
@@ -324,7 +330,8 @@ use [the metrics](integrations.md) or the notifications.
 
 The commands have the roles **operator** and **restorer**, decided by the service and not by the
 command. Of what an administrator manages they do some things more, one by one: make, change and
-delete plans and storages, pause a plan and let it run again, count what a backup would hold,
+delete plans and storages, let a copy take the place of a repository, pause a plan and let it run
+again, count what a backup would hold,
 change the settings, send a test notification, make a copy of QuickRest's state, look into a
 storage and at the containers of the machine, look for an update, clear the history, and apply a file
 of configuration as code.

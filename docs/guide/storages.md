@@ -59,7 +59,8 @@ A saved password, key or token never shows again; its field says that there is o
   given for one server is never sent to another by mistake.
   Another port or folder of the same server keeps them.
 - A **proxy** with a login (`socks_proxy` or `http_proxy` of SFTP and FTP, as
-  `user:password@proxy:1080`) is kept among the secrets, whole.
+  `user:password@proxy:1080`) is kept among the secrets, whole. The other kinds go through
+  [the proxy of the machine](../admin/network-and-https.md#getting-out-through-a-proxy).
 
 The same holds for the password of the email server, for that of a plan's database, and for
 the client secret of single sign-on.

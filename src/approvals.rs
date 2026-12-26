@@ -505,6 +505,28 @@ mod tests {
         );
     }
 
+    /// A request that brings the configuration back holds a whole recovery kit: who approves it sees which
+    /// storages it is of, and no key nor login.
+    #[tokio::test]
+    async fn a_kit_shows_no_key() {
+        use crate::store::tests::{plan_on, store_in};
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let nas = json!({"name": "Nas", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "nas.lan", "user": "me"},
+            "secrets": {"pass": "sftp-secret-1"}});
+        let nas = store.save_storage(None, &nas).await.unwrap().id;
+        let own = json!({"own_key": true, "password": "own-secret-1234"});
+        let plan = plan_on(&store, dir.path(), &nas, "main", own).await;
+        store.set_recovery_key(&plan.id, "recovery-secret-1").await.unwrap();
+        let kit = crate::recovery::kit(&store.config(), &store.vault(), "h");
+        let whole = kit.to_string();
+        let secrets = ["global-key-123", "sftp-secret-1", "own-secret-1234", "recovery-secret-1"];
+        assert!(secrets.iter().all(|secret| whole.contains(secret)), "{whole}");
+        let shown = masked(&json!({"kit": kit, "paused": true}), "", false).to_string();
+        assert!(secrets.iter().all(|secret| !shown.contains(secret)), "{shown}");
+        assert!(shown.contains("nas.lan") && shown.contains("\"paused\":true"), "{shown}");
+    }
+
     /// Secrets under a field are masked whatever their own names.
     #[test]
     fn nested_secrets() {

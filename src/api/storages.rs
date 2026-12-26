@@ -9,6 +9,19 @@ use super::{
     read_json, restic_error, store_error,
 };
 
+use crate::proxy;
+use crate::reach::{self, Server};
+
+/// The codes of a server that cannot be reached, straight or through a proxy.
+const UNREACHED: [&str; 6] = [
+    reach::HOST_UNKNOWN,
+    reach::REFUSED,
+    reach::NO_ANSWER,
+    proxy::UNREACHABLE,
+    proxy::REFUSED,
+    proxy::LOGIN,
+];
+
 // ---------------------------
 //   test_storage_now
 // ---------------------------
@@ -62,14 +75,14 @@ pub(super) async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Va
             let reached = if storage.location.starts_with("https://") {
                 crate::certs::check(&storage.location, &storage.ca_cert).await
             } else {
-                reach(&storage.location).await
+                answers(&storage.location).await
             };
             let result = match reached {
                 Ok(()) => append_only_agrees(parts, &storage).await,
                 failed => failed,
             };
-            if let (Err((code, _)), Some((host, port))) = (&result, crate::reach::host_and_port(&storage.location)) {
-                params = crate::reach::params(code, &host, port);
+            if let (Err((code, _)), Some(server)) = (&result, Server::at(&storage.location)) {
+                params = server.params(code);
             }
             result
         }
@@ -127,16 +140,14 @@ pub(super) async fn unreached(parts: &Parts, storage_id: &str) -> Option<Failure
     let failure = match config.remote(storage_id) {
         Some(remote) => list_top(parts, storage, remote).await.err()?,
         None if storage.kind == "rest" => {
-            let (host, port) = crate::reach::host_and_port(&storage.location)?;
-            let (code, text) = crate::reach::connect(&host, port).await.err()?;
-            let params = crate::reach::params(&code, &host, port);
+            let server = Server::at(&storage.location)?;
+            let (code, text) = server.connect().await.err()?;
+            let params = server.params(&code);
             Failure { code, params, text }
         }
         None => return None,
     };
-    [crate::reach::HOST_UNKNOWN, crate::reach::REFUSED, crate::reach::NO_ANSWER]
-        .contains(&failure.code.as_str())
-        .then_some(failure)
+    UNREACHED.contains(&failure.code.as_str()).then_some(failure)
 }
 
 // ---------------------------
@@ -145,8 +156,8 @@ pub(super) async fn unreached(parts: &Parts, storage_id: &str) -> Option<Failure
 /// Whether a REST server refuses deletions as its storage says: append_only_refuted when it
 /// is marked append-only and deletes, append_only_unmarked when it refuses them unmarked
 /// (each retention would fail). A server that refuses the login fails the test whatever the
-/// mark (nothing else here asks it for one: no repository may exist yet); one that does not
-/// tell is the storage's failure only when marked.
+/// mark (nothing else here asks it for one: no repository may exist yet), and so does a proxy
+/// that does not lead there; one that does not tell is the storage's failure only when marked.
 pub(super) async fn append_only_agrees(parts: &Arc<Parts>, storage: &crate::config::Storage) -> Result<(), (String, String)> {
     let secrets = parts.store.vault().storage_secrets(&storage.id, &storage.secret_names);
     let login = crate::appendonly::Login {
@@ -156,18 +167,20 @@ pub(super) async fn append_only_agrees(parts: &Arc<Parts>, storage: &crate::conf
     match crate::appendonly::probe(&storage.location, &storage.ca_cert, &login).await {
         Ok(true) if !storage.append_only => Err(("append_only_unmarked".into(), String::new())),
         Ok(false) if storage.append_only => Err(("append_only_refuted".into(), String::new())),
-        Err(failure) if storage.append_only || failure.0 == "storage_auth" => Err(failure),
+        Err(failure) if storage.append_only || failure.0 == "storage_auth" || UNREACHED.contains(&failure.0.as_str()) => {
+            Err(failure)
+        }
         _ => Ok(()),
     }
 }
 
 // ---------------------------
-//   reach
+//   answers
 // ---------------------------
-/// Open a TCP connection to the host and port of an http(s) address (reach::connect).
-pub(super) async fn reach(address: &str) -> Result<(), (String, String)> {
-    let (host, port) = crate::reach::host_and_port(address).ok_or_else(|| ("location_invalid".to_string(), String::new()))?;
-    crate::reach::connect(&host, port).await.map(drop)
+/// Open a connection to the server of an http(s) address (reach::Server::connect).
+pub(super) async fn answers(address: &str) -> Result<(), (String, String)> {
+    let server = Server::at(address).ok_or_else(|| ("location_invalid".to_string(), String::new()))?;
+    server.connect().await.map(drop)
 }
 
 // ---------------------------
@@ -311,13 +324,10 @@ pub(super) async fn test_storage(State(app): State<App>, Path(id): Path<String>)
 // ---------------------------
 //   server_failed
 // ---------------------------
-/// The 502 of a server that showed nothing to trust: the code of why, the address it was for
-/// (the page's texts of a failed connection name it) and what the system said.
-fn server_failed(code: &str, text: &str, server: Option<(String, u16)>) -> Response {
-    let mut params = server
-        .map(|(host, port)| crate::reach::params(code, &host, port))
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
+/// The 502 of a server that showed nothing to trust: the code of why, its values (the address it was
+/// for: the page's texts of a failed connection name it) and what the system said.
+fn server_failed(code: &str, text: &str, params: Option<Value>) -> Response {
+    let mut params = params.filter(Value::is_object).unwrap_or_else(|| json!({}));
     params["text"] = json!(text);
     let problems = json!([{"field": "", "code": code, "params": params}]);
     let answer = json!({"error": code, "params": params, "problems": problems});
@@ -346,7 +356,10 @@ pub(super) async fn post_certificates(body: Bytes) -> Response {
         },
         (None, Some(address)) => match crate::certs::fetch(address.trim()).await {
             Ok(pem) => pem,
-            Err((code, text)) => return server_failed(&code, &text, crate::reach::host_and_port(address.trim())),
+            Err((code, text)) => {
+                let params = Server::at(address.trim()).map(|server| server.params(&code));
+                return server_failed(&code, &text, params);
+            }
         },
         _ => return error(400, "invalid_json"),
     };
@@ -396,7 +409,7 @@ pub(super) async fn post_host_keys(body: Bytes) -> Response {
             let host = host.trim_matches(['[', ']']);
             match crate::hostkeys::fetch(host, port).await {
                 Ok(key) => vec![key],
-                Err((code, text)) => return server_failed(&code, &text, Some((host.to_string(), port))),
+                Err((code, text)) => return server_failed(&code, &text, Some(crate::reach::params(&code, host, port))),
             }
         }
         _ => return error(400, "invalid_json"),

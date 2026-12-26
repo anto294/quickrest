@@ -2719,6 +2719,308 @@ async fn configuration_saved_and_restored() {
     core.stop.cancel();
 }
 
+/// A machine that was lost, and a new install with nothing on it but the file of the recovery kit.
+struct Lost {
+    /// The folder of both, with the repositories.
+    dir: tempfile::TempDir,
+    /// The core of now.
+    core: Core,
+    /// The kit, as its file holds it.
+    kit: Value,
+    /// The storages it had: disk, far, and Safe, a server that refuses deletions.
+    storages: [String; 3],
+    /// The plans it had: One on disk; Own on disk, with a key of its own; Two on far; Idle on Safe, never
+    /// run; and Later on disk, made after the kit was saved.
+    plans: [String; 5],
+    /// The recovery key of One.
+    recovery_key: String,
+}
+
+/// Save something that is no configuration where one is looked for, as from a machine.
+async fn save_garbage(core: &Core, plan: &str, host: &str) {
+    let store = &core.parts.store;
+    let target = store.target(store.config().repo(plan).unwrap(), None).unwrap();
+    let host = format!("--host={host}");
+    let arguments = [
+        "backup",
+        "--stdin",
+        "--stdin-filename=quickrest-config.json",
+        "--tag=qr-config",
+        &host,
+    ];
+    let (arguments, stop) = (arguments.map(String::from), CancellationToken::new());
+    let made = core.parts.restic.run_input(&target, &arguments, b"{}".to_vec(), &stop).await;
+    assert_eq!(made.unwrap().exit_code, EXIT_OK);
+}
+
+impl Lost {
+    /// Have a machine with backups, whose configuration was saved last on far; then lose it.
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, true).await;
+        std::fs::write(dir.path().join("data/a.txt"), "a").unwrap();
+        let store = &core.parts.store;
+        let (address, _) = crate::appendonly::tests::server(403).await;
+        let safe = json!({"name": "Safe", "kind": "rest", "location": address, "append_only": true});
+        let storages = [
+            crate::store::tests::local_storage(store, dir.path(), "disk").await,
+            crate::store::tests::local_storage(store, dir.path(), "far").await,
+            store.save_storage(None, &safe).await.unwrap().id,
+        ];
+        let mut plans = Vec::new();
+        let mut kit = Value::Null;
+        for (name, storage) in [("One", 0), ("Own", 0), ("Two", 1), ("Idle", 2), ("Later", 0)] {
+            if name == "Later" {
+                let (_, _, body) = call(&core.socket, "POST", "/api/v1/recovery-kit", &[(HEADER_REAUTH, "1")], "").await;
+                kit = parsed(&body);
+            }
+            let mut document = json!({"name": name, "storage": storages[storage], "path": name.to_lowercase(),
+                "paths": [dir.path().join("data")]});
+            if name == "Own" {
+                document["own_key"] = json!(true);
+                document["password"] = json!("own-key-123456");
+            }
+            let (status, _, body) = call(&core.socket, "POST", "/api/v1/plans", &[], &document.to_string()).await;
+            assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+            plans.push(parsed(&body)["plan"]["id"].as_str().unwrap().to_string());
+            idle(&core).await;
+        }
+        // Another machine wrote there before.
+        save_garbage(&core, &plans[2], "machine-of-before").await;
+        for plan in [0, 2] {
+            let run = format!("/api/v1/plans/{}/run", plans[plan]);
+            assert_eq!(call(&core.socket, "POST", &run, &[], "").await.0, 202);
+            idle(&core).await;
+            // Later is in what was saved on disk alone.
+            if plan == 0 {
+                store.delete_plan(&plans[4]).await.unwrap();
+            }
+        }
+        let recovery_key = store.vault().recovery_key(&plans[0]).to_string();
+        let mut lost = Self {
+            dir,
+            core,
+            kit,
+            storages,
+            plans: plans.try_into().unwrap(),
+            recovery_key,
+        };
+        lost.again().await;
+        lost
+    }
+
+    /// Another new install, as the first time.
+    async fn again(&mut self) {
+        self.core.stop.cancel();
+        let folder = self.dir.path();
+        for one in std::fs::read_dir(folder).unwrap().flatten() {
+            if !one.path().is_dir() {
+                std::fs::remove_file(one.path()).unwrap();
+            }
+        }
+        self.core = start(folder, None, true).await;
+        assert!(self.core.parts.store.config().storages.is_empty());
+    }
+
+    /// Bring the configuration back with a kit: the status, and the answer.
+    async fn bring_back(&self, kit: &Value) -> (u16, Value) {
+        let body = json!({"kit": kit}).to_string();
+        let (status, _, body) = call(&self.core.socket, "POST", RECOVERY_PATH, &[(HEADER_REAUTH, "1")], &body).await;
+        (status, parsed(&body))
+    }
+
+    /// A folder of the repositories.
+    fn at(&self, path: &str) -> PathBuf {
+        self.dir.path().join("repos").join(path)
+    }
+
+    /// The names of the plans of now.
+    fn names(&self) -> Vec<String> {
+        let config = self.core.parts.store.config();
+        config.plans.iter().map(|plan| plan.name.clone()).collect()
+    }
+}
+
+/// What an answer says of the places it could not read: which, and why.
+fn unread(of: &Value) -> Vec<(String, String)> {
+    let text = |value: &Value| value.as_str().unwrap().to_string();
+    let all = of.as_array().unwrap().iter();
+    let mut all: Vec<_> = all.map(|one| (text(&one["field"]), text(&one["code"]))).collect();
+    all.sort();
+    all
+}
+
+/// The recovery kit alone brings the configuration back: the one saved last, wherever that is, with every
+/// key of the kit.
+#[tokio::test]
+async fn a_kit_brings_the_configuration_back() {
+    let mut lost = Lost::new().await;
+    let (status, done) = lost.bring_back(&lost.kit).await;
+    assert_eq!(status, 200, "{done}");
+    // That one was looked into, too, and has none.
+    assert_eq!(
+        (&done["plans"], &done["storages"], &done["unread"]),
+        (&json!(4), &json!(3), &json!([]))
+    );
+    let from = &done["from"];
+    assert_eq!(
+        (&from["storage"], &from["path"], &from["host"]),
+        (&json!("far"), &json!("two"), &json!("testhost"))
+    );
+    assert!(from["time"].as_str().unwrap().parse::<jiff::Timestamp>().is_ok());
+    assert_eq!(lost.names(), ["One", "Own", "Two", "Idle"]);
+    let (config, vault) = lost.core.parts.store.config_and_vault();
+    // As they were, not as they were added to look.
+    let ids: Vec<&String> = config.storages.iter().map(|storage| &storage.id).collect();
+    assert_eq!(ids, lost.storages.iter().collect::<Vec<_>>());
+    assert!(config.storages[2].append_only);
+    let [one, own, two, never, _] = &lost.plans;
+    assert_eq!(vault.key_of(own, true), "own-key-123456");
+    assert_eq!(vault.recovery_key(one), lost.recovery_key);
+    assert!([own, two, never].iter().all(|id| !vault.recovery_key(id).is_empty()));
+    // It is the kit of this install too: nothing asks to save it again.
+    assert_eq!(recovery::state(&config, &vault, "another-host")["state"], "saved");
+    // With plans, never: the kit is not even read.
+    for kit in [&lost.kit, &json!("no kit")] {
+        let (status, refused) = lost.bring_back(kit).await;
+        assert_eq!((status, &refused["error"]), (409, &json!("config_not_empty")));
+    }
+
+    // What cannot be looked into is told, and the last one of the others comes back.
+    std::fs::rename(lost.at("far"), lost.at("away")).unwrap();
+    lost.again().await;
+    let (status, done) = lost.bring_back(&lost.kit).await;
+    assert_eq!((status, &done["from"]["path"]), (200, &json!("one")), "{done}");
+    assert_eq!(unread(&done["unread"]), [("far".to_string(), "storage_missing".to_string())]);
+    assert_eq!(lost.names(), ["One", "Own", "Two", "Idle", "Later"]);
+    // A plan was made after the kit was saved: that one is out of date.
+    let (config, vault) = lost.core.parts.store.config_and_vault();
+    assert_eq!(recovery::state(&config, &vault, "h")["state"], "outdated");
+    std::fs::rename(lost.at("away"), lost.at("far")).unwrap();
+
+    // A repository that stops answering does not keep the others waiting for ever, nor a whole server, whose
+    // test takes longer than all of it. The answer does not wait for them as long: the work goes on, and the
+    // log says what came of it.
+    std::fs::write(lost.at("far/two/never-answers"), "").unwrap();
+    lost.again().await;
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}/", silent.local_addr().unwrap());
+    let mut kit = lost.kit.clone();
+    let more = json!({"id": "silentst", "name": "Silent", "kind": "rest", "location": address, "rclone_type": "", "options": {}, "secrets": {}});
+    kit["storages"].as_array_mut().unwrap().insert(0, more);
+    let more = json!({"id": "silentre", "storage": "silentst", "url": format!("rest:{address}x"), "key": "global", "recovery_key": ""});
+    kit["repositories"].as_array_mut().unwrap().insert(0, more);
+    let (status, done) = lost.bring_back(&kit).await;
+    assert_eq!((status, done), (202, json!({"running": true})));
+    // The last thing it does is to save that the kit was put away; that save is over once another can be made.
+    let store = &lost.core.parts.store;
+    let began = Instant::now();
+    while store.vault().kit_saved().is_empty() {
+        assert!(began.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    store.set_kit_saved("another").await.unwrap();
+    assert_eq!(lost.names(), ["One", "Own", "Two", "Idle", "Later"]);
+    let said = lost
+        .core
+        .parts
+        .logs
+        .since(0)
+        .into_iter()
+        .map(|line| line.text)
+        .collect::<Vec<_>>();
+    for line in [
+        "Looking for the configuration in far/two failed: test_timeout",
+        "Looking for the configuration in Silent failed: test_timeout",
+        "Configuration restored from disk (one)",
+    ] {
+        assert!(said.iter().any(|said| said.contains(line)), "{line}: {said:?}");
+    }
+    std::fs::remove_file(lost.at("far/two/never-answers")).unwrap();
+    // Nor one whose configuration cannot be read.
+    save_garbage(&lost.core, &lost.plans[2], "testhost").await;
+    lost.again().await;
+    let (status, done) = lost.bring_back(&lost.kit).await;
+    assert_eq!((status, &done["from"]["path"]), (200, &json!("one")), "{done}");
+    assert_eq!(
+        unread(&done["unread"]),
+        [("far/two".to_string(), "config_backup_invalid".to_string())]
+    );
+    lost.core.stop.cancel();
+}
+
+/// A kit with which nothing is found leaves the install as it was, and the answer says why of each place.
+#[tokio::test]
+async fn a_kit_that_leads_nowhere_leaves_nothing() {
+    let lost = Lost::new().await;
+    let ask = async |status: u16, code: &str, kit: &Value| {
+        let (told, answer) = lost.bring_back(kit).await;
+        assert_eq!((told, answer["error"].as_str().unwrap()), (status, code), "{answer}");
+        unread(answer.get("problems").unwrap_or(&json!([])))
+    };
+    for no_kit in [
+        json!({"format": "x"}),
+        json!(3),
+        json!([]),
+        json!({"format": "quickrest-recovery-kit", "version": 2}),
+    ] {
+        ask(400, "kit_invalid", &no_kit).await;
+    }
+    // The configuration is never in a repository with a key of its own. A kit may be large.
+    let mut own_keys = lost.kit.clone();
+    own_keys["repositories"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|one| one["key"] != "global");
+    own_keys["more"] = json!("x".repeat(2 * MAX_BODY));
+    ask(409, "kit_without_config", &own_keys).await;
+    let mut no_key = lost.kit.clone();
+    no_key["global_key"] = json!("");
+    ask(409, "kit_without_config", &no_key).await;
+    // Whether to pause the schedules is yes or no, here too.
+    let unclear = json!({"kit": lost.kit, "paused": "yes"}).to_string();
+    let (status, ..) = call(&lost.core.socket, "POST", RECOVERY_PATH, &[(HEADER_REAUTH, "1")], &unclear).await;
+    assert_eq!(status, 400);
+
+    // Saved before the key was changed.
+    let why = |place: &str, code: &str| (place.to_string(), code.to_string());
+    let wrong = |place: &str| why(place, "repo_wrong_password");
+    let store = &lost.core.parts.store;
+    let mut old = lost.kit.clone();
+    old["global_key"] = json!("the-key-of-before");
+    let told = ask(409, "kit_leads_nowhere", &old).await;
+    assert_eq!(told, [wrong("Safe/idle"), wrong("disk/one"), wrong("far/two")]);
+    assert!(store.config().storages.is_empty());
+    // A storage that is here at the same place is the one used, and stays: here far, under another name, and
+    // disk, which is a disk to plug in.
+    let mut here = Vec::new();
+    for (name, more) in [
+        ("far", json!({"name": "Mine"})),
+        ("disk", json!({"name": "Usb", "disk_uuid": "2f6c1b2e-9a7d"})),
+    ] {
+        let mut document = json!({"kind": "local", "location": lost.at(name)});
+        document.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        here.push(store.save_storage(None, &document).await.unwrap().id);
+    }
+    let told = ask(409, "kit_leads_nowhere", &old).await;
+    assert_eq!(told, [wrong("Mine/two"), wrong("Safe/idle"), why("Usb", "disk_absent")]);
+    let ids = || store.config().storages.iter().map(|one| one.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(), here);
+    // One that this install does not take, a repository that is gone, and one where no configuration was saved.
+    let mut elsewhere = lost.kit.clone();
+    elsewhere["storages"][0]["location"] = json!("/etc");
+    std::fs::rename(lost.at("far/two"), lost.at("far/gone")).unwrap();
+    let told = ask(409, "kit_leads_nowhere", &elsewhere).await;
+    let expected = [
+        why("Mine/two", "repo_missing"),
+        why("Safe/idle", "config_backup_missing"),
+        why("disk", "repo_outside_roots"),
+    ];
+    assert_eq!(told, expected);
+    assert_eq!(ids(), here);
+    lost.core.stop.cancel();
+}
+
 #[tokio::test]
 async fn storage_host_keys() {
     let dir = tempfile::tempdir().unwrap();
@@ -3107,6 +3409,179 @@ async fn a_repository_out_of_reach_says_why_without_waiting_for_restic() {
     );
     assert_eq!(parsed(&created.2)["state"], "ok", "{}", parsed(&created.2));
     assert_eq!(parsed(&looked.2)["code"], "repo_missing", "{}", parsed(&looked.2));
+    core.stop.cancel();
+}
+
+/// The storage of a plan is lost: a copy takes the place of its repository, once it is seen that it has
+/// something. What was seen of the copy is said of the plan from then on; the repository of before stays as
+/// a copy, which each backup fills again, or is left out of the plan.
+#[tokio::test]
+async fn a_copy_takes_the_place_of_a_lost_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let (socket, store) = (&core.socket, &core.parts.store);
+    let (disk, far) = (
+        crate::store::tests::local_storage(store, dir.path(), "disk").await,
+        crate::store::tests::local_storage(store, dir.path(), "far").await,
+    );
+    let data = dir.path().join("data");
+    std::fs::write(data.join("a.txt"), "one").unwrap();
+    let post = async |path: String, body: Value| {
+        let (status, _, body) = call(socket, "POST", &path, &[], &body.to_string()).await;
+        (status, parsed(&body))
+    };
+    let document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [data], "replicas": [{"storage": far, "path": "copy"}]});
+    let (status, made) = post("/api/v1/plans".into(), document).await;
+    assert_eq!(status, 201, "{made}");
+    let (plan, copy) = (
+        made["plan"]["id"].as_str().unwrap().to_string(),
+        made["plan"]["replicas"][0]["id"].as_str().unwrap().to_string(),
+    );
+    idle(&core).await;
+    let take = |repo: &str| format!("/api/v1/repos/{repo}/use");
+    let refused = async |repo: &str, body: Value, expected: (u16, &str)| {
+        let (status, told) = post(take(repo), body).await;
+        assert_eq!((status, told["error"].as_str().unwrap()), expected, "{told}");
+        assert_eq!(
+            store.config().plan(&plan).unwrap().places()[0],
+            (plan.as_str(), disk.as_str(), "docs", false)
+        );
+    };
+    refused("nope0000", json!({}), (404, "not_found")).await;
+    refused(&plan, json!({}), (409, "repo_is_main")).await;
+    refused(&copy, json!({"keep": "yes"}), (400, "invalid_document")).await;
+    refused(&copy, json!({}), (409, "copy_empty")).await;
+    // What another plan has in it says nothing of this one.
+    let target = store.target(store.config().repo(&copy).unwrap(), None).unwrap();
+    let stop = CancellationToken::new();
+    let restic = async |arguments: &[&str]| {
+        let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+        let done = core.parts.restic.run(&target, &arguments, None, None, None, false, &stop);
+        assert_eq!(done.await.unwrap().exit_code, EXIT_OK, "{arguments:?}");
+    };
+    restic(&["backup", "--tag=qr-plan-another0", "--", &data.to_string_lossy()]).await;
+    refused(&copy, json!({}), (409, "copy_empty")).await;
+    let made = core.parts.restic.json(&target, &["snapshots"], &stop).await.unwrap();
+    restic(&["forget", "--", made[0]["id"].as_str().unwrap()]).await;
+    let run = async |path: String| {
+        let (status, op) = post(path, Value::Null).await;
+        assert_eq!(status, 202, "{op}");
+        idle(&core).await;
+        core.parts.history.get(op["id"].as_i64().unwrap()).unwrap().unwrap().row
+    };
+    assert_eq!(run(format!("/api/v1/plans/{plan}/run")).await.status, SUCCESS);
+    // What is seen of the copy: it is damaged. And of the repository: a restore of it was tested.
+    let tested = run(format!("/api/v1/repos/{plan}/verify")).await;
+    assert_eq!(tested.status, SUCCESS);
+    std::fs::write(dir.path().join("says-check"), "Fatal: repository contains errors").unwrap();
+    assert_eq!(
+        run(format!("/api/v1/repos/{copy}/check")).await.error_code.as_deref(),
+        Some("repo_damaged")
+    );
+    std::fs::remove_file(dir.path().join("says-check")).unwrap();
+    let doubts = |repo: &str| {
+        let found = dashboard::doubts(&store.config(), &core.parts.history, &plan).unwrap();
+        found.iter().filter(|look| look.row.repo.as_deref() == Some(repo)).count()
+    };
+    let verified = |repo: &str| core.parts.history.get_meta(&format!("verified:{repo}")).unwrap().is_some();
+    assert_eq!(
+        (doubts(&plan), doubts(&copy), verified(&plan), verified(&copy)),
+        (0, 1, true, false)
+    );
+    // A snapshot of the repository that waits to be deleted is still of that one.
+    core.parts
+        .engine
+        .deletions
+        .ask(&plan, &["aaaaaaaa1111".into()], "ann", 0, 1)
+        .await
+        .unwrap();
+    let keys = store.vault().recovery_key(&plan).to_string();
+    assert!(!keys.is_empty() && keys != store.vault().recovery_key(&copy));
+
+    let list = async |repo: &str| {
+        parsed(
+            &call(socket, "GET", &format!("/api/v1/repos/{repo}/snapshots"), &[], "")
+                .await
+                .2,
+        )
+    };
+    let count = |list: Value| list.as_array().unwrap().len();
+    assert_eq!((count(list(&plan).await), count(list(&copy).await)), (1, 1));
+
+    // The disk dies. The copy itself not there, or an operation of the plan that runs: nothing changes.
+    let at = |path: &str| dir.path().join("repos").join(path);
+    std::fs::rename(at("far/copy"), at("far/away")).unwrap();
+    refused(&copy, json!({}), (409, "repo_missing")).await;
+    std::fs::rename(at("far/away"), at("far/copy")).unwrap();
+    std::fs::rename(at("disk/docs"), at("disk/lost")).unwrap();
+    let gate = core.parts.engine.repo_lock(&plan).write_owned().await;
+    let (_, waits) = post(format!("/api/v1/repos/{plan}/stats"), Value::Null).await;
+    refused(&copy, json!({}), (409, "plan_busy")).await;
+    drop(gate);
+    core.parts.engine.cancel(waits["id"].as_i64().unwrap()).await;
+
+    let (status, told) = post(take(&copy), Value::Null).await;
+    assert_eq!(status, 200, "{told}");
+    let places = |config: &crate::config::Config| {
+        let places = config.plan(&plan).unwrap().places().into_iter();
+        places
+            .map(|(id, storage, path, _)| (id.to_string(), storage.to_string(), path.to_string()))
+            .collect::<Vec<_>>()
+    };
+    let place = |id: &String, storage: &String, path: &str| (id.clone(), storage.clone(), path.to_string());
+    assert_eq!(
+        places(&store.config()),
+        [place(&plan, &far, "copy"), place(&copy, &disk, "docs")]
+    );
+    assert_eq!(told["plan"]["storage"], json!(far));
+    assert_eq!(
+        (&told["tested"][&plan]["state"], &told["tested"][&copy]["code"]),
+        (&json!("ok"), &json!("repo_missing"))
+    );
+    assert_eq!(
+        (doubts(&plan), doubts(&copy), verified(&plan), verified(&copy)),
+        (1, 0, false, true)
+    );
+    let waiting = core.parts.engine.deletions.list();
+    assert_eq!((waiting.len(), &waiting[0].repo), (1, &copy));
+    assert_eq!(store.vault().recovery_key(&copy), keys);
+    let audit = core.parts.logs.since(0).into_iter().map(|line| line.text).collect::<Vec<_>>();
+    assert!(
+        audit.iter().any(
+            |line| line.contains("The repository of Docs is now what was its copy") && line.ends_with("stays as its copy")
+        ),
+        "{audit:?}"
+    );
+    // The plan's snapshots are those of the copy, at once, and not the ones read before of the other, which is
+    // lost; its next backup goes there.
+    assert_eq!(list(&plan).await.as_array().unwrap().len(), 1);
+    assert_eq!(list(&copy).await["error"], "repo_missing");
+    // A new disk in the place of the old one: made again there, it has all of it after the next backup.
+    let (status, again) = post(format!("/api/v1/repos/{copy}/test"), json!({"create": true})).await;
+    assert_eq!((status, &again["state"]), (200, &json!("ok")));
+    idle(&core).await;
+    let next = run(format!("/api/v1/plans/{plan}/run")).await;
+    assert_eq!(next.status, SUCCESS, "{next:?}");
+    assert_eq!(next.summary.unwrap()["replicas"][0], json!({"repo": copy, "ok": true}));
+    let times = |list: Value| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|snap| snap["time"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(times(list(&plan).await), times(list(&copy).await));
+    assert_eq!(list(&copy).await.as_array().unwrap().len(), 2);
+
+    // And back, the one of before left out of the plan: what is in it stays.
+    let (status, told) = post(take(&copy), json!({"keep": false})).await;
+    assert_eq!(
+        (status, places(&store.config())),
+        (200, vec![place(&plan, &disk, "docs")]),
+        "{told}"
+    );
+    assert_eq!(told["tested"].as_object().unwrap().len(), 1);
+    assert!(at("far/copy").is_dir());
     core.stop.cancel();
 }
 
@@ -3552,7 +4027,9 @@ async fn configuration_as_code() {
     declared.run(&core.parts, "test").await;
     assert_eq!(declared.status()["state"], "unchanged");
 
-    // The page may not change what the file names.
+    // The page may not change what the file names, nor which of its repositories is the plan's own.
+    let (status, _, body) = call(&core.socket, "POST", &format!("/api/v1/repos/{}/use", plan.id), &[], "").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("managed_by_file")));
     let (status, _, body) = call(
         &core.socket,
         "PUT",
@@ -3700,6 +4177,10 @@ async fn disk_plugged_in_when_needed() {
         let (status, _, body) = call(socket, "GET", &uri, &[], "").await;
         assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("disk_absent")), "{uri}");
     }
+    // Nor does its copy there take the place of the repository of a plan.
+    let copy = core.parts.store.config().plan(&mail).unwrap().replicas[0].id.clone();
+    let (status, _, body) = call(socket, "POST", &format!("/api/v1/repos/{copy}/use"), &[], "").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("disk_absent")));
     // Plugged in: listed with its storage, its plan's repository made, both plans backed up.
     crate::disks::tests::usb(&paths, "sdb1", 17, "2f6c1b2e-9a7d");
     let listed = parsed(&call(socket, "GET", "/api/v1/disks", &[], "").await.2);

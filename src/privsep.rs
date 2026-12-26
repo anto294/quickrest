@@ -549,6 +549,9 @@ pub fn gateway_env(env: &Env, socket_path: &Path, web_dir: &Path, cert: &str, ke
         .collect();
     result.insert(CORE_SOCKET_ENV.into(), socket_path.to_string_lossy().into_owned());
     result.insert(WEB_DIR_ENV.into(), web_dir.to_string_lossy().into_owned());
+    // Single sign-on is asked of its provider from there, and that over https alone.
+    let proxies = crate::proxy::Proxies::from_env(env).unwrap_or_default();
+    result.extend(proxies.of_https());
     // Nothing writable: no program of the gateway keeps files there.
     result.insert("HOME".into(), GATEWAY_HOME.into());
     for (name, value) in [("TLS_CERT", cert), ("TLS_KEY", key)] {
@@ -809,13 +812,26 @@ mod tests {
         secure_socket(&socket, &me).unwrap();
         assert_eq!(mode(&socket), 0o600);
         fs::remove_dir_all(&folder).unwrap();
+        let through = [
+            ("https_proxy", "proxy.example:3128"),
+            ("HTTP_PROXY", "h.example"),
+            ("NO_PROXY", ".lan"),
+        ];
         let env: Env = [("PATH", "/bin"), ("NOTIFY_URL", "x"), ("WEBUI_PORT", "1")]
             .iter()
+            .chain(&through)
             .map(|(k, v)| ((*k).into(), (*v).into()))
             .collect();
         let result = gateway_env(&env, Path::new("/s"), Path::new("/w"), "/c", "");
         assert_eq!(result.get("PATH").map(String::as_str), Some("/bin"));
         assert!(!result.contains_key("NOTIFY_URL"));
+        // The proxy of https, for single sign-on, and no other.
+        assert_eq!(
+            result.get("HTTPS_PROXY").map(String::as_str),
+            Some("http://proxy.example:3128/")
+        );
+        assert_eq!(result.get("NO_PROXY").map(String::as_str), Some(".lan"));
+        assert!(!result.contains_key("HTTP_PROXY") && !result.contains_key("https_proxy"));
         assert_eq!(result.get(CORE_SOCKET_ENV).map(String::as_str), Some("/s"));
         assert_eq!(result.get("HOME").map(String::as_str), Some(GATEWAY_HOME));
         assert_eq!(result.get("TLS_CERT").map(String::as_str), Some("/c"));

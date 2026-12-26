@@ -49,6 +49,18 @@ at the start, in the log and in Settings → System. It also names a folder of
 | `TLS_CERT`, `TLS_KEY` | unset: self-signed | your certificate (full chain) and key, PEM |
 | `FORCE_HTTPS` | `false`; `true` in the env file and the compose file of a new install | plain HTTP gets a page that moves the browser to HTTPS, and no login or API call is taken over it |
 
+## Proxy to get out
+
+See [Getting out through a proxy](../admin/network-and-https.md#getting-out-through-a-proxy).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `HTTPS_PROXY` | unset | the proxy of the servers whose address starts with `https://`: `http://proxy.example.com:3128`; `https://` and `socks5://` too, with `user:password@` for a login. One that is not an address stops the start |
+| `HTTP_PROXY` | unset | the same for the addresses with `http://` |
+| `NO_PROXY` | unset | the servers reached without, by commas: `nas.lan` (and the names under it), `.example.lan` (only those), `10.0.0.0/8` (of those written by address), `nas.lan:8000`, `*`. This machine always is |
+
+The same names in small letters are read where these are not set.
+
 ## Login
 
 | Variable | Default | Meaning |
@@ -118,5 +130,6 @@ A file named without a leading `/` is a systemd credential (from `$CREDENTIALS_D
 ## Passed on, never read from the page
 
 The gateway gets only the variables it needs and none of the secrets (no `SECRETS_KEY`, no
-Vault login, no notification address). restic and rclone get their own environment for each
-run, built by the core; a database's password reaches only its dump program.
+Vault login, no notification address), but for the login of `HTTPS_PROXY` if it has one: single
+sign-on asks its provider from there. restic and rclone get their own environment for each
+run, built by the core, with the proxy in it; a database's password reaches only its dump program.

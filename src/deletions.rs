@@ -332,6 +332,21 @@ impl Deletions {
             .collect()
     }
 
+    /// Two repositories take the place of each other: what waits in each is of the other from now on.
+    pub async fn swap_repos(&self, one: &str, other: &str) -> io::Result<()> {
+        let mut any = false;
+        for deletion in lock(&self.items).iter_mut() {
+            let to = [(one, other), (other, one)]
+                .into_iter()
+                .find(|(from, _)| deletion.repo == *from);
+            if let Some((_, to)) = to {
+                deletion.repo = to.to_string();
+                any = true;
+            }
+        }
+        if any { self.save().await } else { Ok(()) }
+    }
+
     /// The snapshots of a repository that were deleted, or are gone: their deletions end.
     pub async fn done(&self, repo: &str, snapshots: &[String]) -> io::Result<()> {
         let changed = {
@@ -460,6 +475,24 @@ mod tests {
         let (broken, problem) = Deletions::open(dir.path());
         assert!(problem.is_some() && broken.list().is_empty());
         assert!(dir.path().join("deletions.json.broken").exists());
+    }
+
+    /// Two repositories that change place: what waits in each is of the other, after a restart too.
+    #[tokio::test]
+    async fn deletions_follow_their_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let (list, _) = Deletions::open(dir.path());
+        for (repo, snapshot) in [("r1", A), ("r2", B), ("r3", C)] {
+            list.ask(repo, &[snapshot.into()], "ann", 1000, 2).await.unwrap();
+        }
+        list.swap_repos("r1", "r2").await.unwrap();
+        for list in [list, Deletions::open(dir.path()).0] {
+            let due = |repo: &str| list.chosen_due(repo, 9000);
+            assert_eq!(
+                (due("r1"), due("r2"), due("r3")),
+                (vec![B.to_string()], vec![A.into()], vec![C.into()])
+            );
+        }
     }
 
     /// The retention writes its deletions down, deletes those due, drops those it no longer

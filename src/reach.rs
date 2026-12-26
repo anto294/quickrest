@@ -1,14 +1,18 @@
 //! Reaching a server by its name. The addresses of a name are tried side by side, the same
 //! for every connection QuickRest opens itself (dial, open). For a storage's server also the
 //! limit, which rclone is given too, and the failure worded as the page words it (the name is
-//! not found, nothing takes the connection, or nothing answers), with the address it was for
-//! (connect, params).
+//! not found, nothing takes the connection, or nothing answers), with the address it was for.
+//!
+//! A server that is spoken to in HTTP is reached through the proxy of the environment, if there is
+//! one for it (Server, proxy.rs): then it is the proxy that is reached here.
 
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
+
+use crate::proxy::{self, Opened, Proxy, authority};
 
 /// How long a connection may take: a server that has not answered by then is said not to.
 /// rclone's test is given the same (rclone::TEST_CONNECT_TIMEOUT).
@@ -110,6 +114,88 @@ pub async fn open(host: &str, port: u16) -> std::io::Result<TcpStream> {
 }
 
 // ---------------------------
+//   Server
+// ---------------------------
+/// A server that is spoken to in HTTP, in clear or over TLS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Server {
+    /// Whether it is spoken to over TLS.
+    pub https: bool,
+    /// Its name or address, IPv6 without brackets.
+    pub host: String,
+    /// Its port.
+    pub port: u16,
+}
+
+// ---------------------------
+//   Server impl
+// ---------------------------
+impl Server {
+    /// The server of an http(s) address, on the port of its scheme when it names none. None when it is not
+    /// an address.
+    pub fn at(address: &str) -> Option<Self> {
+        let url = url::Url::parse(address).ok()?;
+        Some(Self {
+            https: url.scheme() == "https",
+            host: url.host_str()?.trim_matches(['[', ']']).to_string(),
+            port: url.port_or_known_default()?,
+        })
+    }
+
+    /// The proxy it is reached through, None when it is reached straight.
+    pub fn proxy(&self) -> Option<Proxy> {
+        proxy::now().of(self.https, &self.host, self.port).cloned()
+    }
+
+    /// A connection to it, within CONNECT_TIMEOUT. Err: the page's code (HOST_UNKNOWN, REFUSED, NO_ANSWER, or
+    /// those of proxy.rs) and the reason.
+    pub async fn connect(&self) -> Result<Opened, (String, String)> {
+        self.connect_in(CONNECT_TIMEOUT).await
+    }
+
+    /// connect, within limit: the proxy and what it leads to together.
+    async fn connect_in(&self, limit: Duration) -> Result<Opened, (String, String)> {
+        let Some(proxy) = self.proxy() else {
+            return connect_within(&self.host, self.port, limit).await.map(Opened::straight);
+        };
+        let deadline = tokio::time::Instant::now() + limit;
+        let connection = connect_within(&proxy.host, proxy.port, limit)
+            .await
+            .map_err(|(_, text)| (proxy::UNREACHABLE.to_string(), format!("the proxy {proxy}: {text}")))?;
+        let through = proxy::through(&proxy, connection, self.https, &self.host, self.port);
+        let Ok(opened) = tokio::time::timeout_at(deadline, through).await else {
+            let text = format!("no answer in {} s, through the proxy {proxy}", limit.as_secs());
+            return Err((NO_ANSWER.into(), text));
+        };
+        opened.map_err(|failure| (failure.code.to_string(), failure.text))
+    }
+
+    /// A connection to it, for a caller with a limit and words of its own. Err: the reason.
+    pub async fn open(&self) -> Result<Opened, String> {
+        let Some(proxy) = self.proxy() else {
+            let connection = open(&self.host, self.port).await;
+            return connection.map(Opened::straight).map_err(|err| err.to_string());
+        };
+        let connection = open(&proxy.host, proxy.port)
+            .await
+            .map_err(|err| format!("the proxy {proxy} cannot be reached: {err}"))?;
+        let through = proxy::through(&proxy, connection, self.https, &self.host, self.port).await;
+        through.map_err(|failure| failure.text)
+    }
+
+    /// The values the page's text of a failure of connect takes: the address it was for, which is that of the
+    /// proxy when that is what failed, with the server's beside it. Null for any other code.
+    pub fn params(&self, code: &str) -> Value {
+        match (code, self.proxy()) {
+            (proxy::UNREACHABLE | proxy::REFUSED | proxy::LOGIN, Some(proxy)) => {
+                json!({"address": authority(&proxy.host, proxy.port), "server": authority(&self.host, self.port)})
+            }
+            _ => params(code, &self.host, self.port),
+        }
+    }
+}
+
+// ---------------------------
 //   params
 // ---------------------------
 /// The values the page's text of a failure of connect takes: the address it was for, the
@@ -117,21 +203,9 @@ pub async fn open(host: &str, port: u16) -> std::io::Result<TcpStream> {
 pub fn params(code: &str, host: &str, port: u16) -> Value {
     match code {
         HOST_UNKNOWN => json!({"address": host}),
-        REFUSED | NO_ANSWER if host.contains(':') => json!({"address": format!("[{host}]:{port}")}),
-        REFUSED | NO_ANSWER => json!({"address": format!("{host}:{port}")}),
+        REFUSED | NO_ANSWER => json!({"address": authority(host, port)}),
         _ => Value::Null,
     }
-}
-
-// ---------------------------
-//   host_and_port
-// ---------------------------
-/// The host (IPv6 without brackets) and port of an http(s) address, the port of its scheme
-/// when it names none. None when it is not an address.
-pub fn host_and_port(address: &str) -> Option<(String, u16)> {
-    let url = url::Url::parse(address).ok()?;
-    let host = url.host_str()?.trim_matches(['[', ']']).to_string();
-    Some((host, url.port_or_known_default()?))
 }
 
 #[cfg(test)]
@@ -275,15 +349,70 @@ pub(crate) mod tests {
         assert_eq!(params("tls_failed", "nas.lan", 8000), Value::Null);
     }
 
+    /// A server behind a proxy: the proxy is what is reached, and what fails says which of the two it was.
+    #[tokio::test]
+    async fn a_server_behind_a_proxy() {
+        use crate::proxy::tests::{proxy_to, within};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (proxy, asked) = proxy_to(listener.local_addr().unwrap().port(), "200 OK").await;
+        let (refuses, _) = proxy_to(1, "403 Forbidden").await;
+        let (wants, _) = proxy_to(1, "407 Proxy Authentication Required").await;
+        // Nothing listens there, and it is kept so that no other test does.
+        let taken = TcpSocket::new_v4().unwrap();
+        taken.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let nobody = taken.local_addr().unwrap().port();
+        let server = Server::at("https://backup.example/x").unwrap();
+        let limit = Duration::from_millis(600);
+        let tried = async |proxy: u16| {
+            let address = format!("http://127.0.0.1:{proxy}");
+            within(&[("HTTPS_PROXY", &address)], async {
+                let ended = server.connect_in(limit).await.map(drop);
+                let opened = server.open().await.map(drop);
+                (ended.map_err(|(code, _)| (server.params(&code), code)), opened)
+            })
+            .await
+        };
+        let (ended, opened) = tried(proxy).await;
+        assert!(ended.is_ok() && opened.is_ok());
+        assert_eq!(*asked.lock().unwrap(), ["CONNECT backup.example:443 HTTP/1.1"; 2]);
+        for (proxy, code) in [(nobody, proxy::UNREACHABLE), (refuses, proxy::REFUSED), (wants, proxy::LOGIN)] {
+            let (ended, opened) = tried(proxy).await;
+            let address = format!("127.0.0.1:{proxy}");
+            let params = json!({"address": address, "server": "backup.example:443"});
+            assert_eq!(ended, Err((params, code.to_string())));
+            assert!(opened.unwrap_err().contains(&format!("the proxy http://{address}")));
+        }
+        // A proxy that takes the connection, and then waits for a server that does not answer.
+        let waits = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", waits.local_addr().unwrap());
+        let ended = within(&[("HTTPS_PROXY", &address)], async {
+            let (code, text) = server.connect_in(limit).await.err().unwrap();
+            (server.params(&code), code, text)
+        });
+        let (params, code, text) = ended.await;
+        assert_eq!((params, code.as_str()), (json!({"address": "backup.example:443"}), NO_ANSWER));
+        assert!(text.ends_with(&format!("through the proxy {address}")), "{text}");
+        // One that is reached without: straight, whatever the proxy is.
+        let here = Server::at(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let straight = within(&[("HTTP_PROXY", "http://127.0.0.1:1")], async {
+            here.connect().await.is_ok()
+        });
+        assert!(straight.await && here.proxy().is_none());
+    }
+
     #[test]
-    fn hosts_and_ports_of_addresses() {
-        assert_eq!(host_and_port("http://nas.lan:8000/"), Some(("nas.lan".into(), 8000)));
+    fn servers_of_addresses() {
+        let server = |https: bool, host: &str, port: u16| {
+            let host = host.to_string();
+            Some(Server { https, host, port })
+        };
+        assert_eq!(Server::at("http://nas.lan:8000/"), server(false, "nas.lan", 8000));
         assert_eq!(
-            host_and_port("https://backup.example.com/x/"),
-            Some(("backup.example.com".into(), 443))
+            Server::at("https://backup.example.com/x/"),
+            server(true, "backup.example.com", 443)
         );
-        assert_eq!(host_and_port("http://[2001:db8::1]/"), Some(("2001:db8::1".into(), 80)));
-        assert_eq!(host_and_port("not an address"), None);
+        assert_eq!(Server::at("http://[2001:db8::1]/"), server(false, "2001:db8::1", 80));
+        assert_eq!(Server::at("not an address"), None);
     }
 
     #[test]

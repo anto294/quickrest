@@ -7,9 +7,10 @@
 //! of another admin with four eyes on, the same lines in the audit. So a command can do no more
 //! than who it is run for could do in the page, and a script without a password can do nothing.
 //!
-//! Two things need no password, since root on this machine has them in the gateway's files anyway:
-//! looking at who the people and the tokens are (LOOK), and coming back in when locked out
-//! (post_recover), which ends the main account's sessions and is in the audit.
+//! Three things need no password, since root on this machine can do them in the files anyway: looking
+//! at who the people and the tokens are (LOOK), coming back in when locked out (post_recover), which
+//! ends the main account's sessions and is in the audit, and bringing the configuration back on an
+//! install that has no account yet, after its machine was lost: there is no password to ask for.
 
 use super::four_eyes::{get_approvals, post_approve, post_deny};
 use super::login::{check_login, refused, save_failed};
@@ -20,7 +21,7 @@ use super::{
     json, middleware, post, read_object, roles,
 };
 use crate::api::Peer;
-use crate::consts::COMMAND_CLIENT;
+use crate::consts::{COMMAND_CLIENT, RECOVERY_PATH};
 
 /// The header with the name of the person a command is run for, percent-encoded.
 pub const PERSON: &str = "x-person";
@@ -89,17 +90,27 @@ async fn person(State(gateway): State<Arc<Gateway>>, mut request: Request, next:
     let headers = request.headers();
     let [name, password, code] = [PERSON, REAUTH_PASSWORD, REAUTH_CODE].map(|header| header_decoded(headers, header));
     if name.is_empty() {
+        let root = |kind: Kind| Identity {
+            name: "root".into(),
+            kind,
+            roles: vec![roles::ADMIN.into()],
+            plans: None,
+            subject: String::new(),
+        };
+        if request.method() == Method::POST && path == RECOVERY_PATH && !gateway.auth.enabled() {
+            // Where another admin must approve, there is none yet.
+            if gateway.approvals.enabled() {
+                return error(409, "setup_required");
+            }
+            request.extensions_mut().insert(root(Kind::Local));
+            request.extensions_mut().insert(Proved);
+            return next.run(request).await;
+        }
         if request.method() != Method::GET || !LOOK.contains(&path.as_str()) {
             return error(403, "reauth_required");
         }
         // Of no kind that could change anything: reauthenticate refuses a token.
-        request.extensions_mut().insert(Identity {
-            name: "root".into(),
-            kind: Kind::Token,
-            roles: vec![roles::ADMIN.into()],
-            plans: None,
-            subject: String::new(),
-        });
+        request.extensions_mut().insert(root(Kind::Token));
         return next.run(request).await;
     }
     match check_login(&gateway, COMMAND_CLIENT, &name, &password, &code).await {

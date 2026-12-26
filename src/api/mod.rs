@@ -42,7 +42,7 @@ use crate::alerts::Notifier;
 use crate::config::{CONFIG_TAG, PIN_TAG, PLAN_TAG_PREFIX, check_repo_path, clean_path, latest_filter};
 use crate::consts::{
     APPROVAL_NOTICE_PATH, COMMAND_CLIENT, HEADER_APPROVER, HEADER_CLIENT, HEADER_PLANS, HEADER_REAUTH, HEADER_ROLES,
-    HEADER_USER, REAUTH_PATTERN, SOURCE_ALERTS, SOURCE_AUDIT, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC,
+    HEADER_USER, REAUTH_PATTERN, RECOVERY_PATH, SOURCE_ALERTS, SOURCE_AUDIT, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC,
     STATE_IMPORT_PATH, STATE_MAX_BODY, VERSION,
 };
 use crate::cron;
@@ -86,7 +86,8 @@ use self::metrics::get_metrics;
 #[cfg(test)]
 use self::metrics::labels;
 use self::plans::{
-    delete_plan, plan_operation, plan_write_command, post_plan_dry_run, post_plan_same_disk, save_new_plan, save_plan,
+    delete_plan, plan_operation, plan_write_command, post_plan_dry_run, post_plan_same_disk, post_use_copy, save_new_plan,
+    save_plan,
 };
 pub use self::plans::{plan_deleted, plan_saved};
 use self::snapshots::{
@@ -401,9 +402,17 @@ pub fn error_with(status: u16, code: &str, problems: &Value) -> Response {
 // ---------------------------
 /// A 502 with the end of restic's error.
 fn restic_error(code: &str, text: &str) -> Response {
+    error_with(
+        502,
+        code,
+        &json!([{"field": "", "code": code, "params": {"text": error_tail(text)}}]),
+    )
+}
+
+/// The end of what restic said, short enough for an answer.
+fn error_tail(text: &str) -> String {
     let skip = text.chars().count().saturating_sub(ERROR_TAIL);
-    let tail: String = text.chars().skip(skip).collect();
-    error_with(502, code, &json!([{"field": "", "code": code, "params": {"text": tail}}]))
+    text.chars().skip(skip).collect()
 }
 
 // ---------------------------
@@ -557,9 +566,10 @@ fn as_command(headers: &mut HeaderMap) {
 //   command_may
 // ---------------------------
 /// Whether a command may make a request that its roles do not allow (an administrator's): make,
-/// change and delete plans and storages, pause a plan and let it run again, count what a backup
-/// would hold, run a command of restic's that only reads, look into a storage, at a repository
-/// there and at the containers of the machine, change the settings, send a test notification, list
+/// change and delete plans and storages, let a copy take the place of a repository, pause a plan and
+/// let it run again, count what a backup would hold, run a command of restic's that only reads, look
+/// into a storage, at a repository there and at the containers of the machine, change the settings, send
+/// a test notification, list
 /// and make the copies of the state, note that the recovery kit was put away, look for an update,
 /// take operations out of the history, and check and apply the configuration as code. One by one,
 /// so that a command does what quickrest has a word for, and no more. What the page asks the
@@ -578,6 +588,7 @@ fn command_may(method: &Method, template: &str, path: &str) -> bool {
             | "/api/v1/state/copies"
             | "/api/v1/recovery-kit/saved"
             | "/api/v1/storages/{storage}/repository"
+            | "/api/v1/repos/{repo}/use"
             | "/api/v1/operations/remove"
             | "/api/v1/update/check",
         )
@@ -709,6 +720,7 @@ fn routes(parts: Arc<Parts>, peers: Option<Vec<u32>>, commands: bool) -> (Router
         .route("/api/v1/repos/{repo}/restore/preview", post(post_restore_preview))
         .route("/api/v1/restore/folders", get(get_restore_folders))
         .route("/api/v1/repos/{repo}/key", post(post_repo_key))
+        .route("/api/v1/repos/{repo}/use", post(post_use_copy))
         .route("/api/v1/plans", post(save_new_plan))
         .route("/api/v1/plans/dry-run", post(post_plan_dry_run))
         .route("/api/v1/plans/same-disk", post(post_plan_same_disk))
@@ -735,7 +747,10 @@ fn routes(parts: Arc<Parts>, peers: Option<Vec<u32>>, commands: bool) -> (Router
         .route("/api/v1/key/reveal", post(post_key_reveal))
         .route("/api/v1/recovery-kit", post(post_recovery_kit))
         .route("/api/v1/recovery-kit/saved", post(post_recovery_kit_saved))
-        .route("/api/v1/recovery/restore", post(post_recovery_restore))
+        .route(
+            RECOVERY_PATH,
+            post(post_recovery_restore).layer(DefaultBodyLimit::max(STATE_MAX_BODY)),
+        )
         .route("/api/v1/state/export", post(post_state_export))
         .route(
             STATE_IMPORT_PATH,

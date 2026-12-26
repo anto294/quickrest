@@ -65,8 +65,9 @@ plan, the page says if the two are on the same disk.
 ## 6. Save the recovery kit
 
 **Settings → Keys and recovery → Show the recovery kit.** It is one sheet with everything needed
-to read the backups if this machine is lost. **Download** or **Print** it, keep it anywhere
-but on this machine alone, then press **I saved it**.
+to read the backups if this machine is lost, and its file alone [brings everything
+back](../admin/keys-and-recovery.md#bring-a-configuration-back) on a new one. **Download** or **Print** it,
+keep it anywhere but on this machine alone, then press **I saved it**.
 
 ## 7. Get a file back
 

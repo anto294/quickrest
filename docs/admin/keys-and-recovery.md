@@ -61,7 +61,9 @@ restic by hand.
 sheet with the global key, the own key and recovery key of each repository, and each storage
 with its secret options. With it, the backups can be read without this install.
 
-- **Download** or **Print** it; keep it offline, printed, or in a password manager.
+- **Download** it: its file is all that a new install needs to [bring everything
+  back](#bring-a-configuration-back). Keep it away from this machine, in a password manager or on a disk
+  of its own; or **Print** it, and type the keys when it is needed.
 - Click **I saved it**: QuickRest keeps the kit's fingerprint, and says **Out of date** as soon
   as a key, a repository or a storage changes. Save it again then.
 - Each repository gets its recovery key when it is made, and one that has none, as a repository that was
@@ -113,23 +115,40 @@ backups are.
 
 ### Bring a configuration back
 
-On a **new, empty install** (no plans yet):
+On a **new, empty install** (no plans yet) the file of the recovery kit is enough. In the page, after the
+first setup: **Settings → Configuration → Bring a configuration back → Choose the file**. Or in the
+terminal, before the first setup too:
 
-1. Install QuickRest and do the first setup (account, mode).
-2. Add **the storage** that holds the backups, as the kit describes it.
-3. **Settings → Configuration → Bring a configuration back**: choose that storage, the
-   **folder of one of the repositories** (for example `documents`), and the **global key**.
-   Add the keys of repositories that have their own, one per line as
-   `<repository ID>=<key>`, from the kit.
-4. Every plan and storage saved with it comes back. Repositories with keys of their own not
-   given are named, and nothing is backed up there, nor can be restored, until their keys are
-   entered: **Enter the key** on the plan's page, or `sudo quickrest change-key PLAN --new @FILE`,
-   takes the one of the kit once it opens the repository.
+```sh
+sudo quickrest config recover quickrest-recovery-kit-server1-2026-12-20.json
+# In a container, which does not see the files of its host:
+docker exec -i quickrest quickrest config recover - < quickrest-recovery-kit-server1-2026-12-20.json
+```
+
+QuickRest looks into the storages of the kit for the configuration that was
+[saved last](#the-configuration-in-the-repositories) in one of the repositories, and every plan, storage
+and key is there again. A plan made after the kit was saved comes back too. It says from where it was
+taken and of when it is, and which storages could not be looked into, where a newer one may be. In the
+storages nothing is changed.
+
+If a login or a certificate changed after the kit was saved, add that storage first, as it is now: one
+that is here at the same address is used in place of the kit's. If the address changed too, go on by hand.
+
+**By hand**, with a printed kit or the global key alone:
+
+1. Add **the storage** that holds the backups, as the kit describes it.
+2. **Without the file of the kit**, in the same place: choose that storage, the **folder of one of the
+   repositories** (for example `documents`), and the **global key**. Add the keys of repositories that
+   have their own, one per line as `<repository ID>=<key>`. In the terminal,
+   `sudo quickrest config recover STORAGE FOLDER` asks for the global key.
+3. Repositories with keys of their own not given are named, and nothing is backed up there, nor can be
+   restored, until their keys are entered: **Enter the key** on the plan's page, or
+   `sudo quickrest change-key PLAN --new @FILE`, takes the one of the kit once it opens the repository.
 
 The schedules start again at once, and a plan whose time has passed runs: turn **Keep the
-schedules paused** on to have every plan come back with its schedule off instead (`paused:
-true` for the API). Do so for a trial on a second machine while the first still backs up, or
-when the folders of the new machine are to be checked first; then resume the plans one by
+schedules paused** on (`--paused` in the terminal, `paused: true` for the API) to have every plan come
+back with its schedule off instead. Do so for a trial on a second machine while the first still backs up,
+or when the folders of the new machine are to be checked first; then resume the plans one by
 one, or all at once from the list of plans. The history of operations starts empty (it is not
 in the repositories).
 
@@ -148,9 +167,9 @@ asked to. In the page choose the last one from before.
 
 ### Practice it
 
-Once, before you need it: install QuickRest in a VM, bring the configuration back from your
-storage with the kit, restore a file. Then delete the VM's install (its plans would back up
-to the same repositories otherwise: pause them first).
+Once, before you need it: install QuickRest in a VM, bring the configuration back with the kit and with
+the **schedules paused** (its plans would back up to the same repositories otherwise), restore a file. Then
+delete the VM.
 
 ## Secrets at rest
 

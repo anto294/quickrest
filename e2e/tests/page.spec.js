@@ -1016,6 +1016,29 @@ test("a server that refuses the connection is said so, with its address, and its
   }
 });
 
+test("the proxy that servers are reached through is told in Settings, System, and what fails at it", async ({ page }) => {
+  let proxy = null;
+  await answerWith(page, "/api/v1/system", (system) => (system.proxy = proxy));
+  await answerWith(page, "/api/v1/config", (config) => (config.settings.ui_mode = "advanced"));
+  await logIn(page);
+  const at = async (told) => {
+    proxy = told;
+    await page.goto("about:blank");
+    await page.goto("/#/settings/system");
+    await expect(page.getByText("Runs as root")).toBeVisible();
+    return page.locator("dl.facts dt", { hasText: /^Proxy$/ }).evaluateAll((names) => names.map((name) => name.nextElementSibling.textContent));
+  };
+  const [one, other] = ["http://a-proxy-with-a-rather-long-name.example.com:3128", "socks5://other.example.com:1080"];
+  expect(await at(null)).toEqual([]);
+  expect(await at({ https: one, http: one, straight: "nas.lan,.a-network-with-a-rather-long-name.example.com,10.0.0.0/8" })).toEqual([`${one} · not for nas.lan,.a-network-with-a-rather-long-name.example.com,10.0.0.0/8`]);
+  expect(await overflows(page)).toEqual([]);
+  expect(await at({ https: one, http: other, straight: "" })).toEqual([`${one}, for https · ${other}, for http`]);
+  expect(await at({ https: null, http: other, straight: "" })).toEqual([`${other}, for http`]);
+  // Where a storage fails at the proxy, its row says so, with the address of the proxy.
+  const words = await page.evaluate(() => ["proxy_unreachable", "proxy_refused", "proxy_login"].map((code) => testedText({ state: "failed", code, params: { address: "proxy.example.com:3128", server: "s3.example.com:443" } })));
+  for (const text of words) expect(text).toMatch(/^The proxy (at|does not answer at) proxy\.example\.com:3128\b/);
+});
+
 test("an error with the system's words is said once, with them", async ({ page }) => {
   // Nothing is saved. The host key of a server that is not there: the core's own answer.
   await logIn(page);
@@ -4049,6 +4072,176 @@ test("with the storage of a plan lost the page says how a copy takes its place",
     ["Where", expect.stringMatching(/the next backup starts from zero there\.$/), true],
     ["Copy", "The copies made so far stay in Far / copies/docs. No new one is made there.", true],
   ]);
+});
+
+test("a configuration comes back with the file of the recovery kit, on an install without plans", async ({ page }) => {
+  // A new install, with nothing on it until the configuration is back; then one with a storage alone.
+  let [empty, storages] = [true, []];
+  await answerWith(page, "/api/v1/config", (config) => {
+    if (empty) Object.assign(config, { plans: [], storages, repos: [] });
+  });
+  const sent = [];
+  let answer = { status: 409, json: { error: "kit_leads_nowhere", problems: [
+    { field: "Nas", code: "storage_refused", params: { address: "nas.lan:22" } },
+    { field: "Cloud/documents", code: "config_backup_missing", params: {} },
+  ] } };
+  await page.route("**/api/v1/recovery/restore", (route) => {
+    sent.push(route.request().postDataJSON());
+    empty = answer.status !== 200;
+    return route.fulfill(answer);
+  });
+  await logIn(page);
+  // The first page says where it is, and no more: who starts anew has three steps to take.
+  const welcome = page.locator(".welcome");
+  await expect(welcome.getByText("Here after a machine was lost?")).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  await welcome.getByRole("link", { name: "Bring a configuration back" }).click();
+  const group = page.locator(".setting-group", { hasText: "Bring a configuration back" });
+  const byHand = group.getByText("Add the storage that holds the backups first.");
+  await expect(byHand).toBeHidden();
+  await group.getByText("Without the file of the kit").click();
+  await expect(byHand).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  expect(await nameless(page)).toEqual([]);
+
+  // A file that is no kit is not sent.
+  const toasts = page.locator("#toasts");
+  const choose = (text) => group.locator('input[type="file"]').setInputFiles({ name: "kit.json", mimeType: "application/json", buffer: Buffer.from(text) });
+  for (const other of ["not a kit", "[]", '{"format": "quickrest-config-sealed"}']) {
+    await choose(other);
+    await expect(toasts).toContainText("This is not the file of a recovery kit");
+    await toasts.getByRole("button", { name: "Close" }).click();
+    await expect(toasts.locator(".toast")).toHaveCount(0);
+  }
+  const kit = { format: "quickrest-recovery-kit", version: 1, host: "old-server", created: 1766631600, global_key: "k", storages: [{ id: "a", name: "Nas" }, { id: "b", name: "Cloud" }], repositories: [] };
+  const paused = group.getByRole("switch", { name: /^Keep the schedules paused/ });
+  await group.getByText("Keep the schedules paused").click();
+  await expect(paused).toBeChecked();
+  await choose(JSON.stringify(kit));
+  const dialog = page.getByRole("dialog", { name: "Bring a configuration back" });
+  await expect(dialog.getByText(/^Recovery kit of old-server, saved .*2025.*: Nas, Cloud\.$/)).toBeVisible();
+  await dialog.getByLabel("Current password").fill("e2e-password-123");
+  await dialog.getByRole("button", { name: "Bring it back" }).click();
+  // Why of each place, one under the other.
+  const alert = dialog.getByRole("alert");
+  await expect(alert).toContainText("No configuration could be read with this kit.");
+  expect((await alert.innerText()).split("\n").slice(-2)).toEqual([
+    "Nas: The server refuses the connection at nas.lan:22: nothing listens on that port, or a firewall refuses it.",
+    "Cloud/documents: There is no QuickRest configuration in this repository.",
+  ]);
+  expect(await overflows(page)).toEqual([]);
+  answer = { status: 200, json: { plans: 1, storages: 1, paused: true, problems: [], own_keys_missing: [], unread: [{ field: "Nas", code: "test_timeout", params: {} }], from: { host: "old-server", time: "2025-12-25T03:00:00.123456789+01:00", storage: "Cloud", path: "documents" } } };
+  await dialog.getByRole("button", { name: "Bring it back" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("heading", { name: "Plans", level: 1 })).toBeVisible();
+  const saved = await page.evaluate(() => when(Date.parse("2025-12-25T03:00:00.123+01:00") / 1000));
+  await expect(toasts).toContainText(`Configuration brought back: 1 plan, 1 storage. It was saved on old-server, ${saved}, in Cloud (documents).`);
+  await expect(toasts).toContainText("The schedules are paused:");
+  await expect(toasts).toContainText("These could not be looked into, and a newer configuration may be there:");
+  await expect(toasts).toContainText("Nas: The test took too long.");
+  expect(sent).toEqual([{ kit, paused: true }, { kit, paused: true }]);
+  // With plans it is not offered.
+  await page.goto("/#/settings/backup");
+  await expect(group.getByText("This install already has plans, so it is not offered here")).toBeVisible();
+  await expect(group.getByRole("button")).toHaveCount(0);
+
+  // Without the file: from a repository of a storage that is here, with the global key and the others typed.
+  [empty, storages] = [true, [{ id: "nasnasna", name: "Nas", kind: "local", location: "/mnt/nas", options: {}, secret_set: {}, tested: { state: "ok", at: 1, code: "" } }]];
+  await page.reload();
+  await group.getByText("Without the file of the kit").click();
+  await group.getByLabel("Folder of a repository").fill("documents");
+  await group.getByLabel("Global key").fill("the-global-key");
+  await group.getByText("Keys of their own (optional)").click();
+  await group.getByRole("textbox", { name: "Keys of their own (optional)" }).fill("a1b2c3d4=one=two\n nothing\n");
+  expect(await overflows(page)).toEqual([]);
+  expect(await nameless(page)).toEqual([]);
+  answer = { status: 409, json: { error: "config_key_wrong", problems: [] } };
+  await group.getByRole("button", { name: "Bring it back" }).click();
+  await dialog.getByLabel("Current password").fill("e2e-password-123");
+  await dialog.getByRole("button", { name: "Bring it back" }).click();
+  await expect(alert).toContainText("This key does not open the configuration saved there");
+  expect(sent.pop()).toEqual({ storage: "nasnasna", path: "documents", key: "the-global-key", keys: { a1b2c3d4: "one=two" }, paused: false });
+});
+
+test("a copy is made the main repository from the notice or from its menu, once it is told what it has", async ({ page }) => {
+  // The plan's own repository is lost, and has a snapshot that its first copy lacks; the second has none.
+  const days = { main: [26, 25, 24], copyone1: [25, 24], copytwo2: [] };
+  let [plan, declared] = ["", false];
+  await answerWith(page, "/api/v1/config", (config) => {
+    const [first] = config.plans;
+    plan = first.id;
+    config.storages.push({ ...config.storages[0], id: "farfarfa", name: "Far" });
+    first.replicas = [{ id: "copyone1", storage: "farfarfa", path: "copies/docs", own_key: false }, { id: "copytwo2", storage: "farfarfa", path: "more/docs", own_key: false }];
+    const own = config.repos.find((repo) => repo.id === plan);
+    for (const { id } of first.replicas) config.repos.push({ ...own, id, name: `${first.name} → Far`, storage: "farfarfa", tested: { state: "ok", at: 1, code: "" } });
+    own.tested = { state: "failed", at: 1, code: "repo_missing" };
+  });
+  await answerWith(page, "/api/v1/status", (status) => {
+    if (declared) status.declared = { file: "/etc/quickrest/quickrest.yaml", state: "unchanged", plans: ["Documents"], storages: [] };
+  });
+  await page.route("**/api/v1/repos/*/snapshots?**", (route) => {
+    const repo = new URL(route.request().url()).pathname.split("/")[4];
+    const snapshots = days[repo === plan ? "main" : repo].map((day) => ({ id: `${day}`.repeat(32), short_id: `${day}`.repeat(4), time: `2026-12-${day}T03:00:00.123456789+01:00`, paths: [], tags: [], plan, pinned: false, summary: {} }));
+    return route.fulfill({ json: { snapshots, at: Date.now() / 1000, cached: false } });
+  });
+  const sent = [];
+  let answer = { status: 409, json: { error: "plan_busy", problems: [] } };
+  await page.route("**/api/v1/repos/*/use", (route) => {
+    sent.push([new URL(route.request().url()).pathname.split("/")[4], route.request().postDataJSON()]);
+    return route.fulfill(answer);
+  });
+  await logIn(page);
+  await openPlan(page);
+  const dialog = page.getByRole("dialog", { name: "Make this copy the main repository?" });
+  const make = dialog.getByRole("button", { name: "Make it the main repository" });
+  const notice = page.locator("#banners .banner", { hasText: "can take its place" });
+  await notice.getByRole("button", { name: "Use the copy" }).click();
+  await expect(dialog.getByText("Documents backs up to Far / copies/docs from then on, and restores from there.")).toBeVisible();
+  const time = (day) => page.evaluate((at) => snapTime({ time: at }), `2026-12-${day}T03:00:00.123+01:00`);
+  await expect(dialog.getByText(`It has 2 snapshots, the newest of ${await time(25)}.`)).toBeVisible();
+  await expect(dialog.getByText(`One snapshot, of ${await time(26)}, is in the repository of now alone.`)).toBeVisible();
+  await expect(dialog.getByText("It does not answer now. Keep it if its storage comes back")).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  expect(await nameless(page)).toEqual([]);
+  // The other one has nothing: it cannot take the place.
+  const which = dialog.getByLabel("Which copy");
+  await expect(which.locator("option")).toHaveText(["Far / copies/docs", "Far / more/docs"]);
+  await which.selectOption("copytwo2");
+  await expect(dialog.getByText("This copy has no snapshot of the plan yet: back the plan up first.")).toBeVisible();
+  await expect(dialog.getByText("in the repository of now alone")).toHaveCount(0);
+  await expect(make).toBeDisabled();
+  await which.selectOption("copyone1");
+  await make.click();
+  await expect(dialog.getByRole("alert")).toHaveText("An operation of this plan is queued or running: try again when it ends, in Activity.");
+  answer = { status: 200, json: { plan: {}, tested: {} } };
+  const keep = dialog.getByRole("switch", { name: /^Keep .* as a copy/ });
+  await expect(keep).toBeChecked();
+  await dialog.getByText(/^Keep .* as a copy$/).click();
+  await expect(keep).not.toBeChecked();
+  await make.click();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator("#toasts")).toContainText("Documents now backs up to Far / copies/docs.");
+  expect(sent).toEqual([["copyone1", { keep: true }], ["copyone1", { keep: false }]]);
+  // Out of the way: among what else can be done with a copy, and not with the main one.
+  await page.getByRole("tab", { name: "Repositories" }).click();
+  const rows = page.locator(".repo-row");
+  await expect(rows).toHaveCount(3);
+  const entry = page.getByRole("menuitem", { name: "Make it the main repository" });
+  await rows.nth(0).getByRole("button", { name: "More" }).click();
+  await expect(page.getByRole("menuitem", { name: "Check now" })).toBeVisible();
+  await expect(entry).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await rows.nth(2).getByRole("button", { name: "More" }).click();
+  await entry.click();
+  await expect(dialog.getByText("Documents backs up to Far / more/docs from then on")).toBeVisible();
+  await expect(which).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  // A plan of the file is changed there.
+  declared = true;
+  await page.reload();
+  await showAlerts(page);
+  await expect(notice.getByRole("button", { name: "Create the repository" })).toBeVisible();
+  await expect(notice.getByRole("button", { name: "Use the copy" })).toHaveCount(0);
 });
 
 test("every field of a plan that changes is told, and a secret only that it does", async ({ page }) => {

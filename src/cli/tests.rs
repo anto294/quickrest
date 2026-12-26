@@ -195,6 +195,219 @@ fn commands_are_read() {
     }
 }
 
+/// A copy takes the place of the repository of its plan: the command says where the plan backs up from then
+/// on, what becomes of the repository of before, and what cannot be used now.
+#[tokio::test]
+async fn a_copy_takes_the_place_of_the_repository() {
+    let bench = Bench::new().await;
+    let far = local_storage(&bench.core.parts.store, bench.dir.path(), "far").await;
+    let refused = async |storage: &str, says: &str| {
+        let (code, out, err) = bench.run(&["use-copy", "Data", storage]).await;
+        assert_eq!((code, out.as_str()), (EXIT_FAILED, ""));
+        assert!(err.contains(says), "{err}");
+    };
+    refused("far", "this plan has no copies").await;
+    bench
+        .change(json!({"hooks": {}, "replicas": [{"storage": far, "path": "copy"}]}))
+        .await;
+    let copy = bench.core.parts.store.config().plan(&bench.plan).unwrap().replicas[0]
+        .id
+        .clone();
+    bench.init(&copy).await;
+    refused("disk", "this plan has no copy on \"disk\". Its copies:").await;
+    refused("far", "This copy has no snapshot of the plan yet: back the plan up first.").await;
+    bench.ok(&["backup", "Data"]).await;
+    assert_eq!(
+        bench.ok(&["use-copy", "data", "FAR"]).await,
+        "From now on Data backs up on far, in copy, with every snapshot that was copied there.\n\
+         The repository of before, on disk, in main, stays as its copy.\n"
+    );
+    let audit = bench.audit();
+    let asked = format!("POST /api/v1/repos/{copy}/use by \"root (sudo, anna)\"");
+    assert!(audit.iter().any(|line| line.starts_with(&asked)), "{audit:?}");
+    // The one of before is lost.
+    let [there, away] = ["repos/far/copy", "repos/far/away"].map(|path| bench.dir.path().join(path));
+    std::fs::rename(&there, &away).unwrap();
+    let (code, out, err) = bench.run(&["use-copy", "Data", "disk"]).await;
+    assert_eq!((code, err.as_str()), (EXIT_WARNING, ""));
+    assert!(
+        out.starts_with("From now on Data backs up on disk, in main, with")
+            && out.ends_with("\n! Data → far: There is no repository at this address.\n"),
+        "{out}"
+    );
+    std::fs::rename(&away, &there).unwrap();
+    let told = bench.json(&["use-copy", "Data", &copy, "--no-copy", "--json"]).await;
+    assert_eq!(
+        (&told["plan"]["storage"], &told["plan"]["replicas"]),
+        (&json!(far), &json!([]))
+    );
+    assert_eq!(told["tested"][&bench.plan]["state"], "ok");
+}
+
+/// The configuration of a machine that was lost, from the terminal: with the file of the kit alone where there
+/// is no account yet, and from a repository with the global key; with a password once there is an account.
+#[tokio::test]
+async fn a_lost_machine_comes_back_from_the_terminal() {
+    let bench = Bench::new().await;
+    let gateway = bench.gateway(&[]);
+    let store = &bench.core.parts.store;
+    let own = json!({"name": "My own", "own_key": true, "password": "own-key-123456"});
+    let own = plan_on(store, bench.dir.path(), &bench.disk, "own", own).await.id;
+    let kit = crate::recovery::kit(&store.config(), &store.vault(), "testhost");
+    let file = bench.path("kit.json");
+    std::fs::write(&file, kit.to_string()).unwrap();
+    bench.ok(&["backup", "Data"]).await;
+    let refused = async |arguments: &[&str], says: &str| {
+        let (code, out, err) = bench.run(&[&["config", "recover"], arguments].concat()).await;
+        assert!(
+            code != EXIT_OK && out.is_empty() && err.contains(says),
+            "{arguments:?}: {code} {out}{err}"
+        );
+    };
+    refused(
+        &[&file],
+        "This install already has plans.\nTo have the state of another install",
+    )
+    .await;
+    let lose = async || {
+        for plan in [&bench.plan, &own] {
+            let _ = store.delete_plan(plan).await;
+        }
+        for storage in store.config().storages.iter().map(|storage| storage.id.clone()) {
+            store.delete_storage(&storage).await.unwrap();
+        }
+    };
+    lose().await;
+    refused(&[], "usage: quickrest config recover [").await;
+    // Where another admin has to approve, there has to be one first.
+    gateway.approvals.set_enabled(true).unwrap();
+    refused(&[&file], "The setup is not done.\nOpen the page and enter the setup code").await;
+    gateway.approvals.set_enabled(false).unwrap();
+    refused(&["/nonexistent/kit"], "/nonexistent/kit: No such file").await;
+    refused(&[&bench.path("data/docs/a.txt")], "This is not the file of a recovery kit").await;
+    refused(&[&file, "--key", "@/x"], "the kit holds the keys").await;
+    let told = bench.ok(&["config", "recover", &file, "--paused"]).await;
+    let (head, rest) = told.split_once(", in disk (main).\n").unwrap();
+    assert!(
+        head.starts_with("Configuration brought back: 2 plans, 1 storage.\nIt was saved on testhost, "),
+        "{told}"
+    );
+    assert_eq!(
+        rest,
+        "The schedules are off. When the files are back: quickrest resume PLAN\n\
+         There is no account yet: open the page and enter the setup code, which quickrest log --source gateway shows\n"
+    );
+    let config = store.config();
+    assert!(config.plans.len() == 2 && config.plans.iter().all(|plan| !plan.enabled));
+    // From the standard input, as a container is given a file of its host.
+    lose().await;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut console = Console::new(&mut out, &mut err, false).reading(|_| Ok("{\"format\": \"x\"}\n".into()));
+    let words = ["config", "recover", "-"].map(String::from);
+    let code = run(&words, &bench.service, &mut console, &CancellationToken::new()).await;
+    let err = String::from_utf8(err).unwrap();
+    assert!(
+        code == EXIT_FAILED && err.contains("This is not the file of a recovery kit"),
+        "{err}"
+    );
+    // Without the kit's file the keys of their own are not there. Another request needs an account.
+    let (code, _, err) = bench.run(&["key"]).await;
+    assert!(
+        code == EXIT_FAILED && err.contains("there is no account yet: open the page"),
+        "{err}"
+    );
+    gateway.auth.set_credentials("boss", "the password", "").unwrap();
+    let far = local_storage(store, bench.dir.path(), "disk").await;
+    let [key, password] = [("key", "global-key-123\n"), ("password", "the password")].map(|(name, text)| {
+        std::fs::write(bench.path(name), text).unwrap();
+        format!("@{}", bench.path(name))
+    });
+    refused(
+        &["disk", "main"],
+        "it needs the global key, and there is no terminal to ask it on",
+    )
+    .await;
+    refused(&["disk", "main", "--key", &key], "it needs the password of an admin").await;
+    refused(
+        &["disk", "none", "--key", &key, "--password", &password],
+        "There is no repository at this address.",
+    )
+    .await;
+    refused(&["other", "main", "--key", &key], "there is no storage").await;
+    let words = ["config", "recover", &far, "main", "--key", &key, "--password", &password];
+    let (code, out, err) = bench.run(&words).await;
+    assert_eq!((code, err.as_str()), (EXIT_WARNING, ""));
+    let (_, rest) = out.split_once(", in disk (main).\n").unwrap();
+    assert_eq!(
+        rest,
+        "! My own: its own key is not here. With it, from the recovery kit: quickrest change-key 'My own' --new @FILE\n\
+         The schedules are on: bring the files back before the next backup (quickrest calendar), or quickrest pause PLAN.\n"
+    );
+    // The whole answer, with what could not be looked into.
+    lose().await;
+    std::fs::rename(bench.path("repos/disk/main"), bench.path("repos/disk/gone")).unwrap();
+    let nowhere = ["config", "recover", &file, "--password", &password];
+    let (code, out, err) = bench.run(&nowhere).await;
+    assert_eq!((code, out.as_str()), (EXIT_FAILED, ""));
+    assert!(
+        err.starts_with("quickrest: No configuration could be read with this kit. ")
+            && err.contains("\ndisk/main: There is no repository at this address. ("),
+        "{err}"
+    );
+    std::fs::rename(bench.path("repos/disk/gone"), bench.path("repos/disk/main")).unwrap();
+    let answer = bench.json(&[&nowhere[..], &["--json"]].concat()).await;
+    assert_eq!(
+        (&answer["plans"], &answer["from"]["path"], &answer["unread"]),
+        (&json!(2), &json!("main"), &json!([]))
+    );
+}
+
+/// What a configuration that came back says of the places that were not looked into, and of the copies whose
+/// key is not here.
+#[test]
+fn what_came_back_is_told() {
+    let names = show::Names {
+        config: json!({
+            "plans": [{"id": "aaaaaaaa", "name": "Docs"}, {"id": "bbbbbbbb", "name": "Docs"}],
+            "storages": [{"id": "ssssssss", "name": "The cloud"}],
+            "repos": [{"id": "cccccccc", "plan": "aaaaaaaa", "name": "Docs → The cloud", "storage": "ssssssss"}],
+        }),
+    };
+    let done = json!({"plans": 2, "storages": 1, "paused": false, "own_keys_missing": ["cccccccc", "dddddddd"],
+        "problems": [{"field": "plans.3", "code": "required", "params": {}}],
+        "unread": [{"field": "Nas", "code": "storage_refused", "params": {"address": "nas.lan:22"}},
+            {"field": "The cloud/docs", "code": "restic_failed", "params": {"text": "it broke"}}],
+        "from": {"storage": "The cloud", "path": "docs", "time": "2026-12-25T03:00:00.5+01:00", "host": "server\u{1b}[2J"}});
+    let told = show::recovered(&done, &names, false);
+    let lines: Vec<&str> = told.lines().collect();
+    // Its name cannot act on the terminal.
+    assert!(lines[1].starts_with("It was saved on server\\u{1b}[2J, 2026-12-2"), "{told}");
+    assert!(lines[1].ends_with(", in The cloud (docs)."), "{told}");
+    assert!(
+        lines[2].ends_with("quickrest change-key aaaaaaaa --copy 'The cloud' --new @FILE"),
+        "{told}"
+    );
+    assert!(
+        lines[3].starts_with("! dddddddd: ") && lines[3].ends_with("change-key dddddddd --new @FILE"),
+        "{told}"
+    );
+    assert_eq!(
+        lines[4..8],
+        [
+            "! plans.3: Required.",
+            "! These could not be looked into, and a newer configuration may be there:",
+            "  Nas: The server refuses the connection at nas.lan:22: nothing listens on that port, or a firewall refuses it.",
+            "  The cloud/docs: Restic failed. (it broke)",
+        ],
+        "{told}"
+    );
+    let running = show::recovered(&json!({"running": true}), &names, true);
+    assert!(
+        running.starts_with("It takes long, and goes on: quickrest plans"),
+        "{running}"
+    );
+}
+
 /// Every command is in the help, and has its own, whatever is written with it.
 #[tokio::test]
 async fn help_needs_no_service() {
@@ -220,6 +433,10 @@ async fn help_needs_no_service() {
         assert_eq!(code, EXIT_OK);
         assert!(out.starts_with(&usage(command)), "{out}");
         assert_eq!(run(&["help", command.name]).await.1, out);
+        // As it is typed, when its name is of two words.
+        let words: Vec<&str> = command.name.split(' ').collect();
+        assert_eq!(run(&[&["help"], &words[..]].concat()).await.1, out);
+        assert_eq!(run(&[&words[..], &["--help"]].concat()).await.1, out);
         for choice in command.choices {
             assert!(out.contains(choice.does), "{out}");
         }
@@ -1365,6 +1582,28 @@ async fn calendar_report_and_system() {
     assert!(out.contains("Restic:") && out.contains("FREE"), "{out}");
     assert!(out.contains(&bench.path("restore")) && out.contains("To look at\n"), "{out}");
     assert_eq!(bench.json(&["system", "--json"]).await["host"], "testhost");
+    // The proxy, where there is one, and what is reached without.
+    assert!(!out.contains("Proxy:"), "{out}");
+    let (one, other) = ("http://p.example:3128", "socks5://o.example:1080");
+    for (https, http, straight, said) in [
+        (
+            json!(one),
+            json!(one),
+            ".lan, nas",
+            "http://p.example:3128 · not for .lan, nas",
+        ),
+        (json!(one), Value::Null, "", "http://p.example:3128, for https"),
+        (
+            json!(one),
+            json!(other),
+            "",
+            "http://p.example:3128, for https · socks5://o.example:1080, for http",
+        ),
+    ] {
+        let told = show::system(&json!({"proxy": {"https": https, "http": http, "straight": straight}}));
+        let line = told.lines().find_map(|line| line.trim().strip_prefix("Proxy:")).unwrap();
+        assert_eq!(line.trim(), said, "{told}");
+    }
     for (wrong, says) in [
         (&["calendar", "--days", "63"][..], "from 1 to 62"),
         (&["report", "--days", "366"], "from 1 to 365"),
@@ -1973,7 +2212,7 @@ async fn secrets_of_a_storage_from_the_terminal() {
     assert_eq!(bench.run(&["change-storage", "NAS", "connections=3"]).await.0, EXIT_WARNING);
     assert_eq!(kept()["RESTIC_REST_PASSWORD"], "hunter2");
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let mut console = Console::new(&mut out, &mut err, false).reading(|| Ok("from a program\n".into()));
+    let mut console = Console::new(&mut out, &mut err, false).reading(|_| Ok("from a program\n".into()));
     let words = ["change-storage", "NAS", "secrets.RESTIC_REST_PASSWORD=@-"].map(String::from);
     let code = run(&words, &bench.service, &mut console, &CancellationToken::new()).await;
     let out = String::from_utf8(out).unwrap();
@@ -2032,7 +2271,7 @@ async fn secrets_of_a_storage_from_the_terminal() {
     ] {
         let words = ["change-storage", "NAS", fields[0], fields[1]].map(String::from);
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let mut console = Console::new(&mut out, &mut err, false).reading(|| Ok("once\n".into()));
+        let mut console = Console::new(&mut out, &mut err, false).reading(|_| Ok("once\n".into()));
         let code = run(&words, &bench.service, &mut console, &CancellationToken::new()).await;
         assert_eq!((code, out.is_empty()), (EXIT_USAGE, true));
         let err = String::from_utf8(err).unwrap();
@@ -2546,7 +2785,7 @@ fn the_commands_it_names_are_its_own() {
                 .find(|one| one.name == *name)
                 .map_or(&[][..], |one| one.choices);
             // Its options: those before the sentence goes on with something else.
-            let sentence = said.split([':', '.', ',', '\\', '"']).next().unwrap_or_default();
+            let sentence = said.split([':', '.', ',', ')', '\\', '"']).next().unwrap_or_default();
             // What follows the plan of "restic" is restic's.
             let options = sentence.split(' ').filter(|_| *name != "restic");
             for option in options.filter_map(|word| word.strip_prefix("--")) {

@@ -4,7 +4,7 @@
 //! notify_format); the health check address of a plan gets a ping at the start, the end and
 //! on failure of each backup. One request per message, with a short timeout: alerts are rare,
 //! and a dead server must not hold anything up. Redirects are never followed (the message
-//! would go wherever the server says), and no proxy variable of the environment is read.
+//! would go wherever the server says).
 //!
 //! The request comes from the server's network, as root's process: it is never sent to the
 //! server itself (loopback), to link-local addresses (169.254.0.0/16, the metadata service
@@ -13,6 +13,10 @@
 //! resolved address is checked, then connected to as it is), so a DNS server that answers
 //! differently the second time cannot slip past it. Private networks stay allowed: ntfy and
 //! Gotify often run on the LAN.
+//!
+//! Where the environment has a proxy for the address (proxy.rs), it is the proxy that looks for the
+//! name and connects. What can be told of the address here is still looked at first, and a name that
+//! leads to a forbidden one is refused; where nobody here knows the name, the proxy alone decides.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +36,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use url::{Host, Url};
 
+use crate::proxy::{Opened, To};
+use crate::reach::Server;
+
 /// The whole notification (connection, TLS, answer) takes at most this long.
 pub const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most of a server's answer to a notification that is read before it is dropped.
@@ -46,6 +53,9 @@ pub const NOTIFY_FAILED: &str = "notify_failed";
 pub const NOTIFY_UNANSWERED: &str = "notify_unanswered";
 /// The code of a notification to a forbidden address.
 pub const NOTIFY_FORBIDDEN: &str = "notify_address_forbidden";
+/// How long a name is looked for here before a proxy is given it: where the only way out is the proxy, the
+/// DNS may never answer.
+const LOOK_LIMIT: Duration = Duration::from_secs(2);
 /// The longest text a health check ping carries.
 const PING_TEXT: usize = 10_000;
 /// The longest reason given to an Uptime Kuma push monitor, in characters: it goes in the address.
@@ -487,12 +497,53 @@ async fn deliver(
         Some(Host::Domain(name)) => name.to_string(),
         None => return Err(NotifyError::failed("no host")),
     };
-    let (stream, server_name) = connect(&host, port, forbidden).await?;
+    let (Opened { stream, to }, server_name) = connect_to(https, &host, port, forbidden).await?;
     if !https {
-        return exchange(stream, method, url, body, content_type, headers, given).await;
+        return exchange(stream, &to, method, url, body, content_type, headers, given).await;
     }
     let tls = tls_over(stream, server_name).await?;
-    exchange(tls, method, url, body, content_type, headers, given).await
+    exchange(tls, &to, method, url, body, content_type, headers, given).await
+}
+
+// ---------------------------
+//   connect_to
+// ---------------------------
+/// connect, for a server that is spoken to in HTTP: through the proxy that the environment has for it, if
+/// any. The proxy looks for the name by itself; here it is refused when it leads to an address that forbidden
+/// does not allow, as far as can be told.
+async fn connect_to(
+    https: bool,
+    host: &str,
+    port: u16,
+    forbidden: fn(IpAddr) -> bool,
+) -> Result<(Opened, ServerName<'static>), NotifyError> {
+    let bare = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let server = Server {
+        https,
+        host: bare.clone(),
+        port,
+    };
+    if server.proxy().is_none() {
+        let (stream, server_name) = connect(host, port, forbidden).await?;
+        return Ok((Opened::straight(stream), server_name));
+    }
+    let server_name = ServerName::try_from(bare.clone()).map_err(|_| NotifyError::failed("not a host name"))?;
+    let addresses: Vec<IpAddr> = match bare.parse::<IpAddr>() {
+        Ok(address) => vec![address],
+        Err(_) if forbidden_host(&bare) => vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        Err(_) => {
+            let looked = tokio::time::timeout(LOOK_LIMIT, tokio::net::lookup_host((bare.as_str(), port))).await;
+            let found = looked.ok().and_then(Result::ok);
+            found.into_iter().flatten().map(|address| address.ip()).collect()
+        }
+    };
+    if addresses.into_iter().any(forbidden) {
+        return Err(NotifyError::forbidden(
+            "it is (or resolves to) the server itself, or link-local",
+        ));
+    }
+    let opened = server.open().await.map_err(NotifyError::failed)?;
+    Ok((opened, server_name))
 }
 
 // ---------------------------
@@ -567,9 +618,12 @@ pub static TLS_CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
 // ---------------------------
 //   exchange
 // ---------------------------
-/// Send the request over a connection made, and check the status of the answer.
+/// Send the request over a connection made, for who reads it there (to), and check the status of the answer.
+// A request in its parts: all needed, none worth a struct.
+#[allow(clippy::too_many_arguments)]
 async fn exchange<S>(
     stream: S,
+    to: &To,
     method: &Method,
     url: &Url,
     body: Vec<u8>,
@@ -607,9 +661,10 @@ where
         let value = HeaderValue::from_str(&format!("Basic {token}")).map_err(|_| NotifyError::failed("bad credentials"))?;
         request = request.header(AUTHORIZATION, value);
     }
-    let request = request
+    let mut request = request
         .body(Full::new(Bytes::from(body)))
         .map_err(|_| NotifyError::failed("bad request"))?;
+    to.aim(&mut request, &host_header(url));
     given.set(true);
     let response = sender
         .send_request(request)
@@ -663,11 +718,11 @@ async fn fetch(url: &Url, limit: usize) -> Result<Value, NotifyError> {
     };
     let port = url.port_or_known_default().unwrap_or(if https { 443 } else { 80 });
     let host = url.host_str().ok_or_else(|| NotifyError::failed("no host"))?.to_string();
-    let (stream, server_name) = connect(&host, port, |_| false).await?;
+    let (Opened { stream, to }, server_name) = connect_to(https, &host, port, |_| false).await?;
     if https {
-        get_over(tls_over(stream, server_name).await?, url, limit).await
+        get_over(tls_over(stream, server_name).await?, &to, url, limit).await
     } else {
-        get_over(stream, url, limit).await
+        get_over(stream, &to, url, limit).await
     }
 }
 
@@ -675,7 +730,7 @@ async fn fetch(url: &Url, limit: usize) -> Result<Value, NotifyError> {
 //   get_over
 // ---------------------------
 /// Send the GET over a connection made and read its answer: JSON of at most limit bytes.
-async fn get_over<S>(stream: S, url: &Url, limit: usize) -> Result<Value, NotifyError>
+async fn get_over<S>(stream: S, to: &To, url: &Url, limit: usize) -> Result<Value, NotifyError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -688,12 +743,13 @@ where
         path.push('?');
         path.push_str(query);
     }
-    let request = Request::get(path)
+    let mut request = Request::get(path)
         .header(HOST, host_header(url))
         .header("User-Agent", AGENT)
         .header("Accept", "application/json")
         .body(Full::new(Bytes::new()))
         .map_err(|_| NotifyError::failed("bad request"))?;
+    to.aim(&mut request, &host_header(url));
     let response = sender
         .send_request(request)
         .await
@@ -738,6 +794,66 @@ fn where_of(url: &Url) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::tests::{proxy_to, within};
+
+    /// Where the environment has a proxy, a notification goes through it, with the login of the proxy for the proxy
+    /// alone; what leads to this machine, or to a cloud's metadata, is refused all the same.
+    #[tokio::test]
+    async fn a_notification_through_a_proxy() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&got);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = vec![0u8; 4096];
+                let read = stream.read(&mut request).await.unwrap_or(0);
+                kept.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&request[..read]).into_owned());
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}").await;
+            }
+        });
+        let (proxy, asked) = proxy_to(port, "200 OK").await;
+        let address = format!("http://me:hunter2@127.0.0.1:{proxy}");
+        let send = |url: &'static str| {
+            let sent = post(url, b"x".to_vec(), "text/plain", &[], forbidden_ip);
+            within(&[("HTTP_PROXY", &address), ("NO_PROXY", "straight.invalid")], sent)
+        };
+        send("http://ntfy.invalid:8080/topic?a=1").await.unwrap();
+        let first = asked.lock().unwrap().remove(0);
+        assert!(
+            first.starts_with("POST http://ntfy.invalid:8080/topic?a=1 HTTP/1.1 | "),
+            "{first}"
+        );
+        assert!(got.lock().unwrap()[0].starts_with("POST /topic?a=1 HTTP/1.1\r\n"));
+        let read = within(&[("HTTP_PROXY", &address)], get_json("http://api.invalid/latest", 100)).await;
+        assert_eq!(read.unwrap(), json!({}));
+        assert!(
+            asked
+                .lock()
+                .unwrap()
+                .remove(0)
+                .starts_with("GET http://api.invalid/latest HTTP/1.1")
+        );
+        for (url, code) in [
+            ("http://169.254.169.254/latest", NOTIFY_FORBIDDEN),
+            ("http://a.localhost/x", NOTIFY_FORBIDDEN),
+            ("http://localhost/x", NOTIFY_FORBIDDEN),
+            // One that is reached without the proxy, and is not there.
+            ("http://straight.invalid/x", NOTIFY_FAILED),
+        ] {
+            assert_eq!(send(url).await.unwrap_err().code, code, "{url}");
+        }
+        assert!(asked.lock().unwrap().is_empty());
+        let (refuses, _) = proxy_to(port, "407 Proxy Authentication Required").await;
+        let address = format!("http://me:hunter2@127.0.0.1:{refuses}");
+        let sent = post("https://ntfy.invalid/topic", Vec::new(), "", &[], forbidden_ip);
+        let failure = within(&[("HTTPS_PROXY", &address)], sent).await.unwrap_err();
+        assert!(failure.text.contains("refuses the login, or asks for one") && !failure.text.contains("hunter2"));
+        assert_eq!((failure.code, failure.may_pass()), (NOTIFY_FAILED, true));
+    }
 
     #[test]
     fn forbidden_addresses() {

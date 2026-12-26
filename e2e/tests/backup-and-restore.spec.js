@@ -166,12 +166,14 @@ test("the key of a repository is changed, and the plan goes on with it", async (
   await expect(page.locator("#toasts")).toContainText("the old one could not be removed");
   await page.unroute(address);
 
-  // A key of its own, generated: shown once, and the same when asked again.
+  // A key of its own, generated: shown once, and the same when asked again. Changed for real, a key takes a
+  // busy machine its time: each opening of the repository is made slow on purpose.
+  const slowly = { timeout: 60_000 };
   await open();
   await dialog.getByText("Use the global key", { exact: true }).click();
   await change();
   const shown = page.locator("dialog[open] input.key-shown");
-  await expect(shown).toHaveValue(/^[\w-]{32}$/);
+  await expect(shown).toHaveValue(/^[\w-]{32}$/, slowly);
   const key = await shown.inputValue();
   await page.getByRole("dialog").getByRole("button", { name: "Close" }).last().click();
   await open();
@@ -195,7 +197,7 @@ test("the key of a repository is changed, and the plan goes on with it", async (
   await open();
   await dialog.getByText("Use the global key", { exact: true }).click();
   await change();
-  await expect(dialog).toBeHidden();
+  await expect(dialog).toBeHidden(slowly);
   await expect(page.locator(".repo-row").getByText("Key of its own")).toHaveCount(0);
 });
 

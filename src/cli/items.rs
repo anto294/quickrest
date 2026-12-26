@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::fields::{self, Given, Kind};
 use super::show::{self, Names, clean};
-use super::table::{Asked, EVERY, JSON, KEY, PASSWORD, YES};
+use super::table::{Asked, EVERY, JSON, KEY, NO_COPY, PASSWORD, YES};
 use super::{Console, EXIT_OK, EXIT_WARNING, Halt, Service, Step, escaped, item, names, people, person, protected};
 use crate::config::within;
 use crate::declared::MAX_SECRET_FILE;
@@ -72,7 +72,7 @@ fn found(kind: Kind, asked: &Asked, names: &Names) -> Step<(String, Value)> {
 /// The fields written in some words, with the files they name read.
 pub(super) async fn given(kind: Kind, words: &[String], console: &Console<'_>) -> Step<Vec<Given>> {
     let mut input = if fields::from_input(kind, words) {
-        Some(console.read_input().await.map_err(Halt::Usage)?)
+        Some(console.read_input(MAX_SECRET_FILE).await.map_err(Halt::Usage)?)
     } else {
         None
     };
@@ -483,6 +483,35 @@ pub(super) fn failing(kind: Kind, answer: &Value) -> Vec<(String, &Value)> {
     };
     let failed = |one: &Value| one["state"] == "failed" && one["waiting"].is_null();
     all.into_iter().filter(|(_, one)| failed(one)).collect()
+}
+
+// ---------------------------
+//   use_copy
+// ---------------------------
+/// Let the copy of a plan on a storage take the place of its repository, as when the storage of that one
+/// is lost. A warning when a repository of the plan cannot be used now: that of before, more often than not.
+pub(super) async fn use_copy(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
+    let names = names(service).await?;
+    let (id, before) = found(Kind::Plan, asked, &names)?;
+    let copy = super::copy_on(&names, &id, asked.word(1))?;
+    let keep = !asked.has(&NO_COPY);
+    console.progress("Looking at the copy...");
+    let path = format!("/api/v1/repos/{copy}/use");
+    let answer = service.ask("POST", &path, Some(&json!({"keep": keep}))).await?;
+    let failing = failing(Kind::Plan, &answer);
+    let code = if failing.is_empty() { EXIT_OK } else { EXIT_WARNING };
+    if asked.has(&JSON) {
+        console.say_json(&answer);
+        return Ok(code);
+    }
+    // Each repository has another name now.
+    let names = self::names(service).await.unwrap_or(names);
+    let mut told = show::copy_used(&answer["plan"], &before, keep, &names);
+    for (repo, tested) in failing {
+        told.push_str(&show::unusable(&names.name("repos", &repo), tested));
+    }
+    console.say(&told);
+    Ok(code)
 }
 
 // ---------------------------

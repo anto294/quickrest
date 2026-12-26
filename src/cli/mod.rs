@@ -36,8 +36,9 @@ use self::person::Person;
 pub use self::show::clean;
 use self::show::{Names, text};
 use self::table::{
-    ALL, Asked, BACKUP_FIRST, COMMANDS, CONFIG_APPLY, COPY, CREATE, Choice, DAYS_AHEAD, DAYS_BACK, EXISTING, FOLLOW, IN_PLACE,
-    JSON, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT, SOURCE, TO, WITHOUT_DISK, YES, ZIP, command_help, help, setup_help, usage,
+    ALL, Asked, BACKUP_FIRST, COMMANDS, CONFIG_APPLY, CONFIG_RECOVER, COPY, CREATE, Choice, DAYS_AHEAD, DAYS_BACK, EXISTING,
+    FOLLOW, IN_PLACE, JSON, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT, SOURCE, TO, WITHOUT_DISK, YES, ZIP, command_help, help,
+    setup_help, usage,
 };
 use crate::api::{DECLARED_APPLY_PATH, DECLARED_CHECK_PATH};
 use crate::consts::{
@@ -134,8 +135,8 @@ pub struct Console<'a> {
     secret: Secret,
 }
 
-/// What reads the standard input for a command that takes a value from there.
-type Input = fn() -> Result<String, String>;
+/// What reads the standard input for a command that takes a value from there: at most so many bytes.
+type Input = fn(u64) -> Result<String, String>;
 /// What asks a question on the terminal, and does not show the answer (keyboard.rs).
 type Secret = fn(&str) -> Result<String, String>;
 
@@ -152,7 +153,7 @@ impl<'a> Console<'a> {
             screen: false,
             shown: false,
             reader: Reader::There,
-            input: || Err("there is no standard input to read".into()),
+            input: |_| Err("there is no standard input to read".into()),
             secret: |_| Err("there is no terminal to ask it on".into()),
         }
     }
@@ -179,10 +180,11 @@ impl<'a> Console<'a> {
         self
     }
 
-    /// The standard input, to its end. In a thread of its own, which Ctrl+C does not wait for.
-    async fn read_input(&self) -> Result<String, String> {
+    /// The standard input, to its end, at most so many bytes. In a thread of its own, which Ctrl+C does not
+    /// wait for.
+    async fn read_input(&self, most: u64) -> Result<String, String> {
         let (input, (done, read)) = (self.input, tokio::sync::oneshot::channel());
-        std::thread::spawn(move || done.send(input()));
+        std::thread::spawn(move || done.send(input(most)));
         let text = read
             .await
             .unwrap_or_else(|_| Err("the standard input cannot be read".into()))?;
@@ -464,12 +466,13 @@ fn who(env: &Env) -> String {
 // ---------------------------
 /// Run a command: its exit code.
 pub async fn run(arguments: &[String], service: &Service, console: &mut Console<'_>, stop: &CancellationToken) -> u8 {
-    // A command with a name of two words ("config apply").
+    // A command with a name of two words ("config apply"), also after "help".
     let joined: Vec<String>;
-    let two = arguments.get(..2).map(|words| words.join(" "));
+    let at = usize::from(arguments.first().is_some_and(|first| first == "help"));
+    let two = arguments.get(at..at + 2).map(|words| words.join(" "));
     let arguments = match two.filter(|two| COMMANDS.iter().any(|command| command.name == two)) {
         Some(name) => {
-            joined = std::iter::once(name).chain(arguments[2..].iter().cloned()).collect();
+            joined = [&arguments[..at], &[name], &arguments[at + 2..]].concat();
             joined.as_slice()
         }
         None => arguments,
@@ -740,6 +743,7 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
         "change-plan" => return items::change(Kind::Plan, asked, service, console, stop).await,
         "change-storage" => return items::change(Kind::Storage, asked, service, console, stop).await,
         "delete-plan" => return items::delete(Kind::Plan, asked, service, console).await,
+        "use-copy" => return items::use_copy(asked, service, console).await,
         "delete-storage" => return items::delete(Kind::Storage, asked, service, console).await,
         "keep" => return keep(asked, service, console).await,
         "diff" => return diff(asked, service, console).await,
@@ -776,6 +780,7 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
         "config seal" => return protected::seal(asked, service, console).await,
         "config import" => return protected::import(asked, service, console).await,
         "config restore" => return protected::restore_copy(asked, service, console).await,
+        CONFIG_RECOVER => return protected::recover(asked, service, console).await,
         "config delete-copy" => return protected::delete_copy(asked, service, console).await,
         "install-update" => return protected::install_update(asked, service, console).await,
         "restore" => return restore(asked, service, console, stop).await,
@@ -1352,16 +1357,22 @@ fn item(names: &Names, kind: &str, word: &str) -> Step<String> {
 /// of its copy on a storage.
 fn place(names: &Names, asked: &Asked) -> Step<(String, String)> {
     let plan = plan(names, asked.word(0))?;
-    let Some(typed) = asked.choice(&COPY) else {
-        return Ok((plan.clone(), plan));
+    let repo = match asked.choice(&COPY) {
+        Some(typed) => copy_on(names, &plan, typed)?,
+        None => plan.clone(),
     };
-    let copies = names.copies(&plan);
+    Ok((plan, repo))
+}
+
+/// The copy of a plan on a storage: its repository.
+fn copy_on(names: &Names, plan: &str, typed: &str) -> Step<String> {
+    let copies = names.copies(plan);
     let on: Vec<&(String, String, String)> = copies
         .iter()
         .filter(|(repo, storage, name)| typed == repo || typed == storage || name.eq_ignore_ascii_case(typed))
         .collect();
     if let [(repo, ..)] = on.as_slice() {
-        return Ok((plan, repo.clone()));
+        return Ok(repo.clone());
     }
     let mut why = match (copies.is_empty(), on.is_empty()) {
         (true, _) => "this plan has no copies.".to_string(),

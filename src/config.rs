@@ -779,7 +779,7 @@ impl Storage {
         } else {
             format!("https://{given}")
         };
-        Some(crate::reach::host_and_port(&address).map_or_else(String::new, |(host, _)| host))
+        Some(crate::reach::Server::at(&address).map_or_else(String::new, |server| server.host))
     }
 
     /// What restic is given as the repository at path (clean) inside this storage.

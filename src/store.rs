@@ -27,10 +27,11 @@ use crate::config::{
 use crate::history::{self, History};
 use crate::paths;
 use crate::rclone::{Rclone, RcloneError, TOKEN};
+use crate::recovery;
 use crate::restic::Target;
 use crate::selfbackup;
 use crate::storage;
-use crate::vault::{Change, StorageChange, Vault, VaultError};
+use crate::vault::{Change, StorageChange, Swapped, Vault, VaultError};
 
 /// Tested with what it is now, and it worked.
 pub const TESTED_OK: &str = "ok";
@@ -237,10 +238,11 @@ impl Drop for Swap<'_> {
 //   Store impl
 // ---------------------------
 impl Store {
-    /// Read config.json and the vault.
+    /// Read config.json and the vault. A copy that was taking the place of a repository when QuickRest
+    /// stopped (use_copy) has, or has not: as config.json says.
     pub fn new(
         path: &Path,
-        vault: Vault,
+        mut vault: Vault,
         roots: Roots,
         hooks_dir: PathBuf,
         history: Arc<History>,
@@ -265,6 +267,14 @@ impl Store {
                 Vec::new(),
             ),
         };
+        if error.is_none()
+            && let Some(swapped) = settle(&config, &mut vault)
+        {
+            // Whether the history had followed, nobody can tell: what was seen of the two says nothing.
+            for id in [&swapped.plan, &swapped.copy] {
+                let _ = crate::dashboard::repository_moved(&history, id, crate::history::now());
+            }
+        }
         Self {
             path: path.to_path_buf(),
             roots,
@@ -828,16 +838,10 @@ impl Store {
 
     /// Bring back a configuration bundle (recovery.rs) on an install without plans: its
     /// configuration replaces this one, the global key is the one it was opened with, and the
-    /// own keys given (from the recovery kit) go to their repositories. With paused, every
+    /// other keys given (from the recovery kit) go to their repositories. With paused, every
     /// plan comes back with its schedule off (a trial beside the install that still runs, or a
     /// machine whose folders are to be looked at first). What it holds, and what is still missing.
-    pub async fn restore_bundle(
-        &self,
-        bundle: &Value,
-        global_key: &str,
-        own_keys: &BTreeMap<String, String>,
-        paused: bool,
-    ) -> Result<Value, StoreError> {
+    pub async fn restore_bundle(&self, bundle: &Value, keys: &recovery::Keys, paused: bool) -> Result<Value, StoreError> {
         let _guard = self.save_lock.lock().await;
         let current = self.config();
         if !current.plans.is_empty() {
@@ -846,10 +850,10 @@ impl Store {
         let (mut restored, problems) = config::from_json(&bundle["config"]);
         // Its secrets come in whole: checked as the page checks each one, nothing saved otherwise.
         let mut refused = brought_secrets_problems(&restored, &bundle["secrets"]);
-        if !check_secret(global_key) {
-            refused.push(secret_problem("key", Some(global_key), MAX_SECRET));
+        if !check_secret(&keys.global) {
+            refused.push(secret_problem("key", Some(&keys.global), MAX_SECRET));
         }
-        for (id, key) in own_keys {
+        for (id, key) in keys.own.iter().chain(&keys.recovery) {
             if !check_secret(key) {
                 refused.push(secret_problem(
                     &format!("keys.{}", crate::text::clip(id, 64)),
@@ -868,7 +872,7 @@ impl Store {
         }
         let secrets = &bundle["secrets"];
         let mut change = Change {
-            global_password: Some(global_key.to_string()),
+            global_password: Some(keys.global.clone()),
             notify_url: Some(secrets["notify_url"].as_str().unwrap_or_default().to_string()),
             email_password: Some(secrets["email_password"].as_str().unwrap_or_default().to_string()),
             drop_storages: current
@@ -907,11 +911,17 @@ impl Store {
         }
         let mut missing = Vec::new();
         for repo in restored.repos.iter().filter(|r| r.own_key) {
-            match own_keys.get(&repo.id).filter(|k| !k.is_empty()) {
+            match keys.own.get(&repo.id).filter(|k| !k.is_empty()) {
                 Some(key) => {
                     change.repos.insert(repo.id.clone(), key.clone());
                 }
                 None => missing.push(repo.id.clone()),
+            }
+        }
+        // Each still opens its repository: the kit that they come from stays good.
+        for repo in &restored.repos {
+            if let Some(key) = keys.recovery.get(&repo.id).filter(|key| !key.is_empty()) {
+                change.recovery.insert(repo.id.clone(), key.clone());
             }
         }
         let summary = json!({
@@ -1169,6 +1179,53 @@ impl Store {
         change.db_passwords.insert(plan.id.clone(), db_password);
         self.save(next, change, None).await?;
         Ok(plan)
+    }
+
+    /// Let a copy of a plan take the place of the plan's repository, which has the plan's ID: the place and
+    /// the key of each go to the other. With keep the repository of before stays, as a copy; else it is left
+    /// out of the plan, and its keys stay in the vault as those of a copy that is taken away do. The plan as
+    /// it is now. What the history keeps of the two is the caller's to follow (dashboard::repositories_swapped).
+    pub async fn use_copy(&self, copy: &str, keep: bool) -> Result<Plan, StoreError> {
+        let _guard = self.save_lock.lock().await;
+        let mut next = (*self.config()).clone();
+        let of_it = |replica: &config::Replica| replica.id == copy;
+        let Some(plan) = next.plans.iter_mut().find(|plan| plan.replicas.iter().any(of_it)) else {
+            return Err(StoreError::not_found());
+        };
+        for replica in plan.replicas.iter_mut().filter(|replica| of_it(replica)) {
+            std::mem::swap(&mut plan.storage, &mut replica.storage);
+            std::mem::swap(&mut plan.path, &mut replica.path);
+            std::mem::swap(&mut plan.own_key, &mut replica.own_key);
+        }
+        plan.replicas.retain(|replica| keep || !of_it(replica));
+        let plan = plan.clone();
+        next.derive();
+        let swap_repos = Some((plan.id.clone(), copy.to_string()));
+        let swapped = Swapped {
+            plan: plan.id.clone(),
+            copy: copy.to_string(),
+            storage: plan.storage.clone(),
+            path: plan.path.clone(),
+        };
+        let change = Change {
+            swap_repos: swap_repos.clone(),
+            swapped: Some(swapped),
+            ..Change::default()
+        };
+        let saved = self.save(next, change, None).await;
+        let done = self.config().plan(&plan.id) == Some(&plan);
+        let mut vault = self.vault();
+        if vault.swapped().is_some() {
+            // Both files say the same now, and the mark goes; or the second was not written, and the keys go back.
+            let follow = Change {
+                swap_repos: swap_repos.filter(|_| !done),
+                ..Change::default()
+            };
+            // In force even if it cannot be written: the mark stays in the file, and the next start does it.
+            self.write().vault = vault.preview(&follow);
+            let _ = tokio::task::spawn_blocking(move || vault.apply(&follow)).await;
+        }
+        if done { Ok(plan) } else { saved.map(|()| plan) }
     }
 
     /// Pause a plan, or let its schedule run again: the plan, and whether that changed it.
@@ -1535,6 +1592,28 @@ fn set_key_source(config: &mut Config, id: &str, own_key: bool) -> bool {
 }
 
 // ---------------------------
+//   settle
+// ---------------------------
+/// End what a stop left halfway while a copy took the place of a repository (use_copy; blocking): with
+/// config.json not written yet, the keys go back to where they were. What it was, when there was one.
+fn settle(config: &Config, vault: &mut Vault) -> Option<Swapped> {
+    let swapped = vault.swapped().cloned()?;
+    let written = config
+        .plan(&swapped.plan)
+        .is_some_and(|plan| plan.storage == swapped.storage && plan.path == swapped.path);
+    let change = Change {
+        swap_repos: (!written).then(|| (swapped.plan.clone(), swapped.copy.clone())),
+        ..Change::default()
+    };
+    // In force even if it cannot be written: the mark stays in the file, for the next start.
+    let settled = vault.preview(&change);
+    if vault.apply(&change).is_err() {
+        *vault = settled;
+    }
+    Some(swapped)
+}
+
+// ---------------------------
 //   keep_aside
 // ---------------------------
 /// Copy each regular file that exists to <name>.broken (blocking), so a restore over a broken
@@ -1663,8 +1742,16 @@ pub mod tests {
         // A new install, with a storage of its own made to reach the old one.
         let fresh = store_in(&dir.path().join("b"));
         let temporary = local_storage(&fresh, &dir.path().join("b"), "tmp").await;
-        let keys: BTreeMap<String, String> = [(own.id.clone(), "own-key-123456".to_string())].into_iter().collect();
-        let summary = fresh.restore_bundle(&bundle, "global-key-123", &keys, false).await.unwrap();
+        let keys = recovery::Keys {
+            global: "global-key-123".into(),
+            own: BTreeMap::from([(own.id.clone(), "own-key-123456".to_string())]),
+            recovery: BTreeMap::from([
+                (shared.id.clone(), "recovery-key-1".to_string()),
+                (db.id.clone(), String::new()),
+                ("a-plan-of-before".to_string(), "recovery-key-2".to_string()),
+            ]),
+        };
+        let summary = fresh.restore_bundle(&bundle, &keys, false).await.unwrap();
         assert_eq!(summary["plans"], 3);
         assert!(fresh.config().plans.iter().all(|plan| plan.enabled) && summary["paused"] == false);
         assert_eq!(summary["own_keys_missing"], json!([own.replicas[0].id]));
@@ -1676,14 +1763,17 @@ pub mod tests {
         assert_eq!(vault.global_password(), "global-key-123");
         assert_eq!(vault.key_of(&own.id, true), "own-key-123456");
         assert_eq!(vault.key_of(&own.replicas[0].id, true), "");
+        // The recovery keys go to the repositories that came back, and to no other.
+        let recovery_keys = [&shared.id, &db.id, &own.id, "a-plan-of-before"].map(|id| vault.recovery_key(id));
+        assert_eq!(recovery_keys, ["recovery-key-1", "", "", ""]);
         // Once it has plans, never again.
         assert!(matches!(
-            fresh.restore_bundle(&bundle, "global-key-123", &BTreeMap::new(), false).await,
+            fresh.restore_bundle(&bundle, &keys, false).await,
             Err(StoreError::Invalid(409, "config_not_empty", _))
         ));
         // Paused: every plan comes back with its schedule off, the rest the same.
         let trial = store_in(&dir.path().join("c"));
-        let summary = trial.restore_bundle(&bundle, "global-key-123", &keys, true).await.unwrap();
+        let summary = trial.restore_bundle(&bundle, &keys, true).await.unwrap();
         assert_eq!((summary["plans"].clone(), summary["paused"].clone()), (json!(3), json!(true)));
         let config = trial.config();
         assert!(config.plans.len() == 3 && config.plans.iter().all(|plan| !plan.enabled));
@@ -2353,11 +2443,15 @@ pub mod tests {
         let mut bundle = crate::recovery::bundle(&good.config(), &good.vault(), "h");
         bundle["secrets"]["storages"][&disk] = json!({"pass": "a\nssh = x"});
         let into = store_in(&dir.path().join("e"));
-        let own = BTreeMap::from([("r1".to_string(), "a\nb".to_string())]);
-        // Each said once: the storage's secret, the global key, the own key.
+        let keys = recovery::Keys {
+            global: "ok\nnope".into(),
+            own: BTreeMap::from([("r1".to_string(), "a\nb".to_string())]),
+            recovery: BTreeMap::from([("r2".to_string(), "c\nd".to_string())]),
+        };
+        // Each said once: the storage's secret, the global key, the own key, the recovery key.
         assert_eq!(
-            codes(into.restore_bundle(&bundle, "ok\nnope", &own, false).await.unwrap_err()),
-            vec!["secret_multiline"; 3]
+            codes(into.restore_bundle(&bundle, &keys, false).await.unwrap_err()),
+            vec!["secret_multiline"; 4]
         );
         // A storage's secret that is only too long is said as too long, with its limit.
         let mut document = good.state_document("h", "manual");
@@ -2464,6 +2558,161 @@ pub mod tests {
             vec![("secrets.pass".into(), "secret_multiline".into(), None)]
         );
         assert_eq!(kept(), one);
+    }
+
+    /// A plan in main on a storage called disk, with a copy in path on another one called far, or on the same;
+    /// each with a key of its own and a recovery key: the plan, and the copy's ID.
+    async fn plan_with_copy(store: &Store, dir: &Path, far: bool, path: &str) -> (Plan, String) {
+        let disk = local_storage(store, dir, "disk").await;
+        let there = if far {
+            local_storage(store, dir, "far").await
+        } else {
+            disk.clone()
+        };
+        let copy = json!([{"storage": there, "path": path, "own_key": true, "password": "copy-key-12345"}]);
+        let extra = json!({"own_key": true, "password": "main-key-12345", "replicas": copy});
+        let plan = plan_on(store, dir, &disk, "main", extra).await;
+        let copy = plan.replicas[0].id.clone();
+        for (repo, key) in [(&plan.id, "main-recovery"), (&copy, "copy-recovery")] {
+            store.set_recovery_key(repo, key).await.unwrap();
+        }
+        (plan, copy)
+    }
+
+    /// Where the repositories of a plan are, with their keys, by their IDs.
+    fn places_of(store: &Store, plan: &str) -> Vec<(String, String, String, String)> {
+        let (config, vault) = store.config_and_vault();
+        let of = |(id, _, path, own): (&str, &str, &str, bool)| {
+            let keys = [vault.key_of(id, own), vault.recovery_key(id)].map(str::to_string);
+            let [key, recovery] = keys;
+            (id.to_string(), path.to_string(), key, recovery)
+        };
+        config.plan(plan).unwrap().places().into_iter().map(of).collect()
+    }
+
+    /// A copy takes the place of the repository of its plan, each with its keys; done again, it is all as it
+    /// was. Left out of the plan, the repository of before has its keys still in the vault.
+    #[tokio::test]
+    async fn a_copy_takes_the_place_of_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let (plan, copy) = plan_with_copy(&store, dir.path(), true, "copy").await;
+        let of = |id: &str, path: &str, key: &str| {
+            let keys = [format!("{key}-key-12345"), format!("{key}-recovery")];
+            let [own, recovery] = keys;
+            (id.to_string(), path.to_string(), own, recovery)
+        };
+        let before = vec![of(&plan.id, "main", "main"), of(&copy, "copy", "copy")];
+        let after = vec![of(&plan.id, "copy", "copy"), of(&copy, "main", "main")];
+        assert_eq!(places_of(&store, &plan.id), before);
+        let now = store.use_copy(&copy, true).await.unwrap();
+        assert_eq!(
+            (now.storage.as_str(), now.replicas[0].storage.as_str()),
+            (plan.replicas[0].storage.as_str(), plan.storage.as_str())
+        );
+        // What said so while it was done is gone from the file too.
+        assert_eq!(Vault::new(&dir.path().join("secrets.json")).swapped(), None);
+        for store in [&store, &store_in(dir.path())] {
+            assert_eq!(places_of(store, &plan.id), after);
+            assert_eq!((store.config().plan(&plan.id), store.vault().swapped()), (Some(&now), None));
+        }
+        assert_eq!(store.use_copy(&copy, true).await.unwrap(), plan);
+        assert_eq!(places_of(&store, &plan.id), before);
+        // Neither one that is no copy, nor the repository of the plan itself.
+        for other in ["nope0000", plan.id.as_str()] {
+            assert!(matches!(
+                store.use_copy(other, true).await,
+                Err(StoreError::Invalid(404, "not_found", _))
+            ));
+        }
+        let alone = store.use_copy(&copy, false).await.unwrap();
+        assert!(alone.replicas.is_empty() && alone.path == "copy");
+        assert_eq!(places_of(&store, &plan.id), after[..1]);
+        assert_eq!(store.vault().repo_password(&copy), "main-key-12345");
+        // The global key may be that of one of the two: what says so goes with it.
+        let own = json!([{"storage": plan.storage, "path": "own", "own_key": true, "password": "copy-key-67890"}]);
+        let two = plan_on(
+            &store,
+            dir.path(),
+            &plan.storage,
+            "two",
+            json!({"name": "Two", "replicas": own}),
+        )
+        .await;
+        let now = store.use_copy(&two.replicas[0].id, true).await.unwrap();
+        assert_eq!((now.own_key, now.replicas[0].own_key), (true, false));
+        let keys: Vec<String> = places_of(&store, &two.id).into_iter().map(|(_, _, key, _)| key).collect();
+        assert_eq!(keys, ["copy-key-67890", "global-key-123"]);
+    }
+
+    /// The two files that say it are written one after the other. Stopped in between, or with a disk that is
+    /// full, each repository keeps the keys of its own: also where the two have the same folder on two
+    /// storages, or are on the same one.
+    #[tokio::test]
+    async fn a_copy_that_took_the_place_by_half_is_put_right() {
+        for (far, path) in [(true, "copy"), (true, "main"), (false, "copy")] {
+            half_way(far, path).await;
+        }
+    }
+
+    /// a_copy_that_took_the_place_by_half_is_put_right, with the copy at a place (plan_with_copy).
+    async fn half_way(far: bool, path: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let (plan, copy) = plan_with_copy(&store, dir.path(), far, path).await;
+        let before = places_of(&store, &plan.id);
+        let secrets = dir.path().join("secrets.json");
+        let why = Swapped {
+            plan: plan.id.clone(),
+            copy: copy.clone(),
+            storage: plan.replicas[0].storage.clone(),
+            path: path.into(),
+        };
+        let swap = Change {
+            swap_repos: Some((plan.id.clone(), copy.clone())),
+            swapped: Some(why.clone()),
+            ..Change::default()
+        };
+        let verified = |store: &Store| store.history.get_meta(&format!("verified:{}", plan.id)).unwrap();
+        store.history.set_meta(&format!("verified:{}", plan.id), "{}").unwrap();
+        // The secrets were written, and the configuration was not.
+        Vault::new(&secrets).apply(&swap).unwrap();
+        let again = store_in(dir.path());
+        assert_eq!((places_of(&again, &plan.id), again.vault().swapped()), (before.clone(), None));
+        assert_eq!(
+            (places_of(&store_in(dir.path()), &plan.id), verified(&again)),
+            (before.clone(), None)
+        );
+        // Both were, and what says so was still there.
+        let now = again.use_copy(&copy, true).await.unwrap();
+        let after = places_of(&again, &plan.id);
+        let mark = Change {
+            swapped: Some(why),
+            ..Change::default()
+        };
+        Vault::new(&secrets).apply(&mark).unwrap();
+        let again = store_in(dir.path());
+        assert_eq!((places_of(&again, &plan.id), again.vault().swapped()), (after, None));
+        assert_eq!(again.config().plan(&plan.id), Some(&now));
+        again.use_copy(&copy, true).await.unwrap();
+        // Neither file can be written over a folder: the secrets first, then the configuration alone.
+        for (file, name) in [(&secrets, "secrets"), (&dir.path().join("config.json"), "config")] {
+            let kept = std::fs::read(file).unwrap();
+            std::fs::remove_file(file).unwrap();
+            std::fs::create_dir_all(file.join("in the way")).unwrap();
+            assert!(matches!(again.use_copy(&copy, true).await, Err(StoreError::Io(_))), "{name}");
+            assert_eq!(
+                (places_of(&again, &plan.id), again.vault().swapped()),
+                (before.clone(), None),
+                "{name}"
+            );
+            if name == "config" {
+                assert_eq!(Vault::new(&secrets).swapped(), None);
+            }
+            std::fs::remove_dir_all(file).unwrap();
+            std::fs::write(file, kept).unwrap();
+            assert_eq!(places_of(&store_in(dir.path()), &plan.id), before, "{name}");
+        }
     }
 
     #[tokio::test]

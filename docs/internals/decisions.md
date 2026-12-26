@@ -55,6 +55,18 @@ A future dashboard will drive many QuickRest nodes. To keep that possible withou
 - **Node identity.** Each installation has a name (Settings, General), told in its notifications and its report. A stable ID of its own, reported by the status endpoint, is still to come.
 - **Machine access.** A dashboard will not use browser sessions. The [API tokens](#api-tokens) are there for it: revocable, each with roles of its own, behind the network and host filters and through the gateway, never to the core directly.
 
+## A proxy to get out: the one of the environment, for every connection alike
+
+Many machines of a company reach the Internet through a proxy alone. Up to version 0.3.12 QuickRest read no proxy at all, and gave restic and rclone an environment without one: a cloud storage could not be used there. The names are those that every program reads, `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`, and not of our own: whoever runs such a network knows them, and Docker sets them in its containers by itself. They are in the environment and not in the page, as all that decides where the data goes on its way: a gateway that was taken over could otherwise have everything pass by a machine of its choice.
+
+What QuickRest asks by itself goes the way that restic and rclone go (`src/proxy.rs`): the test of a storage that took another way than its backups would say nothing of them. So the rules are those of their library (Go's `httpproxy`) to the letter, the odd ones too: a server that is written by name is not looked up to see whether it is in a network of `NO_PROXY`, and this machine is never asked of a proxy. The two were compared on some hundred thousand addresses and lists made up at random.
+
+A proxy may answer in the place of a server, and what it says is told as its own. The one that lets nobody through says to the question whether a storage is append-only just what such a storage says, 403: then something that is only read is asked too, which such a storage does not refuse.
+
+The names of the servers are given to the proxy as they are, since often no DNS on this side knows them. For the notifications that weakens a protection: the addresses that a name leads to are looked at before anything is sent there (this machine, a cloud's metadata), and here the proxy may find another one. What the DNS here can tell is still looked at, and refused, before the proxy is asked.
+
+A value that is no address stops the start. Going on without a proxy would be the easy way, and one that sends straight what somebody wanted to pass by a control.
+
 ## restic and rclone built from source, in a separate engine process
 
 Users should install QuickRest and nothing else. restic (BSD-2-Clause) and rclone (MIT) are compatible with the GPL-3.0, so they are built from pinned sources by our CI and shipped inside QuickRest; their notices go with every copy of the programs ([below](#the-licenses-of-what-is-in-the-programs)). They are written in Go and QuickRest in Rust: both go into one Go program, the engine (only one Go runtime fits in a process). The engine is restic's own command with rclone's packages added: restic's internal packages cannot be imported from outside its module, so the build adds one file to restic's source tree instead of patching it. The first argument picks the program (`restic` or `rclone`).
@@ -223,6 +235,16 @@ The kit is shown only after the password is entered again (like every key), and 
 
 A recovery key belongs to a repository, not to a plan. Up to version 0.3.12 the one that was kept stayed when the plan was moved to another storage, and when a repository that was lost was made again: the kit then had a key that opened nothing, beside the address of the new repository, and no word of it. The key is now tried, by opening the repository with it: when a repository is made or a plan is moved, and after a backup when it was not seen yet to open the one at that address (meta `recovery_opens:<repository>`, a hash of the address and the key). One that is refused as a wrong password is replaced; when the storage does not answer nothing is changed. So an install where this happened mends itself at the next backup, and says that the kit is out of date.
 
+## A copy takes the place of its repository: the two change place, with all that is theirs
+
+When a storage is lost the plan goes on from its copy. That could be done by giving the plan the storage of the copy, which is what the editor and the configuration as code still do; but the repository of a plan has the ID of the plan, so to QuickRest that was a repository in another place, of which nothing is known. What the copy had was forgotten: its recovery key, its last restore test and, worse, a check that had found errors in it. A copy with a key of its own could not do it at all, and the old place had to be added again as a copy by hand, by somebody whose disk had just died.
+
+Now the two change place (`Store::use_copy`): the storage, the folder and the key of the one go to the other, and so does what the vault keeps under each ID, what the history keeps of it, the operations that ran on it and the deletions that wait in it. Done twice, everything is as it was. The copy is opened first, and has to have a snapshot of the plan: a click never makes an empty repository the plan's. No operation of the plan may be queued or run meanwhile, since it would write what it finds under the ID of the other.
+
+The keys are in `secrets.json` and the places in `config.json`, and two files cannot be written in one moment. A power cut between them would leave each repository with the key of the other. So the vault, which is written first, says which exchange it is for until the configuration is written too; at the next start QuickRest ends it, or undoes it, as the configuration says.
+
+The repository of before stays as a copy unless one says no. If its storage is gone for good each backup then ends with a warning, which is what it should do: the plan has one copy less than was wanted. The button is in the notice of a repository that is not there, and otherwise in the menu of the copy: somebody who loses no disk never has to think of it.
+
 ## A damaged history is put aside, and stops no backup
 
 No operation starts without a row in history.db: what ran and is written nowhere would be a backup that nobody can account for. Up to version 0.3.12 that made of a damaged database, as a power cut leaves it on a disk that lies about what it wrote, the end of every backup. With its first page gone QuickRest did not start at all, and systemd tried again for ever; with another page gone it started, refused each operation, and told people to look at the free space.
@@ -233,11 +255,23 @@ A disk that is full, read-only or away damages nothing: there QuickRest waits, a
 
 ## The configuration travels inside the repositories, sealed, without keys
 
-A lost node must not mean rebuilding every plan by hand. After each backup, when the configuration changed, QuickRest saves it as a snapshot (tag `qr-config`) in each repository opened with the global key: no other service, no other credentials, and it lives as long as the backups do. Bringing it back needs only a storage set up on the new install, the path of one repository and the global key.
+A lost node must not mean rebuilding every plan by hand. After each backup, when the configuration changed, QuickRest saves it as a snapshot (tag `qr-config`) in each repository opened with the global key: no other service, no other credentials, and it lives as long as the backups do. Bringing it back needs only the recovery kit, or a storage set up on the new install, the path of one repository and the global key.
 
 It never holds a key. The global key opens the repository it is in; the own keys and the recovery keys stay out, or whoever has the global key would get into the repositories that were given their own key to keep them apart. They come from the recovery kit. Only repositories opened with the global key receive it, for the same reason.
 
 Its snapshot can be browsed in the page like any other, and it holds the storages' credentials: so it is sealed again (AES-256-GCM, its key derived from the global key with scrypt), and the page cannot read those credentials without the global key, which it only gets after the password is entered again. Tags starting with `qr-` are QuickRest's own, and "latest" always means a plan's newest snapshot, never the configuration's.
+
+## A lost machine comes back with the kit alone
+
+The kit has every storage with its login, every repository and every key: all that is needed to find the configuration. Up to version 0.3.12 a person had to do it from the sheet, with a machine just lost: add the storage field by field, type the folder and the key, then one line for each repository with a key of its own. Now the file of the kit is enough, in the page and in the terminal (`quickrest config recover`), and both ask the core for the same.
+
+The kit is a way to the configuration, not the configuration: it says nothing of schedules or folders, and it is as old as the day it was saved. So its storages are added for a moment, as somebody would in the page, each is tested, and the configuration is looked for in every repository on the global key. The one saved last is taken, by the time of its snapshot, whichever storage it is on: they differ, since each repository gets it after a backup of its own. That one replaces everything, the storages added for the search included; when none is found they are taken away, and the answer says why of each place. When some could not be looked into the answer names them too: a newer configuration may be there, and only who asks can tell whether that matters.
+
+A storage that is here already at the same address is used as it is. It is the way out when a password changed after the kit was saved, and needs no field to correct a kit by hand. The kit now has the certificates that a storage trusts, without which a server with one of its own could not be reached; they are not in its fingerprint, since they open nothing, and a certificate renewed must not ask for the kit again.
+
+It takes as long as the slowest storage lets it, so the search ends after 80 seconds with what was found, and the answer comes within 100: whatever is still to do goes on, and the log tells it. The recovery keys of the kit are kept, so that it is still the kit of the new install.
+
+**Without an account there is no password to ask for.** The gateway's socket for the command line lets root do this one thing before the first setup. Root could write the same files, and a machine that has to come back by itself, from a script, has nobody to open the page. It is refused as soon as there is an account, when there are plans, and where four eyes are on: there two people have to exist first. Nobody else reaches the new install meanwhile, since the first setup asks for the code of the log.
 
 ## QuickRest backs itself up: copies on the machine, a sealed file to take away
 

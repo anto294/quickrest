@@ -81,7 +81,8 @@ use nix::sys::signal::Signal;
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
 use tokio::sync::{
-    OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, Semaphore, watch,
+    OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, RwLockWriteGuard, Semaphore,
+    watch,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -606,6 +607,17 @@ impl Drop for Hold {
 }
 
 // ---------------------------
+//   Still
+// ---------------------------
+/// While it lives, no operation starts and no key is changed, for a moment (Engine::still).
+pub struct Still<'a> {
+    /// No operation is queued: who asks for one waits.
+    _gate: RwLockWriteGuard<'a, ()>,
+    /// No change of keys meanwhile.
+    _keys: OwnedMutexGuard<()>,
+}
+
+// ---------------------------
 //   Engine impl
 // ---------------------------
 impl Engine {
@@ -957,6 +969,25 @@ impl Engine {
         }
         Some(Hold {
             engine: Arc::clone(self),
+            _keys: keys,
+        })
+    }
+
+    /// Keep the operations from starting for as long as what this gives lives, which is a moment: those that
+    /// are asked for meanwhile wait. None when one of the plan, or on one of its repositories, is queued or
+    /// runs, and while keys are being changed or the state is being replaced, which holds the keys too.
+    pub async fn still(&self, plan: &str) -> Option<Still<'_>> {
+        let gate = self.gate.write().await;
+        let keys = self.change_keys()?;
+        let config = self.store.config();
+        let of_it = |op: &Arc<Operation>| {
+            op.plan.as_deref() == Some(plan) || config.repo(&op.repo).is_some_and(|repo| repo.plan == plan)
+        };
+        if lock(&self.active).values().any(of_it) {
+            return None;
+        }
+        Some(Still {
+            _gate: gate,
             _keys: keys,
         })
     }

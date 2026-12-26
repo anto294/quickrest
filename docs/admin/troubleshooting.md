@@ -68,6 +68,7 @@ Each failed operation shows its error, and a hint when QuickRest knows the cause
 | The key does not open the repository | **Change the key** on the plan's page (Repositories): when the repository has a recovery key, it is opened with that one and gets a new key ([how](keys-and-recovery.md#while-a-key-changes-and-after)). Otherwise the key was changed outside QuickRest |
 | The server did not answer | is it on and reachable from this machine? Test the storage; Wake-on-LAN for a machine that sleeps |
 | The server's certificate is not trusted | trust it in the storage's **Certificate**, or check its name and date |
+| The proxy does not answer, does not connect to the server, or asks for a login | [the proxy](network-and-https.md#getting-out-through-a-proxy) of the service's environment is what failed, not the storage. A server of your own network has to be in `NO_PROXY`, or the proxy is asked for it |
 | The storage is full | free some room, prune, keep fewer snapshots ([retention](../guide/schedules-and-retention.md)), or move the plan. With not a byte left restic cannot write its lock there, and without one it reads nothing either, not even for a restore: free a little from outside first |
 | Permission refused | the login's rights on the storage, or QuickRest's on the folders |
 | The address would be too many folders deep (REST server) | shorten the plan's folder in the storage, or the storage's address: [two folders at most](../guide/storages.md#rest-server-two-folders-at-most) |
@@ -96,6 +97,7 @@ Other common cases:
 | Backups from snapshots are not available | the service needs a drop-in ([how](../guide/databases-snapshots-hooks.md#allow-it)) |
 | The storage is append-only: nothing is deleted from here | intended: use **Maintenance with a login…** |
 | There is no repository at this address | its disk is not mounted, or its folder was emptied: mount it and test the plan again. If it is lost, [let a copy take its place](#a-storage-that-is-lost) |
+| No configuration could be read with this kit | it says why of each storage and repository. A login or a certificate that changed after the kit was saved: add that storage as it is now, and try again. A wrong password in every repository: the global key was changed since, look for a newer kit. Else [go on by hand](keys-and-recovery.md#bring-a-configuration-back) |
 | The check found errors in the repository | [check it again, then repair it](#a-damaged-repository) |
 | The repository had lost parts of some files, and they were stored again | what a repair took away, or a lost index: the backup is whole. [Check the repository](#a-damaged-repository) for what else is missing |
 | The backup is not complete | files that vanished or could not be read during the backup, or folders of the plan that are not there: the reason names the first ones, the log the others. While an older backup has such a folder, the retention removes nothing ([why](../guide/plans.md#when-a-disk-is-not-mounted)) |
@@ -151,27 +153,37 @@ A disk that died or a server that is gone takes what was only there. A plan with
 from it at once: choose the copy over the list of the snapshots, or
 `sudo quickrest restore PLAN PATH --copy STORAGE`.
 
-To go on, put a new disk in the place of the old one, or add another storage, and **let the copy take
-the place of the repository**. Do not create the repository again, empty: it would have none of the
-snapshots, and the next backup would send every large file to the copy once more, beside the one it has,
-since a new repository cuts the files in other pieces.
+To go on, **let the copy take the place of the repository**:
 
-```bash
-# Cloud has the copy of the plan Documents, and Disk is the new storage, empty.
-sudo quickrest change-plan Documents storage=Cloud replicas=Disk
-sudo quickrest backup Documents
-# Now both have everything, and may change places again:
-sudo quickrest change-plan Documents storage=Disk replicas=Cloud
-```
+- **In the page**: **Use the copy**, in the notice that says that the repository is not where it should be.
+  When the storage does not answer at all, on the plan's page, **Repositories**: **More** beside the copy,
+  then **Make it the main repository**.
+- **In the terminal**, for the plan Documents and its copy on the storage Cloud:
 
-In the page: **Edit → Where**, choose the storage and the folder of the copy for the plan, remove that
-copy, **Add a copy** on the new storage and save, then **Run it**. The backup reads only what changed, and
-the copy that follows brings every snapshot to the new storage.
+  ```bash
+  sudo quickrest use-copy Documents Cloud
+  ```
 
-- A copy in a folder that is not named as the plan's is written with it: `storage=Cloud path=copies/docs
-  replicas=Disk:Documents`.
-- The two need the same key. If the copy has one of its own, give it the global one first:
-  `sudo quickrest change-key Documents --copy Cloud --global --yes`.
+The page says first what the copy has, and which snapshots, if any, are only in the other. From then on the
+plan backs up there, and reads only what changed. The repository of before stays, as a copy, so that the plan
+has two of them again:
+
+- **A new disk in the place of the old one**: once it is mounted there, **Create the repository**, in the
+  notice about the copy (`sudo quickrest test Documents --copy Disk --create`). The next backup brings every
+  snapshot to it.
+- **Another storage**: in **Edit → Where**, take that copy away and **Add a copy** on the new one.
+- **The server comes back**: nothing to do, the next backup copies there what it lacks.
+
+After that the two may change places again, in the same way.
+
+> [!IMPORTANT]
+> While a copy has the snapshots, do not create the repository again, empty, to go on with it: it would have
+> none of them, and the next backup would send every large file to the copy once more, beside the one it has,
+> since a new repository cuts the files in other pieces.
+
+A plan of the [configuration as code](config-as-code.md) is changed in its file: `storage` and `path` become
+those of the copy, and the other place goes in `replicas`. The two need the same key then. If the copy has one
+of its own, give it the global one first: `sudo quickrest change-key Documents --copy Cloud --global --yes`.
 
 Without a copy the snapshots are gone. The files on this machine are not: **Create the repository**, on
 the plan's page, begins again from zero.

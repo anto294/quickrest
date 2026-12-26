@@ -1,8 +1,8 @@
 # Network and HTTPS
 
-Who can reach the page, under which names, with which certificate, and how to put QuickRest
-behind a reverse proxy. All of this is set in `/etc/quickrest/env` (or the container's
-environment) and takes effect at the next restart.
+Who can reach the page, under which names, with which certificate, how to put QuickRest behind a
+reverse proxy, and how it gets out through a proxy. All of this is set in `/etc/quickrest/env` (or
+the container's environment) and takes effect at the next restart.
 
 ## The port
 
@@ -154,6 +154,47 @@ address of Docker's gateway: limit the published port to one address, or use a f
 > [!WARNING]
 > QuickRest has not been audited: do not expose it to the Internet. If people need it from outside, prefer
 > a VPN (WireGuard, Tailscale: their addresses are already allowed) to a public proxy.
+
+## Getting out through a proxy
+
+Where a machine reaches the Internet only through a proxy, say which one, with the names that
+every program uses:
+
+```ini
+# /etc/quickrest/env
+HTTPS_PROXY=http://proxy.example.com:3128
+HTTP_PROXY=http://proxy.example.com:3128
+NO_PROXY=nas.lan,.example.lan,10.0.0.0/8
+```
+
+`HTTPS_PROXY` is for the servers whose address starts with `https://`, `HTTP_PROXY` for those with
+`http://`, and `NO_PROXY` names those that are reached straight. **Settings → System** (in advanced mode) and
+`sudo quickrest system` say what is in force, and `sudo quickrest check-update` tries it.
+
+**What goes through it**: the storages that are spoken to over HTTP (a REST server, WebDAV, S3 and the
+other clouds), the notifications and the health checks, the search for new releases and an update from
+the page, single sign-on, Vault. **What does not**: SFTP and FTP storages, which have a proxy of their
+own among their options (`http_proxy`, `socks_proxy`), email, the audit to syslog, Wake-on-LAN.
+
+- **The servers of your network** are asked of the proxy too, unless `NO_PROXY` names them. With commas
+  between them: `nas.lan` is that name and those under it, `.example.lan` only those under it,
+  `nas.lan:8000` that port alone, `10.0.0.7` and `10.0.0.0/8` the servers **that are written by their
+  address** (a name is not looked up to see where it leads), `*` every one. This machine is always
+  reached straight.
+- **A login** goes in the address: `http://user:password@proxy.example.com:3128`, with `%40` for a `@`,
+  `%3A` for a `:`, `%2F` for a `/` and `%25` for a `%`. The file is root's, and QuickRest shows the login
+  nowhere.
+- **The kinds of proxy** are `http://`, `https://` (the same, spoken to over TLS) and `socks5://`.
+- **A proxy that opens the encrypted connections** to look into them signs them with an authority of the
+  company's, which the machine has to trust: on Debian a `.crt` file in `/usr/local/share/ca-certificates`,
+  then `sudo update-ca-certificates`, and a restart of QuickRest. In a container, mount the
+  `/etc/ssl/certs/ca-certificates.crt` of such a machine over the one of the image, read only.
+- **An address that is none** stops the service, and `journalctl -u quickrest` says which variable it is:
+  whoever sets a proxy does not want the servers reached straight in its place.
+
+The names in small letters (`https_proxy`) are read where those in capitals are not set. Docker gives
+these variables to every new container by itself, when a proxy is set for its client
+(`~/.docker/config.json`).
 
 ## Health check of the service
 

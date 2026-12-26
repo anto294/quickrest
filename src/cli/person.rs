@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::people::secret_of;
 use super::show;
-use super::table::{AS, Asked, CODE, PASSWORD, REASON};
+use super::table::{AS, Asked, CODE, CONFIG_RECOVER, PASSWORD, REASON};
 use super::{Console, Halt, Service, Step, escaped};
 use crate::consts::REAUTH_PATTERN;
 use crate::gateway;
@@ -19,8 +19,9 @@ static ALWAYS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(REAUT
 //   Person
 // ---------------------------
 /// Who a request to the gateway is made for, with what proves it.
+#[derive(Default)]
 pub(super) struct Person {
-    /// The name.
+    /// The name; "" on an install that has no account yet.
     name: String,
     /// The password.
     password: String,
@@ -113,10 +114,18 @@ pub(super) async fn ask(asked: &Asked, service: &Service, console: &mut Console<
         (200, people) => people,
         (_, data) => return Err(Halt::Failed(show::error_text(&data))),
     };
+    let owner = people["owner"]["name"].as_str().unwrap_or_default();
+    if owner.is_empty() {
+        // The gateway lets root do this one alone.
+        return if asked.command.name == CONFIG_RECOVER {
+            Ok(Person::default())
+        } else {
+            Err(Halt::Failed(show::NO_ACCOUNT.into()))
+        };
+    }
     if people["local_login"] == false {
         return Err(Halt::Failed(show::text("error.local_login_off", &[])));
     }
-    let owner = people["owner"]["name"].as_str().unwrap_or_default();
     let name = asked.choice(&AS).unwrap_or(owner).to_string();
     let others = people["users"].as_array().into_iter().flatten();
     let Some(person) = std::iter::once(&people["owner"])

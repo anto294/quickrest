@@ -26,6 +26,10 @@ services:
       # A reverse proxy in front (its address, or its Docker network): the networks above,
       # the limit of wrong logins and the audit then see each person's address, not the proxy's.
       # WEBUI_TRUSTED_PROXIES: 172.18.0.0/16
+      # The proxy to go through to the servers outside, and those that are reached without.
+      # HTTPS_PROXY: http://proxy.example.com:3128
+      # HTTP_PROXY: http://proxy.example.com:3128
+      # NO_PROXY: nas.lan,.example.lan,10.0.0.0/8
       # Seal the secrets at rest with the key of a secret (head -c 32 /dev/urandom > quickrest-secrets.key),
       # with the secrets: lines below.
       # SECRETS_KEY: file:/run/secrets/quickrest-secrets

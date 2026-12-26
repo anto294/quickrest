@@ -97,7 +97,7 @@ their repositories' snapshots and operations, and nothing else.
 | `GET /healthz` | none | `ok` |
 | `GET /metrics` | V, or the metrics token | Prometheus metrics ([list](integrations.md#prometheus-metrics)) |
 | `GET /api/v1/status` | V | version, operations running and queued, problems to look at; of each plan its last backup, its last good one, its next run, its last good restore test, and `doubts`: the last check and the last restore test of each of its repositories, when they failed (`damaged`: something wrong was found), and `lacks`: its last backup has less than the older ones ([what](../guide/plans.md#when-a-disk-is-not-mounted)); `undelivered` (`{"since", "text"}`, else `null`): since when no notification gets through, and why |
-| `GET /api/v1/system` | V | programs, roots, disk space, time zone, uptime |
+| `GET /api/v1/system` | V | programs, roots, disk space, time zone, uptime, and `proxy`: the one [servers are reached through](../admin/network-and-https.md#getting-out-through-a-proxy), `{"https", "http", "straight"}` without the logins, `null` for none |
 | `GET /api/v1/dashboard` | V | the dashboard's figures |
 | `GET /api/v1/calendar?from=&to=` | V | the scheduled runs between two times (Unix seconds, at most 62 days apart) |
 | `GET /api/v1/calendar/past?from=&to=` | V | the backups, prunes, checks and restore tests that ran between two times: `{"runs": [{"id", "at", "kind", "plan", "repo", "status"}], "truncated"}`, newest first, 5,000 at most (past that, `truncated`, and the failed ones stay) |
@@ -187,6 +187,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `storage_no_answer` | nothing came back in 20 seconds, there is no way to the server, or it opened the connection and said nothing |
 | `storage_refused` | nothing listens on that port, or a firewall refuses the connection |
 | `storage_host_unknown` | the name is not known, or the DNS does not answer |
+| `proxy_unreachable`, `proxy_refused`, `proxy_login` | [the proxy](../admin/network-and-https.md#getting-out-through-a-proxy) does not answer, does not connect to the server, or wants a login or another one: `address` is the proxy's, and `server` the one asked for |
 | `tls_failed`, `cert_untrusted`, `test_timeout` | certificate: what answers there does not speak TLS, or does not finish the handshake in 10 seconds |
 | `host_key_not_ssh` | host key: something answers there, but not an SSH server |
 | `host_key_none` | host key: the SSH server has no key of a type QuickRest can keep |
@@ -212,6 +213,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `GET /api/v1/repos/{repo}/snapshots` | V | its snapshots |
 | `POST /api/v1/repos/{repo}/test` | O | test the repository |
 | `POST /api/v1/repos/{repo}/check`, `prune`, `verify`, `stats`, `unlock` | O | check, prune, restore test, measure, unlock |
+| `POST /api/v1/repos/{repo}/use` | A | let this copy take the place of the repository of its plan: `{"keep": true}` (or nothing) keeps that one as a copy, `false` leaves it out of the plan. The two change IDs, so the plan's own repository still has the plan's, and each keeps its keys and what is known of it. The answer is that of a plan saved, `{"plan", "tested"}`. `409` when the copy does not open (with the code of why), has no snapshot of the plan (`copy_empty`), or an operation of the plan is queued or runs (`plan_busy`) |
 | `POST /api/v1/repos/{repo}/snapshots/pin` | O | pin a snapshot |
 | `POST /api/v1/repos/{repo}/snapshots/unpin` | A, P | unpin it |
 | `POST /api/v1/repos/{repo}/snapshots/forget` | A, P | delete snapshots (or start their wait) |
@@ -246,7 +248,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `POST /api/v1/key/reveal` | A, P | show the global key, or that of `repo` |
 | `POST /api/v1/recovery-kit` | A, P | the recovery kit |
 | `POST /api/v1/recovery-kit/saved` | A | mark it saved |
-| `POST /api/v1/recovery/restore` | A, P | bring a configuration back from a repository |
+| `POST /api/v1/recovery/restore` | A, P | [bring a configuration back](#a-configuration-brought-back), on an install without plans |
 | `POST /api/v1/state/export` | A, P | the state, sealed with a passphrase |
 | `POST /api/v1/state/import` | A, P | bring a sealed state in (up to 8 MiB) |
 | `GET /api/v1/state/copies`, `POST` | A | the copies on this machine; make one |
@@ -271,6 +273,32 @@ Both key routes answer when the change is over, with what became of each reposit
 A change longer than 100 seconds answers `202` with `{"running": true}` and goes on: follow its
 operations, of kind `key`. One change goes on at a time: another one answers `409`
 `key_changing`.
+
+#### A configuration brought back
+
+`POST /api/v1/recovery/restore` takes one of:
+
+- `{"kit": {…}}`, the whole [recovery kit](../admin/keys-and-recovery.md#recovery-kit) (up to 8 MiB). Its
+  storages are looked into, and the configuration that was saved last in one of its repositories is taken;
+- `{"storage": ID, "path": FOLDER, "key": KEY}`, a repository of a storage that is here with the global
+  key, and in `keys` the keys of their own of other repositories, by their IDs.
+
+With `"paused": true` every plan comes back with its schedule off. The answer:
+
+```json
+{"plans": 4, "storages": 2, "paused": false,
+ "from": {"storage": "NAS", "path": "documents", "time": "2026-12-20T03:04:12.5+01:00", "host": "server1"},
+ "own_keys_missing": [], "problems": [], "unread": []}
+```
+
+`own_keys_missing` has the IDs of the repositories whose own key was not given, `problems` what of the
+configuration was not taken, and `unread`, with a kit, the storages and the repositories that could not be
+looked into, as problems with the name of each in `field`. After 100 seconds the answer is a 202 with
+`{"running": true}`: it goes on, and the log says what came of it.
+
+With a kit, `kit_invalid` (400) is a document that is no kit; `kit_without_config` (409) one without a
+repository that the global key opens; `kit_leads_nowhere` (409) says in `problems` why nothing was found in
+each place. The storages that were added to look are then taken away again.
 
 ## Examples
 

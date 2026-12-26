@@ -158,8 +158,9 @@ pub fn need(method: &Method, template: &str, path: &str) -> Need {
 // ---------------------------
 /// Whether a request of a token kept to some plans may go on: only the routes of one plan
 /// (its backup, its retention), of one repository (when it is one of those plans') and of
-/// one operation (the handler checks the operation's repository). repos says which plan
-/// each repository belongs to.
+/// one operation (the handler checks the operation's repository), but for the one that changes
+/// which repository is the plan's own, a change of the configuration. repos says which plan each
+/// repository belongs to.
 pub fn in_scope(template: &str, path: &str, plans: &[String], plan_of_repo: impl Fn(&str) -> Option<String>) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
     let id = parts.get(4).copied().unwrap_or_default();
@@ -167,7 +168,7 @@ pub fn in_scope(template: &str, path: &str, plans: &[String], plan_of_repo: impl
         return plans.iter().any(|p| p == id);
     }
     if template.starts_with("/api/v1/repos/{repo}/") {
-        return plan_of_repo(id).is_some_and(|plan| plans.contains(&plan));
+        return template != "/api/v1/repos/{repo}/use" && plan_of_repo(id).is_some_and(|plan| plans.contains(&plan));
     }
     template.starts_with("/api/v1/operations/{op}")
 }
@@ -276,6 +277,13 @@ mod tests {
         assert!(!in_scope(
             "/api/v1/repos/{repo}/snapshots",
             "/api/v1/repos/zzzz9999/snapshots",
+            &plans,
+            of
+        ));
+        // Which repository is the plan's own is a change of the configuration.
+        assert!(!in_scope(
+            "/api/v1/repos/{repo}/use",
+            "/api/v1/repos/rrrr1111/use",
             &plans,
             of
         ));

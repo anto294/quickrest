@@ -356,6 +356,9 @@ def main():
         time.sleep(float(slow.read_text()))
     folder, data = load(url, password)
     open_cache()
+    # With a file never-answers in its folder, a repository is on a server that stops answering once it is open.
+    if (folder / "never-answers").exists():
+        time.sleep(120)
     if command == "list" and pos == ["locks"]:
         print("\n".join(readable_locks(folder)))
         return
