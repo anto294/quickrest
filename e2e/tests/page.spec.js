@@ -3318,8 +3318,18 @@ test("the dashboard is not green when a backup ended with a warning", async ({ p
 test("errors that a check finds in the backups are said before anything else", async ({ page }) => {
   const look = { id: 7, kind: "check", status: "failed", error_code: "repo_damaged", error: "Fatal: repository contains errors", ended: Math.floor(Date.now() / 1000) - 7200, damaged: true };
   let state = "damaged";
-  await answerWith(page, "/api/v1/status", (status) => Object.assign(status.plans[0], { doubts: state === "ok" ? [] : [{ ...look, repo: status.plans[0].id }], verified: { time: look.ended - 90000, files: 5 } }));
-  await answerWith(page, "/api/v1/dashboard?*", (board) => board.plans.forEach((plan) => (plan.state = state)));
+  let of = "";
+  // Beside it a plan that is failing: what was found in the backups there are is said first.
+  let other = "failing";
+  await answerWith(page, "/api/v1/config", (config) => config.plans.push({ ...config.plans[0], id: "photosxx", name: "Photos" }));
+  await answerWith(page, "/api/v1/status", (status) => {
+    Object.assign(status.plans[0], { doubts: state === "ok" ? [] : [{ ...look, repo: of || status.plans[0].id }], verified: { time: look.ended - 90000, files: 5 } });
+    status.plans.push({ ...status.plans[0], id: "photosxx", doubts: [] });
+  });
+  await answerWith(page, "/api/v1/dashboard?*", (board) => {
+    board.plans.forEach((plan) => (plan.state = state));
+    board.plans.push({ ...board.plans[0], id: "photosxx", state: other });
+  });
   await logIn(page);
   const hero = page.locator(".hero");
   await expect(hero.getByRole("heading")).toHaveText("Errors were found in the backups");
@@ -3351,9 +3361,19 @@ test("errors that a check finds in the backups are said before anything else", a
   await expect(page.locator(".plan-head")).toContainText("Restore test failed");
   await expect(page.locator(".plan-head")).not.toContainText("Restorable");
   expect(await faintWords(page, ".plan-head")).toEqual([]);
+  // That of a copy says nothing of the plan's own repository.
+  of = "copycopy";
+  await page.evaluate(() => refresh());
+  await expect(page.locator(".plan-head")).toContainText("Restorable");
+  await expect(said).toBeVisible();
+  of = "";
   // One that could not be made is a warning, and says so everywhere.
   Object.assign(look, { kind: "check", error_code: "repo_locked", damaged: false });
   state = "unproven";
+  other = "ok";
+  await page.evaluate(() => refresh());
+  await expect(said).toHaveClass(/ warned( |$)/);
+  await expect(said).toHaveRole("status");
   await page.goto("/#/");
   await page.evaluate(() => refresh());
   await expect(hero.getByRole("heading")).toHaveText("A check or a restore test could not be made");
@@ -3382,6 +3402,12 @@ test("notifications that do not get through are said on the dashboard", async ({
   await page.evaluate(() => refresh());
   await expect(page.getByRole("heading", { name: "Everything is protected" })).toBeVisible();
   await expect(said).toHaveCount(0);
+  // Who may not change where they go reads it, and is not sent there.
+  undelivered = { since: 1, at: 2, text: "no route" };
+  await answerWith(page, "/api/v1/auth", (auth) => (auth.roles = ["viewer"]));
+  await page.reload();
+  await expect(said).toBeVisible();
+  await expect(said.getByRole("button", { name: "Open the settings" })).toHaveCount(0);
 });
 
 test("the repositories among the folders of a plan are told, and those of others can be left out", async ({ page }) => {
@@ -3416,6 +3442,16 @@ test("the repositories among the folders of a plan are told, and those of others
   await expect(others).toHaveCount(0);
   expect(asked.map((body) => body.excludes.length)).toEqual([0, 1]);
   expect(asked[0].id).toMatch(/^[a-z0-9]{8}$/);
+  // What is only told of a plan is not sent back with it.
+  let saved = null;
+  await page.route("**/api/v1/plans/*", (route) => {
+    if (route.request().method() !== "PUT") return route.fallback();
+    saved = route.request().postDataJSON();
+    return route.fulfill({ status: 400, json: { error: "invalid_config", problems: [] } });
+  });
+  await panel.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => saved && saved.excludes).toEqual(["/srv/repos/\\[p]hotos"]);
+  expect(Object.keys(saved)).not.toContain("repositories");
 });
 
 test("snapshots deleted here are said to stay in the copies", async ({ page }) => {
@@ -3455,6 +3491,12 @@ test("the key of a repository that is not here is asked for", async ({ page }) =
   const said = page.locator(".plan-error", { hasText: words });
   expect(await overflows(page)).toEqual([]);
   expect(await faintWords(page, ".plan-error")).toEqual([]);
+  // So is the choice of the repository itself, where there would be a key to change.
+  await page.getByRole("tab", { name: "Repositories" }).click();
+  await page.locator("#view").getByRole("button", { name: "More", exact: true }).last().click();
+  await expect(page.getByRole("menuitem", { name: "Enter the key" })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "Change the key" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
   await said.getByRole("button", { name: "Enter the key" }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toContainText("it is in the recovery kit");
@@ -3955,13 +3997,19 @@ test("what a change to a plan leaves behind is said before it is saved", async (
 test("with the storage of a plan lost the page says how a copy takes its place", async ({ page }) => {
   // The plan's own repository is not there any more. Its copy is, or not even that.
   let copy = "ok";
+  let main = "failed";
   await answerWith(page, "/api/v1/config", (config) => {
     const [plan] = config.plans;
     config.storages.push({ ...config.storages[0], id: "farfarfa", name: "Far" });
     plan.replicas = [{ id: "copyone1", storage: "farfarfa", path: "copies/docs", own_key: false }];
-    const main = config.repos.find((repo) => repo.id === plan.id);
-    config.repos.push({ ...main, id: "copyone1", name: `${plan.name} → Far`, storage: "farfarfa", tested: { state: copy, at: 1, code: copy === "ok" ? "" : "repo_missing" } });
-    Object.assign(main, { tested: { state: "failed", at: 1, code: "repo_missing" } });
+    const own = config.repos.find((repo) => repo.id === plan.id);
+    const tested = (state) => ({ state, at: 1, code: state === "ok" ? "" : "repo_missing" });
+    config.repos.push({ ...own, id: "copyone1", name: `${plan.name} → Far`, storage: "farfarfa", tested: tested(copy) });
+    if (main === "ok") {
+      plan.replicas.push({ id: "copytwo2", storage: "farfarfa", path: "more/docs", own_key: false });
+      config.repos.push({ ...own, id: "copytwo2", name: `${plan.name} → Far`, storage: "farfarfa", tested: tested("ok") });
+    }
+    Object.assign(own, { tested: tested(main) });
   });
   await logIn(page);
   await openPlan(page);
@@ -3970,8 +4018,17 @@ test("with the storage of a plan lost the page says how a copy takes its place",
   expect(await overflows(page)).toEqual([]);
   copy = "failed";
   await page.reload();
-  await expect(page.getByText("If its storage is reachable and the folder was emptied, create it again")).toHaveCount(2);
+  const again = page.getByText("If its storage is reachable and the folder was emptied, create it again");
+  await expect(again).toHaveCount(2);
   await expect(place).toHaveCount(0);
+  // A copy that is lost is made again, whatever the others are: the next backup fills it.
+  main = "ok";
+  await page.reload();
+  await expect(again).toHaveCount(1);
+  await expect(place).toHaveCount(0);
+  main = "failed";
+  await page.reload();
+  await expect(again).toHaveCount(2);
   // The changes to save: the copy becomes the repository, and nothing starts from zero. With a place
   // where there is none, it does, and the copy that is taken away stays behind.
   const told = await page.evaluate(() => {
