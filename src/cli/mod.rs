@@ -757,6 +757,9 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
             let (_, repo) = place(&names, asked)?;
             let path = format!("/api/v1/repos/{repo}/snapshots/forget");
             let body = json!({"snapshots": asked.words[1..]});
+            if let Some(elsewhere) = show::deleted_here_alone(&names, &repo) {
+                console.progress(&elsewhere);
+            }
             return operate(asked, service, console, stop, &names, &path, Some(&body)).await;
         }
         "adopt" => {

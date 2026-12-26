@@ -2051,6 +2051,23 @@ pub fn key_change(repo: Option<&str>, names: &Names, words: &[String]) -> String
     format!("{what}\nTo do it: quickrest change-key{plan} --yes, with the other options as they are")
 }
 
+/// What is said before snapshots of a repository are deleted, when its plan has the same backups in others.
+pub fn deleted_here_alone(names: &Names, repo: &str) -> Option<String> {
+    let repos = list(&names.config["repos"]);
+    let plan = &repos.iter().find(|one| one["id"] == repo)?["plan"];
+    let others = repos.iter().filter(|one| one["plan"] == *plan && one["id"] != repo);
+    let others: Vec<String> = others.map(|one| clean(&plain(&one["name"]))).collect();
+    if others.is_empty() {
+        return None;
+    }
+    Some(if plan == repo {
+        text("snapshot.forget_copies", &[("names", others.join(", "))])
+    } else {
+        let main = clean(&names.name("repos", plan.as_str().unwrap_or_default()));
+        text("snapshot.forget_from_copy", &[("name", main)])
+    })
+}
+
 /// What became of a change of keys: the new one when it was made, and each repository. entered: of one
 /// that was not here, and was given.
 pub fn key_changed(report: &Value, names: &Names, entered: bool) -> String {

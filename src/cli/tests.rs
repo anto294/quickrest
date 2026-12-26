@@ -3124,6 +3124,15 @@ async fn snapshots_and_files_with_a_password() {
     );
     bench.ok(&[&["delete-snapshots", "Data", &all[0]], &with[..]].concat()).await;
     assert_eq!(ids().await.len(), 1);
+    // The same backups in the other repositories of a plan are said to stay, or to come back.
+    let repos = json!([{"id": "main0000", "plan": "main0000", "name": "Data"}, {"id": "copy0000", "plan": "main0000", "name": "Data → Cloud"}, {"id": "alone000", "plan": "alone000", "name": "Alone"}]);
+    let names = Names {
+        config: json!({"repos": repos}),
+    };
+    let said = |repo: &str| show::deleted_here_alone(&names, repo);
+    assert!(said("main0000").unwrap().contains("keep them: Data → Cloud."));
+    assert!(said("copy0000").unwrap().contains("While Data has them"));
+    assert_eq!((said("alone000"), said("nobody00")), (None, None));
     // With a delay it waits, and says until when.
     bench.ok(&["change-settings", "delete_delay=24"]).await;
     let left = ids().await;

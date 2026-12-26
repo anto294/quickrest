@@ -288,6 +288,10 @@ delayed deletions this cannot be undone; with them the snapshots wait the delay 
 can be kept until then (see [Safeguards](../admin/safeguards.md#delayed-deletions)). Deleted
 snapshots free their space at the next prune.
 
+They are deleted in the repository shown, and nowhere else: the plan's [copies](plans.md#copies-3-2-1)
+keep them, as long as the retention does. To leave none, delete them there too, in the plan's own
+repository first: one deleted in a copy alone is copied again by the next backup.
+
 Not possible on an append-only storage or with `PROTECT_SNAPSHOTS=true`.
 
 ## Make imported snapshots the plan's

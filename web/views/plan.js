@@ -307,7 +307,12 @@ async function snapshotsPane(pane, plan) {
       const text = delay
         ? t("snapshot.forget_text_delayed", { count: chosen.size, delay: delayText(delay) })
         : t("snapshot.forget_text", { count: chosen.size });
-      withReauth(t("snapshot.forget_title"), text, t("action.delete"), async (headers) => {
+      // The same backups in the other repositories of the plan: these are deleted here alone.
+      const others = STATE.config.repos.filter((one) => one.plan === plan.id && one.id !== repo).map((one) => one.name);
+      const elsewhere = !others.length ? null
+        : repo === plan.id ? t("snapshot.forget_copies", { names: others.join(", ") }) : t("snapshot.forget_from_copy", { name: repoName(plan.id) });
+      const said = el("div", { class: "stack" }, el("p", { class: "muted", text }), elsewhere ? el("p", { class: "muted", text: elsewhere }) : null);
+      withReauth(t("snapshot.forget_title"), said, t("action.delete"), async (headers) => {
         const answer = await api("POST", `/api/v1/repos/${repo}/snapshots/forget`, { snapshots: [...chosen] }, headers);
         if (!answer.ok) return errorText(answer.data);
         closeDialog();

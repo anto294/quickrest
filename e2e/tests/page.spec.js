@@ -3418,6 +3418,23 @@ test("the repositories among the folders of a plan are told, and those of others
   expect(asked[0].id).toMatch(/^[a-z0-9]{8}$/);
 });
 
+test("snapshots deleted here are said to stay in the copies", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    const [plan] = config.plans;
+    const main = config.repos.find((repo) => repo.id === plan.id);
+    config.repos.push({ ...main, id: "copycopy", name: "Documents → Cloud" });
+  });
+  await logIn(page);
+  await openPlan(page);
+  await page.locator("#view input[type=checkbox]").first().check();
+  await page.getByRole("button", { name: "Delete the chosen snapshots" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Delete this snapshot? This cannot be undone.");
+  await expect(dialog).toContainText("The copies of this plan keep them: Documents → Cloud. To leave none, delete them there too.");
+  expect(await overflows(page)).toEqual([]);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+});
+
 test("the key of a repository that is not here is asked for", async ({ page }) => {
   let missing = true;
   await answerWith(page, "/api/v1/config", (config) => {
