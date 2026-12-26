@@ -73,7 +73,8 @@ first time only.
 - **Missed runs:** a run missed while QuickRest was stopped, or the machine suspended, is made
   at the next start or when it wakes, however long ago it was due: the backup, and the prune, the check
   and the restore test too, each once (per plan, on by default). So a computer that is off at night
-  needs no other times.
+  needs no other times. The nightly copy of QuickRest's own state and the summary of the week are made up
+  in any case.
 - **Resumed backups:** a backup interrupted by a stop is queued again first at the next start
   (per plan, on by default).
 - **USB disks away:** scheduled runs of a plan whose disk is not plugged in are not queued;

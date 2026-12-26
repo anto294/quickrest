@@ -89,6 +89,14 @@ A long first backup can take days, and a host restarts in the meantime. The prog
 
 While restic scans, it does not know the totals yet: the page shows the totals of the last backup, or of the interrupted run's scan, as an estimate.
 
+## A missed run is made up, however long ago it was due
+
+A schedule at 04:00 on a machine that is off at night never comes. Up to version 0.3.12 a backup was made up at the next start, if it was due in the 24 hours before; the prune, the check and the restore test were not, and nothing said so. With the times that a new plan has, an office computer never freed any space, and nobody had ever tried its backups; a weekly backup missed over a holiday waited for the week after.
+
+Each schedule keeps when it last ran (meta `ran:<schedule>`). At the start, and when the machine wakes, one that had a time since then runs once, however many of them went by, the backup of a plan before the rest. There is no window: how old a missed run is says nothing against making it. The first time that a schedule is seen counts as its last run, so that a new plan, or an update from a version that kept no such times, makes nothing at once. With the disk of a storage away, only a backup counts as made (the plug makes another); the rest is made after it.
+
+The copy of the state and the summary of the week are no operations and belong to no plan, but the same holds for them, so they keep their times in the same way. The summary goes when nothing runs any more: sent first, it would say every Monday, on a computer turned on at nine, that the plans are late whose backups had just been queued.
+
 ## An empty folder whose disk is gone is not a deletion
 
 A disk or a share that is not mounted leaves its folder there, with nothing in it. For restic that is an empty folder: until 0.3.12 the backup went well, had no file, and a retention of a few snapshots took away, one night after the other, those that had them. Of a storage copied first QuickRest already refused an empty folder (`source_empty`); of the folders of the machine nobody looked.

@@ -142,8 +142,10 @@ Name), to tell several installs apart. The payload of each service is in
 ### Summary of the week
 
 On Mondays at 08:00 by default (**Summary of the week**, any schedule, or off): how the last 7
-days went, the number of backups and how many went well, and the plans that need a look (last
-backup failed or ended with a warning, late, never backed up). Sent unless notifications are set to Never.
+days went, the number of backups and how many went well, and the plans that need a look (errors found
+in the backups, last backup failed or ended with a warning, late, never backed up, not proven). Sent unless
+notifications are set to Never. When the machine was off at that time it goes at the next start, once the
+runs that were missed too are over.
 
 ## Health check pings
 

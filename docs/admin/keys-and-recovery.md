@@ -84,7 +84,7 @@ it: they belong to the install.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| When | every night at 00:15 | a copy of the state in `backups/` of the configuration folder, root's alone |
+| When | every night at 00:15 | a copy of the state in `backups/` of the configuration folder, root's alone; on a machine that was off then, at the next start |
 | Copies kept | 14 (0 makes none, at most 365) | the newest scheduled copies |
 
 A copy is also made **before every import or restore** (the newest 5 of those stay), and by
