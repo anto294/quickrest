@@ -21,6 +21,7 @@ use crate::disks::Watch;
 use crate::ground::Stand;
 use crate::history::History;
 use crate::paths::{folder_is_empty, real_folder};
+use crate::restoring::{Destination, Request};
 
 /// The history's key of what is remembered of a plan, with its ID.
 pub const STOOD: &str = "stood:";
@@ -319,6 +320,28 @@ impl Engine {
         let paths = |snapshot: &Value| snapshot["paths"].as_array().cloned().unwrap_or_default();
         let mut all = listed.as_array().into_iter().flatten().flat_map(paths);
         all.any(|path| path.as_str().is_some_and(holds))
+    }
+
+    /// A disk or a share that is not mounted, and in whose place a restore would write, in words: what
+    /// fstab mounts there, or, in place, what the files were on at the last good backup of their plan.
+    /// The files would go on the disk under it, fill it perhaps, and be out of sight once it is mounted.
+    pub async fn restore_away(&self, request: &Request, plan: Option<&Plan>) -> Option<String> {
+        let (disks, history) = (self.disks.get().cloned()?, Arc::clone(&self.history));
+        let (request, plan) = (request.clone(), plan.map(|plan| plan.id.clone()));
+        let look = move || {
+            let (folders, known) = match &request.destination {
+                Destination::New { root, .. } => (vec![root.clone()], Stood::default()),
+                Destination::Folder(folder) => (vec![folder.clone()], Stood::default()),
+                Destination::InPlace => {
+                    let known = plan.map(|plan| stood(&history, &plan)).unwrap_or_default();
+                    (request.paths.clone(), known)
+                }
+            };
+            let known: Vec<Stand> = known.on.into_values().collect();
+            disks.away(&folders, &known, request.in_place())
+        };
+        let away = tokio::task::spawn_blocking(look).await.ok().flatten()?;
+        Some(format!("{} is not mounted at {}", away.source, away.point))
     }
 
     /// Whether the retention of a plan waits: its last backup lacks something that the older ones may

@@ -68,7 +68,7 @@ Each failed operation shows its error, and a hint when QuickRest knows the cause
 | The key does not open the repository | **Change the key** on the plan's page (Repositories): when the repository has a recovery key, it is opened with that one and gets a new key ([how](keys-and-recovery.md#while-a-key-changes-and-after)). Otherwise the key was changed outside QuickRest |
 | The server did not answer | is it on and reachable from this machine? Test the storage; Wake-on-LAN for a machine that sleeps |
 | The server's certificate is not trusted | trust it in the storage's **Certificate**, or check its name and date |
-| The storage is full | free some room, prune, keep fewer snapshots, or move the plan |
+| The storage is full | free some room, prune, keep fewer snapshots ([retention](../guide/schedules-and-retention.md)), or move the plan. With not a byte left restic cannot write its lock there, and without one it reads nothing either, not even for a restore: free a little from outside first |
 | Permission refused | the login's rights on the storage, or QuickRest's on the folders |
 | The address would be too many folders deep (REST server) | shorten the plan's folder in the storage, or the storage's address: [two folders at most](../guide/storages.md#rest-server-two-folders-at-most) |
 | SFTP: "The server's host key is not trusted yet" (`couldn't parse known_hosts_file`, `knownhosts: key is unknown` in the log) | the storage keeps no host key for the server: open it and, under *Server's host key*, [get it from the server](../guide/storages.md#sftp-the-servers-host-key) |
@@ -83,6 +83,9 @@ Other common cases:
 | Testing a storage: the server does not answer, refuses the connection, or its name is not known | the message names the address tried: is the server on, does it listen on that port, is the name right? [The three cases](../guide/storages.md#test-it-the-green-dot) |
 | The disk or the share its folders are on is not mounted | mount it, and back up again; the older backups are all there ([what happens](../guide/plans.md#when-a-disk-is-not-mounted)) |
 | Its disk is not plugged in | a USB disk storage: plug it in; with "Back up when it is plugged in" the plan runs then |
+| The disk where the files go is full | a restore stopped halfway: choose a folder on a disk with more room; the [preview](../guide/restore.md#the-preview) says how much there is |
+| A disk of this machine is full | the one with QuickRest's working files, `/var/lib/quickrest` or the copy of a storage (`STAGING_DIR`): free some room there; the log says which folder |
+| The disk or the share where the files go is not mounted | mount it, then restore ([what happens](../guide/restore.md#when-the-disk-is-not-mounted)) |
 | The disk is plugged in but not mounted | add the `/etc/fstab` line the page gives and start its automount ([how](../guide/storages.md#usb-disks)) |
 | QuickRest cannot write its history | the disk that holds its configuration (`/var/lib/quickrest`) is full or read-only: no operation starts, and a notification says so once. Free some room: the scheduled backups missed meanwhile start by themselves within a minute (with **Make up a missed run** on, as it is unless changed) |
 | Already queued or running | the same run is waiting or running: see Activity |

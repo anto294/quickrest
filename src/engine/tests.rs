@@ -1818,6 +1818,12 @@ async fn backs_up_a_storage_folder_through_a_local_copy() {
     engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
     let op = run(&engine, BACKUP, &repo.id, Some(&plan.id), Value::Null).await;
     assert_eq!(op.error_code().as_deref(), Some("download_failed"));
+    // One that does not fit on the disk of the copies: it is this machine's that is full.
+    std::fs::create_dir(remote.join("TooMuch")).unwrap();
+    document["source_path"] = json!("TooMuch");
+    engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo.id, Some(&plan.id), Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("machine_full"));
     // A copy not kept is gone after the backup.
     document["source_path"] = json!("Photos");
     document["source_keep"] = json!(false);
@@ -1874,6 +1880,161 @@ async fn restores_into_a_new_folder() {
     .await;
     // A name with pattern characters is asked for as itself; the snapshot holds none such.
     assert_eq!(pattern.error_code().as_deref(), Some("restore_nothing"));
+}
+
+/// With no room left, which disk is full: the storage, the one where the files of a restore go, or the
+/// one of this machine where the working files are.
+#[tokio::test]
+async fn what_is_full_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["retries"] = json!(0);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let says = |command: &str, words: &str| std::fs::write(dir.path().join(format!("says-{command}")), words).unwrap();
+    let code = async |kind: &str, params: Value| {
+        let op = run(&engine, kind, &repo, Some(&plan), params).await;
+        assert_eq!(op.status(), FAILED, "{}", op.with_log());
+        op.error_code().unwrap()
+    };
+    let full = "Save(<lock/aa>) failed: write /repo/locks/aa-tmp-1: no space left on device";
+    let root = dir.path().join("restore").to_string_lossy().into_owned();
+    let back = json!({"snapshot": "latest", "paths": [dir.path().join("data/docs")], "root": root, "name": "back"});
+    for (command, kind, params) in [
+        ("backup", BACKUP, Value::Null),
+        ("prune", PRUNE, Value::Null),
+        ("forget", FORGET, Value::Null),
+        ("ls", VERIFY, Value::Null),
+        // Not even a lock can be written there.
+        ("restore", RESTORE, back.clone()),
+    ] {
+        says(command, full);
+        assert_eq!(code(kind, params).await, "storage_full", "{command}");
+    }
+    says(
+        "backup",
+        "Fatal: write /var/lib/quickrest/tmp/restic-temp-pack-1: no space left on device",
+    );
+    assert_eq!(code(BACKUP, Value::Null).await, "machine_full");
+    let error = json!({"message": "write /back/a.txt: no space left on device"});
+    let file = json!({"message_type": "error", "error": error, "during": "restore", "item": "/docs/a.txt"});
+    says("restore", &format!("{file}\nFatal: There were 1 errors"));
+    let mut again = back;
+    again["name"] = json!("again");
+    assert_eq!(code(RESTORE, again).await, "restore_full");
+}
+
+/// A restore where a disk or a share is not mounted would write on the disk under it: refused, with
+/// nothing written, unless it was asked so. Known from fstab, and in place from the last good backup.
+#[tokio::test]
+async fn a_restore_does_not_fill_the_place_of_a_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let (mountinfo, fstab) = (paths.mountinfo.clone(), paths.fstab.clone());
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let at = |name: &str| base.join(name).to_string_lossy().into_owned();
+    let (nas, docs) = (at("data/nas"), at("data/docs"));
+    let mount = |mounts: &[(&str, &str, &str)]| std::fs::write(&mountinfo, mounted_now(mounts)).unwrap();
+    std::fs::create_dir_all(format!("{nas}/photos")).unwrap();
+    std::fs::write(format!("{nas}/photos/a.jpg"), "a").unwrap();
+    let change = async |changes: Value| {
+        let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+        document.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
+        engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    };
+    mount(&[(&nas, "nfs4", "nas:/share")]);
+    change(json!({"paths": [at("data")]})).await;
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    // The share goes, and with it what was on it.
+    mount(&[]);
+    std::fs::remove_dir_all(format!("{nas}/photos")).unwrap();
+    std::fs::remove_file(format!("{docs}/a.txt")).unwrap();
+    let restore = async |what: Value| {
+        let mut request = json!({"snapshot": "latest", "into": "in_place", "existing": "keep"});
+        request.as_object_mut().unwrap().extend(what.as_object().unwrap().clone());
+        let told = run(&engine, RESTORE, &repo, None, request).await.with_log();
+        let text = |name: &str| told[name].as_str().unwrap_or_default().to_string();
+        (text("error_code"), text("error"), told["log"].to_string())
+    };
+    let photo = format!("{nas}/photos/a.jpg");
+    let there = |path: &str| std::path::Path::new(path).exists();
+    let words = format!("nas:/share is not mounted at {nas}");
+    // The folder in it, itself, and the one over it; not what is elsewhere.
+    for path in [format!("{nas}/photos"), nas.clone(), at("data")] {
+        let (code, error, _) = restore(json!({"paths": [path]})).await;
+        assert_eq!(
+            (code.as_str(), error.as_str()),
+            ("restore_unmounted", words.as_str()),
+            "{path}"
+        );
+    }
+    assert!(!there(&format!("{nas}/photos")));
+    assert_eq!(restore(json!({"paths": [docs]})).await.0, "");
+    assert!(there(&format!("{docs}/a.txt")));
+    // Asked so, it writes there, and its log says it.
+    let (code, _, log) = restore(json!({"paths": [nas], "without_disk": true})).await;
+    assert_eq!(code, "");
+    assert!(
+        there(&photo) && log.contains(&format!("{words}: written there all the same, as asked")),
+        "{log}"
+    );
+    assert_eq!(log.matches("all the same").count(), 1, "{log}");
+    // Another disk at that point is a new one: the files go on it.
+    std::fs::remove_dir_all(format!("{nas}/photos")).unwrap();
+    mount(&[(&nas, "ext4", "/dev/sdz1")]);
+    let (code, _, log) = restore(json!({"paths": [nas]})).await;
+    assert!(code.is_empty() && there(&photo) && !log.contains("not mounted"), "{log}");
+    // A command of the plan before a restore may mount it; one that does not is no excuse, and what comes
+    // after a restore runs all the same.
+    std::fs::remove_dir_all(format!("{nas}/photos")).unwrap();
+    mount(&[]);
+    let (hooks, ended) = (dir.path().join("hooks"), dir.path().join("ended"));
+    std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(dir.path().join("mounted"), mounted_now(&[(&nas, "nfs4", "nas:/share")])).unwrap();
+    let mounts = format!(
+        "#!/bin/sh\ncp {} {}\n",
+        dir.path().join("mounted").display(),
+        mountinfo.display()
+    );
+    program(&hooks.join("mount.sh"), &mounts);
+    program(&hooks.join("nothing.sh"), "#!/bin/sh\n");
+    program(&hooks.join("after.sh"), &format!("#!/bin/sh\ntouch {}\n", ended.display()));
+    change(json!({"hooks": {"restore_before": "nothing.sh", "restore_after": "after.sh"}})).await;
+    let (code, _, log) = restore(json!({"paths": [nas]})).await;
+    assert!(code == "restore_unmounted" && ended.exists() && !there(&photo), "{log}");
+    change(json!({"hooks": {"restore_before": "mount.sh"}})).await;
+    assert_eq!(restore(json!({"paths": [nas]})).await.0, "");
+    assert!(there(&photo));
+    // A folder one chooses, or a new one: as fstab says, though it may be away.
+    mount(&[]);
+    let (chosen, new) = (at("inplace"), at("restore"));
+    std::fs::write(
+        &fstab,
+        format!("UUID=a {chosen} ext4 nofail 0 0\nUUID=b {new} ext4 noauto 0 0\n"),
+    )
+    .unwrap();
+    let folder = format!("{chosen}/here");
+    let into_folder = json!({"paths": [docs], "into": "folder", "folder": folder});
+    let (code, error, _) = restore(into_folder.clone()).await;
+    assert_eq!(
+        (code.as_str(), error),
+        ("restore_unmounted", format!("UUID=a is not mounted at {chosen}"))
+    );
+    let into_new = json!({"paths": [docs], "into": "new", "root": new, "name": "back", "existing": null});
+    let (code, error, _) = restore(into_new.clone()).await;
+    assert_eq!(
+        (code.as_str(), error),
+        ("restore_unmounted", format!("UUID=b is not mounted at {new}"))
+    );
+    assert!(!there(&folder) && !there(&format!("{new}/back")), "nothing is made");
+    mount(&[(&chosen, "ext4", "/dev/sdx1"), (&new, "ext4", "/dev/sdy1")]);
+    assert_eq!(
+        (restore(into_folder).await.0, restore(into_new).await.0),
+        (String::new(), String::new())
+    );
 }
 
 /// A restore that cannot write a file says which one and why, in its log and in its reason, in words.

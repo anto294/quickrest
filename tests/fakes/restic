@@ -92,6 +92,19 @@ def key_command(folder, data, password, what, opts, pos):
         print(f"removed key {pos[0]}")
 
 
+def open_cache():
+    """The cache, opened as restic does: a version that is no number stops the run, whatever it is to do,
+    with the trace that restic prints of an error it did not expect."""
+    folder = os.environ.get("RESTIC_CACHE_DIR")
+    ours = "[0-9a-f]" * 64 + "/version"
+    for version in [] if not folder or "--no-cache" in sys.argv else Path(folder).glob(ours):
+        if not version.read_text().isdigit():
+            said = 'unable to open cache: readVersion: strconv.ParseUint: parsing "": invalid syntax'
+            calls = [f"main.call{n}\n\tgithub.com/restic/restic/cmd/restic/main.go:{n}" for n in range(30)]
+            print(said, "readVersion", *calls, "runtime.goexit\n\truntime/asm_amd64.s:1264", sep="\n", file=sys.stderr)
+            sys.exit(1)
+
+
 def save(folder, data):
     """Write repo.json in one step: another command may read it at the same moment (the
     recovery key is added in the background while the repository is tested), and half a
@@ -279,6 +292,11 @@ def main():
     if command == "version":
         print("restic 0.18.0 compiled with go1.24 on linux/amd64")
         return
+    # With a file says-COMMAND in FAKE_RESTIC_STATE, that command says what is in it, and fails.
+    says = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / f"says-{command}"
+    if says.exists():
+        print(says.read_text(), file=sys.stderr)
+        sys.exit(1)
     if os.environ.get("FAKE_RESTIC_FAIL") == command:
         print(f"Fatal: {command} failed on purpose", file=sys.stderr)
         sys.exit(1)
@@ -322,6 +340,7 @@ def main():
     if command == "cat" and slow.exists():
         time.sleep(float(slow.read_text()))
     folder, data = load(url, password)
+    open_cache()
     if command == "list" and pos == ["locks"]:
         print("\n".join(readable_locks(folder)))
         return

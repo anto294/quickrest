@@ -169,6 +169,12 @@ pub const BACKUP_FIRST: Choice = Choice {
     value: "",
     does: "with --in-place, back the plan up before",
 };
+/// --without-disk.
+pub const WITHOUT_DISK: Choice = Choice {
+    name: "without-disk",
+    value: "",
+    does: "write there though its disk, or its share, is not mounted",
+};
 /// --new.
 pub const NEW: Choice = Choice {
     name: "new",
@@ -459,13 +465,14 @@ pub const COMMANDS: &[Command] = &[
             &IN_PLACE,
             &EXISTING,
             &BACKUP_FIRST,
+            &WITHOUT_DISK,
             &AS,
             &PASSWORD,
             &CODE,
         ],
         does: "restore files or folders into a new folder, or back where they were",
         more: "It never writes over a file: the new folder is made inside one of RESTORE_ROOTS, and what is\n\
-               restored keeps its whole path in it. To put files back where they were, use the page.",
+               restored keeps its whole path in it. --in-place puts files back where they were.",
     },
     Command {
         name: "pin",
@@ -474,7 +481,7 @@ pub const COMMANDS: &[Command] = &[
         words: (2, 2),
         choices: &[&COPY, &NO_WAIT, &JSON],
         does: "keep a snapshot whatever the retention says, here and in the copies",
-        more: "To unpin one, use the page: it asks for the password.",
+        more: "To let the retention remove it again: quickrest unpin, with the password of an admin.",
     },
     Command {
         name: "test",

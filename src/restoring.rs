@@ -137,6 +137,8 @@ impl Existing {
 // ---------------------------
 /// A restore as asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
+// Each is a field of the request's document, asked for by itself.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Request {
     /// The snapshot (an ID, or "latest").
     pub snapshot: String,
@@ -154,6 +156,9 @@ pub struct Request {
     pub backup_first: bool,
     /// In place: the file a restore replaces is kept beside it under another name.
     pub keep_current: bool,
+    /// Written though the disk or the share where the files go is not mounted: refused otherwise
+    /// (Engine::restore_away).
+    pub without_disk: bool,
 }
 
 // ---------------------------
@@ -163,7 +168,7 @@ impl Request {
     /// A request's document, checked; else the page's error code.
     ///
     /// {snapshot, paths, into: "new" (root, name) | "folder" (folder) | "in_place", existing,
-    /// full_paths, backup_first, keep_current}. Without "into" it is a new folder, with the
+    /// full_paths, backup_first, keep_current, without_disk}. Without "into" it is a new folder, with the
     /// folders above kept: what the API did before it had a choice.
     pub fn parse(data: &Value) -> Result<Self, &'static str> {
         if !data.is_object() {
@@ -233,6 +238,7 @@ impl Request {
             full_paths: flag("full_paths", true)?,
             backup_first,
             keep_current,
+            without_disk: flag("without_disk", false)?,
         })
     }
 
@@ -246,6 +252,7 @@ impl Request {
             "full_paths": self.full_paths,
             "backup_first": self.backup_first,
             "keep_current": self.keep_current,
+            "without_disk": self.without_disk,
         });
         match &self.destination {
             Destination::New { root, name } => {

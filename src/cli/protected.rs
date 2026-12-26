@@ -12,7 +12,7 @@ use super::people::secret_of;
 use super::show::{self, clean};
 use super::table::{
     ADDRESS, Asked, BACKUP_FIRST, COPY, EXISTING, FROM, GLOBAL, HISTORY, JSON, NEW, NO_PRUNE, NO_RETENTION, PASSPHRASE,
-    PREVIEW, SAVED, SNAPSHOT, YES,
+    PREVIEW, SAVED, SNAPSHOT, WITHOUT_DISK, YES,
 };
 use super::{Console, EXIT_OK, EXIT_WARNING, Halt, Names, Service, Step, items, names, operate, person, place, preview};
 use crate::consts::STATE_MAX_BODY;
@@ -101,6 +101,7 @@ pub(super) async fn restore_in_place(
         "into": "in_place",
         "existing": existing,
         "backup_first": asked.has(&BACKUP_FIRST),
+        "without_disk": asked.has(&WITHOUT_DISK),
     });
     let path = format!("/api/v1/repos/{repo}/restore");
     if asked.has(&PREVIEW) {

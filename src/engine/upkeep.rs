@@ -7,7 +7,7 @@ use super::{
     EXIT_WRONG_PASSWORD, Engine, FileErrors, HOOK_LAST_WORDS, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError, OpResult,
     Operation, PRUNE, Plan, RETENTION_WAITS, Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RESTIC,
     SPACE_EVERY, SUCCESS, Signal, SubmitError, Target, VERIFY, VERIFY_FILES, VERIFY_MAX_SIZE, VERIFY_PART, Value, WAKE_FRESH,
-    WARNING, code_of, config, config_mark, history, json, keys, lock, maintenance_target, new_session, notify, paths, pick,
+    WARNING, config, config_mark, history, json, keys, lock, maintenance_target, new_session, notify, paths, pick,
     progress_of, prune_args, random, unchanged_source_hash,
 };
 use crate::restoring::{self, Request};
@@ -196,7 +196,7 @@ impl Engine {
             .await?;
         if outcome.exit_code != EXIT_OK {
             return Err(OpError::Failed {
-                code: code_of(outcome.exit_code, "restic_failed"),
+                code: outcome.code("restic_failed"),
                 text: outcome.error_text(),
                 retry: false,
             });
@@ -332,8 +332,11 @@ impl Engine {
             return self.restore_runs(op, &request, plan.as_ref(), &repo, &target).await;
         }
         let plan = plan.ok_or_else(|| OpError::failed("restore_in_place_unsupported", ""))?;
-        // Refused before the backup and the hooks when it cannot run at all.
+        // Refused before the backup and the hooks when it cannot run at all; a hook may mount what is away.
         self.restore_plan(&request, Some(&plan), false).await?;
+        if plan.hooks.restore_before.is_empty() && !request.without_disk {
+            self.refuse_away(op, &request, Some(&plan)).await?;
+        }
         self.start(op);
         if request.backup_first {
             op.phase("backup_first");
@@ -376,6 +379,23 @@ impl Engine {
             .await;
         // The restore's own failure is the one to tell; the hook's is in the log.
         result.and(hooked)
+    }
+
+    /// Refuse a restore that would write in the place of a disk or a share that is not mounted, unless it
+    /// was asked so: then its log says it.
+    async fn refuse_away(&self, op: &Operation, request: &Request, plan: Option<&Plan>) -> OpResult<()> {
+        let Some(words) = self.restore_away(request, plan).await else {
+            return Ok(());
+        };
+        if !request.without_disk {
+            return Err(OpError::failed("restore_unmounted", &words));
+        }
+        self.log(
+            op,
+            &format!("{words}: written there all the same, as asked"),
+            SOURCE_QUICKREST,
+        );
+        Ok(())
     }
 
     /// The runs of restic a restore needs (restoring::runs, off the async threads).
@@ -442,6 +462,7 @@ impl Engine {
         repo: &Repo,
         target: &Target,
     ) -> OpResult<()> {
+        self.refuse_away(op, request, plan).await?;
         let runs = self.restore_plan(request, plan, true).await?;
         let _shared = self.shared(&[&repo.id], &op.cancel).await?;
         let target = &self.with_key_now(target, &repo.id);
@@ -534,10 +555,11 @@ impl Engine {
             };
             let ran = self.restic(op, target, &args, Some(&mut on_json), None).await;
             unwritten.end(self, op, "restore");
-            // The first file says why; the last lines are often what came of it.
+            // The first file says why; the last lines are often what came of it. With no room for them,
+            // it is the disk where they go that is full, not the storage.
             ran.map_err(|err| match err {
                 OpError::Failed { code, retry, .. } if unwritten.count > 0 => OpError::Failed {
-                    code,
+                    code: if code == "storage_full" { "restore_full".into() } else { code },
                     text: unwritten.words(),
                     retry,
                 },
@@ -808,10 +830,7 @@ impl Engine {
             .run(&target, &args, Some(&mut on_json), None, None, false, &op.cancel)
             .await?;
         if listed.exit_code != EXIT_OK {
-            return Err(OpError::failed(
-                &code_of(listed.exit_code, "restore_test_failed"),
-                &listed.error_text(),
-            ));
+            return Err(OpError::failed(&listed.code("restore_test_failed"), &listed.error_text()));
         }
         // Nothing is proved by reading nothing.
         if chosen.is_empty() {

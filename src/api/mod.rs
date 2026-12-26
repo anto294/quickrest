@@ -58,7 +58,7 @@ use crate::procs::{LogBuffer, lock};
 use crate::rclone::Rclone;
 use crate::rclone::{JOTTACLOUD, LOGIN_TOKEN};
 use crate::recovery::{self, SealError};
-use crate::restic::{DUMP, EXIT_NO_REPO, EXIT_OK, Outcome, Redactor, Restic, ResticError, Target, code_of, snapshot_id};
+use crate::restic::{DUMP, EXIT_NO_REPO, EXIT_OK, Outcome, Redactor, Restic, ResticError, Target, snapshot_id};
 use crate::roles;
 use crate::selfbackup::{self, STATE_SEAL};
 use crate::store::{Store, StoreError};
@@ -410,7 +410,7 @@ fn restic_error(code: &str, text: &str) -> Response {
 /// The answer for a run of restic that failed: its own code when it says what is wrong (a
 /// locked repository, a wrong password), and the last lines restic wrote.
 fn run_error(outcome: &Outcome) -> Response {
-    restic_error(&code_of(outcome.exit_code, "restic_failed"), &outcome.error_text())
+    restic_error(&outcome.code("restic_failed"), &outcome.error_text())
 }
 
 // ---------------------------

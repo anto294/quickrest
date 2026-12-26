@@ -6,10 +6,10 @@ use super::{
     ADOPT, App, Arc, AsyncReadExt, Body, Bytes, CONFIG_TAG, CancellationToken, DOWNLOAD_CHUNK, DUMP, EXIT_OK, FIND_BATCH,
     FIND_PATTERN_MAX, FIND_TIME, FORGET, FORGET_MAX, HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, HashMap, HeaderMap,
     HeaderValue, IntoResponse, Json, LS_LIMIT, MAINTAIN, MAX_LOGIN_VALUE, Method, NON_ALPHANUMERIC, PIN, PIN_TAG,
-    PLAN_TAG_PREFIX, Parts, Path, Query, RESTORE, Response, SNAPSHOT_LIST_MAX_AGE, SOURCE_AUDIT, SOURCE_QUICKREST, State,
-    Value, append_only, blocking, clean_path, code_of, error, header, header_name, header_text, history, json, latest_filter,
-    paths, query, read_json, read_repo, repo_plan, repo_target, restic_error, run_error, snapshot_id, submit,
-    utf8_percent_encode,
+    PLAN_TAG_PREFIX, Parts, Path, Query, RESTORE, Response, ResticError, SNAPSHOT_LIST_MAX_AGE, SOURCE_AUDIT,
+    SOURCE_QUICKREST, State, Value, append_only, blocking, clean_path, error, error_with, header, header_name, header_text,
+    history, json, latest_filter, paths, query, read_json, read_repo, repo_plan, repo_target, restic_error, run_error,
+    snapshot_id, submit, utf8_percent_encode,
 };
 use crate::deletions::SHORT_ID;
 use crate::restoring::{self, Request};
@@ -411,7 +411,8 @@ pub(super) async fn get_download(
         let code = running.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
         if code != EXIT_OK {
             let text = redact.apply(&String::from_utf8_lossy(&errors.await.unwrap_or_default()));
-            return restic_error(&code_of(code, "restic_failed"), text.trim());
+            let err = ResticError::exited(&text, code, "restic_failed");
+            return restic_error(&err.code, &err.text);
         }
     }
     let repo = parts.store.config().repo(&id).map(|r| r.name.clone()).unwrap_or_default();
@@ -495,10 +496,19 @@ async fn restore_asked(parts: &Parts, id: &str, body: &Bytes) -> Result<Request,
     };
     let request = Request::parse(&read_json(body)?).map_err(|code| error(400, code))?;
     let (asked, plan, roots) = (request.clone(), config.plan(&repo.plan).cloned(), parts.store.roots.clone());
-    match blocking(move || restoring::runs(&asked, plan.as_ref(), &roots, false)).await? {
-        Ok(_) => Ok(request),
-        Err(err) => Err(error(400, err.code)),
+    let looked = blocking(move || restoring::runs(&asked, plan.as_ref(), &roots, false)).await?;
+    looked.map_err(|err| error(400, err.code))?;
+    // The plan's own command may mount what is away: then the restore itself looks, after it.
+    let plan = config.plan(&repo.plan);
+    let hooked = request.in_place() && plan.is_some_and(|plan| !plan.hooks.restore_before.is_empty());
+    if !hooked
+        && !request.without_disk
+        && let Some(words) = parts.engine.restore_away(&request, plan).await
+    {
+        let problem = json!([{"field": "", "code": "restore_unmounted", "params": {"text": words}}]);
+        return Err(error_with(409, "restore_unmounted", &problem));
     }
+    Ok(request)
 }
 
 // ---------------------------
@@ -525,7 +535,7 @@ pub(super) async fn post_restore(State(app): State<App>, Path(id): Path<String>,
         parts.logs.add(
             SOURCE_AUDIT,
             &format!(
-                "Restore of snapshot {} of {name} over existing files ({}, existing files: {}) asked by {:?}: {}",
+                "Restore of snapshot {} of {name} over existing files ({}, existing files: {}{}) asked by {:?}: {}",
                 request.snapshot,
                 if request.in_place() {
                     "where they were"
@@ -533,6 +543,11 @@ pub(super) async fn post_restore(State(app): State<App>, Path(id): Path<String>,
                     "into a folder"
                 },
                 request.existing.name(),
+                if request.without_disk {
+                    ", though the disk is not mounted"
+                } else {
+                    ""
+                },
                 header_name(&headers, HEADER_USER),
                 crate::text::one_line(&request.shown()),
             ),

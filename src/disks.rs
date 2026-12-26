@@ -521,39 +521,66 @@ impl Watch {
         ground::stands(&self.paths, Path::new(&self.real(folder)))
     }
 
+    /// What fstab mounts, but for what keeps nothing, each with whether it may be away: mounted when
+    /// needed (noauto), or not missed (nofail).
+    fn fstab(&self) -> Vec<(Stand, bool)> {
+        let one = |line: &str| {
+            let mut fields = line.split_whitespace();
+            let (source, point, kind) = (fields.next()?, fields.next()?, fields.next()?);
+            let options = fields.next().unwrap_or_default();
+            // More than one kind may be named, for what a drive may hold.
+            let kept = !kind.split(',').all(|one| NOT_KEPT.contains(&one));
+            if source.starts_with('#') || !point.starts_with('/') || !kept {
+                return None;
+            }
+            // As the table of the mounts writes it: no slash at its end, its links followed.
+            let point: PathBuf = Path::new(&unescape(point)).components().collect();
+            let stand = Stand {
+                point: self.real(&point.to_string_lossy()),
+                source: unescape(source),
+                uuid: String::new(),
+            };
+            Some((stand, options.split(',').any(|word| ["noauto", "nofail"].contains(&word))))
+        };
+        read(&self.paths.fstab).lines().filter_map(one).collect()
+    }
+
+    /// What is to be mounted where one of folders is, or over it, and is not: as fstab says, whatever
+    /// it says of being away, or as it was (known); with inside, in one of them too, but for what fstab
+    /// says may be away: nothing of it may be there to put back. An automount is there when one looks.
+    /// Nobody can tell without the table of the mounts. Blocking.
+    pub fn away(&self, folders: &[String], known: &[Stand], inside: bool) -> Option<Stand> {
+        let folders: Vec<String> = folders.iter().map(|folder| self.real(folder)).collect();
+        let mounted = mounts(&read(&self.paths.mountinfo));
+        if mounted.is_empty() {
+            return None;
+        }
+        let over = |stand: &Stand| folders.iter().any(|folder| within(folder, &[&stand.point]));
+        let into = |stand: &Stand| inside && within(&stand.point, &folders);
+        let there = |stand: &Stand| mounted.iter().any(|mount| mount.point == stand.point);
+        let fstab = self.fstab().into_iter();
+        fstab
+            .filter(|(stand, may_be_away)| over(stand) || !may_be_away && into(stand))
+            .map(|(stand, _)| stand)
+            .chain(known.iter().filter(|stand| over(stand) || into(stand)).cloned())
+            .find(|stand| !there(stand))
+    }
+
     /// What fstab wants mounted at one of folders, inside one or over one, for each of those: not
     /// what is mounted when needed (noauto), nor what may be away (nofail), nor what keeps nothing.
     pub fn wanted_in(&self, folders: &[String]) -> BTreeMap<String, Stand> {
         let mut wanted = BTreeMap::new();
-        for line in read(&self.paths.fstab)
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.starts_with('#'))
-        {
-            let mut fields = line.split_whitespace();
-            let (Some(source), Some(point), Some(kind), options) =
-                (fields.next(), fields.next(), fields.next(), fields.next())
-            else {
-                continue;
-            };
-            let may_be_away = |word: &str| ["noauto", "nofail"].contains(&word);
-            if options.unwrap_or_default().split(',').any(may_be_away) || !point.starts_with('/') || NOT_KEPT.contains(&kind) {
-                continue;
-            }
-            let stand = Stand {
-                point: unescape(point),
-                source: unescape(source),
-                uuid: String::new(),
-            };
-            if within(&stand.point, folders) {
-                wanted.insert(stand.point.clone(), stand);
-                continue;
-            }
-            // Of the points over a folder the deepest is the one it is on; the root always is.
-            for folder in folders.iter().filter(|folder| within(folder, &[&stand.point])) {
+        let reals: Vec<String> = folders.iter().map(|folder| self.real(folder)).collect();
+        for (stand, _) in self.fstab().into_iter().filter(|(_, may_be_away)| !may_be_away) {
+            for (folder, real) in folders.iter().zip(&reals) {
+                // Of the points over a folder the deepest is the one it is on; the root always is.
                 let deeper = |known: &Stand| known.point.len() < stand.point.len();
-                if stand.point != "/" && wanted.get(folder).is_none_or(deeper) {
-                    wanted.insert(folder.clone(), stand.clone());
+                if within(real, &[&stand.point]) {
+                    if stand.point != "/" && wanted.get(folder).is_none_or(deeper) {
+                        wanted.insert(folder.clone(), stand.clone());
+                    }
+                } else if within(&stand.point, &[real]) {
+                    wanted.insert(stand.point.clone(), stand.clone());
                 }
             }
         }
@@ -922,6 +949,100 @@ pub mod tests {
                 ("/srv/my films", "/srv/my films", "//nas/media"),
             ]
         );
+    }
+
+    /// What is to be mounted where a restore writes, and is not: over it, or in it when asked so; as fstab
+    /// says, also of what may be away, or as it was.
+    #[test]
+    fn what_is_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        let fstab = "UUID=1 / ext4 defaults 0 1\nnas:/films /srv/films nfs4 nofail 0 0\nUUID=2 /mnt ext4 defaults 0 2\n\
+            UUID=3 /srv/usb ext4 noauto,x-systemd.automount 0 2\ntmpfs /srv/tmp tmpfs size=1g 0 0\n";
+        std::fs::write(&paths.fstab, fstab).unwrap();
+        let table = "36 1 8:1 / / rw - ext4 /dev/sda1 rw\n37 36 8:2 / /mnt rw - ext4 /dev/sdb1 rw\n\
+            38 36 0:50 / /srv/usb rw - autofs systemd-1 rw\n";
+        std::fs::write(&paths.mountinfo, table).unwrap();
+        let watch = Watch::new(paths.clone());
+        let known = [Stand {
+            point: "/srv/photos".into(),
+            source: "nas:/photos".into(),
+            uuid: String::new(),
+        }];
+        let away = |folder: &str, inside: bool| {
+            let found = watch.away(&[folder.to_string()], &known, inside);
+            found.map(|stand| (stand.source, stand.point))
+        };
+        let stand = |source: &str, point: &str| Some((source.to_string(), point.to_string()));
+        for (folder, over, inside) in [
+            (
+                "/srv/films",
+                stand("nas:/films", "/srv/films"),
+                stand("nas:/films", "/srv/films"),
+            ),
+            (
+                "/srv/films/new",
+                stand("nas:/films", "/srv/films"),
+                stand("nas:/films", "/srv/films"),
+            ),
+            (
+                "/srv/photos/2025",
+                stand("nas:/photos", "/srv/photos"),
+                stand("nas:/photos", "/srv/photos"),
+            ),
+            // Inside it only, and what it was on: of what may be away nothing says that files are to go there.
+            ("/srv", None, stand("nas:/photos", "/srv/photos")),
+            // Mounted, or when one looks; what keeps nothing; the system's own disk; a name that begins alike.
+            ("/mnt/docs", None, None),
+            ("/srv/usb/docs", None, None),
+            ("/srv/tmp/docs", None, None),
+            ("/home", None, None),
+            ("/srv/films2", None, None),
+        ] {
+            assert_eq!((away(folder, false), away(folder, true)), (over, inside), "{folder}");
+        }
+        // Another disk at the same point is one that is there: a new one, to put the files on.
+        std::fs::write(
+            &paths.mountinfo,
+            format!(
+                "{table}39 36 8:33 / /srv/photos rw - ext4 /dev/sdc1 rw\n40 36 8:34 / /srv/films rw - ext4 /dev/sdd1 rw\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!((away("/srv/photos", true), away("/srv", true)), (None, None));
+        // Written with a slash at its end, or through a link, a point is the one of the table; so for a plan.
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let at = |name: &str| base.join(name).to_string_lossy().into_owned();
+        std::fs::create_dir_all(at("disk/docs")).unwrap();
+        std::os::unix::fs::symlink(at("disk"), at("link")).unwrap();
+        for point in [format!("{}/", at("disk")), at("link"), at("disk").replace("/disk", "//disk")] {
+            std::fs::write(&paths.fstab, format!("UUID=9 {point} ext4 defaults 0 2\n")).unwrap();
+            for folder in [at("disk"), at("disk/docs"), at("link/docs")] {
+                std::fs::write(&paths.mountinfo, table).unwrap();
+                assert_eq!(away(&folder, false), stand("UUID=9", &at("disk")), "{point} {folder}");
+                assert_eq!(
+                    watch.wanted_in(std::slice::from_ref(&folder))[&folder].point,
+                    at("disk"),
+                    "{point} {folder}"
+                );
+                let mounted = format!("{table}39 36 8:33 / {} rw - ext4 /dev/sdc1 rw\n", at("disk"));
+                std::fs::write(&paths.mountinfo, mounted).unwrap();
+                assert_eq!(away(&folder, false), None, "{point} {folder}");
+            }
+        }
+        // Of a share the path alone is read: it is not looked into.
+        std::fs::write(&paths.fstab, "nas:/share /srv/share/ nfs4 defaults 0 0\n").unwrap();
+        std::fs::write(
+            &paths.mountinfo,
+            format!("{table}39 36 0:60 / /srv/share rw - nfs4 nas:/share rw\n"),
+        )
+        .unwrap();
+        assert_eq!(away("/srv/share", true), None);
+        // A drive for discs, whatever it may hold, is no disk of files.
+        std::fs::write(&paths.fstab, "/dev/sr0 /srv/disc udf,iso9660 user 0 0\n").unwrap();
+        assert_eq!(away("/srv/disc", true), None);
+        std::fs::remove_file(&paths.mountinfo).unwrap();
+        assert_eq!(away("/srv/photos", true), None, "nobody can tell");
     }
 
     /// The texts of udev and of the mount table are read with their escapes.

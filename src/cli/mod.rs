@@ -37,7 +37,7 @@ pub use self::show::clean;
 use self::show::{Names, text};
 use self::table::{
     ALL, Asked, BACKUP_FIRST, COMMANDS, CONFIG_APPLY, COPY, CREATE, Choice, DAYS_AHEAD, DAYS_BACK, EXISTING, FOLLOW, IN_PLACE,
-    JSON, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT, SOURCE, TO, YES, ZIP, command_help, help, setup_help, usage,
+    JSON, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT, SOURCE, TO, WITHOUT_DISK, YES, ZIP, command_help, help, setup_help, usage,
 };
 use crate::api::{DECLARED_APPLY_PATH, DECLARED_CHECK_PATH};
 use crate::consts::{
@@ -1094,7 +1094,9 @@ async fn restore(asked: &Asked, service: &Service, console: &mut Console<'_>, st
     }
     let snapshot = asked.choice(&SNAPSHOT).unwrap_or("latest");
     let paths = &asked.words[1..];
-    let body = json!({"snapshot": snapshot, "paths": paths, "into": "new", "root": root, "name": name});
+    let without = asked.has(&WITHOUT_DISK);
+    let body =
+        json!({"snapshot": snapshot, "paths": paths, "into": "new", "root": root, "name": name, "without_disk": without});
     if !asked.has(&JSON) {
         console.note(&format!("Into {root}/{name}"));
     }

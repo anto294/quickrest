@@ -9,12 +9,12 @@ use super::{
     Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CancellationToken, Duration, EXIT_INCOMPLETE, EXIT_NO_REPO,
     EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, FileErrors, HOOK_TIMEOUT, MISSING_NAMED, OpError, OpResult,
     Operation, PathBuf, Plan, QUEUED, RETENTION_WAITS, Redactor, Repo, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC,
-    SUCCESS, SUMMARY_KEYS, Target, Value, WARNING, code_of, config, config_mark, download_progress, estimate_of_summary,
-    history, json, lock, paths, pick, progress_of, recovery,
+    SUCCESS, SUMMARY_KEYS, Target, Value, WARNING, config, config_mark, download_progress, estimate_of_summary, history, json,
+    lock, paths, pick, progress_of, recovery,
 };
 use crate::ground::Stand;
 use crate::history::LACKS;
-use crate::restic::FileError;
+use crate::restic::{FileError, is_full};
 
 /// What look_at_sources gives: the folders that are there, those that are links with where they
 /// lead, and what they stand on, where that can be told.
@@ -307,7 +307,8 @@ impl Engine {
             Err(err) if err.code == "cancelled" => return Err(OpError::Cancelled),
             Err(err) => {
                 return Err(OpError::Failed {
-                    code: err.code.to_string(),
+                    // Written on this machine, from the storage.
+                    code: if is_full(&err.text) { "machine_full" } else { err.code }.to_string(),
                     text: err.text,
                     retry: err.code != "rclone_missing",
                 });
@@ -573,7 +574,7 @@ impl Engine {
             })?;
         if outcome.exit_code != EXIT_OK {
             return Err(OpError::Failed {
-                code: code_of(outcome.exit_code, "restic_failed"),
+                code: outcome.code("restic_failed"),
                 text: outcome.error_text(),
                 retry: outcome.exit_code != EXIT_NO_REPO && outcome.exit_code != EXIT_WRONG_PASSWORD,
             });
@@ -783,10 +784,7 @@ impl Engine {
                 ];
                 let outcome = self.restic.run_input(&target, &args, sealed.into_bytes(), &op.cancel).await?;
                 if outcome.exit_code != EXIT_OK {
-                    return Err(OpError::failed(
-                        &code_of(outcome.exit_code, "config_backup_failed"),
-                        &outcome.error_text(),
-                    ));
+                    return Err(OpError::failed(&outcome.code("config_backup_failed"), &outcome.error_text()));
                 }
                 // Noted before the repository is let go: a key change that comes next takes the
                 // note away, and it must find it.
@@ -808,10 +806,7 @@ impl Engine {
                 ];
                 let outcome = self.restic.run(&target, &args, None, None, None, true, &op.cancel).await?;
                 if outcome.exit_code != EXIT_OK {
-                    return Err(OpError::failed(
-                        &code_of(outcome.exit_code, "config_backup_failed"),
-                        &outcome.error_text(),
-                    ));
+                    return Err(OpError::failed(&outcome.code("config_backup_failed"), &outcome.error_text()));
                 }
             }
             Ok(true)

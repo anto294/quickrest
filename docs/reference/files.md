@@ -42,7 +42,7 @@ Everything is written with mode 0600 and folders 0700 (the core runs with umask 
 | `deletions.json` | root | snapshots waiting to be deleted (delayed deletions) |
 | `backups/` | root | copies of the state (`state-<UTC time>.json`), with a copy of `history.db` next to those made by hand or before a change |
 | `rclone/rclone.conf` | root | written from the rclone storages: one remote per storage, named by its ID (encrypted by rclone when sealed) |
-| `cache/` | root | restic's cache (`CACHE_DIR`) |
+| `cache/` | root | restic's cache (`CACHE_DIR`): made again when it is deleted. That of a repository not used for 30 days goes by itself; with less than 128 MiB free there the runs go without it, slower |
 | `home/` | root | the home of restic, rclone and ssh (`RESTIC_HOME`); `home/.ssh/known_hosts` for the SFTP storages that keep no host key of their own |
 | `hooks/` | root | hook programs (`HOOKS_DIR`) |
 | `staging/` | root | local copies of storage folders that plans back up (`STAGING_DIR`) |
