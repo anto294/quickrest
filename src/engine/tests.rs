@@ -80,6 +80,47 @@ async fn an_operation_that_breaks_ends_and_is_told() {
     );
 }
 
+/// The operations of a plan can be kept from starting for a moment, when none of them is queued or runs:
+/// those of another plan are no reason, and what is asked for meanwhile runs after.
+#[tokio::test]
+async fn nothing_starts_while_a_plan_is_still() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let gate = dir.path().join("gate");
+    let hook = format!("#!/bin/sh\nwhile [ ! -e {} ]; do sleep 0.05; done\n", gate.display());
+    std::fs::set_permissions(dir.path().join("hooks"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::procs::tests::program(&dir.path().join("hooks/wait.sh"), &hook);
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["hooks"] = json!({"before": "wait.sh"});
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let runs = engine
+        .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
+        .await
+        .unwrap();
+    assert!(engine.still(&plan).await.is_none(), "its backup runs");
+    let still = engine.still("another").await.expect("nothing of that one runs");
+    let asked = engine.submit(STATS, &repo, None, "manual", Value::Null);
+    tokio::pin!(asked);
+    assert!(tokio::time::timeout(Duration::from_millis(200), &mut asked).await.is_err());
+    assert_eq!(engine.active_count(), 1);
+    drop(still);
+    let size = tokio::time::timeout(Duration::from_secs(20), asked).await.unwrap().unwrap();
+    // One on a repository of the plan, that names no plan, is one of its own too.
+    std::fs::write(&gate, "").unwrap();
+    runs.finished().await;
+    size.finished().await;
+    assert_eq!((runs.status().as_str(), size.status().as_str()), (SUCCESS, SUCCESS));
+    let keys = engine.change_keys().unwrap();
+    assert!(engine.still(&plan).await.is_none(), "its keys are being changed");
+    drop(keys);
+    while engine.active_count() > 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(engine.still(&plan).await.is_some());
+    let _held = engine.hold().await.unwrap();
+    assert!(engine.still(&plan).await.is_none(), "the state is being replaced");
+}
+
 /// A console command's log keeps its last lines and counts those dropped; other
 /// operations' logs only keep their last lines.
 #[tokio::test]

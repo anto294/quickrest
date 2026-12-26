@@ -195,6 +195,55 @@ fn commands_are_read() {
     }
 }
 
+/// A copy takes the place of the repository of its plan: the command says where the plan backs up from then
+/// on, what becomes of the repository of before, and what cannot be used now.
+#[tokio::test]
+async fn a_copy_takes_the_place_of_the_repository() {
+    let bench = Bench::new().await;
+    let far = local_storage(&bench.core.parts.store, bench.dir.path(), "far").await;
+    let refused = async |storage: &str, says: &str| {
+        let (code, out, err) = bench.run(&["use-copy", "Data", storage]).await;
+        assert_eq!((code, out.as_str()), (EXIT_FAILED, ""));
+        assert!(err.contains(says), "{err}");
+    };
+    refused("far", "this plan has no copies").await;
+    bench
+        .change(json!({"hooks": {}, "replicas": [{"storage": far, "path": "copy"}]}))
+        .await;
+    let copy = bench.core.parts.store.config().plan(&bench.plan).unwrap().replicas[0]
+        .id
+        .clone();
+    bench.init(&copy).await;
+    refused("disk", "this plan has no copy on \"disk\". Its copies:").await;
+    refused("far", "This copy has no snapshot of the plan yet: back the plan up first.").await;
+    bench.ok(&["backup", "Data"]).await;
+    assert_eq!(
+        bench.ok(&["use-copy", "data", "FAR"]).await,
+        "From now on Data backs up on far, in copy, with every snapshot that was copied there.\n\
+         The repository of before, on disk, in main, stays as its copy.\n"
+    );
+    let audit = bench.audit();
+    let asked = format!("POST /api/v1/repos/{copy}/use by \"root (sudo, anna)\"");
+    assert!(audit.iter().any(|line| line.starts_with(&asked)), "{audit:?}");
+    // The one of before is lost.
+    let [there, away] = ["repos/far/copy", "repos/far/away"].map(|path| bench.dir.path().join(path));
+    std::fs::rename(&there, &away).unwrap();
+    let (code, out, err) = bench.run(&["use-copy", "Data", "disk"]).await;
+    assert_eq!((code, err.as_str()), (EXIT_WARNING, ""));
+    assert!(
+        out.starts_with("From now on Data backs up on disk, in main, with")
+            && out.ends_with("\n! Data → far: There is no repository at this address.\n"),
+        "{out}"
+    );
+    std::fs::rename(&away, &there).unwrap();
+    let told = bench.json(&["use-copy", "Data", &copy, "--no-copy", "--json"]).await;
+    assert_eq!(
+        (&told["plan"]["storage"], &told["plan"]["replicas"]),
+        (&json!(far), &json!([]))
+    );
+    assert_eq!(told["tested"][&bench.plan]["state"], "ok");
+}
+
 /// Every command is in the help, and has its own, whatever is written with it.
 #[tokio::test]
 async fn help_needs_no_service() {
@@ -2546,7 +2595,7 @@ fn the_commands_it_names_are_its_own() {
                 .find(|one| one.name == *name)
                 .map_or(&[][..], |one| one.choices);
             // Its options: those before the sentence goes on with something else.
-            let sentence = said.split([':', '.', ',', '\\', '"']).next().unwrap_or_default();
+            let sentence = said.split([':', '.', ',', ')', '\\', '"']).next().unwrap_or_default();
             // What follows the plan of "restic" is restic's.
             let options = sentence.split(' ').filter(|_| *name != "restic");
             for option in options.filter_map(|word| word.strip_prefix("--")) {

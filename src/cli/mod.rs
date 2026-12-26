@@ -740,6 +740,7 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
         "change-plan" => return items::change(Kind::Plan, asked, service, console, stop).await,
         "change-storage" => return items::change(Kind::Storage, asked, service, console, stop).await,
         "delete-plan" => return items::delete(Kind::Plan, asked, service, console).await,
+        "use-copy" => return items::use_copy(asked, service, console).await,
         "delete-storage" => return items::delete(Kind::Storage, asked, service, console).await,
         "keep" => return keep(asked, service, console).await,
         "diff" => return diff(asked, service, console).await,
@@ -1352,16 +1353,22 @@ fn item(names: &Names, kind: &str, word: &str) -> Step<String> {
 /// of its copy on a storage.
 fn place(names: &Names, asked: &Asked) -> Step<(String, String)> {
     let plan = plan(names, asked.word(0))?;
-    let Some(typed) = asked.choice(&COPY) else {
-        return Ok((plan.clone(), plan));
+    let repo = match asked.choice(&COPY) {
+        Some(typed) => copy_on(names, &plan, typed)?,
+        None => plan.clone(),
     };
-    let copies = names.copies(&plan);
+    Ok((plan, repo))
+}
+
+/// The copy of a plan on a storage: its repository.
+fn copy_on(names: &Names, plan: &str, typed: &str) -> Step<String> {
+    let copies = names.copies(plan);
     let on: Vec<&(String, String, String)> = copies
         .iter()
         .filter(|(repo, storage, name)| typed == repo || typed == storage || name.eq_ignore_ascii_case(typed))
         .collect();
     if let [(repo, ..)] = on.as_slice() {
-        return Ok((plan, repo.clone()));
+        return Ok(repo.clone());
     }
     let mut why = match (copies.is_empty(), on.is_empty()) {
         (true, _) => "this plan has no copies.".to_string(),

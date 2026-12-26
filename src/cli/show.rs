@@ -1724,6 +1724,22 @@ pub fn left_behind(before: &Value, names: &Names) -> String {
     format!("The backups made until now stay {}.", place(before, names))
 }
 
+/// What is said once a copy took the place of the repository of a plan: where the plan backs up from now
+/// on, and what becomes of the repository of before, which stays as a copy or not.
+pub fn copy_used(plan: &Value, before: &Value, stays: bool, names: &Names) -> String {
+    let what = if stays {
+        "stays as its copy"
+    } else {
+        "is left as it is, out of the plan"
+    };
+    format!(
+        "From now on {} backs up {}, with every snapshot that was copied there.\nThe repository of before, {}, {what}.\n",
+        clean(&name(plan)),
+        place(plan, names),
+        place(before, names),
+    )
+}
+
 /// What stays when a plan or a storage is deleted.
 pub fn stays(kind: Kind, document: &Value, names: &Names) -> String {
     if kind == Kind::Storage {

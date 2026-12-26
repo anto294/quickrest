@@ -4051,6 +4051,87 @@ test("with the storage of a plan lost the page says how a copy takes its place",
   ]);
 });
 
+test("a copy is made the main repository from the notice or from its menu, once it is told what it has", async ({ page }) => {
+  // The plan's own repository is lost, and has a snapshot that its first copy lacks; the second has none.
+  const days = { main: [26, 25, 24], copyone1: [25, 24], copytwo2: [] };
+  let [plan, declared] = ["", false];
+  await answerWith(page, "/api/v1/config", (config) => {
+    const [first] = config.plans;
+    plan = first.id;
+    config.storages.push({ ...config.storages[0], id: "farfarfa", name: "Far" });
+    first.replicas = [{ id: "copyone1", storage: "farfarfa", path: "copies/docs", own_key: false }, { id: "copytwo2", storage: "farfarfa", path: "more/docs", own_key: false }];
+    const own = config.repos.find((repo) => repo.id === plan);
+    for (const { id } of first.replicas) config.repos.push({ ...own, id, name: `${first.name} → Far`, storage: "farfarfa", tested: { state: "ok", at: 1, code: "" } });
+    own.tested = { state: "failed", at: 1, code: "repo_missing" };
+  });
+  await answerWith(page, "/api/v1/status", (status) => {
+    if (declared) status.declared = { file: "/etc/quickrest/quickrest.yaml", state: "unchanged", plans: ["Documents"], storages: [] };
+  });
+  await page.route("**/api/v1/repos/*/snapshots?**", (route) => {
+    const repo = new URL(route.request().url()).pathname.split("/")[4];
+    const snapshots = days[repo === plan ? "main" : repo].map((day) => ({ id: `${day}`.repeat(32), short_id: `${day}`.repeat(4), time: `2026-12-${day}T03:00:00.123456789+01:00`, paths: [], tags: [], plan, pinned: false, summary: {} }));
+    return route.fulfill({ json: { snapshots, at: Date.now() / 1000, cached: false } });
+  });
+  const sent = [];
+  let answer = { status: 409, json: { error: "plan_busy", problems: [] } };
+  await page.route("**/api/v1/repos/*/use", (route) => {
+    sent.push([new URL(route.request().url()).pathname.split("/")[4], route.request().postDataJSON()]);
+    return route.fulfill(answer);
+  });
+  await logIn(page);
+  await openPlan(page);
+  const dialog = page.getByRole("dialog", { name: "Make this copy the main repository?" });
+  const make = dialog.getByRole("button", { name: "Make it the main repository" });
+  const notice = page.locator("#banners .banner", { hasText: "can take its place" });
+  await notice.getByRole("button", { name: "Use the copy" }).click();
+  await expect(dialog.getByText("Documents backs up to Far / copies/docs from then on, and restores from there.")).toBeVisible();
+  const time = (day) => page.evaluate((at) => snapTime({ time: at }), `2026-12-${day}T03:00:00.123+01:00`);
+  await expect(dialog.getByText(`It has 2 snapshots, the newest of ${await time(25)}.`)).toBeVisible();
+  await expect(dialog.getByText(`One snapshot, of ${await time(26)}, is in the repository of now alone.`)).toBeVisible();
+  await expect(dialog.getByText("It does not answer now. Keep it if its storage comes back")).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  expect(await nameless(page)).toEqual([]);
+  // The other one has nothing: it cannot take the place.
+  const which = dialog.getByLabel("Which copy");
+  await expect(which.locator("option")).toHaveText(["Far / copies/docs", "Far / more/docs"]);
+  await which.selectOption("copytwo2");
+  await expect(dialog.getByText("This copy has no snapshot of the plan yet: back the plan up first.")).toBeVisible();
+  await expect(dialog.getByText("in the repository of now alone")).toHaveCount(0);
+  await expect(make).toBeDisabled();
+  await which.selectOption("copyone1");
+  await make.click();
+  await expect(dialog.getByRole("alert")).toHaveText("An operation of this plan is queued or running: try again when it ends, in Activity.");
+  answer = { status: 200, json: { plan: {}, tested: {} } };
+  const keep = dialog.getByRole("switch", { name: /^Keep .* as a copy/ });
+  await expect(keep).toBeChecked();
+  await dialog.getByText(/^Keep .* as a copy$/).click();
+  await expect(keep).not.toBeChecked();
+  await make.click();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator("#toasts")).toContainText("Documents now backs up to Far / copies/docs.");
+  expect(sent).toEqual([["copyone1", { keep: true }], ["copyone1", { keep: false }]]);
+  // Out of the way: among what else can be done with a copy, and not with the main one.
+  await page.getByRole("tab", { name: "Repositories" }).click();
+  const rows = page.locator(".repo-row");
+  await expect(rows).toHaveCount(3);
+  const entry = page.getByRole("menuitem", { name: "Make it the main repository" });
+  await rows.nth(0).getByRole("button", { name: "More" }).click();
+  await expect(page.getByRole("menuitem", { name: "Check now" })).toBeVisible();
+  await expect(entry).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await rows.nth(2).getByRole("button", { name: "More" }).click();
+  await entry.click();
+  await expect(dialog.getByText("Documents backs up to Far / more/docs from then on")).toBeVisible();
+  await expect(which).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  // A plan of the file is changed there.
+  declared = true;
+  await page.reload();
+  await showAlerts(page);
+  await expect(notice.getByRole("button", { name: "Create the repository" })).toBeVisible();
+  await expect(notice.getByRole("button", { name: "Use the copy" })).toHaveCount(0);
+});
+
 test("every field of a plan that changes is told, and a secret only that it does", async ({ page }) => {
   await logIn(page);
   await expect.poll(() => page.evaluate(() => Boolean(STATE.config))).toBe(true);

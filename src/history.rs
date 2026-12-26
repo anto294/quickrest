@@ -682,6 +682,25 @@ impl History {
         Ok(())
     }
 
+    /// Two repositories take the place of each other, all of it or nothing: what ran on each, and the meta
+    /// values kept of it (those whose keys are one of prefixes and its ID), are the other's from now on.
+    pub fn swap_repos(&self, one: &str, other: &str, prefixes: &[&str]) -> rusqlite::Result<()> {
+        let mut db = self.db();
+        let all = db.transaction()?;
+        all.execute(
+            "UPDATE operations SET repo = CASE repo WHEN ?1 THEN ?2 ELSE ?1 END WHERE repo IN (?1, ?2)",
+            params![one, other],
+        )?;
+        for prefix in prefixes {
+            // Through a key that nothing has: each is there once.
+            let [first, second, between] = [one, other, ""].map(|id| format!("{prefix}{id}"));
+            for (from, to) in [(&first, &between), (&second, &first), (&between, &second)] {
+                all.execute("UPDATE meta SET key = ?2 WHERE key = ?1", params![from, to])?;
+            }
+        }
+        all.commit()
+    }
+
     /// Copy the database, whole and consistent, into a new file at path. Blocking.
     pub fn copy_to(&self, path: &Path) -> rusqlite::Result<()> {
         let target = path.to_str().ok_or(rusqlite::Error::InvalidPath(path.to_path_buf()))?;
@@ -836,6 +855,51 @@ mod tests {
         let reopened = History::open(&dir.path().join("h.db")).unwrap();
         assert_eq!(reopened.get(second).unwrap().unwrap().row.status, INTERRUPTED);
         assert!(reopened.get(second).unwrap().unwrap().log.unwrap().is_empty());
+    }
+
+    /// Two repositories that change place take what ran on each other, and what is kept of each other under the
+    /// keys given; the rest stays as it is.
+    #[test]
+    fn repositories_that_change_place_take_what_is_of_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(&dir.path().join("h.db")).unwrap();
+        let on = |repo: &str, kind: &str| {
+            let of_it = OpRow {
+                repo: Some(repo.into()),
+                ..row(kind, "p1", SUCCESS)
+            };
+            history.add(&of_it).unwrap()
+        };
+        let ran = [on("r1", "backup"), on("r2", "check"), on("r3", "check"), on("r1", "check")];
+        for (key, value) in [
+            ("size:r1", "1"),
+            ("size:r2", "2"),
+            ("test:r2", "t"),
+            ("plan:r1", "p"),
+            ("size:r3", "3"),
+        ] {
+            history.set_meta(key, value).unwrap();
+        }
+        let kept = |key: &str| history.get_meta(key).unwrap();
+        let repos = || ran.map(|id| history.get(id).unwrap().unwrap().row.repo.unwrap());
+        history.swap_repos("r1", "r2", &["size:", "test:"]).unwrap();
+        assert_eq!(repos(), ["r2", "r1", "r3", "r2"]);
+        assert_eq!(
+            (kept("size:r1").as_deref(), kept("size:r2").as_deref()),
+            (Some("2"), Some("1"))
+        );
+        assert_eq!((kept("test:r1").as_deref(), kept("test:r2")), (Some("t"), None));
+        assert_eq!(
+            (kept("plan:r1").as_deref(), kept("size:r3").as_deref()),
+            (Some("p"), Some("3"))
+        );
+        assert_eq!((kept("size:"), kept("test:")), (None, None));
+        history.swap_repos("r1", "r2", &["size:", "test:"]).unwrap();
+        assert_eq!(repos(), ["r1", "r2", "r3", "r1"]);
+        assert_eq!(
+            (kept("size:r1").as_deref(), kept("test:r2").as_deref()),
+            (Some("1"), Some("t"))
+        );
     }
 
     /// A backup that lacks what the older ones have is there, and is not one to go back to: not the last

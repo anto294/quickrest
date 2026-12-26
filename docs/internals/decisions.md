@@ -223,6 +223,16 @@ The kit is shown only after the password is entered again (like every key), and 
 
 A recovery key belongs to a repository, not to a plan. Up to version 0.3.12 the one that was kept stayed when the plan was moved to another storage, and when a repository that was lost was made again: the kit then had a key that opened nothing, beside the address of the new repository, and no word of it. The key is now tried, by opening the repository with it: when a repository is made or a plan is moved, and after a backup when it was not seen yet to open the one at that address (meta `recovery_opens:<repository>`, a hash of the address and the key). One that is refused as a wrong password is replaced; when the storage does not answer nothing is changed. So an install where this happened mends itself at the next backup, and says that the kit is out of date.
 
+## A copy takes the place of its repository: the two change place, with all that is theirs
+
+When a storage is lost the plan goes on from its copy. That could be done by giving the plan the storage of the copy, which is what the editor and the configuration as code still do; but the repository of a plan has the ID of the plan, so to QuickRest that was a repository in another place, of which nothing is known. What the copy had was forgotten: its recovery key, its last restore test and, worse, a check that had found errors in it. A copy with a key of its own could not do it at all, and the old place had to be added again as a copy by hand, by somebody whose disk had just died.
+
+Now the two change place (`Store::use_copy`): the storage, the folder and the key of the one go to the other, and so does what the vault keeps under each ID, what the history keeps of it, the operations that ran on it and the deletions that wait in it. Done twice, everything is as it was. The copy is opened first, and has to have a snapshot of the plan: a click never makes an empty repository the plan's. No operation of the plan may be queued or run meanwhile, since it would write what it finds under the ID of the other.
+
+The keys are in `secrets.json` and the places in `config.json`, and two files cannot be written in one moment. A power cut between them would leave each repository with the key of the other. So the vault, which is written first, says which exchange it is for until the configuration is written too; at the next start QuickRest ends it, or undoes it, as the configuration says.
+
+The repository of before stays as a copy unless one says no. If its storage is gone for good each backup then ends with a warning, which is what it should do: the plan has one copy less than was wanted. The button is in the notice of a repository that is not there, and otherwise in the menu of the copy: somebody who loses no disk never has to think of it.
+
 ## A damaged history is put aside, and stops no backup
 
 No operation starts without a row in history.db: what ran and is written nowhere would be a backup that nobody can account for. Up to version 0.3.12 that made of a damaged database, as a power cut leaves it on a disk that lies about what it wrote, the end of every backup. With its first page gone QuickRest did not start at all, and systemd tried again for ever; with another page gone it started, refused each operation, and told people to look at the free space.

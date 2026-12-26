@@ -1,9 +1,10 @@
 //! The plans: saving, a dry run, deleting, their operations and the restic console.
 
 use super::{
-    App, Arc, BACKUP, Bytes, COMMAND, FORGET, HEADER_REAUTH, HashMap, HeaderMap, ID, IntoResponse, Json, Parts, Path,
-    RECOVERY, Response, SOURCE_AUDIT, State, StatusCode, StoreError, Value, append_only, blocking, dashboard, error,
-    error_with, history, json, next_run, paths, read_json, restic_error, store_error, submit, test_and_record,
+    App, Arc, BACKUP, Bytes, COMMAND, CancellationToken, FORGET, HEADER_REAUTH, HashMap, HeaderMap, ID, IntoResponse, Json,
+    Parts, Path, RECOVERY, Response, SOURCE_AUDIT, State, StatusCode, StoreError, Value, append_only, blocking, dashboard,
+    error, error_with, history, json, next_run, paths, read_json, read_repo, repo_target, restic_error, store_error, submit,
+    test_and_record,
 };
 use crate::config::{clean_path, within};
 use crate::consts::SOURCE_SCHEDULER;
@@ -348,6 +349,121 @@ pub async fn plan_saved(parts: &Arc<Parts>, plan: &crate::config::Plan, before: 
         (repo_id, tested)
     });
     Value::Object(futures_util::future::join_all(tests).await.into_iter().collect())
+}
+
+// ---------------------------
+//   post_use_copy
+// ---------------------------
+/// Let a copy take the place of the repository of its plan (Store::use_copy), as when the storage of that one is
+/// lost: {keep: whether the one of before stays, as a copy (true when left out)}. {plan, tested: by
+/// repository}.
+///
+/// The copy is looked at first: it opens with its key and has snapshots of the plan, or nothing is
+/// changed. It is no change of a plan like another, in which the repository of the plan is somewhere else and
+/// nothing is known of it: here each repository keeps its keys, and what ran on it and was seen of it.
+pub(super) async fn post_use_copy(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
+    let parts = &app.parts;
+    let data = if body.is_empty() {
+        json!({})
+    } else {
+        match read_json(&body) {
+            Ok(data) => data,
+            Err(response) => return response,
+        }
+    };
+    let keep = match data.get("keep") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(keep)) => *keep,
+        Some(_) => return error(400, "invalid_document"),
+    };
+    let before = parts.store.config();
+    let found = before
+        .repo(&id)
+        .and_then(|repo| Some((repo, before.plan(&repo.plan)?, before.repo(&repo.plan)?)));
+    let Some((copy, plan, main)) = found else {
+        return error(404, "not_found");
+    };
+    if parts.declared.names("plans", &plan.name) {
+        return error(409, "managed_by_file");
+    }
+    if copy.id == plan.id {
+        return error(409, "repo_is_main");
+    }
+    let tested = test_and_record(parts, &copy.id, false).await;
+    if tested["waiting"] == "disk_absent" {
+        return error(409, "disk_absent");
+    }
+    if tested["state"] != "ok" {
+        let code = tested["code"]
+            .as_str()
+            .filter(|code| !code.is_empty())
+            .unwrap_or("restic_failed");
+        let answer = json!({"error": code, "params": tested["params"], "problems": []});
+        return (StatusCode::CONFLICT, Json(answer)).into_response();
+    }
+    match has_snapshots(parts, copy, plan).await {
+        Ok(true) => {}
+        Ok(false) => return error(409, "copy_empty"),
+        Err(response) => return response,
+    }
+    let changed = {
+        let Some(_still) = parts.engine.still(&plan.id).await else {
+            return error(409, "plan_busy");
+        };
+        let changed = match parts.store.use_copy(&copy.id, keep).await {
+            Ok(changed) => changed,
+            Err(err) => return store_error(parts, err),
+        };
+        let (history, plan, copy) = (Arc::clone(&parts.history), plan.id.clone(), copy.id.clone());
+        if let Err(err) = parts.engine.deletions.swap_repos(&plan, &copy).await {
+            let text = format!(
+                "The deletions that wait in the repositories of {} were not saved: {err}",
+                changed.name
+            );
+            parts.logs.add(SOURCE_SCHEDULER, &text);
+        }
+        parts.engine.drop_snapshot_lists(vec![plan.clone(), copy.clone()]).await;
+        if !matches!(
+            blocking(move || dashboard::repositories_swapped(&history, &plan, &copy)).await,
+            Ok(Ok(()))
+        ) {
+            parts
+                .logs
+                .add(SOURCE_SCHEDULER, "Cannot record that two repositories changed place");
+        }
+        changed
+    };
+    let left = if keep {
+        "stays as its copy"
+    } else {
+        "is no longer of the plan"
+    };
+    parts.logs.add(
+        SOURCE_AUDIT,
+        &format!(
+            "The repository of {} is now what was its copy, {}; the one of before, {}, {left}",
+            changed.name, copy.url, main.url
+        ),
+    );
+    let tests = changed.places().into_iter().map(|(repo, ..)| async move {
+        let tested = test_and_record(parts, repo, false).await;
+        (repo.to_string(), tested)
+    });
+    let tested = Value::Object(futures_util::future::join_all(tests).await.into_iter().collect());
+    Json(json!({"plan": changed, "tested": tested})).into_response()
+}
+
+/// Whether a repository has snapshots of a plan.
+async fn has_snapshots(parts: &Arc<Parts>, repo: &crate::config::Repo, plan: &crate::config::Plan) -> Result<bool, Response> {
+    let mut target = repo_target(parts, &repo.id).await?;
+    let _shared = read_repo(parts, &repo.id, &mut target).await?;
+    let tag = format!("--tag={}", plan.tag());
+    let list = parts
+        .restic
+        .json(&target, &["snapshots", &tag, "--latest=1"], &CancellationToken::new())
+        .await;
+    list.map(|list| list.as_array().is_some_and(|list| !list.is_empty()))
+        .map_err(|err| restic_error(&err.code, &err.text))
 }
 
 // ---------------------------

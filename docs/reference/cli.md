@@ -93,6 +93,7 @@ link, when something cannot be read, and when the count was cut.
 | `quickrest add-storage NAME FIELD=VALUE...` | makes a storage, and tests it |
 | `quickrest add-plan NAME FIELD=VALUE...` | makes a plan, and its repository |
 | `quickrest change-plan PLAN FIELD=VALUE...`, `quickrest change-storage STORAGE FIELD=VALUE...` | changes the fields written, and nothing else |
+| `quickrest use-copy PLAN STORAGE` | lets the copy of a plan on that storage take the place of its repository, when [the storage of that one is lost](../admin/troubleshooting.md#a-storage-that-is-lost). The repository of before stays as a copy, or with `--no-copy` is left out of the plan. Nothing is deleted |
 | `quickrest folders STORAGE [PATH]` | the folders in a storage, and whether one is a repository |
 | `quickrest repository STORAGE PATH` | looks at a repository that is there already, made by restic or by another install, and says the command that makes a plan of it |
 | `quickrest delete-plan PLAN`, `quickrest delete-storage STORAGE` | says what would go and what would stay, and does it only with `--yes`. The backups stay |
@@ -324,7 +325,8 @@ use [the metrics](integrations.md) or the notifications.
 
 The commands have the roles **operator** and **restorer**, decided by the service and not by the
 command. Of what an administrator manages they do some things more, one by one: make, change and
-delete plans and storages, pause a plan and let it run again, count what a backup would hold,
+delete plans and storages, let a copy take the place of a repository, pause a plan and let it run
+again, count what a backup would hold,
 change the settings, send a test notification, make a copy of QuickRest's state, look into a
 storage and at the containers of the machine, look for an update, clear the history, and apply a file
 of configuration as code.

@@ -41,6 +41,25 @@ struct RepoSecrets {
 }
 
 // ---------------------------
+//   Swapped
+// ---------------------------
+/// A copy that takes the place of the repository of its plan (Store::use_copy): what the vault keeps of
+/// the one is the other's from now on, and which repository is where is in the configuration, another file.
+/// This stays in the vault until that one is written too: a stop between the two would leave each
+/// repository with the key of the other, and the next start puts it right (Store::new).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Swapped {
+    /// The plan: its ID is that of its repository.
+    pub plan: String,
+    /// The copy.
+    pub copy: String,
+    /// The storage where the repository of the plan is from now on.
+    pub storage: String,
+    /// The folder inside it.
+    pub path: String,
+}
+
+// ---------------------------
 //   Data
 // ---------------------------
 /// The whole file.
@@ -62,6 +81,9 @@ struct Data {
     /// The fingerprint of the last recovery kit saved, empty for none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     kit_saved: String,
+    /// The copy that is taking the place of a repository, until the configuration says so too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    swapped: Option<Swapped>,
 }
 
 /// The key of a plan's database password in its secrets.
@@ -103,6 +125,10 @@ pub struct Change {
     pub email_password: Option<String>,
     /// The global key (None keeps it).
     pub global_password: Option<String>,
+    /// Two repositories, of which each takes what is kept of the other.
+    pub swap_repos: Option<(String, String)>,
+    /// Why they were, until the configuration is written (Swapped); the next change takes it away.
+    pub swapped: Option<Swapped>,
     /// Repositories forgotten.
     pub drop_repos: Vec<String>,
     /// Plans removed.
@@ -206,6 +232,9 @@ fn data_of(value: &Value) -> Data {
         email_password: text_of(value, "email_password"),
         global_password: text_of(value, "global_password"),
         kit_saved: text_of(value, "kit_saved"),
+        swapped: value
+            .get("swapped")
+            .and_then(|swapped| serde_json::from_value(swapped.clone()).ok()),
     }
 }
 
@@ -272,6 +301,11 @@ impl Vault {
     /// The recovery key of a repository, empty when it has none.
     pub fn recovery_key(&self, repo_id: &str) -> &str {
         self.data.repos.get(repo_id).map(|r| r.recovery.as_str()).unwrap_or_default()
+    }
+
+    /// The copy that was taking the place of a repository when the file was written last (Swapped).
+    pub fn swapped(&self) -> Option<&Swapped> {
+        self.data.swapped.as_ref()
     }
 
     /// The fingerprint of the last recovery kit saved, empty for none.
@@ -380,6 +414,13 @@ impl Vault {
     fn apply_in_memory(&mut self, change: &Change) {
         if let Some(whole) = &change.replace {
             self.data = data_of(whole);
+        }
+        self.data.swapped.clone_from(&change.swapped);
+        if let Some((one, other)) = &change.swap_repos {
+            let kept = [one, other].map(|id| self.data.repos.remove(id));
+            for (id, secrets) in [other, one].into_iter().zip(kept) {
+                self.data.repos.extend(secrets.map(|secrets| (id.clone(), secrets)));
+            }
         }
         for (repo_id, password) in &change.repos {
             self.data
@@ -583,6 +624,45 @@ mod tests {
         assert_eq!(preview.repo_password("r1"), "");
         assert!(preview.storage_secrets("m1", &names(&["token"])).is_empty());
         assert!(Change::default().is_empty());
+    }
+
+    /// Two repositories that change place take each what is kept of the other, and why they did is in the file
+    /// until the next change.
+    #[test]
+    fn repositories_that_change_place_take_the_keys_of_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.json");
+        let mut vault = Vault::new(&path);
+        let mut change = Change::default();
+        change.repos.insert("r1".into(), "own-1".into());
+        change.recovery.insert("r1".into(), "rec-1".into());
+        change.recovery.insert("r2".into(), "rec-2".into());
+        vault.apply(&change).unwrap();
+        let why = Swapped {
+            plan: "r1".into(),
+            copy: "r2".into(),
+            storage: "s1".into(),
+            path: "docs".into(),
+        };
+        let swap = |other: &str, swapped: Option<&Swapped>| Change {
+            swap_repos: Some(("r1".into(), other.into())),
+            swapped: swapped.cloned(),
+            ..Change::default()
+        };
+        vault.apply(&swap("r2", Some(&why))).unwrap();
+        let of = |vault: &Vault, id: &str| (vault.repo_password(id).to_string(), vault.recovery_key(id).to_string());
+        let kept = |own: &str, recovery: &str| (own.to_string(), recovery.to_string());
+        for vault in [&vault, &Vault::new(&path)] {
+            assert_eq!(of(vault, "r1"), kept("", "rec-2"));
+            assert_eq!(of(vault, "r2"), kept("own-1", "rec-1"));
+            assert_eq!(vault.swapped(), Some(&why));
+        }
+        // With one of which nothing is kept: the other has nothing then.
+        vault.apply(&swap("r3", None)).unwrap();
+        for vault in [&vault, &Vault::new(&path)] {
+            assert_eq!((of(vault, "r1"), of(vault, "r3")), (kept("", ""), kept("", "rec-2")));
+            assert_eq!(vault.swapped(), None);
+        }
     }
 
     #[test]

@@ -54,6 +54,12 @@ pub const COPY: Choice = Choice {
     value: "STORAGE",
     does: "the plan's copy on this storage (name or ID), not its own repository",
 };
+/// --no-copy.
+pub const NO_COPY: Choice = Choice {
+    name: "no-copy",
+    value: "",
+    does: "leave the repository of before out of the plan (else it stays, as a copy)",
+};
 /// --create.
 pub const CREATE: Choice = Choice {
     name: "create",
@@ -616,6 +622,18 @@ pub const COMMANDS: &[Command] = &[
                \n\
                quickrest plan PLAN shows its fields as they are. To keep fewer snapshots it asks for the password of\n\
                an admin, as the page does.",
+    },
+    Command {
+        name: "use-copy",
+        group: "",
+        takes: "PLAN STORAGE",
+        words: (2, 2),
+        choices: &[&NO_COPY, &JSON],
+        does: "let the copy of a plan on a storage take the place of its repository",
+        more: "For a storage that is lost: the copy has every snapshot that was copied, and the plan goes on from it.\n\
+               The repository of before stays as a copy, and gets back what it lacks once its storage is there again,\n\
+               or a new disk in its place (quickrest test PLAN --copy STORAGE --create); with --no-copy it is left out\n\
+               of the plan. Nothing is deleted in either, and done again it puts them back.",
     },
     Command {
         name: "delete-plan",

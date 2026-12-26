@@ -104,6 +104,24 @@ fn changed(history: &History, id: &str, now: i64) -> rusqlite::Result<Option<Sin
 }
 
 // ---------------------------
+//   repositories_swapped
+// ---------------------------
+/// Keep that a copy took the place of the repository of its plan, which has the plan's ID (blocking): what
+/// ran on each and what was seen of it goes with it, or a copy with errors would be the plan's repository
+/// and nobody would be told.
+pub fn repositories_swapped(history: &History, plan: &str, copy: &str) -> rusqlite::Result<()> {
+    let ran = [PRUNE, CHECK, VERIFY].map(|kind| format!("ran:{kind}:"));
+    let ran = ran.iter().map(String::as_str);
+    let kept: Vec<&str> = KEPT_OF_REPO
+        .iter()
+        .copied()
+        .chain([MOVED, crate::recovery::OPENS])
+        .chain(ran)
+        .collect();
+    history.swap_repos(plan, copy, &kept)
+}
+
+// ---------------------------
 //   repository_moved
 // ---------------------------
 /// Keep that a repository is in another place from now, or that it was made now (blocking): what was seen
@@ -561,6 +579,41 @@ mod tests {
         let mut long = backup("p", SUCCESS, at(2030, 5, 10, 0, 4), None);
         long.row.ended = Some(at(2030, 5, 10, 7, 15));
         assert_eq!(state(daily, true, Some(&long), Some(&long), now), "ok");
+    }
+
+    /// A copy that took the place of the repository of its plan takes with it all that is kept of it by its ID,
+    /// and the other what is kept of that one; what is kept of the plan, whose ID is the same, stays.
+    #[test]
+    fn what_is_kept_of_a_repository_goes_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(&dir.path().join("h.db")).unwrap();
+        let of_repo = [
+            "verified:",
+            "stats:",
+            "check_slice:",
+            "config_sealed:",
+            "moved:",
+            "recovery_opens:",
+            "ran:prune:",
+            "ran:check:",
+            "ran:verify:",
+        ];
+        for prefix in of_repo {
+            history.set_meta(&format!("{prefix}plan"), "main").unwrap();
+            history.set_meta(&format!("{prefix}copy"), "copy").unwrap();
+        }
+        let of_plan = ["ran:plan:plan", "since:plan", "stood:plan", "backed_up:plan"];
+        for key in of_plan {
+            history.set_meta(key, "the plan's").unwrap();
+        }
+        repositories_swapped(&history, "plan", "copy").unwrap();
+        for prefix in of_repo {
+            let kept = ["plan", "copy"].map(|id| history.get_meta(&format!("{prefix}{id}")).unwrap().unwrap());
+            assert_eq!(kept, ["copy", "main"], "{prefix}");
+        }
+        for key in of_plan {
+            assert_eq!(history.get_meta(key).unwrap().as_deref(), Some("the plan's"), "{key}");
+        }
     }
 
     /// The last check and the last restore test of each repository of a plan, its copies' too: those that

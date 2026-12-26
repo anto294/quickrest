@@ -555,8 +555,73 @@ function repositoriesPane(pane, plan) {
           [t("action.stats_now"), "history", () => queue(`/api/v1/repos/${repo.id}/stats`)],
           [t("action.unlock"), "refresh", () => queue(`/api/v1/repos/${repo.id}/unlock`)],
           keyMissing(repo) ? [t("action.enter_key"), "key", () => missingKeyDialog(repo)] : [t("action.change_key"), "key", () => repoKeyDialog(repo)],
+          repo.id !== plan.id && mayUseCopy(plan) ? [t("action.make_main"), "storage", () => useCopyDialog(plan, [repo])] : null,
         ]))));
   }
+}
+
+// Whether a copy of a plan may take the place of its repository: a plan of the file of configuration as
+// code is changed there only.
+function mayUseCopy(plan) {
+  return can("admin") && !fromFile("plans", plan.name);
+}
+
+// Let one of some copies take the place of the repository of a plan, as when the storage of that one is
+// lost: what the copy has, what only the repository of now has, and whether that one stays, as a copy.
+function useCopyDialog(plan, copies) {
+  const main = STATE.config.repos.find((repo) => repo.id === plan.id);
+  const where = (repo) => placeText(repo.id === plan.id ? plan : plan.replicas.find((copy) => copy.id === repo.id));
+  // When each backup of the plan in a repository was made, newest first: a copy of one has its time.
+  const timesIn = async (repo) => {
+    const answer = await api("GET", `/api/v1/repos/${repo.id}/snapshots?meta=1`);
+    return answer.ok ? { times: answer.data.snapshots.filter((snap) => snap.plan === plan.id).map((snap) => snap.time) } : { error: errorText(answer.data) };
+  };
+  const told = (key, times) => t(key, { count: times.length, n: number(times.length), time: snapTime({ time: times[0] }) });
+  let copy = copies[0];
+  const text = el("p");
+  const has = el("p", { class: "muted" });
+  const lacks = el("p", { class: "warning small", role: "status" });
+  const error = el("p", { class: "error", role: "alert" });
+  // One that is lost may take long to say so: what the copy has does not wait for it.
+  const now = timesIn(main);
+  const look = async () => {
+    const mine = copy;
+    text.textContent = t("copy.main_text", { name: plan.name, where: where(copy) });
+    has.textContent = t("message.loading");
+    lacks.textContent = "";
+    make.disabled = true;
+    const there = await timesIn(copy);
+    if (mine !== copy) return;
+    has.textContent = there.error || (there.times.length ? told("copy.has", there.times) : t("error.copy_empty"));
+    make.disabled = !there.times || !there.times.length;
+    const { times } = await now;
+    if (mine !== copy || !times || make.disabled) return;
+    const alone = times.filter((time) => !there.times.includes(time));
+    if (alone.length) lacks.textContent = told("copy.lacks", alone);
+  };
+  const keep = toggle(t("copy.keep", { where: where(main) }), true, t(main.tested && main.tested.state === "ok" ? "copy.keep_help" : "copy.keep_help_away"));
+  const make = button(t("action.make_main"), async () => {
+    error.textContent = "";
+    make.disabled = true;
+    const place = where(copy);
+    const answer = await api("POST", `/api/v1/repos/${copy.id}/use`, { keep: keep.input.checked });
+    make.disabled = false;
+    if (!answer.ok) {
+      error.textContent = errorText(answer.data);
+      return;
+    }
+    closeDialog();
+    toast(t("copy.made_main", { name: plan.name, where: place }), "ok");
+    await refresh();
+  }, "", "storage");
+  openDialog(t("copy.main_title"), el("div", { class: "stack" },
+    copies.length > 1 ? field(t("copy.which"), select(copies.map((repo) => [repo.id, where(repo)]), copy.id, { onchange: (event) => {
+      copy = copies.find((repo) => repo.id === event.target.value);
+      look();
+    } })) : null,
+    text, has, lacks, keep, error,
+    el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), make)));
+  look();
 }
 
 // The options of an rclone storage that log in: its secrets set, and the plain ones that name
@@ -664,9 +729,10 @@ async function planPage(view, id, tab) {
     const words = { name: repo.id === plan.id ? t("plan.main_repo") : t("plan.replica"), url: repo.url };
     const why = restDepthText(place.storage, place.path);
     // Its own, with a copy that has the snapshots: an empty one in its place is not what one wants.
-    const copied = (plan.replicas || []).some((copy) => ((STATE.config.repos.find((r) => r.id === copy.id) || {}).tested || {}).state === "ok");
-    const missing = repo.id === plan.id && copied ? "repo.missing_copied" : "repo.missing";
-    banners.append(banner("error", why ? `${t("repo.not_created", words)} ${why}` : t(repo.tested.code === "repo_missing" ? missing : "repo.not_created", words),
+    const copies = STATE.config.repos.filter((r) => r.plan === plan.id && r.id !== plan.id && r.tested && r.tested.state === "ok");
+    const copied = repo.id === plan.id && repo.tested.code === "repo_missing" && !why && copies.length > 0;
+    banners.append(banner("error", why ? `${t("repo.not_created", words)} ${why}` : t(copied ? "repo.missing_copied" : repo.tested.code === "repo_missing" ? "repo.missing" : "repo.not_created", words),
+      copied && mayUseCopy(plan) ? button(t("action.use_copy"), () => useCopyDialog(plan, copies), "", "storage") : null,
       can("admin") ? button(t("action.create_repo"), () => createRepo(repo), "secondary", "plus") : null));
   }
   const charts = el("div", { class: "grid two" }, card(null, null, loading(1, t("message.loading"), true)), card(null, null, loading(1, t("message.loading"), true)));

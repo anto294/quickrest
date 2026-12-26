@@ -3110,6 +3110,179 @@ async fn a_repository_out_of_reach_says_why_without_waiting_for_restic() {
     core.stop.cancel();
 }
 
+/// The storage of a plan is lost: a copy takes the place of its repository, once it is seen that it has
+/// something. What was seen of the copy is said of the plan from then on; the repository of before stays as
+/// a copy, which each backup fills again, or is left out of the plan.
+#[tokio::test]
+async fn a_copy_takes_the_place_of_a_lost_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let (socket, store) = (&core.socket, &core.parts.store);
+    let (disk, far) = (
+        crate::store::tests::local_storage(store, dir.path(), "disk").await,
+        crate::store::tests::local_storage(store, dir.path(), "far").await,
+    );
+    let data = dir.path().join("data");
+    std::fs::write(data.join("a.txt"), "one").unwrap();
+    let post = async |path: String, body: Value| {
+        let (status, _, body) = call(socket, "POST", &path, &[], &body.to_string()).await;
+        (status, parsed(&body))
+    };
+    let document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [data], "replicas": [{"storage": far, "path": "copy"}]});
+    let (status, made) = post("/api/v1/plans".into(), document).await;
+    assert_eq!(status, 201, "{made}");
+    let (plan, copy) = (
+        made["plan"]["id"].as_str().unwrap().to_string(),
+        made["plan"]["replicas"][0]["id"].as_str().unwrap().to_string(),
+    );
+    idle(&core).await;
+    let take = |repo: &str| format!("/api/v1/repos/{repo}/use");
+    let refused = async |repo: &str, body: Value, expected: (u16, &str)| {
+        let (status, told) = post(take(repo), body).await;
+        assert_eq!((status, told["error"].as_str().unwrap()), expected, "{told}");
+        assert_eq!(
+            store.config().plan(&plan).unwrap().places()[0],
+            (plan.as_str(), disk.as_str(), "docs", false)
+        );
+    };
+    refused("nope0000", json!({}), (404, "not_found")).await;
+    refused(&plan, json!({}), (409, "repo_is_main")).await;
+    refused(&copy, json!({"keep": "yes"}), (400, "invalid_document")).await;
+    refused(&copy, json!({}), (409, "copy_empty")).await;
+    // What another plan has in it says nothing of this one.
+    let target = store.target(store.config().repo(&copy).unwrap(), None).unwrap();
+    let stop = CancellationToken::new();
+    let restic = async |arguments: &[&str]| {
+        let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+        let done = core.parts.restic.run(&target, &arguments, None, None, None, false, &stop);
+        assert_eq!(done.await.unwrap().exit_code, EXIT_OK, "{arguments:?}");
+    };
+    restic(&["backup", "--tag=qr-plan-another0", "--", &data.to_string_lossy()]).await;
+    refused(&copy, json!({}), (409, "copy_empty")).await;
+    let made = core.parts.restic.json(&target, &["snapshots"], &stop).await.unwrap();
+    restic(&["forget", "--", made[0]["id"].as_str().unwrap()]).await;
+    let run = async |path: String| {
+        let (status, op) = post(path, Value::Null).await;
+        assert_eq!(status, 202, "{op}");
+        idle(&core).await;
+        core.parts.history.get(op["id"].as_i64().unwrap()).unwrap().unwrap().row
+    };
+    assert_eq!(run(format!("/api/v1/plans/{plan}/run")).await.status, SUCCESS);
+    // What is seen of the copy: it is damaged. And of the repository: a restore of it was tested.
+    let tested = run(format!("/api/v1/repos/{plan}/verify")).await;
+    assert_eq!(tested.status, SUCCESS);
+    std::fs::write(dir.path().join("says-check"), "Fatal: repository contains errors").unwrap();
+    assert_eq!(
+        run(format!("/api/v1/repos/{copy}/check")).await.error_code.as_deref(),
+        Some("repo_damaged")
+    );
+    std::fs::remove_file(dir.path().join("says-check")).unwrap();
+    let doubts = |repo: &str| {
+        let found = dashboard::doubts(&store.config(), &core.parts.history, &plan).unwrap();
+        found.iter().filter(|look| look.row.repo.as_deref() == Some(repo)).count()
+    };
+    let verified = |repo: &str| core.parts.history.get_meta(&format!("verified:{repo}")).unwrap().is_some();
+    assert_eq!(
+        (doubts(&plan), doubts(&copy), verified(&plan), verified(&copy)),
+        (0, 1, true, false)
+    );
+    // A snapshot of the repository that waits to be deleted is still of that one.
+    core.parts
+        .engine
+        .deletions
+        .ask(&plan, &["aaaaaaaa1111".into()], "ann", 0, 1)
+        .await
+        .unwrap();
+    let keys = store.vault().recovery_key(&plan).to_string();
+    assert!(!keys.is_empty() && keys != store.vault().recovery_key(&copy));
+
+    let list = async |repo: &str| {
+        parsed(
+            &call(socket, "GET", &format!("/api/v1/repos/{repo}/snapshots"), &[], "")
+                .await
+                .2,
+        )
+    };
+    let count = |list: Value| list.as_array().unwrap().len();
+    assert_eq!((count(list(&plan).await), count(list(&copy).await)), (1, 1));
+
+    // The disk dies. The copy itself not there, or an operation of the plan that runs: nothing changes.
+    let at = |path: &str| dir.path().join("repos").join(path);
+    std::fs::rename(at("far/copy"), at("far/away")).unwrap();
+    refused(&copy, json!({}), (409, "repo_missing")).await;
+    std::fs::rename(at("far/away"), at("far/copy")).unwrap();
+    std::fs::rename(at("disk/docs"), at("disk/lost")).unwrap();
+    let gate = core.parts.engine.repo_lock(&plan).write_owned().await;
+    let (_, waits) = post(format!("/api/v1/repos/{plan}/stats"), Value::Null).await;
+    refused(&copy, json!({}), (409, "plan_busy")).await;
+    drop(gate);
+    core.parts.engine.cancel(waits["id"].as_i64().unwrap()).await;
+
+    let (status, told) = post(take(&copy), Value::Null).await;
+    assert_eq!(status, 200, "{told}");
+    let places = |config: &crate::config::Config| {
+        let places = config.plan(&plan).unwrap().places().into_iter();
+        places
+            .map(|(id, storage, path, _)| (id.to_string(), storage.to_string(), path.to_string()))
+            .collect::<Vec<_>>()
+    };
+    let place = |id: &String, storage: &String, path: &str| (id.clone(), storage.clone(), path.to_string());
+    assert_eq!(
+        places(&store.config()),
+        [place(&plan, &far, "copy"), place(&copy, &disk, "docs")]
+    );
+    assert_eq!(told["plan"]["storage"], json!(far));
+    assert_eq!(
+        (&told["tested"][&plan]["state"], &told["tested"][&copy]["code"]),
+        (&json!("ok"), &json!("repo_missing"))
+    );
+    assert_eq!(
+        (doubts(&plan), doubts(&copy), verified(&plan), verified(&copy)),
+        (1, 0, false, true)
+    );
+    let waiting = core.parts.engine.deletions.list();
+    assert_eq!((waiting.len(), &waiting[0].repo), (1, &copy));
+    assert_eq!(store.vault().recovery_key(&copy), keys);
+    let audit = core.parts.logs.since(0).into_iter().map(|line| line.text).collect::<Vec<_>>();
+    assert!(
+        audit.iter().any(
+            |line| line.contains("The repository of Docs is now what was its copy") && line.ends_with("stays as its copy")
+        ),
+        "{audit:?}"
+    );
+    // The plan's snapshots are those of the copy, at once, and not the ones read before of the other, which is
+    // lost; its next backup goes there.
+    assert_eq!(list(&plan).await.as_array().unwrap().len(), 1);
+    assert_eq!(list(&copy).await["error"], "repo_missing");
+    // A new disk in the place of the old one: made again there, it has all of it after the next backup.
+    let (status, again) = post(format!("/api/v1/repos/{copy}/test"), json!({"create": true})).await;
+    assert_eq!((status, &again["state"]), (200, &json!("ok")));
+    idle(&core).await;
+    let next = run(format!("/api/v1/plans/{plan}/run")).await;
+    assert_eq!(next.status, SUCCESS, "{next:?}");
+    assert_eq!(next.summary.unwrap()["replicas"][0], json!({"repo": copy, "ok": true}));
+    let times = |list: Value| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|snap| snap["time"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(times(list(&plan).await), times(list(&copy).await));
+    assert_eq!(list(&copy).await.as_array().unwrap().len(), 2);
+
+    // And back, the one of before left out of the plan: what is in it stays.
+    let (status, told) = post(take(&copy), json!({"keep": false})).await;
+    assert_eq!(
+        (status, places(&store.config())),
+        (200, vec![place(&plan, &disk, "docs")]),
+        "{told}"
+    );
+    assert_eq!(told["tested"].as_object().unwrap().len(), 1);
+    assert!(at("far/copy").is_dir());
+    core.stop.cancel();
+}
+
 /// A repository locked by a run that did not end, or by another machine: whoever asks the page
 /// for something in it is told so, rather than left waiting as an operation does. The lock
 /// stays, however old: it goes with the next operation, or with Unlock.
@@ -3552,7 +3725,9 @@ async fn configuration_as_code() {
     declared.run(&core.parts, "test").await;
     assert_eq!(declared.status()["state"], "unchanged");
 
-    // The page may not change what the file names.
+    // The page may not change what the file names, nor which of its repositories is the plan's own.
+    let (status, _, body) = call(&core.socket, "POST", &format!("/api/v1/repos/{}/use", plan.id), &[], "").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("managed_by_file")));
     let (status, _, body) = call(
         &core.socket,
         "PUT",
@@ -3700,6 +3875,10 @@ async fn disk_plugged_in_when_needed() {
         let (status, _, body) = call(socket, "GET", &uri, &[], "").await;
         assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("disk_absent")), "{uri}");
     }
+    // Nor does its copy there take the place of the repository of a plan.
+    let copy = core.parts.store.config().plan(&mail).unwrap().replicas[0].id.clone();
+    let (status, _, body) = call(socket, "POST", &format!("/api/v1/repos/{copy}/use"), &[], "").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("disk_absent")));
     // Plugged in: listed with its storage, its plan's repository made, both plans backed up.
     crate::disks::tests::usb(&paths, "sdb1", 17, "2f6c1b2e-9a7d");
     let listed = parsed(&call(socket, "GET", "/api/v1/disks", &[], "").await.2);
