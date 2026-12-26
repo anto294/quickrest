@@ -1245,6 +1245,14 @@ impl Store {
             _ => return Err(StoreError::problems(problems)),
         };
         let mut next = (*self.config()).clone();
+        // Whether notifications go somewhere else from now: that they did not get through is of before.
+        let goes = |settings: &Settings| {
+            let told = serde_json::to_value(settings).unwrap_or_default();
+            let where_to = |name: &str| name == "notify_format" || name.starts_with("email_");
+            let fields = told.as_object().cloned().unwrap_or_default().into_iter();
+            fields.filter(|(name, _)| where_to(name)).collect::<Vec<_>>()
+        };
+        let elsewhere = url.is_some() || email_password.is_some() || goes(&next.settings) != goes(&settings);
         next.settings = settings.clone();
         self.save(
             next,
@@ -1256,6 +1264,10 @@ impl Store {
             None,
         )
         .await?;
+        if elsewhere {
+            let history = Arc::clone(&self.history);
+            let _ = tokio::task::spawn_blocking(move || history.delete_meta(crate::alerts::UNDELIVERED)).await;
+        }
         Ok(settings)
     }
 

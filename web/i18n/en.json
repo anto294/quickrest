@@ -1095,6 +1095,7 @@
   "notify.summary_unproven": "its last check or restore test could not be made",
   "notify.summary_warned": "its last backup ended with a warning",
   "notify.test": "QuickRest: test notification",
+  "notify.undelivered": "No notification has gone through since {time}: {error}",
   "notify.warning": "QuickRest: {kind} {name} completed with warnings: {error}",
   "offline.back": "QuickRest answers again.",
   "offline.not_read": "The server did not give what this page shows. It is asked again every few seconds.",

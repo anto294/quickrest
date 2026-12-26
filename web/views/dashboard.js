@@ -21,6 +21,9 @@ function attentionBanners() {
   if (file && ["refused", "failed", "missing"].includes(file.state)) {
     list.push(banner("error", t(`declared.dashboard_${file.state}`, { file: file.file }), button(t("action.open_settings"), () => go("settings/backup"), "secondary")));
   }
+  // Silence is no good news while they do not get through.
+  const lost = status.undelivered;
+  if (lost) list.push(banner("warning", t("notify.undelivered", { time: when(lost.since), error: lost.text }), can("admin") ? button(t("action.open_settings"), () => go("settings/notifications"), "secondary") : null));
   const update = updateBanner();
   if (update) list.push(update);
   // The plans out of their recovery point objective, with the report.

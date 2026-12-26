@@ -1001,6 +1001,11 @@ fn to_look_at(status: &Value, names: &Names) -> Vec<String> {
             ));
         }
     }
+    let undelivered = &status["undelivered"];
+    if undelivered.is_object() {
+        let params = [("time", when(&undelivered["since"])), ("error", plain(&undelivered["text"]))];
+        look.push(text("notify.undelivered", &params));
+    }
     // Brought back without its key: nothing can be backed up there, nor read.
     for repo in list(&names.config["repos"]) {
         if names.key_missing(repo["id"].as_str().unwrap_or_default()) {

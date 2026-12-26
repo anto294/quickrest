@@ -347,6 +347,22 @@ async fn exit_codes() {
         "{status}"
     );
     assert!(status.contains("quickrest log 1"), "{status}");
+    // That the notifications do not get through is said there too, while they are on.
+    let kept = json!({"since": 0.0, "at": 1.0, "text": "ntfy.example: 401 Unauthorized"});
+    let history = &bench.core.parts.history;
+    history.set_meta(crate::alerts::UNDELIVERED, &kept.to_string()).unwrap();
+    assert!(!bench.ok(&["status"]).await.contains("No notification"));
+    let settings = json!({"notify_format": "ntfy", "notify_url": "https://ntfy.example/x"});
+    bench.core.parts.store.save_settings(&settings).await.unwrap();
+    history.set_meta(crate::alerts::UNDELIVERED, &kept.to_string()).unwrap();
+    let status = bench.ok(&["status"]).await;
+    let said = status
+        .lines()
+        .find(|line| line.contains("No notification has gone through since 1970-01-01"));
+    assert!(
+        said.is_some_and(|line| line.ends_with(": ntfy.example: 401 Unauthorized")),
+        "{status}"
+    );
     let (code, out, _) = bench.run(&["backup", "Data", "--json"]).await;
     assert_eq!(code, EXIT_FAILED);
     assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["error_code"], "hook_failed");

@@ -3337,6 +3337,22 @@ test("errors that a check finds in the backups are said before anything else", a
   await expect(hero.getByRole("heading")).toHaveText("Everything is protected");
 });
 
+test("notifications that do not get through are said on the dashboard", async ({ page }) => {
+  let undelivered = { since: Math.floor(Date.now() / 1000) - 90000, at: Math.floor(Date.now() / 1000), text: "ntfy.example: 401 Unauthorized" };
+  await answerWith(page, "/api/v1/status", (status) => (status.undelivered = undelivered));
+  await logIn(page);
+  const said = page.locator("#banners .banner", { hasText: "No notification has gone through since" });
+  await expect(said).toContainText(": ntfy.example: 401 Unauthorized");
+  expect(await overflows(page)).toEqual([]);
+  await said.getByRole("button", { name: "Open the settings" }).click();
+  await expect(page).toHaveURL(/#\/settings\/notifications$/);
+  undelivered = null;
+  await page.goto("/#/");
+  await page.evaluate(() => refresh());
+  await expect(page.getByRole("heading", { name: "Everything is protected" })).toBeVisible();
+  await expect(said).toHaveCount(0);
+});
+
 test("the key of a repository that is not here is asked for", async ({ page }) => {
   let missing = true;
   await answerWith(page, "/api/v1/config", (config) => {

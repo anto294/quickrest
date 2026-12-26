@@ -798,6 +798,7 @@ async fn get_status(State(app): State<App>) -> Response {
     // Everything that reads a file or the history waits off the event loop: a copy of the
     // history (VACUUM INTO) can hold the database for seconds.
     let (updates, store, host) = (Arc::clone(&parts.updates), Arc::clone(&parts.store), parts.host.clone());
+    let notifier = Arc::clone(&parts.notifier);
     let reads = blocking(move || {
         let plans = config
             .plans
@@ -816,10 +817,11 @@ async fn get_status(State(app): State<App>) -> Response {
             })
             .collect::<Vec<_>>();
         let kit = recovery::state(&store.config(), &store.vault(), &host);
-        (plans, kit, cron::zone(), updates.status(), store.revision())
+        let undelivered = notifier.undelivered();
+        (plans, kit, cron::zone(), updates.status(), store.revision(), undelivered)
     })
     .await;
-    let Ok((plans, kit, zone, update, revision)) = reads else {
+    let Ok((plans, kit, zone, update, revision, undelivered)) = reads else {
         return error(500, "internal_error");
     };
     Json(json!({
@@ -833,6 +835,7 @@ async fn get_status(State(app): State<App>) -> Response {
         "delete_delay": parts.engine.delete_delay(),
         "deletions": deletions_waiting(&parts),
         "recovery_kit": kit,
+        "undelivered": undelivered,
         "log_seq": parts.logs.last_seq(),
         "zone": zone,
         "update": update,
