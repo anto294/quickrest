@@ -232,6 +232,11 @@ impl Engine {
             let _alone = self.exclusive(&repo.id, &op.cancel).await?;
             let target = self.with_key_now(&target, &repo.id);
             self.start(op);
+            // One of them may be the one that is restored: they are asked for again within the hour.
+            if delayed && self.restores(&repo.plan) {
+                self.log(op, "Not deleted yet: a restore of this plan waits, or runs", SOURCE_QUICKREST);
+                return Ok(());
+            }
             let ids = if delayed {
                 self.chosen_due(op, &repo, &target, &ids).await?
             } else {

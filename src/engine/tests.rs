@@ -2105,6 +2105,46 @@ async fn deletions_wait() {
     assert_eq!(op.error_code().as_deref(), Some("deletions_delayed"));
 }
 
+/// A deletion that waited its time waits a little more while a restore of the plan waits or runs, which may
+/// be of that very snapshot.
+#[tokio::test]
+async fn a_deletion_that_is_due_waits_for_a_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let (docs, go) = (dir.path().join("data/docs"), dir.path().join("go"));
+    let hooks = dir.path().join("hooks");
+    std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = format!("#!/bin/sh\nwhile [ ! -e {} ]; do sleep 0.05; done\n", go.display());
+    program(&hooks.join("wait.sh"), &script);
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["hooks"] = json!({"restore_before": "wait.sh"});
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    engine.force_delete_delay(1);
+    let made = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    let snapshot = made.row().summary.unwrap()["snapshot_id"].as_str().unwrap().to_string();
+    engine
+        .deletions
+        .ask(&repo, std::slice::from_ref(&snapshot), "ann", 0, 0)
+        .await
+        .unwrap();
+    let back = json!({"snapshot": snapshot, "paths": [docs], "into": "in_place", "existing": "replace"});
+    let restore = engine.submit(RESTORE, &repo, None, "manual", back).await.unwrap();
+    let due = json!({"snapshots": [snapshot], "delayed": true});
+    let early = run(&engine, FORGET, &repo, None, due.clone()).await;
+    std::fs::write(&go, "").unwrap();
+    restore.finished().await;
+    assert_eq!((early.status(), restore.status()), (SUCCESS.to_string(), SUCCESS.to_string()));
+    assert!(
+        early.with_log()["log"]
+            .to_string()
+            .contains("Not deleted yet: a restore of this plan")
+    );
+    assert_eq!(engine.deletions.list().len(), 1);
+    let after = run(&engine, FORGET, &repo, None, due).await;
+    assert_eq!(after.row().summary.unwrap()["forgot"], 1, "{:?}", after.with_log());
+    assert!(engine.deletions.list().is_empty());
+}
+
 /// A plan backing up a folder of a storage: downloaded into its local copy, the copy backed
 /// up; an empty copy fails; a copy not kept is removed after the backup.
 #[tokio::test]
