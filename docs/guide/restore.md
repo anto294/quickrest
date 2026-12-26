@@ -40,13 +40,20 @@ program) are listed with a note: the plan's retention leaves them alone.
 
 Folders with more than 5,000 entries show the first 5,000.
 
-A file whose name holds a control character (a line break, a tab) cannot be downloaded alone:
-download its folder as an archive, or restore it.
+A file whose name holds a control character (a line break, a tab) cannot be taken alone: download its
+folder as an archive, or restore the folder.
+
+**Names that are not UTF-8**, as an old share may have them (`café.txt` written in Latin-1), are backed
+up as they are, and shown with `�` in the place of each byte that cannot be read. Such a file or folder
+is restored like the others, with its own name; a restore takes every one that is shown with the same
+name. It cannot be downloaded alone: restore it, or download the folder that holds it. The
+[restore tests](#restore-tests) leave these files out.
 
 ## Find a lost file
 
 **Find a file** (on the plan's page, or from the dashboard): type a part of the name, in any
-case, or a pattern such as `*.pdf`; choose the plan. Every version the backups hold is listed,
+case, or a pattern such as `*.pdf` or `IMG_[0-9]*`; choose the plan. A name that has brackets of its
+own (`photo[1].jpg`) is found as it is written too. Every version the backups hold is listed,
 newest first, with its size, modification time, and the backups it is in ("in the backups from
 … to …"). Download, restore or put back any version.
 
@@ -137,8 +144,9 @@ Before anything is written over files, **Preview** shows what the restore would 
 files would be added, replaced, deleted and left as they are, the first 200 by name, the data
 to write and the space free there; for a rollback, also the folders it keeps though the
 backup does not hold them. Nothing is written by a preview. The restore button
-appears only after it, and any change of a choice asks for a new one. A restore that would not
-fit in the free space is not offered.
+appears only after it, and any change of a choice asks for a new one. When the data is more than
+the free space it says so, and asks you to agree before going on: a file with holes, as the thin
+disk of a virtual machine, comes back with them and takes less than its size.
 
 A preview of a very large restore may stop after 90 seconds: it then says its numbers are
 partial, and asks you to agree before going on. A new folder can be previewed too.
@@ -166,6 +174,10 @@ command, which may mount it.
   snapshot holds files half written.
 - **Only under what the plan backs up now**, for **Where they were**: a path the plan no longer
   reads is restored into a folder instead.
+- **Never over a repository**, nor over the files of QuickRest's own state: those of this machine that
+  are inside a folder put back stay as they are, whatever is chosen for the files there, a rollback
+  included; the preview names them. A repository itself, or a part of one, is not restored over: choose
+  another folder.
 - **Hooks**: a plan may run a program [before and after](databases-snapshots-hooks.md#hooks) a
   restore in place, for example to stop a service and start it again.
 - **The audit log** names who asked, the snapshot, where it writes and what happens to the
@@ -207,8 +219,12 @@ address and its key, or the recovery key), restic alone can read them anywhere:
 ```bash
 export RESTIC_REPOSITORY=<address from the kit> RESTIC_PASSWORD=<key from the kit>
 restic snapshots
-restic restore latest --target /tmp/restore
+restic restore <ID of a snapshot> --target /tmp/restore
 ```
+
+Take the ID of a snapshot of the plan: its tag begins with `qr-plan-`, and its folders are beside it. The
+one tagged `qr-config` is QuickRest's [own configuration](../admin/keys-and-recovery.md#the-configuration-in-the-repositories),
+sealed, and it is often the newest of all: `latest` would bring back that one file.
 
 To bring QuickRest itself back after losing the machine, see
 [Keys and recovery](../admin/keys-and-recovery.md#after-losing-the-machine).
@@ -252,6 +268,8 @@ not only written. With no file in the snapshot there is nothing to prove, and th
   now**.
 - The plan then shows **Restorable · tested …** and the dashboard counts the plans restored in
   a test lately. The [report](monitoring.md#compliance-report) lists them for an audit.
+- One that fails turns the plan red until another goes well: see
+  [A damaged repository](../admin/troubleshooting.md#a-damaged-repository).
 
 ## Pin a snapshot
 
@@ -273,6 +291,10 @@ Choose snapshots, then **Delete the chosen snapshots** (admins, password again).
 delayed deletions this cannot be undone; with them the snapshots wait the delay first and
 can be kept until then (see [Safeguards](../admin/safeguards.md#delayed-deletions)). Deleted
 snapshots free their space at the next prune.
+
+They are deleted in the repository shown, and nowhere else: the plan's [copies](plans.md#copies-3-2-1)
+keep them, as long as the retention does. To leave none, delete them there too, in the plan's own
+repository first: one deleted in a copy alone is copied again by the next backup.
 
 Not possible on an append-only storage or with `PROTECT_SNAPSHOTS=true`.
 

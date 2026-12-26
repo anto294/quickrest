@@ -64,6 +64,9 @@ with its secret options. With it, the backups can be read without this install.
 - **Download** or **Print** it; keep it offline, printed, or in a password manager.
 - Click **I saved it**: QuickRest keeps the kit's fingerprint, and says **Out of date** as soon
   as a key, a repository or a storage changes. Save it again then.
+- Each repository gets its recovery key when it is made, and one that has none, as a repository that was
+  imported, after its next backup. The key is tried: a plan moved to another storage, or a repository
+  made again where it was lost, gets a new one, and the kit is then out of date.
 - Anyone with the sheet can read every backup: keep it like the keys it holds.
 
 ## The configuration in the repositories
@@ -84,7 +87,7 @@ it: they belong to the install.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| When | every night at 00:15 | a copy of the state in `backups/` of the configuration folder, root's alone |
+| When | every night at 00:15 | a copy of the state in `backups/` of the configuration folder, root's alone; on a machine that was off then, at the next start |
 | Copies kept | 14 (0 makes none, at most 365) | the newest scheduled copies |
 
 A copy is also made **before every import or restore** (the newest 5 of those stay), and by
@@ -119,7 +122,9 @@ On a **new, empty install** (no plans yet):
    Add the keys of repositories that have their own, one per line as
    `<repository ID>=<key>`, from the kit.
 4. Every plan and storage saved with it comes back. Repositories with keys of their own not
-   given are named: add their keys later on each plan's page.
+   given are named, and nothing is backed up there, nor can be restored, until their keys are
+   entered: **Enter the key** on the plan's page, or `sudo quickrest change-key PLAN --new @FILE`,
+   takes the one of the kit once it opens the repository.
 
 The schedules start again at once, and a plan whose time has passed runs: turn **Keep the
 schedules paused** on to have every plan come back with its schedule off instead (`paused:
@@ -128,9 +133,16 @@ when the folders of the new machine are to be checked first; then resume the pla
 one, or all at once from the list of plans. The history of operations starts empty (it is not
 in the repositories).
 
-### Or: an exported file, or restic alone
+**Then restore the files.** A backup that runs before they are back finds none, or a few: it ends with a
+warning, the retention removes nothing, and `quickrest restore` does not take that snapshot unless it is
+asked to. In the page choose the last one from before.
+
+### Or: an exported file, another key, or restic alone
 
 - With an **exported file** and its passphrase: Import (above), on any install.
+- With **only the recovery key** of a repository, or its own key: the configuration does not open with
+  it, the backups do. [Import the repository](../guide/plans.md#import-an-existing-repository) with that
+  key, make its snapshots the plan's, and restore.
 - **Without QuickRest**: restic with the repository's address and key from the kit reads every
   snapshot ([how](../guide/restore.md#restore-without-quickrest)).
 

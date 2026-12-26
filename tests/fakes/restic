@@ -23,6 +23,11 @@ def out(data):
     print(json.dumps(data), flush=True)
 
 
+def told(name):
+    """A name as restic's JSON has it: U+FFFD in the place of each byte that is not UTF-8."""
+    return os.fsencode(str(name)).decode("utf-8", "replace")
+
+
 def wrong(data):
     """What goes wrong is told on stderr, with --json too, as restic does."""
     print(json.dumps(data), file=sys.stderr, flush=True)
@@ -224,6 +229,16 @@ def find(data, ident, tags=()):
     return next((s for s in data["snapshots"] if s["id"].startswith(ident)), None)
 
 
+
+def missing(ident, tags):
+    """What restic says of a snapshot that find did not find."""
+    if ident == "latest":
+        said = f"snapshot filter (Paths:[] Tags:[[{' '.join(tags)}]] Hosts:[]): no snapshot found"
+    else:
+        said = f'no matching ID found for prefix "{ident}"'
+    return "Fatal: failed to find snapshot: " + said
+
+
 def scan(opts, pos):
     """Count the files of each folder as the engine's scan does: --exclude patterns are matched on names
     alone, and so are those of --apart=NAME=PATTERN, counted apart for each combination of names.
@@ -417,6 +432,13 @@ def main():
         for err in closed:
             errors += 1
             fault(err.filename, err)
+        # The files named in a file stored-again: the repository had lost parts of them.
+        lost = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "stored-again"
+        for name in lost.read_text().split() if lost.exists() else []:
+            errors += 1
+            message = f"parts of {name} not found in the repository index; storing the file again"
+            wrong({"message_type": "error", "error": {"message": message}, "during": "archival", "item": name})
+        snap["summary"] = {"total_files_processed": files, "total_bytes_processed": size}
         data["snapshots"].append(snap)
         save(folder, data)
         out({"message_type": "status", "percent_done": 1, "total_files": files, "files_done": files, "total_bytes": size, "bytes_done": size})
@@ -439,12 +461,17 @@ def main():
         tags = opts.get("tag", [])
         found = [s for s in data["snapshots"] if all(t in s["tags"] for t in tags)]
         if "latest" in opts:
-            found = found[-int(opts["latest"][0]):]
+            # As restic does: the last ones of each machine and set of folders.
+            groups = {}
+            for one in found:
+                groups.setdefault((one["hostname"], tuple(one["paths"])), []).append(one["id"])
+            last = {id for ids in groups.values() for id in ids[-int(opts["latest"][0]):]}
+            found = [one for one in found if one["id"] in last]
         out(found)
     elif command == "ls":
         snap = find(data, pos[0], opts.get("tag", []))
         if snap is None:
-            print("Fatal: no matching ID found", file=sys.stderr)
+            print(missing(pos[0], opts.get("tag", [])), file=sys.stderr)
             sys.exit(1)
         if len(pos) == 1:
             # The whole snapshot, every file with its size and time (nanoseconds, UTC).
@@ -454,8 +481,8 @@ def main():
                 if entry.is_file():
                     ns = entry.stat().st_mtime_ns
                     stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ns // 10**9)) + ".%09d+00:00" % (ns % 10**9)
-                    inner = "/" + str(entry.relative_to(root))
-                    out({"name": entry.name, "type": "file", "path": inner, "size": entry.stat().st_size, "mtime": stamp, "struct_type": "node"})
+                    inner = "/" + told(entry.relative_to(root))
+                    out({"name": told(entry.name), "type": "file", "path": inner, "size": entry.stat().st_size, "mtime": stamp, "struct_type": "node"})
             return
         base = folder / "data" / snap["id"] / pos[1].lstrip("/")
         out({**snap, "struct_type": "snapshot"})
@@ -463,17 +490,17 @@ def main():
         # of its own), then what a folder holds; nothing for a path that is not there.
         if pos[1].strip("/") and (base.is_dir() or base.is_file()):
             kind = "dir" if base.is_dir() else "file"
-            out({"name": base.name, "type": kind, "path": "/" + pos[1].strip("/"), "size": base.stat().st_size if kind == "file" else None, "struct_type": "node"})
+            out({"name": told(base.name), "type": kind, "path": told("/" + pos[1].strip("/")), "size": base.stat().st_size if kind == "file" else None, "struct_type": "node"})
         if base.is_dir():
-            for entry in sorted(base.iterdir()):
-                inner = "/" + str(entry.relative_to(folder / "data" / snap["id"]))
+            for entry in sorted(base.rglob("*") if "recursive" in opts else base.iterdir()):
+                inner = "/" + told(entry.relative_to(folder / "data" / snap["id"]))
                 kind = "dir" if entry.is_dir() else "file"
-                out({"name": entry.name, "type": kind, "path": inner, "size": entry.stat().st_size if kind == "file" else None, "struct_type": "node"})
+                out({"name": told(entry.name), "type": kind, "path": inner, "size": entry.stat().st_size if kind == "file" else None, "struct_type": "node"})
     elif command == "diff":
         # The changes from the first snapshot to the second, then the statistics.
         first, second = find(data, pos[0]), find(data, pos[1])
         if first is None or second is None:
-            print("Fatal: no matching ID found", file=sys.stderr)
+            print(missing(pos[0], opts.get("tag", [])), file=sys.stderr)
             sys.exit(1)
 
         def files(snap):
@@ -510,7 +537,7 @@ def main():
         # JSON array. As restic: a pattern with a / matches the path, one without matches
         # any folder of it, so every entry inside a matching folder is listed too.
         import fnmatch
-        pattern = pos[0]
+        import re
         fold = "ignore-case" in opts
         wanted = opts.get("snapshot", [])
         answer = []
@@ -520,10 +547,12 @@ def main():
             root = folder / "data" / snap["id"]
             matches = []
             for entry in sorted(root.rglob("*")) if root.is_dir() else []:
-                inner = "/" + str(entry.relative_to(root))
-                names = [inner] if "/" in pattern else inner.strip("/").split("/")
-                fit = lambda name: fnmatch.fnmatchcase(name.lower() if fold else name, pattern.lower() if fold else pattern)
-                if any(fit(name) for name in names):
+                inner = "/" + told(entry.relative_to(root))
+                same = lambda text: text.lower() if fold else text
+                # A character made plain ("\\[") is a set of that one alone for fnmatch.
+                fit = lambda name, pattern: fnmatch.fnmatchcase(same(name), re.sub(r"\\(.)", r"[\1]", same(pattern)))
+                names = lambda pattern: [inner] if "/" in pattern else inner.strip("/").split("/")
+                if any(fit(name, pattern) for pattern in pos for name in names(pattern)):
                     kind = "dir" if entry.is_dir() else "file"
                     matches.append({"path": inner, "type": kind, "size": entry.stat().st_size if kind == "file" else 0, "mtime": "2026-01-01T00:00:00Z"})
             if matches:
@@ -660,7 +689,7 @@ def main():
             save(folder, data)
             return
         tags = opts.get("tag", [])
-        mine = [s for s in data["snapshots"] if all(t in s["tags"] for t in tags)]
+        mine = sorted((s for s in data["snapshots"] if all(t in s["tags"] for t in tags)), key=lambda s: s["time"])
         keep_last = int(opts.get("keep-last", ["0"])[0] or 0)
         keep = mine[-keep_last:] if keep_last else mine
         # As restic: a snapshot with a tag of --keep-tag is kept whatever the counts.
@@ -678,8 +707,10 @@ def main():
         # "original", else its ID) and the same tags is; a tag changed makes it copied again.
         first = lambda s: (s.get("original") or s["id"], tuple(sorted(s["tags"])))
         have = {first(s) for s in data["snapshots"]}
+        # Those named, else those with the tags.
+        chosen = lambda s: any(s["id"].startswith(p) for p in pos) if pos else all(t in s["tags"] for t in tags)
         for snap in source["snapshots"]:
-            if all(t in snap["tags"] for t in tags) and first(snap) not in have:
+            if chosen(snap) and first(snap) not in have:
                 data["snapshots"].append(snap)
                 shutil.copytree(source_folder / "data" / snap["id"], folder / "data" / snap["id"], dirs_exist_ok=True)
                 print(f"snapshot {snap['id'][:8]} copied")
@@ -710,6 +741,11 @@ def main():
         print(f"modified {changed} snapshots" if changed else "no snapshots were modified")
     elif command == "stats":
         out({"total_size": 1234, "total_uncompressed_size": 2000, "snapshots_count": len(data["snapshots"]), "compression_ratio": 1.6})
+    elif command == "repair" and pos[:1] == ["packs"]:
+        # A copy of each pack where it runs, as the real one, and where that was.
+        for ident in pos[1:]:
+            Path(f"pack-{ident}").write_text("a pack")
+        print(f"saved {len(list(Path().glob('pack-*')))} packs in {Path.cwd()}")
     elif command in ("prune", "check"):
         print(f"{command} done")
     else:

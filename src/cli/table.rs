@@ -64,7 +64,7 @@ pub const CREATE: Choice = Choice {
 pub const SNAPSHOT: Choice = Choice {
     name: "snapshot",
     value: "ID",
-    does: "the snapshot, from quickrest snapshots (default: the newest)",
+    does: "the snapshot, from quickrest snapshots (default: the newest, when it lacks nothing)",
 };
 /// --to.
 pub const TO: Choice = Choice {

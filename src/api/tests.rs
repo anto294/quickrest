@@ -55,7 +55,12 @@ pub async fn start(dir: &FsPath, peers: Option<Vec<u32>>, protect: bool) -> Core
 
 /// Start a core API as start does, its configuration as code in declared.
 pub async fn start_with(dir: &FsPath, peers: Option<Vec<u32>>, protect: bool, declared: Option<PathBuf>) -> Core {
-    let store = Arc::new(store_in(dir));
+    start_on(store_in(dir), dir, peers, protect, declared).await
+}
+
+/// Start a core API as start_with does, on a store in dir with roots of its own.
+async fn start_on(store: Store, dir: &FsPath, peers: Option<Vec<u32>>, protect: bool, declared: Option<PathBuf>) -> Core {
+    let store = Arc::new(store);
     if store.broken().is_none() {
         store.set_global_key("global-key-123").await.unwrap();
     }
@@ -227,7 +232,7 @@ fn names_and_globs() {
         ("a\\b", "*a\\\\b*"),
         ("end\\", "*end\\\\*"),
     ] {
-        assert_eq!(find_pattern(typed).as_deref(), Some(pattern), "{typed}");
+        assert_eq!(find_patterns(typed).unwrap()[0], pattern, "{typed}");
     }
     for (typed, name) in [
         ("report [draft", "My report [draft 2].txt"),
@@ -236,10 +241,24 @@ fn names_and_globs() {
         ("a\\b", "xa\\bx"),
         ("end\\", "the end\\"),
     ] {
-        assert!(name_matches(&find_pattern(typed).unwrap(), name), "{typed} {name}");
+        assert!(name_matches(&find_patterns(typed).unwrap()[0], name), "{typed} {name}");
     }
-    for typed in ["", "  ", "-x", "a\nb"] {
-        assert_eq!(find_pattern(typed), None, "{typed}");
+    // A set that may be a part of the name is looked for as it is written too; nothing else is twice.
+    for (typed, plain) in [
+        ("photo[1].jpg", "*photo\\[1].jpg*"),
+        ("*[1].jpg", "*\\[1].jpg"),
+        ("/srv/[a-c]/x", "*/srv/\\[a-c]/x*"),
+    ] {
+        assert_eq!(find_patterns(typed).unwrap()[1..], [plain], "{typed}");
+    }
+    assert!(name_matches(&find_patterns("photo[1].jpg").unwrap()[1], "Photo[1].jpg"));
+    for typed in ["doc", "*.jpg", "a?c", "report [draft", "\\[1]"] {
+        assert_eq!(find_patterns(typed).unwrap().len(), 1, "{typed}");
+    }
+    // One that starts with a dash is no option: it comes after "--".
+    assert_eq!(find_patterns("-x").unwrap(), ["*-x*"]);
+    for typed in ["", "  ", "a\nb"] {
+        assert_eq!(find_patterns(typed), None, "{typed}");
     }
     // Many stars against a long name that never matches: at once.
     let started = Instant::now();
@@ -646,6 +665,35 @@ async fn repositories_plans_and_operations() {
     let board = parsed(&call(socket, "GET", "/api/v1/dashboard", &[], "").await.2);
     assert_eq!(board["plans"][0]["state"], "warned");
     core.parts.history.remove(&[made]).unwrap();
+    // A check that found errors: said in the status, on the dashboard and in the metrics.
+    let mut look = crate::history::OpRow {
+        kind: "check".into(),
+        repo: Some(id.clone()),
+        trigger: "schedule".into(),
+        status: "failed".into(),
+        queued: history::now(),
+        error_code: Some("repo_damaged".into()),
+        ..Default::default()
+    };
+    let metric = async || {
+        let metrics = String::from_utf8(call(socket, "GET", "/metrics", &[], "").await.2).unwrap();
+        let line = metrics.lines().find(|line| line.starts_with("quickrest_check_last_status{"));
+        line.map(|line| line.rsplit(' ').next().unwrap().to_string())
+    };
+    let was = metric().await;
+    let failed = core.parts.history.add(&look).unwrap();
+    core.parts.history.update(failed, &look, None).unwrap();
+    let status = parsed(&call(socket, "GET", "/api/v1/status", &[], "").await.2);
+    let told = &status["plans"][0]["doubts"][0];
+    assert_eq!((&told["id"], &told["damaged"]), (&json!(failed), &json!(true)), "{status}");
+    let board = parsed(&call(socket, "GET", "/api/v1/dashboard", &[], "").await.2);
+    assert_eq!(board["plans"][0]["state"], "damaged");
+    assert_eq!(metric().await.as_deref(), Some("2"));
+    look.status = SUCCESS.into();
+    core.parts.history.update(failed, &look, None).unwrap();
+    assert_eq!(metric().await.as_deref(), Some("0"));
+    core.parts.history.remove(&[failed]).unwrap();
+    assert_eq!(metric().await, was);
     // Snapshots, listing, download, restore.
     let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots?meta=1"), &[], "").await;
     let listed = parsed(&body);
@@ -794,7 +842,7 @@ async fn repositories_plans_and_operations() {
         found["found"].as_array().unwrap().iter().all(|f| f["type"] == "dir"),
         "{found}"
     );
-    for pattern in ["", "-x", "%0A", &"a".repeat(201)] {
+    for pattern in ["", "%0A", &"a".repeat(201)] {
         assert_eq!(
             call(socket, "GET", &format!("/api/v1/repos/{id}/find?pattern={pattern}"), &[], "")
                 .await
@@ -1483,6 +1531,224 @@ async fn repositories_plans_and_operations() {
         404
     );
     core.stop.cancel();
+}
+
+/// The repositories of this machine among the folders of a plan are told where they matter: with the plan,
+/// in the count of a draft, and before a restore, which does not go over them.
+#[tokio::test]
+async fn the_repositories_among_the_files_are_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let top = std::fs::canonicalize(dir.path()).unwrap();
+    let at = |name: &str| top.join(name).to_string_lossy().into_owned();
+    let srv = vec![at("srv")];
+    let roots = crate::config::Roots {
+        backup: srv.clone(),
+        restore: vec![at("restore")],
+        inplace: srv.clone(),
+        repo: srv.clone(),
+    };
+    for name in ["srv/docs", "srv/backups"] {
+        std::fs::create_dir_all(top.join(name)).unwrap();
+    }
+    std::fs::write(top.join("srv/docs/a.txt"), "hello").unwrap();
+    let core = start_on(crate::store::tests::store_with(&top, roots), &top, None, false, None).await;
+    let socket = &core.socket;
+    let document = json!({"name": "Disk", "kind": "local", "location": at("srv/backups")}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+    let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+    let mut document = json!({"name": "All", "storage": storage, "path": "own", "paths": srv, "forget": false});
+    let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document.to_string()).await;
+    assert_eq!(status, 201, "{}", parsed(&body));
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    let own = at("srv/backups/own");
+    let held = json!([{"path": own, "plan": id, "left_out": true}]);
+    let config = parsed(&call(socket, "GET", "/api/v1/config", &[], "").await.2);
+    assert_eq!(config["plans"][0]["repositories"], held);
+    document["id"] = json!(id);
+    let (_, _, body) = call(socket, "POST", "/api/v1/plans/dry-run", &[], &document.to_string()).await;
+    assert_eq!(parsed(&body)["repositories"], held, "{}", parsed(&body));
+    let (status, _, _) = call(socket, "POST", &format!("/api/v1/plans/{id}/run"), &[], "").await;
+    assert_eq!(status, 202);
+    idle(&core).await;
+    let restore = json!({"snapshot": "latest", "paths": srv, "into": "in_place", "existing": "replace"}).to_string();
+    let path = format!("/api/v1/repos/{id}/restore/preview");
+    let (status, _, body) = call(socket, "POST", &path, &[], &restore).await;
+    assert_eq!(
+        (status, parsed(&body)["untouched"].clone()),
+        (200, json!([own])),
+        "{}",
+        parsed(&body)
+    );
+}
+
+/// A file is found by a pattern that starts with a dash, which is no option of the engine.
+#[tokio::test]
+async fn a_name_that_starts_with_a_dash_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let store = &core.parts.store;
+    std::fs::write(dir.path().join("data/-x.txt"), "x").unwrap();
+    let disk = crate::store::tests::local_storage(store, dir.path(), "disk").await;
+    let plan = crate::store::tests::plan_on(store, dir.path(), &disk, "main", json!({}))
+        .await
+        .id;
+    let made = test_and_record(&core.parts, &plan, true).await;
+    assert_eq!(made["state"], "ok");
+    let (status, _, _) = call(&core.socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await;
+    assert_eq!(status, 202);
+    idle(&core).await;
+    let (status, _, body) = call(
+        &core.socket,
+        "GET",
+        &format!("/api/v1/repos/{plan}/find?pattern=-x*"),
+        &[],
+        "",
+    )
+    .await;
+    let found = parsed(&body);
+    assert_eq!((status, found["found"].as_array().map(Vec::len)), (200, Some(1)), "{found}");
+}
+
+/// The own key of a repository that was brought back without it is asked for: one made at random would open
+/// nothing.
+#[tokio::test]
+async fn a_key_that_is_missing_is_not_made_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let store = &core.parts.store;
+    let disk = crate::store::tests::local_storage(store, dir.path(), "disk").await;
+    let plan = crate::store::tests::plan_on(store, dir.path(), &disk, "main", json!({}))
+        .await
+        .id;
+    store.edit_config(|config| {
+        config.plans[0].own_key = true;
+        config.repos[0].own_key = true;
+    });
+    let path = format!("/api/v1/repos/{plan}/key");
+    let (status, _, body) = call(
+        &core.socket,
+        "POST",
+        &path,
+        &[(HEADER_REAUTH, "1")],
+        "{\"use_global\": false}",
+    )
+    .await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("own_key_missing")));
+}
+
+/// A plan saved with other folders, or filters, is not compared with what the repository has, where nothing
+/// is remembered of its backups; saved with another schedule, it is.
+#[tokio::test]
+async fn other_files_are_not_measured_by_the_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let store = &core.parts.store;
+    let disk = crate::store::tests::local_storage(store, dir.path(), "disk").await;
+    let plan = crate::store::tests::plan_on(store, dir.path(), &disk, "main", json!({})).await;
+    let kept = || store.history.get_meta(&format!("stood:{}", plan.id)).unwrap();
+    let save = async |change: Value| {
+        let mut document = serde_json::to_value(store.config().plan(&plan.id).unwrap()).unwrap();
+        document.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        let path = format!("/api/v1/plans/{}", plan.id);
+        let (status, _, body) = call(&core.socket, "PUT", &path, &[], &document.to_string()).await;
+        assert_eq!(status, 200, "{}", parsed(&body));
+    };
+    save(json!({"schedule": "0 5 * * *"})).await;
+    assert_eq!(kept(), None);
+    save(json!({"excludes": ["*.iso"]})).await;
+    let stood: Value = serde_json::from_str(&kept().unwrap()).unwrap();
+    assert_eq!(stood["files"], 0);
+}
+
+/// A repository made again where one was lost is a new one: it was never tested, and the configuration goes
+/// into it with the next backup. It was said to be restorable, and had no configuration to bring back.
+#[tokio::test]
+async fn a_repository_made_again_starts_afresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&location).unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    std::fs::write(dir.path().join("data/a.txt"), "hello").unwrap();
+    let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+    let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    let document = json!({"name": "R", "storage": storage, "path": "r", "paths": [data]}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    let make = async |what: &str| {
+        let (status, _, body) = call(socket, "POST", what, &[], "").await;
+        assert_eq!(status, 202, "{what}: {}", parsed(&body));
+        idle(&core).await;
+    };
+    let tested = async || {
+        let status = parsed(&call(socket, "GET", "/api/v1/status", &[], "").await.2);
+        status["plans"][0]["verified"].is_object()
+    };
+    let configurations = || {
+        let text = std::fs::read_to_string(dir.path().join("repos/disk/r/repo.json")).unwrap();
+        let repo: Value = serde_json::from_str(&text).unwrap();
+        let all = repo["snapshots"].as_array().unwrap().clone();
+        all.iter().filter(|one| one["tags"] == json!(["qr-config"])).count()
+    };
+    idle(&core).await;
+    let (backup, verify) = (format!("/api/v1/plans/{id}/run"), format!("/api/v1/repos/{id}/verify"));
+    make(&backup).await;
+    make(&verify).await;
+    assert!(tested().await);
+    assert_eq!(configurations(), 1);
+    std::fs::remove_dir_all(dir.path().join("repos/disk/r")).unwrap();
+    let path = format!("/api/v1/repos/{id}/test");
+    let (_, _, body) = call(socket, "POST", &path, &[], "").await;
+    assert_eq!(parsed(&body)["code"], "repo_missing");
+    assert!(tested().await, "it may be back");
+    let (_, _, body) = call(socket, "POST", &path, &[], &json!({"create": true}).to_string()).await;
+    assert_eq!(parsed(&body)["state"], "ok");
+    idle(&core).await;
+    assert!(!tested().await);
+    make(&backup).await;
+    assert_eq!(configurations(), 1);
+}
+
+/// The kit has the recovery key of the repository that a plan has now: of the one made where it was moved,
+/// and of one that was there already. It had that of the first, which does not open them.
+#[tokio::test]
+async fn the_kit_follows_a_plan_that_is_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&location).unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+    let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    let at = |path: &str| json!({"name": "R", "storage": storage, "path": path, "paths": [data]}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &at("first")).await;
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    let mut keys = Vec::new();
+    for (path, made) in [("first", 1), ("second", 2), ("first", 3), ("first", 3)] {
+        let (status, _, body) = call(socket, "PUT", &format!("/api/v1/plans/{id}"), &[], &at(path)).await;
+        assert_eq!(status, 200, "{}", parsed(&body));
+        idle(&core).await;
+        let (_, _, body) = call(socket, "POST", "/api/v1/recovery-kit", &[(HEADER_REAUTH, "1")], "").await;
+        let repo = &parsed(&body)["repositories"][0];
+        assert!(repo["url"].as_str().unwrap().ends_with(path));
+        let key = repo["recovery_key"].as_str().unwrap().to_string();
+        let place = core.parts.store.config().repo(&id).unwrap().clone();
+        let mut target = core.parts.store.target(&place, None).unwrap();
+        target.password.clone_from(&key);
+        let never = CancellationToken::new();
+        let opened = core.parts.restic.json(&target, &["cat", "config"], &never).await;
+        assert!(opened.is_ok(), "{path}: the key of the kit does not open it");
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+        assert_eq!(keys.len(), made, "{path}");
+    }
 }
 
 #[tokio::test]
@@ -3501,6 +3767,52 @@ async fn disk_plugged_in_when_needed() {
             .iter()
             .any(|l| l.text.contains("Usb: 2 backups done, 0 failed; it can be unplugged"))
     );
+    // Away again when its restore tests are due: they are not made then, and are when it is back, of
+    // the copy too; those of the storage that was there all the time are not.
+    crate::disks::tests::unplug(&paths, "sdb1", 17);
+    assert!(core.parts.engine.waits_for_disk(&docs).is_some());
+    let copy = core.parts.store.config().plan(&mail).unwrap().replicas[0].id.clone();
+    let ran = |repo: &str| core.parts.history.get_meta(&format!("ran:verify:{repo}")).unwrap();
+    for repo in [&docs, &copy, &mail] {
+        core.parts.history.set_meta(&format!("ran:verify:{repo}"), "0").unwrap();
+    }
+    let scheduler = crate::scheduler::Scheduler::new(Arc::clone(&core.parts.engine), None);
+    scheduler.missed().await;
+    idle(&core).await;
+    assert_eq!((ran(&docs).as_deref(), ran(&copy).as_deref()), (Some("0"), Some("0")));
+    assert_ne!(ran(&mail).as_deref(), Some("0"), "its storage is here");
+    // One that is due again there is the schedule's, not the plug's of another disk.
+    core.parts.history.set_meta(&format!("ran:verify:{mail}"), "0").unwrap();
+    crate::disks::tests::usb(&paths, "sdb1", 17, "2f6c1b2e-9a7d");
+    std::fs::write(
+        &paths.mountinfo,
+        format!("81 1 8:17 / {} rw - ext4 /dev/sdb1 rw\n", location.to_string_lossy()),
+    )
+    .unwrap();
+    let last = core.parts.history.list(&history::Filter::default(), None, 1).unwrap()[0].id;
+    Arc::clone(&core.parts.disks).plug(&core.parts, &storage).await;
+    idle(&core).await;
+    let ops = parsed(&call(socket, "GET", "/api/v1/operations?limit=10", &[], "").await.2);
+    let mut made: Vec<(String, String)> = ops
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|op| op["id"].as_i64().unwrap() > last)
+        .map(|op| {
+            assert_eq!((&op["trigger"], &op["status"]), (&json!("plug"), &json!(SUCCESS)), "{ops}");
+            (op["kind"].as_str().unwrap().into(), op["repo"].as_str().unwrap().into())
+        })
+        .collect();
+    made.sort();
+    let mut wanted = vec![
+        ("backup".to_string(), docs.clone()),
+        ("backup".into(), mail.clone()),
+        ("verify".into(), docs.clone()),
+        ("verify".into(), copy.clone()),
+    ];
+    wanted.sort();
+    assert_eq!(made, wanted, "{ops}");
+    assert!([&docs, &copy].iter().all(|repo| ran(repo).as_deref() != Some("0")));
 }
 
 /// Roles: a viewer reads and changes nothing, an operator runs, a restorer browses, and a
@@ -3881,6 +4193,36 @@ async fn a_storage_on_the_disk_of_the_files_is_told() {
     }
     copies.sort_unstable();
     assert_eq!(copies, ["mine false", "near false", "share true"]);
+}
+
+/// A history that could not be read is a new one: the page says so, and where the old one is, for a week.
+#[tokio::test]
+async fn a_history_begun_again_is_told_for_a_week() {
+    let dir = tempfile::tempdir().unwrap();
+    let told = async |core: &Core| {
+        let status = parsed(&call(&core.socket, "GET", "/api/v1/status", &[], "").await.2);
+        status["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["code"] == "history_damaged")
+    };
+    let core = start(dir.path(), None, false).await;
+    assert!(!told(&core).await);
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("history.db"), "what a power cut left of a database").unwrap();
+    let core = start(other.path(), None, false).await;
+    assert!(told(&core).await);
+    let system = parsed(&call(&core.socket, "GET", "/api/v1/system", &[], "").await.2);
+    assert_eq!(
+        system["checks"][1],
+        json!({"code": "history_damaged", "params": {"file": "history.db.broken"}})
+    );
+    assert!(other.path().join("history.db.broken").is_file());
+    let day = 86400.0;
+    assert!(damage(Some(1000.0), 1000.0 + 6.9 * day).is_some());
+    assert_eq!(damage(Some(1000.0), 1000.0 + 7.1 * day), None);
+    assert_eq!(damage(None, 1000.0), None);
 }
 
 /// The status that no longer tells a backup as running tells it as the plan's last one: a page

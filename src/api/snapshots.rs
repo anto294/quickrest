@@ -145,6 +145,9 @@ pub(super) fn snapshot_and_path(query: &HashMap<String, String>) -> Result<(Stri
 /// does not hold is `path_missing`, and one that is not a folder `path_not_folder`: restic
 /// prints nothing for the first and the entry alone for the second, and an empty list would say
 /// of both "a folder with nothing in it".
+///
+/// One with a name that is not UTF-8 (restoring::untold) cannot be asked for: it is looked for in all
+/// that the folder above it holds, by the name that was shown.
 pub(super) async fn get_ls(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -175,6 +178,12 @@ pub(super) async fn get_ls(
             own = Some(data.get("type").and_then(Value::as_str).unwrap_or_default().to_string());
             return;
         }
+        if node_path
+            .rsplit_once('/')
+            .is_some_and(|(folder, _)| folder != path.trim_end_matches('/'))
+        {
+            return;
+        }
         if entries.len() >= LS_LIMIT {
             truncated = true;
             return;
@@ -188,8 +197,10 @@ pub(super) async fn get_ls(
         }));
     };
     let mut args = vec!["ls".to_string(), "--json".into()];
+    let from = restoring::told_above(&path);
+    args.extend((from != path).then(|| "--recursive".to_string()));
     args.extend(latest_filter(&snapshot, &repo_plan(parts, &id)));
-    args.extend(["--".into(), snapshot, path.clone()]);
+    args.extend(["--".into(), snapshot, from.to_string()]);
     let result = {
         let _shared = match read_repo(parts, &id, &mut target).await {
             Ok(shared) => shared,
@@ -412,6 +423,10 @@ pub(super) async fn get_download(
         if code != EXIT_OK {
             let text = redact.apply(&String::from_utf8_lossy(&errors.await.unwrap_or_default()));
             let err = ResticError::exited(&text, code, "restic_failed");
+            // It is there, and a restore takes it.
+            if restoring::untold(&path) && err.text.contains(crate::restic::NOT_IN_SNAPSHOT) {
+                return error(404, "name_untold");
+            }
             return restic_error(&err.code, &err.text);
         }
     }
@@ -496,7 +511,8 @@ async fn restore_asked(parts: &Parts, id: &str, body: &Bytes) -> Result<Request,
     };
     let request = Request::parse(&read_json(body)?).map_err(|code| error(400, code))?;
     let (asked, plan, roots) = (request.clone(), config.plan(&repo.plan).cloned(), parts.store.roots.clone());
-    let looked = blocking(move || restoring::runs(&asked, plan.as_ref(), &roots, false)).await?;
+    let held = parts.engine.in_use().await.map_err(|err| error(500, err.code()))?;
+    let looked = blocking(move || restoring::runs(&asked, plan.as_ref(), &roots, &held, false)).await?;
     looked.map_err(|err| error(400, err.code))?;
     // The plan's own command may mount what is away: then the restore itself looks, after it.
     let plan = config.plan(&repo.plan);
@@ -582,7 +598,10 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
     let config = parts.store.config();
     let plan_id = repo_plan(parts, &id);
     let (asked, plan, roots) = (request.clone(), config.plan(&plan_id).cloned(), parts.store.roots.clone());
-    let runs = match blocking(move || restoring::runs(&asked, plan.as_ref(), &roots, false)).await {
+    let Ok(held) = parts.engine.in_use().await else {
+        return error(500, "internal_error");
+    };
+    let runs = match blocking(move || restoring::runs(&asked, plan.as_ref(), &roots, &held, false)).await {
         Ok(Ok(runs)) => runs,
         Ok(Err(err)) => return error(400, err.code),
         Err(response) => return response,
@@ -664,6 +683,7 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
         "truncated": seen.truncated,
         "partial": partial,
         "spared": spared_all,
+        "untouched": runs.iter().flat_map(|run| &run.apart).collect::<Vec<_>>(),
     }))
     .into_response()
 }
@@ -1056,40 +1076,42 @@ pub(super) async fn post_maintain(State(app): State<App>, Path(id): Path<String>
 }
 
 // ---------------------------
-//   find_pattern
+//   find_patterns
 // ---------------------------
-/// The pattern restic find gets for what was typed: a name part becomes *part*, a glob
-/// stays; None when unusable.
+/// The patterns restic find gets for what was typed: a name part becomes *part*, a glob stays; None
+/// when unusable.
 ///
 /// restic refuses a broken pattern, and a name may well hold what breaks one ("report
 /// [draft"): a `[` that opens no set, and a `\` that is not before a character it makes
-/// plain, are taken as themselves.
-pub(super) fn find_pattern(typed: &str) -> Option<String> {
+/// plain, are taken as themselves. So it may hold what is a set too ("photo[1].jpg", as browsers name
+/// a second download): then it is looked for both ways, as a set and as it is written.
+pub(super) fn find_patterns(typed: &str) -> Option<Vec<String>> {
     let typed = typed.trim();
-    if typed.is_empty()
-        || typed.chars().count() > FIND_PATTERN_MAX
-        || typed.starts_with('-')
-        || typed.chars().any(char::is_control)
-    {
+    if typed.is_empty() || typed.chars().count() > FIND_PATTERN_MAX || typed.chars().any(char::is_control) {
         return None;
     }
     let typed: Vec<char> = typed.chars().collect();
-    let (mut pattern, mut glob, mut at) = (String::new(), false, 0);
-    while at < typed.len() {
-        let taken = match typed[at] {
-            '[' => set_length(&typed[at..]),
-            '\\' => typed.get(at + 1).filter(|c| "*?[\\".contains(**c)).map(|_| 2),
-            _ => Some(1),
-        };
-        if taken.is_none() {
-            pattern.push('\\');
+    let read = |sets: bool| {
+        let (mut pattern, mut glob, mut at) = (String::new(), false, 0);
+        while at < typed.len() {
+            let taken = match typed[at] {
+                '[' => set_length(&typed[at..]).filter(|_| sets),
+                '\\' => typed.get(at + 1).filter(|c| "*?[\\".contains(**c)).map(|_| 2),
+                _ => Some(1),
+            };
+            if taken.is_none() {
+                pattern.push('\\');
+            }
+            glob |= matches!(typed[at], '*' | '?' | '[') && taken.is_some();
+            let next = at + taken.unwrap_or(1);
+            pattern.extend(&typed[at..next]);
+            at = next;
         }
-        glob |= matches!(typed[at], '*' | '?' | '[') && taken.is_some();
-        let next = at + taken.unwrap_or(1);
-        pattern.extend(&typed[at..next]);
-        at = next;
-    }
-    Some(if glob { pattern } else { format!("*{pattern}*") })
+        if glob { pattern } else { format!("*{pattern}*") }
+    };
+    let mut patterns = vec![read(true), read(false)];
+    patterns.dedup();
+    Some(patterns)
 }
 
 // ---------------------------
@@ -1218,7 +1240,7 @@ pub(super) async fn get_find(
         Ok(target) => target,
         Err(response) => return response,
     };
-    let Some(pattern) = find_pattern(self::query(&query, "pattern")) else {
+    let Some(patterns) = find_patterns(self::query(&query, "pattern")) else {
         return error(400, "pattern_invalid");
     };
     // The whole search keeps to FIND_TIME, the wait for the repository and its list included.
@@ -1244,13 +1266,14 @@ pub(super) async fn get_find(
         .filter_map(|s| Some((made(s), s["id"].as_str()?.to_string())))
         .collect();
     snapshots.sort_unstable_by(|a, b| b.cmp(a));
-    let own_name = !pattern.contains('/');
+    let own_name = !patterns[0].contains('/');
     let mut found = Vec::new();
     let mut truncated = false;
     'batches: for batch in snapshots.chunks(FIND_BATCH) {
         let mut args = vec!["find".to_string(), "--ignore-case".to_string()];
         args.extend(batch.iter().map(|(_, id)| format!("--snapshot={id}")));
-        args.extend(["--".to_string(), pattern.clone()]);
+        args.push("--".to_string());
+        args.extend(patterns.iter().cloned());
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let data = match tokio::time::timeout_at(deadline, parts.restic.json(&target, &args, &cancel)).await {
             Ok(Ok(data)) => data,
@@ -1282,7 +1305,8 @@ pub(super) async fn get_find(
             };
             for item in snapshot.get("matches").and_then(Value::as_array).into_iter().flatten() {
                 let path = item.get("path").and_then(Value::as_str).unwrap_or_default();
-                if own_name && !name_matches(&pattern, path.rsplit('/').next().unwrap_or(path)) {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                if own_name && !patterns.iter().any(|pattern| name_matches(pattern, name)) {
                     continue;
                 }
                 if found.len() >= LS_LIMIT {

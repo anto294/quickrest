@@ -95,7 +95,7 @@ use self::snapshots::{
     post_restore_preview, post_unpin_snapshot,
 };
 #[cfg(test)]
-use self::snapshots::{download_name, find_pattern, made, name_matches};
+use self::snapshots::{download_name, find_patterns, made, name_matches};
 use self::state::{
     delete_state_copy, get_state_copies, post_state_copy, post_state_copy_restore, post_state_export, post_state_import,
 };
@@ -154,6 +154,8 @@ const STOP_WITH_CLIENT: &[&str] = &["/api/v1/plans/dry-run", "/api/v1/repos/{rep
 const PREVIEW_TIME: Duration = Duration::from_secs(90);
 /// Removing more operations than this at once is refused.
 pub const OPERATIONS_REMOVE_MAX: usize = 500;
+/// For how long it is told that the history was damaged and is a new one, in seconds: a week.
+const DAMAGE_TOLD: f64 = 7.0 * 86400.0;
 /// The IDs named one by one in the audit line of a removal; the rest are counted.
 const AUDIT_IDS: usize = 20;
 /// Removing more snapshots than this at once is refused.
@@ -798,6 +800,7 @@ async fn get_status(State(app): State<App>) -> Response {
     // Everything that reads a file or the history waits off the event loop: a copy of the
     // history (VACUUM INTO) can hold the database for seconds.
     let (updates, store, host) = (Arc::clone(&parts.updates), Arc::clone(&parts.store), parts.host.clone());
+    let notifier = Arc::clone(&parts.notifier);
     let reads = blocking(move || {
         let plans = config
             .plans
@@ -811,14 +814,17 @@ async fn get_status(State(app): State<App>) -> Response {
                     .ok()
                     .flatten()
                     .and_then(|v| serde_json::from_str::<Value>(&v).ok());
-                json!({"id": plan.id, "last": last, "last_good": good, "next": next, "verified": verified})
+                let doubts = dashboard::doubts_told(&config, &history, &plan.id).unwrap_or_else(|_| json!([]));
+                let lacks = crate::engine::lacks(&history, &plan.id);
+                json!({"id": plan.id, "last": last, "last_good": good, "next": next, "verified": verified, "doubts": doubts, "lacks": lacks})
             })
             .collect::<Vec<_>>();
         let kit = recovery::state(&store.config(), &store.vault(), &host);
-        (plans, kit, cron::zone(), updates.status(), store.revision())
+        let undelivered = notifier.undelivered();
+        (plans, kit, cron::zone(), updates.status(), store.revision(), undelivered)
     })
     .await;
-    let Ok((plans, kit, zone, update, revision)) = reads else {
+    let Ok((plans, kit, zone, update, revision, undelivered)) = reads else {
         return error(500, "internal_error");
     };
     Json(json!({
@@ -832,6 +838,7 @@ async fn get_status(State(app): State<App>) -> Response {
         "delete_delay": parts.engine.delete_delay(),
         "deletions": deletions_waiting(&parts),
         "recovery_kit": kit,
+        "undelivered": undelivered,
         "log_seq": parts.logs.last_seq(),
         "zone": zone,
         "update": update,
@@ -850,8 +857,16 @@ fn next_run(plan: &crate::config::Plan, now: f64) -> Option<i64> {
     cron::parse(schedule).ok()?.next(now)
 }
 
+/// For the page, that the history was damaged: the one there is was begun in its place, not longer ago than
+/// DAMAGE_TOLD.
+fn damage(begun: Option<f64>, now: f64) -> Option<Value> {
+    begun.filter(|begun| now - begun < DAMAGE_TOLD)?;
+    let file = format!("{}{}", crate::consts::HISTORY_DB, history::BROKEN);
+    Some(json!({"code": "history_damaged", "params": {"file": file}}))
+}
+
 /// The checks made at the start that still hold: a configuration mended since (an import,
-/// a copy brought back) no longer shows as broken.
+/// a copy brought back) no longer shows as broken. And that the history was damaged (damage).
 fn checks_now(parts: &Parts) -> Vec<Value> {
     let broken = parts.store.broken().is_some();
     let problems = !parts.store.load_problems().is_empty();
@@ -864,6 +879,7 @@ fn checks_now(parts: &Parts) -> Vec<Value> {
             _ => true,
         })
         .cloned()
+        .chain(damage(parts.history.begun(), history::now()))
         .collect()
 }
 
@@ -880,6 +896,13 @@ async fn get_config(State(app): State<App>) -> Response {
         for item in data["storages"].as_array_mut().into_iter().flatten() {
             let storage = config.storage(item["id"].as_str().unwrap_or_default());
             item["offsite"] = json!(storage.is_some_and(|storage| disks.offsite(storage)));
+        }
+        // The repositories among the files of each plan: its own, which it leaves out, and others.
+        let real = |path: &str| PathBuf::from(disks.real(path));
+        let places = crate::held::Places::look(&config, &real);
+        for item in data["plans"].as_array_mut().into_iter().flatten() {
+            let plan = config.plan(item["id"].as_str().unwrap_or_default());
+            item["repositories"] = json!(plan.map(|plan| places.among(&plan.into())).unwrap_or_default());
         }
         data
     };
@@ -1037,9 +1060,10 @@ async fn run_test(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Result<(), F
     let Some(repo) = config.repo(repo_id) else {
         return Err(Failure::coded("not_found"));
     };
-    let Ok(mut target) = parts.store.target(repo, Some(&vault)) else {
-        return Err(Failure::coded("global_key_unset"));
-    };
+    let mut target = parts
+        .store
+        .target(repo, Some(&vault))
+        .map_err(|err| Failure::coded(err.code()))?;
     target.asked = true;
     let cancel = CancellationToken::new();
     let cat = ["cat".to_string(), "config".into()];
@@ -1071,6 +1095,10 @@ async fn run_test(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Result<(), F
             parts
                 .logs
                 .add(SOURCE_AUDIT, &format!("Repository {} created ({})", repo.name, repo.url));
+            // Where one was lost: what is kept of that one, its last restore test, the configuration that was
+            // saved in it, says nothing of this one, which has none.
+            let (history, id) = (Arc::clone(&parts.history), repo.id.clone());
+            let _ = blocking(move || dashboard::repository_moved(&history, &id, history::now())).await;
             // A new repository gets its recovery key at once; one that failed shows in the kit's state.
             let _ = parts.engine.submit(RECOVERY, &repo.id, None, "auto", Value::Null).await;
             result = parts.restic.run(&target, &cat, None, None, None, true, &cancel).await?;
@@ -1258,7 +1286,7 @@ async fn repo_target(parts: &Parts, id: &str) -> Result<Target, Response> {
     blocking(move || check_local_repo(&url, &roots))
         .await?
         .map_err(|err| error(409, err.code))?;
-    parts.store.target(&repo, None).map_err(|_| error(409, "global_key_unset"))
+    parts.store.target(&repo, None).map_err(|err| error(409, err.code()))
 }
 
 // ---------------------------

@@ -16,10 +16,14 @@ function attentionBanners() {
   // A quiet check is one to know, not to act on at every visit: it stays in Settings, System.
   for (const check of status.checks || []) if (!check.quiet) list.push(banner("warning", t(`check.${check.code}`, check.params || {})));
   for (const problem of STATE.config.load_problems || []) list.push(banner("warning", problemText(problem)));
+  for (const repo of STATE.config.repos || []) if (keyMissing(repo)) list.push(missingKeyBanner(repo));
   const file = declared();
   if (file && ["refused", "failed", "missing"].includes(file.state)) {
     list.push(banner("error", t(`declared.dashboard_${file.state}`, { file: file.file }), button(t("action.open_settings"), () => go("settings/backup"), "secondary")));
   }
+  // Silence is no good news while they do not get through.
+  const lost = status.undelivered;
+  if (lost) list.push(banner("warning", t("notify.undelivered", { time: when(lost.since), error: lost.text }), can("admin") ? button(t("action.open_settings"), () => go("settings/notifications"), "secondary") : null));
   const update = updateBanner();
   if (update) list.push(update);
   // The plans out of their recovery point objective, with the report.
@@ -145,6 +149,7 @@ function errorHint(op) {
   }, "secondary small", "storage") : null;
   // Which disk is full the service says by itself: the storage, or one that is not in the hints.
   const full = { storage_full: "hint.storage_full", restore_full: "", machine_full: "" }[op.error_code];
+  if (op.error_code === "repo_damaged") return el("div", { class: "hint" }, icon("info"), el("p", { class: "grow", text: t("hint.repo_damaged") }));
   if (full !== undefined) return full ? el("div", { class: "hint" }, icon("info"), el("p", { class: "grow", text: t(full) }), openStorage) : null;
   // The repository's place: the plan's own, or a replica's.
   const plan = repo ? (STATE.config.plans || []).find((p) => p.id === repo.plan) : null;
@@ -351,7 +356,7 @@ function untestedPlans() {
   const since = Date.now() / 1000 - TESTED_RECENTLY_DAYS * 86400;
   return STATE.config.plans.filter((plan) => {
     const info = statusPlan(plan.id);
-    return info.last_good && !(info.verified && info.verified.time >= since);
+    return info.last_good && !(info.verified && info.verified.time >= since && !restoreFailed(info));
   });
 }
 
@@ -419,31 +424,33 @@ function setupChecklist() {
 // The days a restore test counts as recent, for the line under the status.
 const TESTED_RECENTLY_DAYS = 8;
 
-// The status of everything in one band: red when a plan is failing; amber when one is
-// late, has no backup yet, ended its last one with a warning or is paused, or when the state of the
-// plans could not be read; green only when every plan backs up on time, with nothing to say. With
-// the facts that back it and three figures.
+// The status of everything in one band: red when errors were found in the backups of a plan, or one is
+// failing; amber when one is late, has no backup yet, has a check or a restore test that could not be
+// made, ended its last backup with a warning or is paused, or when the state of the plans could not be
+// read; green only when every plan backs up on time, with nothing to say. With the facts that back it
+// and three figures.
 function statusHero(board) {
   const plans = STATE.config.plans;
   const states = (board.plans || []).map((p) => p.state);
   const count = (state) => states.filter((s) => s === state).length;
   const unknown = plans.length > 0 && states.length < plans.length;
-  const why = count("failing") ? "bad" : count("late") ? "warn" : count("never") ? "never" : count("warned") ? "warned" : count("off") ? "off" : unknown ? "unknown" : "ok";
-  const level = why === "bad" || why === "ok" ? why : "warn";
+  // Which plans the title is about: of the worst state there is.
+  const state = ["damaged", "failing", "late", "never", "unproven", "warned", "off"].find(count);
+  const why = { failing: "bad", late: "warn" }[state] || state || (unknown ? "unknown" : "ok");
+  const level = ["damaged", "failing"].includes(state) ? "bad" : why === "ok" ? "ok" : "warn";
   const statusPlans = (STATE.status && STATE.status.plans) || [];
   const lastEnded = Math.max(0, ...statusPlans.map((p) => (p.last_good && p.last_good.ended) || 0));
   const since = Date.now() / 1000 - TESTED_RECENTLY_DAYS * 86400;
-  const tested = statusPlans.filter((p) => p.verified && p.verified.time >= since).length;
+  const tested = statusPlans.filter((p) => p.verified && p.verified.time >= since && !restoreFailed(p)).length;
   const next = Math.min(...statusPlans.map((p) => p.next || Infinity));
   const line = [
-    t("dashboard.hero_plans", { ok: count("ok") + count("manual") + count("warned"), count: plans.length }),
+    t("dashboard.hero_plans", { ok: ["ok", "manual", "warned", "unproven", "damaged"].reduce((sum, one) => sum + count(one), 0), count: plans.length }),
     lastEnded ? t("dashboard.hero_last", { time: relative(lastEnded) }) : t("dashboard.hero_no_backup"),
     t("dashboard.hero_tested", { tested, count: plans.length, days: TESTED_RECENTLY_DAYS }),
   ].join(" · ");
   const protectedBytes = (board.plans || []).reduce((sum, p) => sum + (p.size || 0), 0);
   const stat = (label, value) => watched(`hero:${label}`, value, el("div", { class: "hero-stat" }, el("span", { text: label }), el("strong", { class: "num", text: value })));
   // The plans behind the title, each with why and a way to open it.
-  const state = { bad: "failing", warn: "late", never: "never", warned: "warned", off: "off" }[why];
   const named = state ? (board.plans || []).filter((p) => p.state === state) : [];
   const shown = named.slice(0, HERO_PLANS);
   const list = shown.length ? el("ul", { class: "hero-plans" }, shown.map((entry) => el("li", {},
@@ -459,13 +466,22 @@ function statusHero(board) {
       stat(t("dashboard.stat_next"), Number.isFinite(next) ? clockOrDay(next) : "—")));
 }
 
+// The last restore test of a plan's own repository, when it failed (its entry in the status).
+function restoreFailed(info) {
+  return (info.doubts || []).find((look) => look.kind === "verify" && look.repo === info.id);
+}
+
 // The plans the status names under its title, at most.
 const HERO_PLANS = 3;
 
-// Why a plan in state (failing, late, never, warned, off) is named under the status: its last
-// error or warning, when it last backed up, or nothing more to say.
+// Why a plan in state (one of PLAN_STATES) is named under the status: its last error or warning, the
+// check or the restore test that failed, when it last backed up, or nothing more to say.
 function heroReason(id, state) {
   const info = statusPlan(id);
+  const look = (info.doubts || [])[0];
+  if (["damaged", "unproven"].includes(state) && look) {
+    return `${t(`kind.${look.kind}`)}: ${look.error_code ? t(`error.${look.error_code}`) : t("status.failed")} · ${relative(look.ended)}`;
+  }
   if (["failing", "warned"].includes(state) && info.last) {
     const error = info.last.error_code ? t(`error.${info.last.error_code}`) : t(`status.${info.last.status}`);
     return `${error} · ${relative(info.last.ended)}`;
@@ -703,7 +719,9 @@ function plansCard(board) {
       el("td", {}, stateChip(plan.id)),
       el("td", {}, runStrip(entry.recent)),
       watched(`board:last:${plan.id}`, info.last_good && info.last_good.ended, ticking(el("td", { text: info.last_good ? relative(info.last_good.ended) : "—", title: info.last_good ? when(info.last_good.ended) : "" }), info.last_good && info.last_good.ended)),
-      el("td", {}, info.verified
+      el("td", {}, restoreFailed(info)
+        ? el("span", { class: "error", text: t("dashboard.tested_failed", { day: day(restoreFailed(info).ended) }) })
+        : info.verified
         ? el("span", { class: "ok" }, icon("shield"), " ", day(info.verified.time))
         : el("span", { class: "muted", text: t("dashboard.tested_never") })),
       watched(`board:size:${plan.id}`, entry.size, el("td", {}, el("span", { class: "block", text: entry.size ? bytes(entry.size) : "—" }), saved ? el("span", { class: "muted small", text: t("dashboard.saved", { saved }) }) : null)));

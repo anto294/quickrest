@@ -684,6 +684,10 @@ mod tests {
         drop(build(&env, &logs, Path::new("/bin/true")).await.unwrap());
         assert!(halves.iter().all(|path| path.exists()));
         drop(other);
+        // For an instant more it is open in what a test beside this one starts at that moment.
+        while std::os::unix::net::UnixStream::connect(config.join(COMMAND_SOCKET)).is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         // The gateway's program: one that exits at once (the real one is this binary, run with "gateway").
         let core = build(&env, &logs, Path::new("/bin/true")).await.unwrap();
         assert!(!halves.iter().any(|path| path.exists()));

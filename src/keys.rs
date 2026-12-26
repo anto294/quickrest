@@ -162,7 +162,8 @@ pub async fn change_global(engine: &Arc<Engine>, given: Option<&str>) -> Result<
 // ---------------------------
 //   change_repo
 // ---------------------------
-/// Give a repository a new key of its own, or the global key; the report, as change_global's.
+/// Give a repository a new key of its own, or the global key; the report, as change_global's. One whose
+/// own key is not here takes the one that opens it.
 pub async fn change_repo(
     engine: &Arc<Engine>,
     repo_id: &str,
@@ -173,10 +174,20 @@ pub async fn change_repo(
     if store.broken().is_some() {
         return Err(KeyChangeError::Code("config_broken"));
     }
-    if store.config().repo(repo_id).is_none() {
+    let (config, vault) = store.config_and_vault();
+    let Some(repo) = config.repo(repo_id) else {
         return Err(KeyChangeError::Code("not_found"));
-    }
-    let own = if use_global { None } else { Some(new_key(given)?) };
+    };
+    // Its own key is not here (it was brought back without it): the one given is that one, and not a new
+    // one, whatever it looks like.
+    let own = if use_global {
+        None
+    } else if repo.own_key && vault.key_of(repo_id, true).is_empty() {
+        let given = given.filter(|key| !key.is_empty() && check_secret(key));
+        Some(given.ok_or(KeyChangeError::Code("own_key_missing"))?.to_string())
+    } else {
+        Some(new_key(given)?)
+    };
     let _changing = begin(engine)?;
     let new = match &own {
         Some(new) => new.clone(),

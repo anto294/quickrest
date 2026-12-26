@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -22,8 +22,8 @@ use crate::config::LANGUAGES;
 use crate::consts::SOURCE_ALERTS;
 use crate::email::{self, Email};
 use crate::engine::{BACKUP, CHECK, FORGET, MAINTAIN, Operation, PRUNE, RESTORE, VERIFY};
-use crate::history::{FAILED, SUCCESS, WARNING};
-use crate::notify::{self, NotifyError};
+use crate::history::{FAILED, History, SUCCESS, WARNING};
+use crate::notify::{self, NOTIFY_UNANSWERED, NotifyError};
 use crate::procs::{LogBuffer, lock};
 use crate::store::Store;
 
@@ -46,6 +46,10 @@ const TRY_AGAIN: &[Duration] = &[
 ];
 /// A message is tried again for this long, then given up.
 const GIVE_UP_AFTER: Duration = Duration::from_secs(24 * 3600);
+
+/// The meta key of the notifications that do not get through: {since, at, text}, the first time and the last
+/// one, and why; none once one does, or the settings of where they go change.
+pub const UNDELIVERED: &str = "undelivered";
 
 /// The texts of one language: key to text.
 type Texts = Arc<HashMap<String, String>>;
@@ -124,8 +128,8 @@ pub fn message(kind: &str, status: &str, error_code: Option<&str>, error: Option
 //   summary_text
 // ---------------------------
 /// The summary of a week from the dashboard's summary of 7 days: the backups and how many
-/// went well, then the plans that need a look (failing, late, never backed up, or with a warning),
-/// each with why; and whether one is worse than a warning (sent as urgent).
+/// went well, then the plans that need a look (damaged, failing, late, never backed up, unproven, or
+/// with a warning), each with why; and whether one is worse than a warning (sent as urgent).
 pub fn summary_text(board: &Value, names: &BTreeMap<String, String>, language: &str) -> (String, bool) {
     let table = texts(language);
     let text = |key: &str| table.get(key).cloned().unwrap_or_else(|| key.to_string());
@@ -142,8 +146,8 @@ pub fn summary_text(board: &Value, names: &BTreeMap<String, String>, language: &
     let (mut bad, mut urgent) = (Vec::new(), false);
     for plan in board.get("plans").and_then(Value::as_array).into_iter().flatten() {
         let state = plan.get("state").and_then(Value::as_str).unwrap_or_default();
-        if matches!(state, "failing" | "late" | "never" | "warned") {
-            urgent |= state != "warned";
+        if matches!(state, "damaged" | "failing" | "late" | "never" | "unproven" | "warned") {
+            urgent |= !matches!(state, "unproven" | "warned");
             let id = plan.get("id").and_then(Value::as_str).unwrap_or_default();
             let name = names.get(id).map_or(id, String::as_str);
             bad.push(format!("- {name}: {}", text(&format!("notify.summary_{state}"))));
@@ -241,6 +245,7 @@ async fn deliver(
     late_text: impl Fn(&str) -> String,
     goes: impl Fn() -> Option<Target>,
     logs: &LogBuffer,
+    kept: Option<&Arc<History>>,
     (again, give_up): (&[Duration], Duration),
 ) {
     let mut waiting: VecDeque<Late> = VecDeque::new();
@@ -254,7 +259,7 @@ async fn deliver(
         match message {
             // Closed: a stop.
             Some(None) => break,
-            Some(Some((target, text, urgent))) => match send(&target, &text, urgent).await {
+            Some(Some((target, text, urgent))) => match keep_delivery(kept, send(&target, &text, urgent).await).await {
                 // It answers again: those that wait go now.
                 Ok(()) => retry_now(&mut waiting),
                 Err(err) => {
@@ -285,7 +290,7 @@ async fn deliver(
                     );
                     continue;
                 };
-                match send(&target, &late.text, late.urgent).await {
+                match keep_delivery(kept, send(&target, &late.text, late.urgent).await).await {
                     Ok(()) => {
                         logs.add(SOURCE_ALERTS, "A notification that could not be sent was sent now");
                         retry_now(&mut waiting);
@@ -312,6 +317,35 @@ async fn deliver(
             ),
         );
     }
+}
+
+// ---------------------------
+//   keep_delivery
+// ---------------------------
+/// Keep what came of a message, for the dashboard (UNDELIVERED): who waits for a notification takes silence
+/// for good news. One that may have arrived, and that the service did not answer for, says neither that
+/// they get through nor that they do not. What came of it is given back.
+async fn keep_delivery(history: Option<&Arc<History>>, sent: Result<(), NotifyError>) -> Result<(), NotifyError> {
+    let why = match &sent {
+        Ok(()) => None,
+        Err(err) if err.code == NOTIFY_UNANSWERED => return sent,
+        Err(err) => Some(crate::text::clip(&err.text, 300)),
+    };
+    let Some(history) = history.cloned() else {
+        return sent;
+    };
+    let keep = move || -> rusqlite::Result<()> {
+        let before = history.get_meta(UNDELIVERED)?;
+        let Some(why) = why else {
+            return before.map_or(Ok(()), |_| history.delete_meta(UNDELIVERED));
+        };
+        let before: Value = before.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        let now = crate::history::now();
+        let since = before["since"].as_f64().unwrap_or(now);
+        history.set_meta(UNDELIVERED, &json!({"since": since, "at": now, "text": why}).to_string())
+    };
+    let _ = tokio::task::spawn_blocking(keep).await;
+    sent
 }
 
 // ---------------------------
@@ -362,7 +396,8 @@ impl Notifier {
                 (!off).then(|| Target::of(&settings)).flatten()
             };
             let send = async |target: &Target, text: &str, urgent: bool| target.send(text, urgent).await;
-            deliver(receiver, send, late, goes, &log, (TRY_AGAIN, GIVE_UP_AFTER)).await;
+            let kept = Some(&settings.history);
+            deliver(receiver, send, late, goes, &log, kept, (TRY_AGAIN, GIVE_UP_AFTER)).await;
         });
         Arc::new(Self {
             store,
@@ -488,6 +523,16 @@ impl Notifier {
     /// even begin, which no other message would tell. Queued unless notifications are off,
     /// always urgent. Never fails, never waits.
     pub fn unwritten(&self, error: &str) {
+        self.of_the_history("notify.history_unwritable", error);
+    }
+
+    /// The history was damaged (error), and a new one was begun: the disk may be failing.
+    pub fn damaged(&self, error: &str) {
+        self.of_the_history("notify.history_damaged", error);
+    }
+
+    /// A message on the history itself, by its text, with what went wrong.
+    fn of_the_history(&self, key: &str, error: &str) {
         let settings = self.store.config().settings.clone();
         if settings.notify_on == "never" {
             return;
@@ -496,7 +541,6 @@ impl Notifier {
             return;
         };
         let table = texts(&settings.notify_language);
-        let key = "notify.history_unwritable";
         let text = table
             .get(key)
             .cloned()
@@ -574,7 +618,7 @@ impl Notifier {
 
     /// Queue the summary of the last 7 days, when notifications go somewhere and are not
     /// off; logged.
-    pub async fn summary(&self, history: Arc<crate::history::History>) {
+    pub async fn summary(&self, history: Arc<History>) {
         let settings = self.store.config().settings.clone();
         if settings.notify_on == "never" {
             return;
@@ -619,7 +663,22 @@ impl Notifier {
                 .cloned()
                 .unwrap_or_else(|| "QuickRest: test".into()),
         );
-        target.send(&text, false).await
+        let sent = target.send(&text, false).await;
+        // One that goes through is a good sign for the others; one that does not is told here and now.
+        if sent.is_ok() {
+            return keep_delivery(Some(&self.store.history), sent).await;
+        }
+        sent
+    }
+
+    /// The notifications that do not get through, {since, at, text}; null when they do, or go nowhere
+    /// (blocking).
+    pub fn undelivered(&self) -> Value {
+        if self.store.config().settings.notify_on == "never" || Target::of(&self.store).is_none() {
+            return Value::Null;
+        }
+        let kept = self.store.history.get_meta(UNDELIVERED).ok().flatten();
+        kept.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
     }
 
     /// Let the sender finish what is queued (at most STOP_WAIT), then stop it.
@@ -710,6 +769,15 @@ mod tests {
             ]
         );
         // One with a warning alone is said, and is not urgent.
+        for (state, words, wanted) in [
+            ("damaged", "a check or a restore test found errors in its backups", true),
+            ("unproven", "its last check or restore test could not be made", false),
+        ] {
+            let board = json!({"backups": 7, "success_rate": 1.0, "plans": [{"id": "a", "state": state}]});
+            let (text, urgent) = summary_text(&board, &names, "en");
+            assert!(text.contains(words), "{text}");
+            assert_eq!(urgent, wanted, "{state}");
+        }
         let warned = json!({"backups": 7, "success_rate": 1.0, "plans": [{"id": "a", "state": "warned"}]});
         let (text, urgent) = summary_text(&warned, &names, "en");
         assert!(
@@ -749,7 +817,15 @@ mod tests {
         let goes = || lock(&now_goes).clone();
         let ms = Duration::from_millis;
         let waits = [ms(20), ms(40)];
-        let work = deliver(receiver, send, |text| format!("late {text}"), goes, &logs, (&waits, ms(1500)));
+        let work = deliver(
+            receiver,
+            send,
+            |text| format!("late {text}"),
+            goes,
+            &logs,
+            None,
+            (&waits, ms(1500)),
+        );
         let ask = async {
             let until = async |what: &str, done: &dyn Fn() -> bool| {
                 for _ in 0..1000 {
@@ -792,6 +868,61 @@ mod tests {
         tokio::join!(work, ask);
         assert_eq!(told("lost with this stop: 1"), 1);
         assert_eq!(lock(&sent).len(), 2);
+    }
+
+    /// That notifications do not get through is kept, since the first one, until one does or they go
+    /// somewhere else; and not for one that may have arrived, nor while they go nowhere.
+    #[tokio::test]
+    async fn what_does_not_get_through_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(store_in(dir.path()));
+        let notifier = Notifier::start(Arc::clone(&store), LogBuffer::new(100, false));
+        let save = async |changes: Value| {
+            let mut settings = serde_json::to_value(&store.config().settings).unwrap();
+            settings.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
+            store.save_settings(&settings).await.unwrap();
+        };
+        save(json!({"notify_format": "json", "notify_url": "https://notify.invalid/hook"})).await;
+        let failed = async |text: &str| keep_delivery(Some(&store.history), Err(NotifyError::failed(text))).await;
+        assert_eq!(notifier.undelivered(), Value::Null);
+        assert!(failed("no route").await.is_err());
+        let first = notifier.undelivered();
+        assert_eq!((&first["text"], &first["since"]), (&json!("no route"), &first["at"]));
+        assert!(failed("401 Unauthorized").await.is_err());
+        let again = notifier.undelivered();
+        assert_eq!(
+            (&again["text"], &again["since"]),
+            (&json!("401 Unauthorized"), &first["since"])
+        );
+        assert!(again["at"].as_f64() > first["at"].as_f64());
+        let unanswered = NotifyError {
+            text: "too slow".into(),
+            code: NOTIFY_UNANSWERED,
+        };
+        assert!(keep_delivery(Some(&store.history), Err(unanswered)).await.is_err());
+        // Another setting leaves it there; where they go does not, nor does one that goes through.
+        save(json!({"max_concurrent": 3})).await;
+        assert_eq!(notifier.undelivered(), again);
+        save(json!({"notify_on": "never"})).await;
+        assert_eq!(notifier.undelivered(), Value::Null);
+        save(json!({"notify_on": "always"})).await;
+        assert_eq!(notifier.undelivered(), again);
+        assert!(keep_delivery(Some(&store.history), Ok(())).await.is_ok());
+        assert_eq!(notifier.undelivered(), Value::Null);
+        for elsewhere in [
+            json!({"notify_url": "https://other.invalid/hook"}),
+            json!({"notify_format": "ntfy"}),
+        ] {
+            assert!(failed("no route").await.is_err());
+            assert!(notifier.undelivered().is_object());
+            save(elsewhere).await;
+            assert_eq!(notifier.undelivered(), Value::Null);
+        }
+        // One that is really sent leaves it too.
+        let message = (Target::of(&store).unwrap(), "x".to_string(), true);
+        assert!(lock(&notifier.queue).clone().unwrap().try_send(message).is_ok());
+        notifier.stop().await;
+        assert!(notifier.undelivered().is_object());
     }
 
     #[tokio::test]

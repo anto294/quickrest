@@ -18,6 +18,8 @@ sent to syslog.
 | `quickrest_backup_last_added_bytes` | `plan`, `id` | bytes it added, before compression |
 | `quickrest_repo_size_bytes` | `repo`, `id` | the repository's size at its last measure |
 | `quickrest_repo_tested` | `repo`, `id` | 1 when the repository was tested with its current configuration |
+| `quickrest_check_last_status` | `repo`, `id` | the repository's last check: 0 success, 2 failed |
+| `quickrest_restore_test_last_status` | `repo`, `id` | its last [restore test](../guide/restore.md#restore-tests): 0 success, 2 failed |
 
 Access: any logged-in session or API token, or `METRICS_TOKEN` (24 characters or more) as a
 bearer token that reads `/metrics` and nothing else.
@@ -46,6 +48,8 @@ groups:
         for: 15m
       - alert: QuickrestNoRecentBackup
         expr: time() - quickrest_backup_last_success_timestamp_seconds > 36 * 3600
+      - alert: QuickrestBackupsInDoubt
+        expr: quickrest_check_last_status == 2 or quickrest_restore_test_last_status == 2
       - alert: QuickrestDown
         expr: up{job="quickrest"} == 0
         for: 10m

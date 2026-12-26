@@ -86,7 +86,9 @@ use tokio::sync::{
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{self, CONFIG_TAG, PIN_TAG, Plan, Repo};
-use crate::consts::{SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC};
+use crate::consts::{
+    CACHE_DIR, CONFIG_FILE, HISTORY_DB, SECRETS_FILE, SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, WEB_DIR,
+};
 use crate::deletions::{Deletions, MAX_DELAY_HOURS, local_time, now as now_seconds, same_snapshot};
 use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, SUCCESS, WARNING};
 use crate::keys;
@@ -108,6 +110,22 @@ mod stands;
 #[cfg(test)]
 mod tests;
 mod upkeep;
+
+pub use stands::lacks;
+
+/// What QuickRest reads and writes while it runs, in its configuration folder: a restore of a folder above
+/// it leaves it as it is (Engine::in_use).
+const OWN: &[&str] = &[
+    CONFIG_FILE,
+    SECRETS_FILE,
+    HISTORY_DB,
+    "history.db-wal",
+    "history.db-shm",
+    "rclone.conf",
+    crate::selfbackup::COPIES_DIR,
+    CACHE_DIR,
+    WEB_DIR,
+];
 
 /// A backup of a plan.
 pub const BACKUP: &str = "backup";
@@ -282,9 +300,14 @@ impl From<ResticError> for OpError {
 //   OpError From KeyMissing
 // ---------------------------
 impl From<KeyMissing> for OpError {
-    /// No global key.
-    fn from(_: KeyMissing) -> Self {
-        Self::failed("global_key_unset", "no global encryption key is set")
+    /// Which key is not here.
+    fn from(err: KeyMissing) -> Self {
+        let text = match err {
+            KeyMissing::Global => "no global encryption key is set",
+            KeyMissing::Own => "the key of this repository is not here",
+            KeyMissing::Unread => "the keys cannot be read: secrets.json is damaged",
+        };
+        Self::failed(err.code(), text)
     }
 }
 
@@ -300,6 +323,8 @@ impl From<paths::PathError> for OpError {
 
 /// The result of a step of an operation.
 type OpResult<T> = Result<T, OpError>;
+/// An operation being queued by another one.
+type Submitted<'a> = std::pin::Pin<Box<dyn Future<Output = Result<Arc<Operation>, SubmitError>> + Send + 'a>>;
 
 // ---------------------------
 //   SubmitError
@@ -913,11 +938,13 @@ impl Engine {
     ///
     /// Not an async fn: submit starts operations, and one of them calling submit back would
     /// make its future hold itself. The box ends that loop.
-    fn submit_backup<'a>(
-        self: &'a Arc<Self>,
-        plan: &'a str,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Arc<Operation>, SubmitError>> + Send + 'a>> {
+    fn submit_backup<'a>(self: &'a Arc<Self>, plan: &'a str) -> Submitted<'a> {
         Box::pin(self.submit(BACKUP, plan, Some(plan), "restore", json!({})))
+    }
+
+    /// Queue the recovery key of a repository that a backup has just written; boxed as submit_backup is.
+    fn submit_recovery<'a>(self: &'a Arc<Self>, repo: &'a str) -> Submitted<'a> {
+        Box::pin(self.submit(RECOVERY, repo, None, "auto", Value::Null))
     }
 
     /// Stop new operations while the state is replaced, if none is queued or running (and
@@ -1122,6 +1149,9 @@ impl Engine {
         // finds in the history how it ended, and a stop waits for it to be there.
         self.record(&op).await;
         lock(&self.active).remove(&op.id);
+        if op.kind == BACKUP && result.is_ok() {
+            self.try_recovery_keys(&op).await;
+        }
         if let Some(on_done) = lock(&self.on_done).as_ref() {
             on_done(&op);
         }
@@ -1309,6 +1339,35 @@ impl Engine {
         }
     }
 
+    /// How a path really is (Watch::real).
+    fn real(disks: Option<&crate::disks::Watch>, path: &str) -> PathBuf {
+        disks.map_or_else(
+            || paths::realpath(std::path::Path::new(path)),
+            |disks| PathBuf::from(disks.real(path)),
+        )
+    }
+
+    /// What no restore goes over, as it really is: the folders of all the repositories of this machine
+    /// (held::repositories), and the files of QuickRest's own state, which it has open (OWN).
+    pub async fn in_use(&self) -> OpResult<Vec<String>> {
+        let (config, disks, own) = (self.store.config(), self.disks.get().cloned(), self.store.dir());
+        let look = move || {
+            let mut found = crate::held::repositories(&config, &|path| Self::real(disks.as_deref(), path));
+            let own = paths::realpath(&own);
+            found.extend(OWN.iter().map(|name| own.join(name).to_string_lossy().into_owned()));
+            found
+        };
+        let looked = tokio::task::spawn_blocking(look).await;
+        looked.map_err(|err| OpError::failed("internal_error", &err.to_string()))
+    }
+
+    /// The repositories of this machine among the files of a plan (held::Places).
+    pub async fn repositories_in(&self, files: crate::held::Files) -> Vec<crate::held::Held> {
+        let (config, disks) = (self.store.config(), self.disks.get().cloned());
+        let look = move || crate::held::Places::look(&config, &|path| Self::real(disks.as_deref(), path)).among(&files);
+        tokio::task::spawn_blocking(look).await.unwrap_or_default()
+    }
+
     /// The semaphore of a storage, made again when its max_concurrent changed (for the operations from now on).
     fn storage_semaphore(&self, storage_id: &str) -> Arc<Semaphore> {
         let size = self.store.config().storage(storage_id).map_or(1, |s| s.max_concurrent);
@@ -1489,6 +1548,8 @@ struct FileErrors {
     count: u64,
     /// The first one, in words.
     first: String,
+    /// Those that were read well and stored again (FileError::stored_again), which are not errors.
+    again: u64,
 }
 
 // ---------------------------
@@ -1498,6 +1559,14 @@ impl FileErrors {
     /// Add the one that an object of restic's tells of, that it could not verb ("read").
     fn add(&mut self, engine: &Engine, op: &Operation, verb: &str, data: &Value) -> Option<FileError> {
         let error = FileError::of(data)?;
+        if error.stored_again() {
+            self.again += 1;
+            if self.again <= FILE_ERRORS_LOGGED {
+                let words = format!("Stored again, the repository had lost parts of it: {}", error.item);
+                engine.log(op, &words, SOURCE_RESTIC);
+            }
+            return None;
+        }
         let words = format!("Cannot {verb} {}: {}", error.item, error.why);
         self.count += 1;
         if self.count <= FILE_ERRORS_LOGGED {
@@ -1654,12 +1723,15 @@ fn first_id(snapshot: &Value) -> &str {
 // ---------------------------
 //   config_mark
 // ---------------------------
-/// The history.db meta key of the configuration saved in a repository: the fingerprint of the
-/// bundle there. A change of the repository's key removes it, since the bundle is sealed with
-/// the key: up to 0.3.9 it stayed (as "config_saved:"), and a bundle no key of the recovery kit
-/// opened was taken for good. With another name, each repository is given its bundle again.
+/// Before the ID of a repository, the history.db meta key of the configuration saved in it: the
+/// fingerprint of the bundle there. A change of the repository's key removes it, since the bundle is
+/// sealed with the key: up to 0.3.9 it stayed (as "config_saved:"), and a bundle no key of the
+/// recovery kit opened was taken for good. With another name, each repository is given its bundle again.
+pub const CONFIG_SEALED: &str = "config_sealed:";
+
+/// CONFIG_SEALED of a repository.
 fn config_mark(repo: &str) -> String {
-    format!("config_sealed:{repo}")
+    format!("{CONFIG_SEALED}{repo}")
 }
 
 // ---------------------------

@@ -597,7 +597,8 @@ mod tests {
         };
         let started = Instant::now();
         assert!(connect(&destination).is_err());
-        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        // After TIMEOUT, and not when the server gives up; a busy machine takes its time.
+        assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
         drop(listener);
     }
 

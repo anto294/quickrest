@@ -347,6 +347,22 @@ async fn exit_codes() {
         "{status}"
     );
     assert!(status.contains("quickrest log 1"), "{status}");
+    // That the notifications do not get through is said there too, while they are on.
+    let kept = json!({"since": 0.0, "at": 1.0, "text": "ntfy.example: 401 Unauthorized"});
+    let history = &bench.core.parts.history;
+    history.set_meta(crate::alerts::UNDELIVERED, &kept.to_string()).unwrap();
+    assert!(!bench.ok(&["status"]).await.contains("No notification"));
+    let settings = json!({"notify_format": "ntfy", "notify_url": "https://ntfy.example/x"});
+    bench.core.parts.store.save_settings(&settings).await.unwrap();
+    history.set_meta(crate::alerts::UNDELIVERED, &kept.to_string()).unwrap();
+    let status = bench.ok(&["status"]).await;
+    let said = status
+        .lines()
+        .find(|line| line.contains("No notification has gone through since 1970-01-01"));
+    assert!(
+        said.is_some_and(|line| line.ends_with(": ntfy.example: 401 Unauthorized")),
+        "{status}"
+    );
     let (code, out, _) = bench.run(&["backup", "Data", "--json"]).await;
     assert_eq!(code, EXIT_FAILED);
     assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["error_code"], "hook_failed");
@@ -412,6 +428,169 @@ async fn exit_codes() {
     assert!(storages.contains("disk") && storages.contains("Local folder"), "{storages}");
     let plans = bench.ok(&["plans"]).await;
     assert!(plans.contains(&bench.plan) && plans.contains("disk"), "{plans}");
+}
+
+/// A repository that a check finds damaged is told in the status, with what to do, and in the metrics,
+/// though its backups go well: until it is checked again, and well, or is in another place.
+#[tokio::test]
+async fn a_check_that_finds_errors() {
+    let bench = Bench::new().await;
+    bench.ok(&["backup", "Data"]).await;
+    bench.ok(&["verify", "Data"]).await;
+    let status = bench.ok(&["status"]).await;
+    assert!(!status.contains("Failed"), "{status}");
+    let says = |command: &str| bench.dir.path().join(format!("says-{command}"));
+    std::fs::write(
+        says("check"),
+        "pack 8601c941: does not exist\nFatal: repository contains errors",
+    )
+    .unwrap();
+    std::fs::write(says("dump"), "Fatal: cannot dump file: ciphertext verification failed").unwrap();
+    let (code, _, err) = bench.run(&["check", "Data"]).await;
+    assert_eq!(code, EXIT_FAILED);
+    for words in ["The check found errors in the repository", "Check it again first", "8601c941"] {
+        assert!(err.contains(words), "{err}");
+    }
+    assert_eq!(bench.run(&["verify", "Data"]).await.0, EXIT_FAILED);
+    bench.ok(&["backup", "Data"]).await;
+    let status = bench.ok(&["status"]).await;
+    let look: Vec<&str> = status.lines().filter(|line| line.contains("quickrest log")).collect();
+    assert_eq!(look.len(), 2, "{status}");
+    assert!(
+        look[0].contains("Restore test #4 of Data: Failed (The restore test failed.)"),
+        "{status}"
+    );
+    assert!(
+        look[1].contains("Check #3 of Data: Failed (The check found errors in the repository"),
+        "{status}"
+    );
+    // The column of the restore tests no longer says when the last good one was.
+    let row = status.lines().find(|line| line.contains("Data  ")).unwrap();
+    assert!(row.contains("Success") && row.contains("Failed, "), "{status}");
+    let doubts = |status: &Value| status["plans"][0]["doubts"].as_array().unwrap().len();
+    assert_eq!(doubts(&bench.json(&["status", "--json"]).await), 2);
+    // Checked again, and well.
+    std::fs::remove_file(says("check")).unwrap();
+    bench.ok(&["check", "Data"]).await;
+    let status = bench.json(&["status", "--json"]).await;
+    assert_eq!(
+        (doubts(&status), &status["plans"][0]["doubts"][0]["kind"]),
+        (1, &json!("verify"))
+    );
+    // In another place there is another repository, that nobody has looked at.
+    bench.ok(&["change-plan", "Data", "path=elsewhere"]).await;
+    let status = bench.json(&["status", "--json"]).await;
+    assert_eq!((doubts(&status), &status["plans"][0]["verified"]), (0, &Value::Null));
+}
+
+/// Names that are not UTF-8, of an old share: the folders that have one open as the others, and what
+/// cannot be taken alone says how it can.
+#[tokio::test]
+async fn names_that_are_not_utf8() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let bench = Bench::new().await;
+    let data = bench.dir.path().join("data");
+    let folder = data.join(std::ffi::OsStr::from_bytes(b"cart\xe8lla"));
+    std::fs::create_dir_all(folder.join("deep")).unwrap();
+    std::fs::write(folder.join("in.txt"), "x").unwrap();
+    std::fs::write(folder.join("deep/er.txt"), "x").unwrap();
+    std::fs::write(data.join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt")), "x").unwrap();
+    bench.ok(&["backup", "Data"]).await;
+    let at = |name: &str| format!("{}{name}", bench.path("data"));
+    let names = async |path: &str| {
+        let told = bench.json(&["ls", "Data", path, "--json"]).await;
+        let entries = told["entries"].as_array().unwrap_or_else(|| panic!("{told}"));
+        let name = |entry: &Value| entry["name"].as_str().unwrap().to_string();
+        entries.iter().map(name).collect::<Vec<_>>()
+    };
+    assert!(names(&at("")).await.contains(&"cart\u{fffd}lla".to_string()));
+    assert_eq!(names(&at("/cart\u{fffd}lla")).await, ["deep", "in.txt"]);
+    assert_eq!(names(&at("/cart\u{fffd}lla/deep")).await, ["er.txt"]);
+    for (command, name, says) in [
+        ("ls", "/cart\u{fffd}lla/none", "This path is not in the backup"),
+        ("ls", "/caf\u{fffd}.txt", "This is a file, not a folder"),
+        ("cat", "/caf\u{fffd}.txt", "is not written in UTF-8"),
+        ("cat", "/none.txt", "not found in snapshot"),
+    ] {
+        let (code, _, err) = bench.run(&[command, "Data", &at(name)]).await;
+        assert!(code == EXIT_FAILED && err.contains(says), "{command} {name}: {err}");
+    }
+}
+
+/// A name with what is a set in a pattern, as a browser gives to a second download, is found as it is
+/// written, and so is one that starts with a dash.
+#[tokio::test]
+async fn a_file_found_by_a_name_with_brackets() {
+    let bench = Bench::new().await;
+    for name in ["photo[1].jpg", "photo1.jpg", "photo2.jpg", "-draft.txt"] {
+        std::fs::write(bench.dir.path().join("data").join(name), "x").unwrap();
+    }
+    bench.ok(&["backup", "Data"]).await;
+    for (typed, found) in [
+        ("photo[1].jpg", &["photo1.jpg", "photo[1].jpg"][..]),
+        ("photo[2].jpg", &["photo2.jpg"]),
+        ("photo[3].jpg", &[]),
+    ] {
+        let told = bench.json(&["find", "Data", typed, "--json"]).await;
+        let name = |one: &Value| one["path"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+        let mut names: Vec<String> = told["found"].as_array().unwrap().iter().map(name).collect();
+        names.sort();
+        assert_eq!(names, found, "{typed}");
+    }
+    let told = bench.json(&["find", "Data", "--json", "--", "-draft"]).await;
+    assert_eq!(told["found"].as_array().unwrap().len(), 1, "{told}");
+}
+
+/// A repository brought back without its own key: what is asked of it says which key is not here, and it
+/// is entered from the recovery kit, only if it is the one.
+#[tokio::test]
+async fn a_key_that_is_not_here_is_entered() {
+    let bench = Bench::new().await;
+    let _gateway = bench.gateway(&[("WEBUI_PASSWORD", "admin-pass")]);
+    let password = bench.file("password", "admin-pass");
+    let store = &bench.core.parts.store;
+    let key = bench.file("key", store.vault().global_password());
+    let other = bench.file("other", "not the key of it");
+    bench.ok(&["backup", "Data"]).await;
+    store.edit_config(|config| {
+        config.plans[0].own_key = true;
+        config.repos[0].own_key = true;
+    });
+    let missing = "The key of this repository is not here";
+    for command in ["backup", "check", "snapshots", "test"] {
+        let (code, _, err) = bench.run(&[command, "Data"]).await;
+        assert!(code == EXIT_FAILED && err.contains(missing), "{command}: {err}");
+    }
+    let status = bench.ok(&["status"]).await;
+    assert!(status.contains(&format!("Data: {missing}")), "{status}");
+    assert!(status.contains("quickrest change-key PLAN --new @FILE"), "{status}");
+    let enter = async |words: &[&str]| {
+        let words = [&["change-key", "Data", "--password", password.as_str()], words].concat();
+        bench.run(&words).await
+    };
+    let (code, _, err) = enter(&[]).await;
+    assert!(
+        code == EXIT_USAGE && err.contains("give the one of the recovery kit"),
+        "{err}"
+    );
+    let (code, out, _) = enter(&["--new", &other]).await;
+    assert_eq!(code, EXIT_WARNING);
+    assert_eq!(
+        out,
+        "! Data: Wrong encryption key.
+"
+    );
+    assert!(store.vault().repo_password(&bench.plan).is_empty());
+    let (code, out, _) = enter(&["--new", &key]).await;
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(out.starts_with("The key opens Data, and is saved.\n"), "{out}");
+    bench.ok(&["backup", "Data"]).await;
+    // What is left to say is that its check failed meanwhile.
+    let status = bench.ok(&["status"]).await;
+    assert!(
+        !status.contains(&format!("Data: {missing}")) && status.contains("Check #"),
+        "{status}"
+    );
 }
 
 /// Ctrl+C leaves the backup going, one that runs is not run again nor taken for the one asked,
@@ -1383,6 +1562,62 @@ async fn deletions_seen_and_kept() {
         .into_iter()
         .filter(|l| l.contains("kept by \"root (sudo, anna)\""));
     assert_eq!(kept.count(), 3);
+}
+
+/// A newest snapshot that lacks something, here all of the files, is not restored from unseen: who names
+/// none is told what is wrong with it, and how to choose. It can still be asked for.
+#[tokio::test]
+async fn a_newest_snapshot_that_lacks_something_is_not_taken_unseen() {
+    let bench = Bench::new().await;
+    let docs = bench.path("data/docs");
+    bench.ok(&["backup", "Data"]).await;
+    bench.ok(&["restore", "Data", &docs, "--to", "first"]).await;
+    assert!(bench.dir.path().join("data/docs/a.txt").is_file());
+    std::fs::remove_file(bench.dir.path().join("data/docs/a.txt")).unwrap();
+    assert_eq!(bench.run(&["backup", "Data"]).await.0, EXIT_WARNING);
+    for more in [&["--to", "second"][..], &["--preview"], &["--in-place"]] {
+        let (code, _, err) = bench.run(&[&["restore", "Data", &docs], more].concat()).await;
+        assert_eq!(code, EXIT_FAILED, "{more:?}: {err}");
+        for words in [
+            "lacks something that the older ones may have",
+            "where there was 1 at the last good backup",
+            "--snapshot ID",
+        ] {
+            assert!(err.contains(words), "{more:?}: {err}");
+        }
+    }
+    assert!(
+        !bench.ok(&["snapshots", "Data"]).await.contains("adopt"),
+        "both are the plan's"
+    );
+    let list = bench.json(&["snapshots", "Data", "--json"]).await;
+    let ids: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| one["short_id"].as_str().unwrap())
+        .collect();
+    bench
+        .ok(&["restore", "Data", &docs, "--to", "second", "--snapshot", ids[1]])
+        .await;
+    let back = |name: &str| {
+        bench
+            .dir
+            .path()
+            .join("restore")
+            .join(name)
+            .join(docs.trim_start_matches('/'))
+            .join("a.txt")
+    };
+    assert!(back("first").is_file() && back("second").is_file());
+    let latest = ["restore", "Data", &docs, "--to", "third", "--snapshot", "latest"];
+    let (_, _, err) = bench.run(&latest).await;
+    assert!(err.contains("what was chosen is not in this snapshot"), "{err}");
+    // Whole again, it is the one again.
+    std::fs::write(bench.dir.path().join("data/docs/a.txt"), "hello").unwrap();
+    bench.ok(&["backup", "Data"]).await;
+    bench.ok(&["restore", "Data", &docs, "--to", "fourth"]).await;
+    assert!(back("fourth").is_file());
 }
 
 /// A preview says what a restore would write, and writes nothing.
@@ -2660,13 +2895,26 @@ async fn a_dry_run_from_the_terminal() {
     // Cut after its time, and what cannot be read: in words.
     let counted = json!({"files": 1, "bytes": 5, "folders": [], "missing": [], "truncated": true, "errors": 2,
         "unreadable": [{"item": "/a\u{1b}b", "error": "permission denied"}]});
-    let told = show::dry_run("Data", &counted, None);
+    let names = Names {
+        config: json!({"plans": [{"id": "photos00", "name": "Photos"}]}),
+    };
+    let told = show::dry_run("Data", &counted, None, &names);
     assert!(
         told.starts_with("A backup of Data: At least 1 file, 5 B\n! The count was stopped")
             && told.contains("\n! 2 items cannot be read"),
         "{told}"
     );
     assert!(told.ends_with(": permission denied\n") && !told.contains('\u{1b}'), "{told}");
+    // The repositories in the folders: its own, left out, and that of another plan.
+    let held = json!([{"path": "/srv/r/data", "plan": "data0000", "left_out": true}, {"path": "/srv/r/photos", "plan": "photos00", "left_out": false}]);
+    let counted =
+        json!({"files": 1, "bytes": 5, "folders": [], "missing": [], "truncated": false, "errors": 0, "repositories": held});
+    assert_eq!(
+        show::dry_run("Data", &counted, None, &names),
+        "A backup of Data: 1 file, 5 B\n  Not backed up, since it would grow by itself at each backup: /srv/r/data, the repository of \
+         the backups themselves.\n! The backups of other plans are in these folders, and are backed up once more: Photos \
+         (/srv/r/photos)\n"
+    );
 }
 
 /// Who is locked out comes back in: a password made and shown once, or one of theirs; and no second
@@ -2932,6 +3180,15 @@ async fn snapshots_and_files_with_a_password() {
     );
     bench.ok(&[&["delete-snapshots", "Data", &all[0]], &with[..]].concat()).await;
     assert_eq!(ids().await.len(), 1);
+    // The same backups in the other repositories of a plan are said to stay, or to come back.
+    let repos = json!([{"id": "main0000", "plan": "main0000", "name": "Data"}, {"id": "copy0000", "plan": "main0000", "name": "Data → Cloud"}, {"id": "alone000", "plan": "alone000", "name": "Alone"}]);
+    let names = Names {
+        config: json!({"repos": repos}),
+    };
+    let said = |repo: &str| show::deleted_here_alone(&names, repo);
+    assert!(said("main0000").unwrap().contains("keep them: Data → Cloud."));
+    assert!(said("copy0000").unwrap().contains("While Data has them"));
+    assert_eq!((said("alone000"), said("nobody00")), (None, None));
     // With a delay it waits, and says until when.
     bench.ok(&["change-settings", "delete_delay=24"]).await;
     let left = ids().await;
@@ -3354,6 +3611,17 @@ async fn the_small_ones_from_the_terminal() {
     let made = bench.ok(&words).await;
     assert!(made.starts_with("Again is made: on disk, in main."), "{made}");
     assert!(bench.ok(&["snapshots", "Again"]).await.lines().count() > 1);
+    // Until then they are listed as what they are; and the newest of the plan is none of them.
+    let listed = bench.ok(&["snapshots", "Again"]).await;
+    assert!(
+        listed.contains("not made by this plan") && listed.ends_with("To make them the plan's: quickrest adopt PLAN\n"),
+        "{listed}"
+    );
+    let (code, _, err) = bench.run(&["ls", "Again"]).await;
+    assert!(
+        code == EXIT_FAILED && err.contains("There is no snapshot of this plan") && err.contains("then --snapshot ID"),
+        "{err}"
+    );
     let (code, _, err) = bench.run(&["adopt", "Again"]).await;
     assert!(
         code == EXIT_FAILED && err.starts_with("The retention of the plan will count"),

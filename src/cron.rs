@@ -3,23 +3,24 @@
 //! The five fields of crontab(5): minute, hour, day of month, month, day of week. Each takes
 //! `*`, a number, a range `a-b`, a step `*/n`, `a-b/n` or `a/n`, and lists of those joined by
 //! commas; months and days of the week also take their English names (`jan`, `mon`), and
-//! Sunday is 0 or 7. The macros `@hourly`, `@daily` (`@midnight`), `@weekly`, `@monthly` and
-//! `@yearly` (`@annually`) work too. As in Vixie cron, when both the day of the month and the
-//! day of the week are restricted (neither starts with `*`), a day that matches either one
-//! matches.
+//! Sunday is 0 or 7, whichever a range needs (`sat-sun`). The macros `@hourly`, `@daily`
+//! (`@midnight`), `@weekly`, `@monthly` and `@yearly` (`@annually`) work too. As in Vixie cron,
+//! when both the day of the month and the day of the week are restricted (neither starts with
+//! `*`), a day that matches either one matches.
 //!
 //! Two additions, for the schedule picker: `L` in the day of the month is its last day (in a
 //! list too: `1,15,L`), and `day#n` in the day of the week is the n-th such day of the month
 //! (`mon#1` is the first Monday, n from 1 to 5).
 //!
 //! Times are local (the TZ of the container). A minute that does not exist on that day (the
-//! hour skipped when daylight saving time starts) never matches, and one that happens twice
-//! (the hour it gives back) matches the first time only.
+//! hour skipped when daylight saving time starts) is taken for the first there is after it, so
+//! that a run set for it is made, once; and one that happens twice (the hour it gives back)
+//! matches the first time only.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
-use jiff::civil::Date;
+use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
 use serde_json::{Map, Value, json};
 
@@ -43,8 +44,10 @@ const MONTHS: [&str; 12] = [
 const DAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 /// The names of the fields, for the errors.
 const FIELD_NAMES: [&str; 5] = ["minute", "hour", "day", "month", "weekday"];
+/// Sunday as the last day of a week: the same as 0, the first.
+const SUNDAY_LAST: u32 = 7;
 /// (low, high) of each field.
-const RANGES: [(u32, u32); 5] = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)];
+const RANGES: [(u32, u32); 5] = [(0, 59), (0, 23), (1, 31), (1, 12), (0, SUNDAY_LAST)];
 /// An expression longer than this is refused.
 const MAX_LENGTH: usize = 200;
 /// How far to look for the next or previous run: 5 years covers every leap day.
@@ -138,31 +141,39 @@ impl Cron {
         self.matches_in(&clock::zone(), now)
     }
 
-    /// Whether the minute of this timestamp matches, in a time zone. A local time that happens
-    /// twice (the hour daylight saving time gives back) matches the first time only, as next,
-    /// previous and runs_between tell it: a backup at 02:30 runs once that night.
+    /// Whether the minute of this timestamp matches, in a time zone, as next, previous and
+    /// runs_between tell it. A local time that happens twice (the hour daylight saving time gives
+    /// back) matches the first time only, and those that it skips match when the clocks go forward:
+    /// a backup at 02:30 runs once in either night.
     pub fn matches_in(&self, zone: &TimeZone, now: i64) -> bool {
-        let Some(local) = clock::local_in(zone, now) else {
+        let Some(local) = clock::local_in(zone, now).map(|local| local.datetime()) else {
             return false;
         };
-        self.minutes & (1 << local.minute().unsigned_abs()) != 0
-            && self.hours & (1 << local.hour().unsigned_abs()) != 0
-            && self.matches_day(local.date())
-            && clock::local_stamp(zone, local.date(), local.hour(), local.minute()) == Some(now - now.rem_euclid(60))
+        let fits = |at: DateTime| {
+            self.minutes & (1 << at.minute().unsigned_abs()) != 0
+                && self.hours & (1 << at.hour().unsigned_abs()) != 0
+                && self.matches_day(at.date())
+        };
+        let minute = now - now.rem_euclid(60);
+        if fits(local) && clock::local_stamp(zone, local.date(), local.hour(), local.minute()) == Some(minute) {
+            return true;
+        }
+        (1..=clock::gone_forward(zone, minute) / 60).any(|back| {
+            let skipped = local.checked_sub(jiff::SignedDuration::from_mins(back));
+            skipped.is_ok_and(fits)
+        })
     }
 
     /// The timestamps of the matching minutes of a day that matches, in order (or in reverse).
-    fn runs_of(&self, day: Date, reverse: bool) -> Vec<i64> {
-        let zone = clock::zone();
+    fn runs_of(&self, zone: &TimeZone, day: Date, reverse: bool) -> Vec<i64> {
         let mut runs = Vec::new();
         for hour in (0..24i8).filter(|h| self.hours & (1 << h) != 0) {
             for minute in (0..60i8).filter(|m| self.minutes & (1 << m) != 0) {
-                // A minute skipped by daylight saving time has no local time at all.
-                if let Some(stamp) = clock::local_stamp(&zone, day, hour, minute) {
-                    runs.push(stamp);
-                }
+                runs.extend(clock::run_stamp(zone, day, hour, minute));
             }
         }
+        // Those that daylight saving time skips are at one moment, with what is set for it.
+        runs.dedup();
         if reverse {
             runs.reverse();
         }
@@ -171,14 +182,21 @@ impl Cron {
 
     /// The matching minutes from from to to (timestamps, both included), in order, at most limit.
     pub fn runs_between(&self, from: i64, to: i64, limit: usize) -> Vec<i64> {
-        let (Some(start), Some(end)) = (clock::local(from), clock::local(to)) else {
+        self.runs_in(&clock::zone(), from, to, limit)
+    }
+
+    /// runs_between in a time zone.
+    fn runs_in(&self, zone: &TimeZone, from: i64, to: i64, limit: usize) -> Vec<i64> {
+        let (Some(start), Some(end)) = (clock::local_in(zone, from), clock::local_in(zone, to)) else {
             return Vec::new();
         };
         let (mut day, last) = (start.date(), end.date());
         let mut runs = Vec::new();
         while day <= last && runs.len() < limit {
             if self.matches_day(day) {
-                runs.extend(self.runs_of(day, false).into_iter().filter(|s| (from..=to).contains(s)));
+                runs.extend(self.runs_of(zone, day, false).into_iter().filter(|s| (from..=to).contains(s)));
+                // Where the clocks skip midnight, the last of a day is the first of the next.
+                runs.dedup();
             }
             let after = clock::day_after(day);
             if after == day {
@@ -192,10 +210,15 @@ impl Cron {
 
     /// The first matching minute strictly after this timestamp, or None within SEARCH_DAYS.
     pub fn next(&self, after: i64) -> Option<i64> {
-        let mut day = clock::local(after)?.date();
+        self.next_in(&clock::zone(), after)
+    }
+
+    /// next in a time zone.
+    fn next_in(&self, zone: &TimeZone, after: i64) -> Option<i64> {
+        let mut day = clock::local_in(zone, after)?.date();
         for _ in 0..SEARCH_DAYS {
             if self.matches_day(day)
-                && let Some(stamp) = self.runs_of(day, false).into_iter().find(|s| *s > after)
+                && let Some(stamp) = self.runs_of(zone, day, false).into_iter().find(|s| *s > after)
             {
                 return Some(stamp);
             }
@@ -206,10 +229,15 @@ impl Cron {
 
     /// The last matching minute at or before this timestamp, or None within SEARCH_DAYS.
     pub fn previous(&self, at: i64) -> Option<i64> {
-        let mut day = clock::local(at)?.date();
+        self.previous_in(&clock::zone(), at)
+    }
+
+    /// previous in a time zone.
+    fn previous_in(&self, zone: &TimeZone, at: i64) -> Option<i64> {
+        let mut day = clock::local_in(zone, at)?.date();
         for _ in 0..SEARCH_DAYS {
             if self.matches_day(day)
-                && let Some(stamp) = self.runs_of(day, true).into_iter().find(|s| *s <= at)
+                && let Some(stamp) = self.runs_of(zone, day, true).into_iter().find(|s| *s <= at)
             {
                 return Some(stamp);
             }
@@ -272,6 +300,12 @@ fn field_of(text: &str, index: usize) -> Result<u64, CronError> {
             (low, high)
         } else if let Some((first, last)) = base.split_once('-') {
             let (start, end) = (value_of(first, index)?, value_of(last, index)?);
+            // Sunday ends a week as well as it starts one: "sat-sun".
+            let end = if index == 4 && end == 0 && start > 0 {
+                SUNDAY_LAST
+            } else {
+                end
+            };
             if start > end {
                 return Err(CronError::value(index, part));
             }
@@ -287,8 +321,8 @@ fn field_of(text: &str, index: usize) -> Result<u64, CronError> {
             value += step.unwrap_or(1);
         }
     }
-    if index == 4 && values & (1 << 7) != 0 {
-        values = (values & !(1 << 7)) | 1;
+    if index == 4 && values & (1 << SUNDAY_LAST) != 0 {
+        values = (values & !(1 << SUNDAY_LAST)) | 1;
     }
     Ok(values)
 }
@@ -424,6 +458,23 @@ mod tests {
         assert!(!cron.matches(at(2030, 1, 7, 2, 31)));
         assert_eq!(parse("@daily").unwrap(), parse("0 0 * * *").unwrap());
         assert_eq!(parse("0 0 * * 7").unwrap(), parse("0 0 * * sun").unwrap());
+        // A range of days may end on Sunday, by any of its names; no other goes around.
+        for weekend in ["sat-sun", "6-0", "6-7", "SAT-SUN/1"] {
+            let cron = parse(&format!("0 0 * * {weekend}")).unwrap();
+            assert_eq!(cron, parse("0 0 * * 0,6").unwrap(), "{weekend}");
+        }
+        assert_eq!(parse("0 0 * * mon-sun").unwrap(), parse("0 0 * * 0-6").unwrap());
+        assert_eq!(parse("0 0 * * sun-sun").unwrap(), parse("0 0 * * 0").unwrap());
+        assert_eq!(parse("0 0 * * fri-sun/2").unwrap(), parse("0 0 * * 5,0").unwrap());
+        for around in [
+            "0 0 * * fri-mon",
+            "0 0 * * 6-1",
+            "0 0 * dec-jan *",
+            "0 22-0 * * *",
+            "0 5-0 * * *",
+        ] {
+            assert_eq!(parse(around).unwrap_err().code, "cron_value", "{around}");
+        }
         assert!(parse("5/20 * * jan *").unwrap().matches(at(2030, 1, 1, 0, 45)));
         assert!(parse("1,2 3-4/1 * * *").unwrap().matches(at(2030, 1, 1, 4, 2)));
     }
@@ -459,10 +510,73 @@ mod tests {
         assert!(parse("30 1 * * *").unwrap().matches_in(&zone, first - 3600));
         assert!(parse("30 3 * * *").unwrap().matches_in(&zone, first + 7200));
         assert!(cron.matches_in(&zone, first + 59));
-        // The night the hour is skipped (31 March), 02:30 does not exist.
-        let spring = clock::local_stamp(&zone, Date::new(2030, 3, 31).unwrap(), 1, 30).unwrap();
-        assert!(!cron.matches_in(&zone, spring + 3600));
-        assert!(parse("30 3 * * *").unwrap().matches_in(&zone, spring + 3600));
+    }
+
+    #[test]
+    fn an_hour_that_is_skipped_is_run_at_its_end() {
+        // Europe/Rome, 31 March 2030, a Sunday: at 02:00 the clocks go forward to 03:00.
+        let zone = TimeZone::get("Europe/Rome").expect("the time zone database");
+        let three = clock::local_stamp(&zone, Date::new(2030, 3, 31).unwrap(), 3, 0).unwrap();
+        let runs = |expression: &str| {
+            let cron = parse(expression).unwrap();
+            let minutes = (-120..=120).filter(|minute| cron.matches_in(&zone, three + minute * 60));
+            minutes.collect::<Vec<i64>>()
+        };
+        assert_eq!(runs("30 2 * * *"), [0], "every night, or once a week");
+        assert_eq!(runs("30 2 * * 0"), [0]);
+        assert!(runs("30 2 * * 1").is_empty(), "another day");
+        assert_eq!(runs("30 3 * * *"), [30]);
+        assert_eq!(runs("0 * * * *"), [-120, -60, 0, 60, 120], "each hour there is, once");
+        assert_eq!(runs("*/30 2,3 * * *"), [0, 30]);
+        assert_eq!(
+            (clock::gone_forward(&zone, three), clock::gone_forward(&zone, three + 60)),
+            (3600, 0)
+        );
+        // The autumn, and a day like any other: nothing is skipped.
+        for (month, day) in [(10, 27), (5, 10)] {
+            let three = clock::local_stamp(&zone, Date::new(2030, month, day).unwrap(), 3, 0).unwrap();
+            assert_eq!(clock::gone_forward(&zone, three), 0);
+        }
+    }
+
+    /// What is told of a schedule is what its minutes do, one by one, whatever the clocks do: skip an
+    /// hour, half of one, midnight or a whole day.
+    #[test]
+    fn what_is_told_is_what_is_run() {
+        let changes = [
+            ("Europe/Rome", (2030, 3, 30)),
+            ("Europe/Rome", (2030, 10, 26)),
+            ("America/New_York", (2030, 3, 9)),
+            ("Australia/Lord_Howe", (2030, 10, 5)),
+            ("Africa/Cairo", (2030, 4, 25)),
+            ("Pacific/Apia", (2011, 12, 29)),
+            ("Asia/Kolkata", (2030, 3, 30)),
+        ];
+        let schedules = [
+            "30 2 * * *",
+            "0 * * * *",
+            "*/7 0-3 * * *",
+            "15 2 * * 0",
+            "59 23 * * *",
+            "0 0 L * *",
+            "10 1 30 * *",
+            "5,35 */2 * * fri,sat,sun",
+        ];
+        for (name, (year, month, day)) in changes {
+            let zone = TimeZone::get(name).expect("the time zone database");
+            let from = clock::run_stamp(&zone, Date::new(year, month, day).unwrap(), 12, 0).unwrap();
+            for expression in schedules {
+                let cron = parse(expression).unwrap();
+                let minutes = (0..3 * 1440).map(|minute| from + minute * 60);
+                let run: Vec<i64> = minutes.filter(|at| cron.matches_in(&zone, *at)).collect();
+                let told = cron.runs_in(&zone, from, from + 3 * 86400 - 60, usize::MAX);
+                assert_eq!(told, run, "{name}: {expression}");
+                for two in run.windows(2) {
+                    assert_eq!(cron.next_in(&zone, two[0]), Some(two[1]), "{name}: {expression}");
+                    assert_eq!(cron.previous_in(&zone, two[1] - 1), Some(two[0]), "{name}: {expression}");
+                }
+            }
+        }
     }
 
     #[test]

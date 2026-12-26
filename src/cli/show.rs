@@ -8,6 +8,7 @@ use super::fields::{self, Kind};
 use crate::alerts::texts;
 use crate::clock::local_text;
 use crate::containers::{database_name, runtime_name};
+use crate::engine::VERIFY;
 use crate::history::{CANCELLED, DONE, FAILED, INTERRUPTED, WARNING};
 use crate::text::for_terminal;
 
@@ -142,7 +143,9 @@ fn here(code: &str) -> Option<String> {
     let how = match code {
         "repo_locked" => "Here: quickrest unlock PLAN",
         "restore_unmounted" => "To write there all the same: --without-disk",
-        "storage_full" => return Some(text("hint.storage_full", &[])),
+        "own_key_missing" => "Here: quickrest change-key PLAN --new @FILE",
+        "no_snapshot" => "Those that another plan made there: quickrest snapshots PLAN, then --snapshot ID",
+        "repo_damaged" | "storage_full" => return Some(text(&format!("hint.{code}"), &[])),
         _ => return None,
     };
     Some(how.into())
@@ -339,7 +342,13 @@ impl Names {
             .to_string()
     }
 
-    /// The name of a plan.
+    /// Whether a repository was brought back without its own key, which is not here.
+    pub fn key_missing(&self, repo: &str) -> bool {
+        let mut repos = list(&self.config["repos"]).iter();
+        repos.any(|one| one["id"] == repo && one["own_key"] == true && one["password_set"] == false)
+    }
+
+    /// The name of a plan by its ID.
     pub fn plan_name(&self, id: &str) -> String {
         self.name("plans", id)
     }
@@ -913,6 +922,9 @@ pub fn status(status: &Value, names: &Names) -> String {
             let now = of(plan["id"].as_str().unwrap_or_default());
             let last = &now["last"];
             let verified = &now["verified"];
+            let failed = list(&now["doubts"])
+                .iter()
+                .find(|look| look["kind"] == VERIFY && look["repo"] == plan["id"]);
             vec![
                 plain(&plan["name"]),
                 if last.is_object() {
@@ -926,7 +938,9 @@ pub fn status(status: &Value, names: &Names) -> String {
                     (true, true) => when(&now["next"]),
                     (true, false) => "only by hand".into(),
                 },
-                if verified.is_object() {
+                if let Some(failed) = failed {
+                    format!("{}, {}", state(failed), when(&failed["ended"]))
+                } else if verified.is_object() {
                     when(&verified["time"])
                 } else {
                     "never".into()
@@ -976,6 +990,28 @@ fn to_look_at(status: &Value, names: &Names) -> Vec<String> {
             let name = names.plan_name(plan["id"].as_str().unwrap_or_default());
             let why = why(last).first().map_or_else(String::new, |why| format!(" ({why})"));
             look.push(format!("{name}: {}{why}: quickrest log {}", state(last), last["id"]));
+        }
+        // The last check, or restore test, of its repository or of a copy, that did not go well.
+        for doubt in list(&plan["doubts"]) {
+            let why = why(doubt).first().map_or_else(String::new, |why| format!(" ({why})"));
+            look.push(format!(
+                "{}: {}{why}: quickrest log {}",
+                names.title(doubt),
+                state(doubt),
+                doubt["id"]
+            ));
+        }
+    }
+    let undelivered = &status["undelivered"];
+    if undelivered.is_object() {
+        let params = [("time", when(&undelivered["since"])), ("error", plain(&undelivered["text"]))];
+        look.push(text("notify.undelivered", &params));
+    }
+    // Brought back without its key: nothing can be backed up there, nor read.
+    for repo in list(&names.config["repos"]) {
+        if names.key_missing(repo["id"].as_str().unwrap_or_default()) {
+            let what = format!("{}: {}", plain(&repo["name"]), text("error.own_key_missing", &[]));
+            look.push(format!("{what} quickrest change-key PLAN --new @FILE"));
         }
     }
     if names.config["settings"]["global_key_set"] == false {
@@ -1342,8 +1378,8 @@ pub fn deletions(deletions: &Value, names: &Names) -> String {
 // ---------------------------
 //   Snapshots in words
 // ---------------------------
-/// The snapshots of a repository.
-pub fn snapshots(snapshots: &Value) -> String {
+/// The snapshots of the repository of a plan, and that some of them are not the plan's.
+pub fn snapshots(snapshots: &Value, plan: &str) -> String {
     let rows: Vec<Vec<String>> = list(snapshots)
         .iter()
         .map(|snapshot| {
@@ -1367,7 +1403,14 @@ pub fn snapshots(snapshots: &Value) -> String {
     if rows.is_empty() {
         return "No snapshot.\n".into();
     }
-    table(&["ID", "MADE", ">FILES", ">SIZE", "HOST", ""], &rows)
+    let mut shown = table(&["ID", "MADE", ">FILES", ">SIZE", "HOST", ""], &rows);
+    let foreign = list(snapshots).iter().filter(|snapshot| snapshot["plan"] != plan).count();
+    if foreign > 0 {
+        let count = foreign.to_string();
+        let said = text("snapshot.foreign", &[("count", count.clone()), ("n", count)]);
+        let _ = writeln!(shown, "{said} To make them the plan's: quickrest adopt PLAN");
+    }
+    shown
 }
 
 /// The size, the time and the path of an entry: a folder has no size, and ends with a "/".
@@ -1770,6 +1813,9 @@ pub fn preview(seen: &Value) -> String {
     for folder in list(&seen["spared"]) {
         let _ = writeln!(shown, "! {} {}", clean(&plain(folder)), text("restore.preview_spared", &[]));
     }
+    for repo in list(&seen["untouched"]) {
+        let _ = writeln!(shown, "! {} {}", clean(&plain(repo)), text("restore.preview_untouched", &[]));
+    }
     // The folders above them are made too, and counted.
     let count = |key: &str| seen[key].as_u64().unwrap_or(0);
     let files = count("add") + count("replace") + count("delete");
@@ -1822,7 +1868,7 @@ pub fn restore_name(plan: &str) -> String {
 // ---------------------------
 /// What a backup of a plan would hold. keep: the words of the command that would save the
 /// fields it was counted with, None when they are the plan's own.
-pub fn dry_run(plan: &str, counted: &Value, keep: Option<&str>) -> String {
+pub fn dry_run(plan: &str, counted: &Value, keep: Option<&str>, names: &Names) -> String {
     let words = |key: &str, of: &Value| {
         let count = plain(&of["files"]);
         text(key, &[("count", count.clone()), ("n", count), ("size", size(&of["bytes"]))])
@@ -1843,6 +1889,7 @@ pub fn dry_run(plan: &str, counted: &Value, keep: Option<&str>) -> String {
         let _ = writeln!(shown, "! {}", text("dry_run.missing", &[("paths", missing.join(", "))]));
     }
     shown.push_str(&links(counted));
+    shown.push_str(&repositories(counted, names));
     if counted["errors"].as_u64().is_some_and(|errors| errors > 0) {
         let errors = plain(&counted["errors"]);
         let _ = writeln!(
@@ -1866,6 +1913,22 @@ pub fn links(told: &Value) -> String {
     for link in list(&told["links"]) {
         let [path, to] = ["path", "to"].map(|key| clean(&plain(&link[key])));
         let _ = writeln!(shown, "! {}", text("dry_run.link", &[("path", path), ("to", to)]));
+    }
+    shown
+}
+
+/// The repositories among the files of a plan, of a dry run: its own, which is left out, and those of other
+/// plans, which are backed up once more.
+fn repositories(told: &Value, names: &Names) -> String {
+    let mut shown = String::new();
+    for repo in list(&told["repositories"]) {
+        let path = clean(&plain(&repo["path"]));
+        let _ = if repo["left_out"] == true {
+            writeln!(shown, "  {}", text("held.own", &[("paths", path)]))
+        } else {
+            let of = clean(&names.plan_name(repo["plan"].as_str().unwrap_or_default()));
+            writeln!(shown, "! {} ({path})", text("held.others", &[("names", of)]))
+        };
     }
     shown
 }
@@ -1996,8 +2059,26 @@ pub fn key_change(repo: Option<&str>, names: &Names, words: &[String]) -> String
     format!("{what}\nTo do it: quickrest change-key{plan} --yes, with the other options as they are")
 }
 
-/// What became of a change of keys: the new one when it was made, and each repository.
-pub fn key_changed(report: &Value, names: &Names) -> String {
+/// What is said before snapshots of a repository are deleted, when its plan has the same backups in others.
+pub fn deleted_here_alone(names: &Names, repo: &str) -> Option<String> {
+    let repos = list(&names.config["repos"]);
+    let plan = &repos.iter().find(|one| one["id"] == repo)?["plan"];
+    let others = repos.iter().filter(|one| one["plan"] == *plan && one["id"] != repo);
+    let others: Vec<String> = others.map(|one| clean(&plain(&one["name"]))).collect();
+    if others.is_empty() {
+        return None;
+    }
+    Some(if plan == repo {
+        text("snapshot.forget_copies", &[("names", others.join(", "))])
+    } else {
+        let main = clean(&names.name("repos", plan.as_str().unwrap_or_default()));
+        text("snapshot.forget_from_copy", &[("name", main)])
+    })
+}
+
+/// What became of a change of keys: the new one when it was made, and each repository. entered: of one
+/// that was not here, and was given.
+pub fn key_changed(report: &Value, names: &Names, entered: bool) -> String {
     if report["running"] == true {
         return "It takes long, and goes on: quickrest operations shows when it ends. Then save the recovery kit again.\n"
             .into();
@@ -2011,12 +2092,18 @@ pub fn key_changed(report: &Value, names: &Names) -> String {
         let code = one["code"].as_str().unwrap_or_default();
         let why = |code: &str| text(&format!("error.{code}"), &[]);
         let _ = match (one["ok"] == true, code) {
+            (true, "") if entered => writeln!(told, "{}", text("key.entered", &[("name", name)])),
             (true, "") => writeln!(told, "  {name}: changed"),
             (true, code) => writeln!(told, "! {name}: {}", why(code)),
+            (false, code) if entered => writeln!(told, "! {name}: {}", why(code)),
             (false, code) => writeln!(told, "! {name}: it keeps the key it had. {}", why(code)),
         };
     }
-    told.push_str("Save the recovery kit, which holds it: quickrest recovery-kit FILE\n");
+    // None, when there was no repository to change: the key was set all the same.
+    let mut changed = list(&report["repos"]).iter();
+    if changed.len() == 0 || changed.any(|one| one["ok"] == true) {
+        told.push_str("Save the recovery kit, which holds it: quickrest recovery-kit FILE\n");
+    }
     told
 }
 

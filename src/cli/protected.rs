@@ -12,9 +12,11 @@ use super::people::secret_of;
 use super::show::{self, clean};
 use super::table::{
     ADDRESS, Asked, BACKUP_FIRST, COPY, EXISTING, FROM, GLOBAL, HISTORY, JSON, NEW, NO_PRUNE, NO_RETENTION, PASSPHRASE,
-    PREVIEW, SAVED, SNAPSHOT, WITHOUT_DISK, YES,
+    PREVIEW, SAVED, WITHOUT_DISK, YES,
 };
-use super::{Console, EXIT_OK, EXIT_WARNING, Halt, Names, Service, Step, items, names, operate, person, place, preview};
+use super::{
+    Console, EXIT_OK, EXIT_WARNING, Halt, Names, Service, Step, items, names, operate, person, place, preview, restored_from,
+};
 use crate::consts::STATE_MAX_BODY;
 use crate::keys::CHANGE_PHRASE;
 
@@ -84,7 +86,7 @@ pub(super) async fn restore_in_place(
     console: &mut Console<'_>,
     stop: &CancellationToken,
     names: &Names,
-    repo: &str,
+    (plan, repo): (&str, &str),
 ) -> Step<u8> {
     let existing = asked.choice(&EXISTING).unwrap_or("keep");
     if !EXISTING_KINDS.contains(&existing) {
@@ -96,7 +98,7 @@ pub(super) async fn restore_in_place(
         ));
     }
     let body = json!({
-        "snapshot": asked.choice(&SNAPSHOT).unwrap_or("latest"),
+        "snapshot": restored_from(asked, service, plan).await?,
         "paths": asked.words[1..],
         "into": "in_place",
         "existing": existing,
@@ -201,14 +203,21 @@ pub(super) async fn change_key(asked: &Asked, service: &Service, console: &mut C
         ),
         None => ("/api/v1/key".to_string(), json!({"new": given, "confirm": CHANGE_PHRASE})),
     };
-    // The first one changes nothing that is there.
+    // The first one changes nothing that is there, nor does one that was not here.
     let first = repo.is_none() && names.config["settings"]["global_key_set"] != true;
-    if !first && !asked.has(&YES) {
+    let missing = repo.as_deref().is_some_and(|repo| names.key_missing(repo)) && !asked.has(&GLOBAL);
+    if missing && given.is_none() {
+        let text = "the key of this repository is not here: give the one of the recovery kit with --new @FILE";
+        return Err(Halt::Usage(text.into()));
+    }
+    if !first && !missing && !asked.has(&YES) {
         return Err(Halt::Usage(show::key_change(repo.as_deref(), &names, &asked.words)));
     }
     console.progress("Changing the key...");
     let why = if first {
         "This makes the key that the backups are encrypted with."
+    } else if missing {
+        "This enters the key that opens the backups there."
     } else {
         why(asked)
     };
@@ -219,7 +228,7 @@ pub(super) async fn change_key(asked: &Asked, service: &Service, console: &mut C
     if asked.has(&JSON) {
         console.say_json(&report);
     } else {
-        console.say(&show::key_changed(&report, &names));
+        console.say(&show::key_changed(&report, &names, missing));
     }
     Ok(if failed { EXIT_WARNING } else { EXIT_OK })
 }

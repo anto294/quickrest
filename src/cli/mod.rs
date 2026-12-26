@@ -621,12 +621,12 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
         }
         "snapshots" => {
             let names = names(service).await?;
-            let (_, repo) = place(&names, asked)?;
+            let (plan, repo) = place(&names, asked)?;
             let list = service.ask("GET", &format!("/api/v1/repos/{repo}/snapshots"), None).await?;
             if json {
                 console.say_json(&list);
             } else {
-                console.say(&show::snapshots(&list));
+                console.say(&show::snapshots(&list, &plan));
             }
         }
         "ls" => {
@@ -757,6 +757,9 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
             let (_, repo) = place(&names, asked)?;
             let path = format!("/api/v1/repos/{repo}/snapshots/forget");
             let body = json!({"snapshots": asked.words[1..]});
+            if let Some(elsewhere) = show::deleted_here_alone(&names, &repo) {
+                console.progress(&elsewhere);
+            }
             return operate(asked, service, console, stop, &names, &path, Some(&body)).await;
         }
         "adopt" => {
@@ -1072,7 +1075,7 @@ async fn restore(asked: &Asked, service: &Service, console: &mut Console<'_>, st
         .filter_map(Value::as_str)
         .collect();
     if asked.has(&IN_PLACE) {
-        return protected::restore_in_place(asked, service, console, stop, &names, &repo).await;
+        return protected::restore_in_place(asked, service, console, stop, &names, (&plan, &repo)).await;
     }
     if let Some(choice) = [&EXISTING, &BACKUP_FIRST].into_iter().find(|choice| asked.has(choice)) {
         return Err(Halt::Usage(format!("--{} goes with --in-place", choice.name)));
@@ -1092,7 +1095,7 @@ async fn restore(asked: &Asked, service: &Service, console: &mut Console<'_>, st
             roots.join(", ")
         )));
     }
-    let snapshot = asked.choice(&SNAPSHOT).unwrap_or("latest");
+    let snapshot = restored_from(asked, service, &plan).await?;
     let paths = &asked.words[1..];
     let without = asked.has(&WITHOUT_DISK);
     let body =
@@ -1105,6 +1108,28 @@ async fn restore(asked: &Asked, service: &Service, console: &mut Console<'_>, st
         return preview(asked, service, console, &path, &body).await;
     }
     operate(asked, service, console, stop, &names, &path, Some(&body)).await
+}
+
+/// The snapshot to restore from: the one asked for, or the newest. Not the newest unseen when its backup
+/// lacked something that the older ones may have, a disk or all of the files: a restore of what is
+/// not in it writes nothing, and ends well.
+async fn restored_from(asked: &Asked, service: &Service, plan: &str) -> Step<String> {
+    if let Some(snapshot) = asked.choice(&SNAPSHOT) {
+        return Ok(snapshot.to_string());
+    }
+    let status = service.ask("GET", "/api/v1/status", None).await?;
+    let now = status["plans"].as_array().into_iter().flatten().find(|one| one["id"] == plan);
+    let Some(now) = now.filter(|now| now["lacks"] == true) else {
+        return Ok("latest".into());
+    };
+    let why = now["last"]["error"]
+        .as_str()
+        .map_or_else(String::new, |why| format!(" ({})", clean(why)));
+    let name = asked.word(0);
+    Err(Halt::Failed(format!(
+        "the newest snapshot lacks something that the older ones may have{why}.\n\
+         Choose one of quickrest snapshots {name}, and name it: --snapshot ID (or --snapshot latest, to take the newest)"
+    )))
 }
 
 /// Say what a restore would write, and write nothing.

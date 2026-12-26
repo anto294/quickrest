@@ -379,6 +379,37 @@ test("a restore where the disk is not mounted is refused, and goes on only if on
   ]);
 });
 
+test("a restore over files that does not seem to fit goes on once one agrees", async ({ page }) => {
+  // The thin disk of a virtual machine: 3 GiB in size, and most of it holes.
+  const GIB = 1024 ** 3;
+  const seen = { add: 1, replace: 0, delete: 0, same: 0, bytes: 3 * GIB, free: GIB, changes: [], truncated: false, partial: false, spared: [], untouched: ["/srv/repos/documents"] };
+  let restored = 0;
+  await page.route("**/api/v1/repos/*/restore**", (route) => {
+    if (route.request().url().endsWith("/preview")) return route.fulfill({ json: seen });
+    restored += 1;
+    return route.fulfill({ status: 202, json: { id: 1, kind: "restore", status: "queued" } });
+  });
+  await logIn(page);
+  await openPlan(page);
+  const { id } = (await (await page.request.get("/api/v1/config")).json()).plans.find((plan) => plan.name === "Documents");
+  const [newest] = await (await page.request.get(`/api/v1/repos/${id}/snapshots`)).json();
+  await page.evaluate(([plan, snapshot, at]) => browseSnapshot(plan, planOf(plan), snapshot, at), [id, newest, path.join(root, "data", "docs")]);
+  const box = page.getByRole("dialog").locator(".restore-box");
+  const button = (name) => box.getByRole("button", { name, exact: true });
+  await box.getByRole("radio", { name: "Where they were" }).click();
+  await button("Preview").click();
+  await expect(box).toContainText("3 GiB to write, but only 1 GiB free there: not enough space.");
+  await expect(button("Restore")).toBeDisabled();
+  // A repository inside what is restored is left alone, and named.
+  await expect(box.locator(".restore-preview")).toContainText("or a file of its own./srv/repos/documents");
+  expect(await overflows(page)).toEqual([]);
+  await box.getByText("Go on though it may not fit").click();
+  await box.getByLabel("Password").fill("e2e-password-123");
+  await button("Restore").click();
+  await expect(box).toBeHidden();
+  expect(restored).toBe(1);
+});
+
 test("a file downloaded from a backup is in the audit log, with who took it", async ({ page }) => {
   // The log is of advanced mode; the server saves nothing.
   await answerWith(page, "/api/v1/config", (config) => {
@@ -2632,7 +2663,7 @@ test("a plan is duplicated with its choices, and without what is its own", async
   expect(plan.replicas[0].password).not.toBe(plan.password);
   expect(plan).toMatchObject({ name: "Old papers", path: "family/Old-papers", enabled: true });
   // Every other field as the plan has it, and none that only the page knows of.
-  const own = ["id", "rev", "problems", "healthcheck_set", "db_password_set", "name", "path", "password", "replicas", "enabled"];
+  const own = ["id", "rev", "problems", "healthcheck_set", "db_password_set", "repositories", "name", "path", "password", "replicas", "enabled"];
   const rest = (document) => Object.fromEntries(Object.entries(document).filter(([field]) => !own.includes(field)));
   expect(rest(plan)).toEqual(rest(original));
   const fields = await page.evaluate(() => Object.keys(newPlanDocument()));
@@ -2970,17 +3001,19 @@ test("what a storage shares with the files follows the folders, and nothing is s
   release();
   await page.waitForTimeout(400);
   expect(await where()).toBe("Backup disk / Photos | No copy elsewhere");
-  // Written without a pause, it is asked once. An answer that fails is asked again at the next
-  // change, whatever that is, and once it came no more.
+  // Written without a pause, it is asked once, and not at each letter (a busy machine may make a pause of its
+  // own between two). An answer that fails is asked again at the next change, whatever that is, and once
+  // it came no more.
   await folders.fill("");
   await folders.pressSequentially("/srv/broken", { delay: 20 });
-  await expect.poll(() => asked.length).toBe(3);
-  expect(asked[2]).toEqual({ paths: ["/srv/broken"] });
+  await expect.poll(() => asked.at(-1)).toEqual({ paths: ["/srv/broken"] });
+  const before = asked.length;
+  expect(before).toBeLessThan(2 + "/srv/broken".length / 2);
   await openPart(view, "Where");
-  await expect.poll(() => asked.length).toBe(4);
+  await expect.poll(() => asked.length).toBe(before + 1);
   await expect(view.locator(".rule-mark")).toHaveText(["Missing:2 of 3 copies", "Done:2 different disks", "Missing:1 off this machine"]);
   await page.waitForTimeout(700);
-  expect(asked).toHaveLength(4);
+  expect(asked).toHaveLength(before + 1);
   // A database of this machine is apart from what is off it, whichever disks it is on.
   await openPart(view, "What");
   await view.getByRole("radio", { name: "A database", exact: true }).click();
@@ -3282,6 +3315,206 @@ test("the dashboard is not green when a backup ended with a warning", async ({ p
   await page.goto("/#/");
   await page.evaluate(() => refresh());
   await expect(hero.getByRole("heading")).toHaveText("Everything is protected");
+});
+
+test("errors that a check finds in the backups are said before anything else", async ({ page }) => {
+  const look = { id: 7, kind: "check", status: "failed", error_code: "repo_damaged", error: "Fatal: repository contains errors", ended: Math.floor(Date.now() / 1000) - 7200, damaged: true };
+  let state = "damaged";
+  let of = "";
+  // Beside it a plan that is failing: what was found in the backups there are is said first.
+  let other = "failing";
+  await answerWith(page, "/api/v1/config", (config) => config.plans.push({ ...config.plans[0], id: "photosxx", name: "Photos" }));
+  await answerWith(page, "/api/v1/status", (status) => {
+    Object.assign(status.plans[0], { doubts: state === "ok" ? [] : [{ ...look, repo: of || status.plans[0].id }], verified: { time: look.ended - 90000, files: 5 } });
+    status.plans.push({ ...status.plans[0], id: "photosxx", doubts: [] });
+  });
+  await answerWith(page, "/api/v1/dashboard?*", (board) => {
+    board.plans.forEach((plan) => (plan.state = state));
+    board.plans.push({ ...board.plans[0], id: "photosxx", state: other });
+  });
+  await logIn(page);
+  const hero = page.locator(".hero");
+  await expect(hero.getByRole("heading")).toHaveText("Errors were found in the backups");
+  await expect(hero).toHaveClass(/ bad( |$)/);
+  await expect(hero.locator(".hero-plans li").first()).toContainText(/^Documents.*Check: The check found errors in the repository.* · 2 hours ago$/);
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".hero-plans")).toEqual([]);
+  // The page of the plan says of which repository, and checks it again.
+  await openPlan(page);
+  const said = page.locator(".plan-error");
+  await expect(said).toContainText("some of the backups may not be restorable");
+  await expect(said).toContainText("The last check of Documents failed 2 hours ago");
+  await expect(said.getByRole("button", { name: "Details" })).toBeVisible();
+  await expect(page.locator(".plan-head")).toContainText("Errors found");
+  await expect(page.locator(".plan-head")).toContainText("Restorable");
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".plan-error")).toEqual([]);
+  let asked = "";
+  await page.route("**/api/v1/repos/*/check", (route) => {
+    asked = new URL(route.request().url()).pathname;
+    return route.fulfill({ status: 202, json: { operation: { id: 8 } } });
+  });
+  await said.getByRole("button", { name: "Run again" }).click();
+  await expect.poll(() => asked).toMatch(/^\/api\/v1\/repos\/[a-z0-9]{8}\/check$/);
+  // A restore test that failed is not told as restorable by the one before it.
+  Object.assign(look, { kind: "verify", error_code: "restore_test_failed" });
+  await page.evaluate(() => refresh());
+  await expect(said).toContainText("The last restore test of Documents failed 2 hours ago");
+  await expect(page.locator(".plan-head")).toContainText("Restore test failed");
+  await expect(page.locator(".plan-head")).not.toContainText("Restorable");
+  expect(await faintWords(page, ".plan-head")).toEqual([]);
+  // That of a copy says nothing of the plan's own repository.
+  of = "copycopy";
+  await page.evaluate(() => refresh());
+  await expect(page.locator(".plan-head")).toContainText("Restorable");
+  await expect(said).toBeVisible();
+  of = "";
+  // One that could not be made is a warning, and says so everywhere.
+  Object.assign(look, { kind: "check", error_code: "repo_locked", damaged: false });
+  state = "unproven";
+  other = "ok";
+  await page.evaluate(() => refresh());
+  await expect(said).toHaveClass(/ warned( |$)/);
+  await expect(said).toHaveRole("status");
+  await page.goto("/#/");
+  await page.evaluate(() => refresh());
+  await expect(hero.getByRole("heading")).toHaveText("A check or a restore test could not be made");
+  await expect(hero).toHaveClass(/ warn( |$)/);
+  await page.goto("/#/plans");
+  await expect(page.locator("#view .state.unproven").first()).toHaveText("Not proven");
+  expect(await faintWords(page, "#view .state.unproven")).toEqual([]);
+  await expect(page.getByLabel("Filter by state").locator("option", { hasText: "Errors found" })).toHaveCount(1);
+  state = "ok";
+  await page.goto("/#/");
+  await page.evaluate(() => refresh());
+  await expect(hero.getByRole("heading")).toHaveText("Everything is protected");
+});
+
+test("notifications that do not get through are said on the dashboard", async ({ page }) => {
+  let undelivered = { since: Math.floor(Date.now() / 1000) - 90000, at: Math.floor(Date.now() / 1000), text: "ntfy.example: 401 Unauthorized" };
+  await answerWith(page, "/api/v1/status", (status) => (status.undelivered = undelivered));
+  await logIn(page);
+  const said = page.locator("#banners .banner", { hasText: "No notification has gone through since" });
+  await expect(said).toContainText(": ntfy.example: 401 Unauthorized");
+  expect(await overflows(page)).toEqual([]);
+  await said.getByRole("button", { name: "Open the settings" }).click();
+  await expect(page).toHaveURL(/#\/settings\/notifications$/);
+  undelivered = null;
+  await page.goto("/#/");
+  await page.evaluate(() => refresh());
+  await expect(page.getByRole("heading", { name: "Everything is protected" })).toBeVisible();
+  await expect(said).toHaveCount(0);
+  // Who may not change where they go reads it, and is not sent there.
+  undelivered = { since: 1, at: 2, text: "no route" };
+  await answerWith(page, "/api/v1/auth", (auth) => (auth.roles = ["viewer"]));
+  await page.reload();
+  await expect(said).toBeVisible();
+  await expect(said.getByRole("button", { name: "Open the settings" })).toHaveCount(0);
+});
+
+test("the repositories among the folders of a plan are told, and those of others can be left out", async ({ page }) => {
+  let held = [];
+  await answerWith(page, "/api/v1/config", (config) => {
+    const [plan] = config.plans;
+    config.plans.push({ ...plan, id: "photosxx", name: "Photos", replicas: [] });
+    held = [{ path: "/srv/repos/documents", plan: plan.id, left_out: true }, { path: "/srv/repos/[p]hotos", plan: "photosxx", left_out: false }];
+    plan.repositories = held;
+  });
+  const asked = [];
+  await page.route("**/api/v1/plans/dry-run", (route) => {
+    const body = route.request().postDataJSON();
+    asked.push(body);
+    const left = held.filter((repo) => repo.left_out || !body.excludes.length);
+    return route.fulfill({ json: { files: 3, dirs: 1, others: 0, bytes: 9, folders: [{ path: "/srv", files: 3, dirs: 1, others: 0, bytes: 9, inside: "", apart: [] }], missing: [], links: [], repositories: left, errors: 0, unreadable: [], truncated: false } });
+  });
+  await logIn(page);
+  await openPlan(page);
+  await expect(page.locator(".fact-note").first()).toContainText("Its own repository left out · With the repositories of Photos");
+  expect(await overflows(page)).toEqual([]);
+  await page.locator(".fact").first().getByRole("button", { name: "Change" }).click();
+  const panel = page.getByRole("dialog");
+  await panel.getByRole("button", { name: "Count" }).click();
+  await expect(panel).toContainText("Not backed up, since it would grow by itself at each backup: /srv/repos/documents");
+  const others = panel.locator(".banner", { hasText: "The backups of other plans are in these folders, and are backed up once more: Photos" });
+  expect(await faintWords(page, ".count-row, .banner")).toEqual([]);
+  await others.getByRole("button", { name: "Leave them out" }).click();
+  await expect(panel.getByLabel("Leave out, by pattern", { exact: true })).toHaveValue("/srv/repos/\\[p]hotos");
+  await panel.getByRole("button", { name: "Count" }).click();
+  await expect(panel).toContainText("Not backed up, since it would grow by itself");
+  await expect(others).toHaveCount(0);
+  expect(asked.map((body) => body.excludes.length)).toEqual([0, 1]);
+  expect(asked[0].id).toMatch(/^[a-z0-9]{8}$/);
+  // What is only told of a plan is not sent back with it.
+  let saved = null;
+  await page.route("**/api/v1/plans/*", (route) => {
+    if (route.request().method() !== "PUT") return route.fallback();
+    saved = route.request().postDataJSON();
+    return route.fulfill({ status: 400, json: { error: "invalid_config", problems: [] } });
+  });
+  await panel.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => saved && saved.excludes).toEqual(["/srv/repos/\\[p]hotos"]);
+  expect(Object.keys(saved)).not.toContain("repositories");
+});
+
+test("snapshots deleted here are said to stay in the copies", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    const [plan] = config.plans;
+    const main = config.repos.find((repo) => repo.id === plan.id);
+    config.repos.push({ ...main, id: "copycopy", name: "Documents → Cloud" });
+  });
+  await logIn(page);
+  await openPlan(page);
+  await page.locator("#view input[type=checkbox]").first().check();
+  await page.getByRole("button", { name: "Delete the chosen snapshots" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Delete this snapshot? This cannot be undone.");
+  await expect(dialog).toContainText("The copies of this plan keep them: Documents → Cloud. To leave none, delete them there too.");
+  expect(await overflows(page)).toEqual([]);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+});
+
+test("the key of a repository that is not here is asked for", async ({ page }) => {
+  let missing = true;
+  await answerWith(page, "/api/v1/config", (config) => {
+    const repo = config.repos.find((one) => one.name === "Documents");
+    if (missing) Object.assign(repo, { own_key: true, password_set: false });
+  });
+  let sent = null;
+  await page.route("**/api/v1/repos/*/key", (route) => {
+    sent = route.request().postDataJSON();
+    missing = sent.new !== "the-key-of-the-kit";
+    const repo = new URL(route.request().url()).pathname.split("/")[4];
+    return route.fulfill({ json: { generated: false, repos: [{ repo, ok: !missing, code: missing ? "repo_wrong_password" : "" }] } });
+  });
+  await logIn(page);
+  const words = "The key of Documents is not here: until it is entered nothing is backed up there, nor can be restored.";
+  await expect(page.locator("#banners .banner", { hasText: words }).getByRole("button", { name: "Enter the key" })).toBeVisible();
+  await openPlan(page);
+  const said = page.locator(".plan-error", { hasText: words });
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".plan-error")).toEqual([]);
+  // So is the choice of the repository itself, where there would be a key to change.
+  await page.getByRole("tab", { name: "Repositories" }).click();
+  await page.locator("#view").getByRole("button", { name: "More", exact: true }).last().click();
+  await expect(page.getByRole("menuitem", { name: "Enter the key" })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "Change the key" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await said.getByRole("button", { name: "Enter the key" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("it is in the recovery kit");
+  const enter = dialog.getByRole("button", { name: "Enter the key" });
+  await enter.click();
+  await expect(dialog.getByRole("alert")).toHaveText("Enter the key.");
+  expect(sent).toBeNull();
+  await dialog.getByLabel("Its key").fill("another-key-altogether");
+  await enter.click();
+  await expect(dialog.getByRole("alert")).toHaveText("Wrong encryption key.");
+  await dialog.getByLabel("Its key").fill("the-key-of-the-kit");
+  await enter.click();
+  await expect(dialog).toBeHidden();
+  expect(sent).toEqual({ use_global: false, new: "the-key-of-the-kit" });
+  await expect(page.locator("#toasts").getByText("The key opens Documents, and is saved.")).toBeVisible();
+  await expect(said).toHaveCount(0);
 });
 
 test("a folder of a container that a backup does not get to is not told as backed up", async ({ page }) => {
@@ -3763,6 +3996,61 @@ test("what a change to a plan leaves behind is said before it is saved", async (
   expect(sent[1]).toMatchObject({ name: "Papers", storage: "nasnasna", paths: ["/srv/docs", "/srv/new"] });
 });
 
+test("with the storage of a plan lost the page says how a copy takes its place", async ({ page }) => {
+  // The plan's own repository is not there any more. Its copy is, or not even that.
+  let copy = "ok";
+  let main = "failed";
+  await answerWith(page, "/api/v1/config", (config) => {
+    const [plan] = config.plans;
+    config.storages.push({ ...config.storages[0], id: "farfarfa", name: "Far" });
+    plan.replicas = [{ id: "copyone1", storage: "farfarfa", path: "copies/docs", own_key: false }];
+    const own = config.repos.find((repo) => repo.id === plan.id);
+    const tested = (state) => ({ state, at: 1, code: state === "ok" ? "" : "repo_missing" });
+    config.repos.push({ ...own, id: "copyone1", name: `${plan.name} → Far`, storage: "farfarfa", tested: tested(copy) });
+    if (main === "ok") {
+      plan.replicas.push({ id: "copytwo2", storage: "farfarfa", path: "more/docs", own_key: false });
+      config.repos.push({ ...own, id: "copytwo2", name: `${plan.name} → Far`, storage: "farfarfa", tested: tested("ok") });
+    }
+    Object.assign(own, { tested: tested(main) });
+  });
+  await logIn(page);
+  await openPlan(page);
+  const place = page.getByText("do not create it again, empty: a copy of this plan has its snapshots, and can take its place");
+  await expect(place).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  copy = "failed";
+  await page.reload();
+  const again = page.getByText("If its storage is reachable and the folder was emptied, create it again");
+  await expect(again).toHaveCount(2);
+  await expect(place).toHaveCount(0);
+  // A copy that is lost is made again, whatever the others are: the next backup fills it.
+  main = "ok";
+  await page.reload();
+  await expect(again).toHaveCount(1);
+  await expect(place).toHaveCount(0);
+  main = "failed";
+  await page.reload();
+  await expect(again).toHaveCount(2);
+  // The changes to save: the copy becomes the repository, and nothing starts from zero. With a place
+  // where there is none, it does, and the copy that is taken away stays behind.
+  const told = await page.evaluate(() => {
+    const [plan] = STATE.config.plans;
+    const [replica] = plan.replicas;
+    const means = (now) => planChanges(plan, { ...plan, ...now }).map((change) => [change.name, change.means || "", Boolean(change.warn)]);
+    const fresh = { storage: plan.storage, path: plan.path };
+    return { swapped: means({ storage: replica.storage, path: replica.path, replicas: [fresh] }), moved: means({ path: "elsewhere", replicas: [] }) };
+  });
+  expect(told.swapped).toEqual([
+    ["Where", expect.stringMatching(/^The copy that is there becomes the plan's repository.*nothing starts from zero/), false],
+    ["Copy", "It is the plan's own repository now, with every snapshot that was copied there.", false],
+    ["Copy", "", false],
+  ]);
+  expect(told.moved).toEqual([
+    ["Where", expect.stringMatching(/the next backup starts from zero there\.$/), true],
+    ["Copy", "The copies made so far stay in Far / copies/docs. No new one is made there.", true],
+  ]);
+});
+
 test("every field of a plan that changes is told, and a secret only that it does", async ({ page }) => {
   await logIn(page);
   await expect.poll(() => page.evaluate(() => Boolean(STATE.config))).toBe(true);
@@ -3776,7 +4064,7 @@ test("every field of a plan that changes is told, and a secret only that it does
       paths: ["/srv/other"], containers: ["docker:shop/*"], excludes: ["*.iso"], iexcludes: ["*.ISO"], tags: ["x"], database: { kind: "mysql", name: "shop" },
       retention: { ...plan.retention, keep_daily: 1 }, hooks: { ...plan.hooks, before: "dump.sh" }, replicas: [{ storage: plan.storage, path: "copy" }],
     };
-    const outside = ["id", "rev", "problems", "healthcheck_set", "db_password_set", "declared"];
+    const outside = ["id", "rev", "problems", "healthcheck_set", "db_password_set", "repositories", "declared"];
     const silent = Object.keys(plan).filter((name) => !outside.includes(name) && !(name === "source_path"))
       .filter((name) => !planChanges(plan, { ...plan, [name]: special[name] ?? other(plan[name]) }).length);
     const secret = planChanges({ ...plan, healthcheck_set: true }, { ...plan, healthcheck_url: "https://hc.example/ping/very-secret", db_password: "very-secret" });

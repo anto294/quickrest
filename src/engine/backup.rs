@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use super::stands::{INCOMPLETE, Looked, stood};
+use serde::{Deserialize, Serialize};
+
+use super::stands::{INCOMPLETE, Looked, Stood};
 use super::{
     Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CancellationToken, Duration, EXIT_INCOMPLETE, EXIT_NO_REPO,
     EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, FileErrors, HOOK_TIMEOUT, MISSING_NAMED, OpError, OpResult,
@@ -15,6 +17,11 @@ use super::{
 use crate::ground::Stand;
 use crate::history::LACKS;
 use crate::restic::{FileError, is_full};
+
+/// The meta key, before the ID of a plan, of what its backups were made of (Before).
+const BACKED_UP: &str = "backed_up:";
+/// The sets of folders kept: more than the disks of a plan that come and go.
+const SETS_KEPT: usize = 8;
 
 /// What look_at_sources gives: the folders that are there, those that are links with where they
 /// lead, and what they stand on, where that can be told.
@@ -36,6 +43,39 @@ fn incomplete(missing: &[String], unread: &FileErrors) -> String {
         return "Some files could not be read".into();
     }
     said.join(". ")
+}
+
+// ---------------------------
+//   Before
+// ---------------------------
+/// What the backups of a plan were made of (the meta BACKED_UP): by which of them restic finds the one that
+/// a new backup goes on from, and does not read again what did not change since.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Before {
+    /// The name the machine had at the last one.
+    host: String,
+    /// The sets of folders they were made of, the last one at the end.
+    sets: Vec<Vec<String>>,
+}
+
+// ---------------------------
+//   Before impl
+// ---------------------------
+impl Before {
+    /// Whether one of them has all these folders.
+    fn covers(&self, folders: &[String]) -> bool {
+        self.sets.iter().any(|set| folders.iter().all(|folder| set.contains(folder)))
+    }
+
+    /// What restic is to look for it by: None for its own way, the last one of this machine that has all
+    /// these folders. Of any machine when its name is another one, as that of a container is at each
+    /// update; and with a new folder, of which there is none yet, the last one of the plan.
+    fn found_by(&self, host: &str, folders: &[String]) -> Option<&'static str> {
+        if !self.sets.is_empty() && !self.covers(folders) {
+            return Some("tags");
+        }
+        (self.host != host).then_some("paths")
+    }
 }
 
 impl Engine {
@@ -359,7 +399,8 @@ impl Engine {
         let (mut present, links, looked) = if copy.is_some() {
             (vec![".".to_string()], Vec::new(), None)
         } else {
-            self.look_at_sources(plan, stands).await?
+            let before = self.compared_with(op, plan, target).await;
+            self.look_at_sources(plan, stands, before).await?
         };
         let missing: Vec<String> = if copy.is_some() {
             Vec::new()
@@ -396,7 +437,30 @@ impl Engine {
             format!("--compression={}", repo.compression),
         ];
         args.extend(plan.tags.iter().map(|t| format!("--tag={t}")));
+        // What did not change since the last backup is not read again.
+        let before = self.backed_up(plan).await;
+        args.extend(before.found_by(&self.host, &present).map(|by| format!("--group-by={by}")));
+        // On a FAT or an exFAT the size and the time of the last write tell it: restic would look at two
+        // things more, which are others at each mount.
+        if looked.as_ref().is_some_and(|looked| looked.unnumbered(&present)) {
+            args.push("--ignore-inode".into());
+        }
         args.extend(plan.sources().filter_args());
+        // Not its own repository, nor one that grows with it.
+        for held in self
+            .repositories_in(plan.into())
+            .await
+            .iter()
+            .filter(|held| held.left_out && copy.is_none())
+        {
+            args.push(format!("--exclude={}", crate::restoring::literal(&held.path)));
+            let whose = if held.plan == plan.id {
+                "the repository of this plan"
+            } else {
+                "a repository that holds this plan's"
+            };
+            self.log(op, &format!("Left out, {whose}: {}", held.path), SOURCE_QUICKREST);
+        }
         // The folders read from snapshots of their filesystems, taken now (not for a local copy).
         let taken = if plan.fs_snapshot && copy.is_none() {
             op.phase("snapshot");
@@ -445,15 +509,19 @@ impl Engine {
             }
         };
         unread.end(self, op, "read");
+        self.keep_backed_up(plan, before, &present).await;
         op.summary(|summary| {
             if unread.count > 0 {
                 summary.insert("file_errors".into(), json!(unread.count));
+            }
+            if unread.again > 0 {
+                summary.insert("files_again".into(), json!(unread.again));
             }
             if !missing.is_empty() {
                 summary.insert("missing_paths".into(), json!(missing.len()));
             }
         });
-        let read = exit_code != EXIT_INCOMPLETE;
+        let read = exit_code != EXIT_INCOMPLETE || unread.count == 0 && unread.again > 0;
         let files = op.counted("total_files_processed");
         let lack = looked.as_ref().and_then(|looked| looked.lacks(files, read, &closed));
         if let Some(lack) = &lack {
@@ -473,6 +541,10 @@ impl Engine {
         if !read || !missing.is_empty() {
             op.warn(INCOMPLETE, &incomplete(&missing, &unread));
         }
+        // What was lost of files that are still here is there again; what was lost with it, a check says.
+        if unread.again > 0 {
+            op.warn("backup_mended", &format!("Files stored again: {}", unread.again));
+        }
         let gone = !missing.is_empty();
         let waits = lack.is_some() || gone && self.older_have(op, plan, target, &missing, &present).await;
         lock(&op.state).holds_old = waits;
@@ -489,15 +561,40 @@ impl Engine {
         Ok(())
     }
 
-    /// The folders of a plan that are there, those among them that are links, and what they stand on.
-    async fn look_at_sources(&self, plan: &Plan, stands: &BTreeMap<String, Stand>) -> OpResult<Sources> {
+    /// What the backups of a plan were made of: nothing when nobody knows.
+    async fn backed_up(&self, plan: &Plan) -> Before {
+        let (history, key) = (Arc::clone(&self.history), format!("{BACKED_UP}{}", plan.id));
+        let kept = tokio::task::spawn_blocking(move || history.get_meta(&key)).await;
+        let text = kept.ok().and_then(Result::ok).flatten().unwrap_or_default();
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    /// Add to it a backup just made of these folders, in the place of the sets with some of them alone. When
+    /// it cannot be written a later backup reads what it had not to.
+    async fn keep_backed_up(&self, plan: &Plan, mut before: Before, folders: &[String]) {
+        if before.host == self.host && before.covers(folders) {
+            return;
+        }
+        before.host.clone_from(&self.host);
+        if !before.covers(folders) {
+            before.sets.retain(|set| !set.iter().all(|folder| folders.contains(folder)));
+            before.sets.push(folders.to_vec());
+            before.sets.drain(..before.sets.len().saturating_sub(SETS_KEPT));
+        }
+        let (history, key) = (Arc::clone(&self.history), format!("{BACKED_UP}{}", plan.id));
+        let _ = tokio::task::spawn_blocking(move || history.set_meta(&key, &json!(before).to_string())).await;
+    }
+
+    /// The folders of a plan that are there, those among them that are links, and what they stand on, beside
+    /// what a backup is compared with (before).
+    async fn look_at_sources(&self, plan: &Plan, stands: &BTreeMap<String, Stand>, before: Stood) -> OpResult<Sources> {
         let missing = incomplete(&plan.paths, &FileErrors::default());
         let (plan, roots, stands) = (plan.clone(), self.store.roots.backup.clone(), stands.clone());
-        let (disks, history) = (self.disks.get().cloned(), Arc::clone(&self.history));
+        let disks = self.disks.get().cloned();
         let look = move || {
             paths::check_sources(&plan.paths, &roots).map(|present| {
                 let links = paths::links_alone(&present);
-                let looked = disks.map(|disks| Looked::at(&disks, &plan, &present, &stands, stood(&history, &plan.id)));
+                let looked = disks.map(|disks| Looked::at(&disks, &plan, &present, &stands, before));
                 (present, links, looked)
             })
         };
@@ -660,14 +757,15 @@ impl Engine {
                     }
                     op.phase("replicas");
                     self.log(op, &format!("Copying to {}", replica.name), SOURCE_RESTIC);
-                    self.restic(
-                        op,
-                        &replica_target,
-                        &["copy".to_string(), format!("--tag={}", plan.tag())],
-                        None,
-                        Some(&source),
-                    )
-                    .await?;
+                    // A repository that lets nothing go has every snapshot there was: those that the
+                    // copy has forgotten would go there again each night, to be forgotten again.
+                    let args = if forget && self.keeps_all(repo).is_some() && self.keeps_all(&replica).is_none() {
+                        let kept = self.kept_by_retention(op, plan, &source).await?;
+                        ["copy", "--"].map(str::to_string).into_iter().chain(kept).collect()
+                    } else {
+                        vec!["copy".to_string(), format!("--tag={}", plan.tag())]
+                    };
+                    self.restic(op, &replica_target, &args, None, Some(&source)).await?;
                 }
                 if forget && self.keeps_all(&replica).is_none() {
                     let _alone = self.exclusive(&replica.id, &op.cancel).await?;

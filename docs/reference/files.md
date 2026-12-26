@@ -39,6 +39,7 @@ Everything is written with mode 0600 and folders 0700 (the core runs with umask 
 | `config.json` | root | settings, storages, plans: no secret |
 | `secrets.json` | root | repository keys, storage credentials, notification and health check addresses (sealed with `SECRETS_KEY`) |
 | `history.db` (and `-wal`, `-shm`) | root | the history of operations and events (SQLite) |
+| `history.db.broken` | root | a history that was damaged, after which a new one was begun: it can be deleted |
 | `deletions.json` | root | snapshots waiting to be deleted (delayed deletions) |
 | `backups/` | root | copies of the state (`state-<UTC time>.json`), with a copy of `history.db` next to those made by hand or before a change |
 | `rclone/rclone.conf` | root | written from the rclone storages: one remote per storage, named by its ID (encrypted by rclone when sealed) |
