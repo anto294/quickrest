@@ -271,6 +271,8 @@ A storage that is here already at the same address is used as it is. It is the w
 
 It takes as long as the slowest storage lets it, so the search ends after 80 seconds with what was found, and the answer comes within 100: whatever is still to do goes on, and the log tells it. The recovery keys of the kit are kept, so that it is still the kit of the new install.
 
+A key opens what is at an address, so each repository gets the keys that the kit has for its address, and those for its ID only when no other is there. After a copy took the place of the repository of its plan the two have each other's ID: with a kit saved before, each would have been given the key of the other.
+
 **Without an account there is no password to ask for.** The gateway's socket for the command line lets root do this one thing before the first setup. Root could write the same files, and a machine that has to come back by itself, from a script, has nobody to open the page. It is refused as soon as there is an account, when there are plans, and where four eyes are on: there two people have to exist first. Nobody else reaches the new install meanwhile, since the first setup asks for the code of the log.
 
 ## QuickRest backs itself up: copies on the machine, a sealed file to take away

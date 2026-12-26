@@ -5,16 +5,16 @@ use futures_util::StreamExt as _;
 use tokio::time::Instant;
 
 use crate::config::Storage;
-use crate::recovery::{Keys, KitStorage};
+use crate::recovery::{Keys, KitStorage, RepoKeys};
 use crate::store::KeyMissing;
 
 use super::snapshots::made;
 use super::storages::test_storage_now;
 use super::{
-    App, Arc, BTreeMap, Bytes, CONFIG_TAG, CancellationToken, DUMP, Duration, EXIT_OK, IntoResponse, Json, KEY_ANSWER,
-    KeyChangeError, Parts, Path, Response, ResticError, SOURCE_AUDIT, SOURCE_RESTIC, State, StatusCode, StoreError, Target,
-    Value, blocking, check_local_repo, check_repo_path, error, error_tail, error_with, history, json, keys, read_json,
-    recovery, restic_error, store_error,
+    App, Arc, Bytes, CONFIG_TAG, CancellationToken, DUMP, Duration, EXIT_OK, IntoResponse, Json, KEY_ANSWER, KeyChangeError,
+    Parts, Path, Response, ResticError, SOURCE_AUDIT, SOURCE_RESTIC, State, StatusCode, StoreError, Target, Value, blocking,
+    check_local_repo, check_repo_path, error, error_tail, error_with, history, json, keys, read_json, recovery, restic_error,
+    store_error,
 };
 
 /// The code of a repository in which no configuration was saved.
@@ -227,18 +227,21 @@ pub(super) async fn post_recovery_restore(State(app): State<App>, body: Bytes) -
 // ---------------------------
 /// Bring the configuration back from the repository that a request names, else why not.
 async fn from_repository(parts: &Arc<Parts>, data: &Value, paused: bool) -> Result<Response, Response> {
-    let own = match data.get("keys") {
-        None | Some(Value::Null) => Some(BTreeMap::new()),
-        Some(Value::Object(map)) => map
-            .iter()
-            .map(|(id, k)| k.as_str().map(|k| (id.clone(), k.to_string())))
-            .collect(),
+    let typed = |(id, key): (&String, &Value)| {
+        Some(RepoKeys {
+            id: id.clone(),
+            own: key.as_str()?.to_string(),
+            ..RepoKeys::default()
+        })
+    };
+    let repos = match data.get("keys") {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(Value::Object(map)) => map.iter().map(typed).collect(),
         Some(_) => None,
     };
     let keys = Keys {
         global: data.get("key").and_then(Value::as_str).unwrap_or_default().to_string(),
-        own: own.ok_or_else(|| error(400, "keys_invalid"))?,
-        ..Keys::default()
+        repos: repos.ok_or_else(|| error(400, "keys_invalid"))?,
     };
     if keys.global.is_empty() {
         return Err(error(400, "key_required"));

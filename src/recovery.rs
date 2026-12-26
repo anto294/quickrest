@@ -28,7 +28,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::config::{Config, Storage, check_repo_path};
+use crate::config::{Config, Repo, Storage, check_repo_path};
 use crate::random;
 use crate::vault::Vault;
 
@@ -148,6 +148,22 @@ pub fn kit(config: &Config, vault: &Vault, host: &str) -> Value {
 }
 
 // ---------------------------
+//   RepoKeys
+// ---------------------------
+/// The keys of a repository, as a kit has them or as somebody typed them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoKeys {
+    /// Its ID.
+    pub id: String,
+    /// Its address, "" when it is not known.
+    pub url: String,
+    /// Its own key, "" for one that the global key opens.
+    pub own: String,
+    /// Its recovery key, "" for none.
+    pub recovery: String,
+}
+
+// ---------------------------
 //   Keys
 // ---------------------------
 /// The keys a configuration comes back with: its bundle holds none.
@@ -155,10 +171,18 @@ pub fn kit(config: &Config, vault: &Vault, host: &str) -> Value {
 pub struct Keys {
     /// The global one, which opens the bundle.
     pub global: String,
-    /// Those of the repositories that have one of their own, by their IDs.
-    pub own: BTreeMap<String, String>,
-    /// The recovery keys, by the IDs of their repositories.
-    pub recovery: BTreeMap<String, String>,
+    /// Those of the repositories.
+    pub repos: Vec<RepoKeys>,
+}
+
+impl Keys {
+    /// Those of a repository of the configuration: the ones for its address, else for its ID. A copy may have
+    /// taken the place of the repository of its plan after the kit was saved, or before the configuration
+    /// was: the two have each other's ID then, and a key opens what is at an address.
+    pub fn of(&self, repo: &Repo) -> Option<&RepoKeys> {
+        let there = self.repos.iter().find(|one| !one.url.is_empty() && one.url == repo.url);
+        there.or_else(|| self.repos.iter().find(|one| one.id == repo.id))
+    }
 }
 
 // ---------------------------
@@ -202,19 +226,21 @@ pub fn read_kit(kit: &Value) -> Option<(Keys, Vec<KitStorage>)> {
     let list = |name: &str| kit[name].as_array().map_or(&[][..], Vec::as_slice);
     let mut keys = Keys {
         global: text(&kit["global_key"]),
-        ..Keys::default()
+        repos: Vec::new(),
     };
     let mut urls: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for repository in list("repositories") {
-        let id = text(&repository["id"]);
-        if repository["key"] == "global" {
-            urls.entry(text(&repository["storage"]))
-                .or_default()
-                .push(text(&repository["url"]));
-        } else {
-            keys.own.insert(id.clone(), text(&repository["key"]));
+        let global = repository["key"] == "global";
+        let one = RepoKeys {
+            id: text(&repository["id"]),
+            url: text(&repository["url"]),
+            own: if global { String::new() } else { text(&repository["key"]) },
+            recovery: text(&repository["recovery_key"]),
+        };
+        if global {
+            urls.entry(text(&repository["storage"])).or_default().push(one.url.clone());
         }
-        keys.recovery.insert(id, text(&repository["recovery_key"]));
+        keys.repos.push(one);
     }
     let storages = list("storages")
         .iter()
@@ -578,14 +604,24 @@ mod tests {
         // As its file holds it, written and read again.
         let made: Value = serde_json::from_str(&format!("{made:#}")).unwrap();
         let (keys, storages) = read_kit(&made).unwrap();
+        assert_eq!((keys.global.as_str(), keys.repos.len()), ("global-key-123", 5));
+        let of = |id: &str| keys.of(config.repo(id).unwrap()).unwrap();
         assert_eq!(
-            (keys.global.as_str(), keys.own.len(), keys.recovery.len()),
-            ("global-key-123", 2, 5)
+            (of(&own.id).own.as_str(), of(&own.id).recovery.as_str()),
+            ("own-key-123456", "a-recovery-key")
         );
         assert_eq!(
-            (keys.own[&own.id].as_str(), keys.recovery[&plan.id].as_str()),
-            ("own-key-123456", "recovery-key-1")
+            (of(&plan.id).own.as_str(), of(&plan.id).recovery.as_str()),
+            ("", "recovery-key-1")
         );
+        // By the address first: the ID may be that of another repository by now. By the ID when no other is there.
+        let mut moved = config.repo(&plan.id).unwrap().clone();
+        moved.url.clone_from(&config.repo(&own.id).unwrap().url);
+        assert_eq!(keys.of(&moved).unwrap().own, "own-key-123456");
+        moved.url = "/elsewhere".into();
+        assert_eq!(keys.of(&moved).unwrap().recovery, "recovery-key-1");
+        moved.id = "nope0000".into();
+        assert_eq!(keys.of(&moved), None);
         let looked: Vec<_> = storages.iter().map(|one| (one.id.as_str(), one.urls.as_slice())).collect();
         let url = |id: &str| vec![config.repo(id).unwrap().url.clone()];
         assert_eq!(
@@ -626,16 +662,10 @@ mod tests {
         }
         assert!(read_kit(&json!([])).is_none() && read_kit(&json!("x")).is_none());
         let empty = json!({"format": KIT_FORMAT, "version": KIT_VERSION, "storages": [3, {"id": "x"}], "repositories": [{}]});
-        assert_eq!(
-            read_kit(&empty),
-            Some((
-                Keys {
-                    recovery: BTreeMap::from([(String::new(), String::new())]),
-                    own: BTreeMap::from([(String::new(), String::new())]),
-                    ..Keys::default()
-                },
-                Vec::new()
-            ))
-        );
+        let nothing = Keys {
+            global: String::new(),
+            repos: vec![RepoKeys::default()],
+        };
+        assert_eq!(read_kit(&empty), Some((nothing, Vec::new())));
     }
 }

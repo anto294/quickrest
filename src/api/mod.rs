@@ -17,7 +17,7 @@
 //! file for each area (snapshots, storages, plans, activity, system, keyring, state,
 //! metrics).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
