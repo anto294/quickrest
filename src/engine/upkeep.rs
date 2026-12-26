@@ -2,6 +2,7 @@
 //! for it, the console, check, stats, restore, keys, the restore test, the recovery copy,
 //! hooks and health check pings.
 
+use super::ahead::newest_first;
 use super::{
     Arc, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, DUMP, Duration, EXIT_OK,
     EXIT_WRONG_PASSWORD, Engine, FileErrors, HOOK_LAST_WORDS, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError, OpResult,
@@ -828,17 +829,10 @@ impl Engine {
         let target = self.with_key_now(&target, &repo.id);
         self.start(op);
         let tag = format!("--tag={}{}", config::PLAN_TAG_PREFIX, repo.plan);
-        let found = self
-            .restic
-            .json(&target, &["snapshots", &tag, "--latest=1"], &op.cancel)
-            .await?;
-        let Some(snapshot) = found
-            .as_array()
-            .and_then(|l| l.last())
-            .and_then(|s| s.get("id"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-        else {
+        // Not the one that restic calls the latest, which a clock that was wrong may have dated years ahead.
+        let found = self.restic.json(&target, &["snapshots", &tag], &op.cancel).await?;
+        let newest = found.as_array().into_iter().flatten().min_by_key(|one| newest_first(one));
+        let Some(snapshot) = newest.and_then(|one| one["id"].as_str()).map(str::to_string) else {
             return Err(OpError::failed("no_snapshot", ""));
         };
         // Choose VERIFY_FILES files at random as restic lists them (reservoir sampling). Those with a

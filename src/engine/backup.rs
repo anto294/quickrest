@@ -759,8 +759,11 @@ impl Engine {
                     op.phase("replicas");
                     self.log(op, &format!("Copying to {}", replica.name), SOURCE_RESTIC);
                     // A repository that lets nothing go has every snapshot there was: those that the
-                    // copy has forgotten would go there again each night, to be forgotten again.
-                    let args = if forget && self.keeps_all(repo).is_some() && self.keeps_all(&replica).is_none() {
+                    // copy has forgotten would go there again each night, to be forgotten again. With one
+                    // dated later than now the retention would keep that, and the one just made would not
+                    // be copied; it waits in the copy too.
+                    let chosen = forget && self.keeps_all(repo).is_some() && self.keeps_all(&replica).is_none();
+                    let args = if chosen && self.ahead(op, plan, repo, &source).await.is_none() {
                         let kept = self.kept_by_retention(op, plan, &source).await?;
                         ["copy", "--"].map(str::to_string).into_iter().chain(kept).collect()
                     } else {

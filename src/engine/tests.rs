@@ -145,6 +145,14 @@ async fn a_snapshot_of_the_future_stops_the_retention() {
         (asked.status(), asked.error_code()),
         (WARNING.to_string(), Some("clock_wrong".into()))
     );
+    // The restore test is of the last one made.
+    assert_eq!(run(&engine, VERIFY, &repo, None, Value::Null).await.status(), SUCCESS);
+    let kept = engine.history.get_meta(&format!("verified:{repo}")).unwrap().unwrap();
+    let tested = serde_json::from_str::<Value>(&kept).unwrap()["snapshot"].clone();
+    let listed = engine.restic.json(&target(&repo), &["snapshots", &tag], &stop).await.unwrap();
+    let ahead = |one: &&Value| one["time"].as_str().unwrap().starts_with("2096");
+    let of_now = listed.as_array().unwrap().iter().filter(|one| !ahead(one));
+    assert_eq!(tested, of_now.max_by_key(|one| one["time"].to_string()).unwrap()["id"]);
     assert_eq!(years(&repo).await, (4, 1));
     // Deleted in the repository alone: the copy still has it, and says so.
     let gone = async |repo: &str| {
@@ -3781,6 +3789,54 @@ async fn a_copy_does_not_take_again_what_it_forgot() {
     store.save_plan(Some(&plan.id), &document).await.unwrap();
     assert_eq!(backup().await, held(&plan.id).len() - 3);
     assert_eq!(held(&copy).len(), held(&plan.id).len());
+}
+
+/// Beside a snapshot dated years ahead, which the retention would keep in the place of the one just made,
+/// the copy of a repository that lets nothing go takes them all, and forgets none.
+#[tokio::test]
+async fn a_copy_takes_the_new_ones_beside_one_of_the_future() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _, _) = setup(dir.path()).await;
+    let store = Arc::clone(&engine.store);
+    let near = store.config().storages[0].id.clone();
+    let far = local_storage(&store, dir.path(), "far").await;
+    let keep = json!({"keep_last": 1, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0});
+    let extra = json!({"retention": keep, "replicas": [{"storage": far, "path": "copy"}]});
+    let plan = plan_on(&store, dir.path(), &near, "kept", extra).await;
+    let copy = plan.replicas[0].id.clone();
+    store.edit_config(|config| config.storages.iter_mut().find(|s| s.id == near).unwrap().append_only = true);
+    let restic = async |repo: &str, arguments: &[&str]| {
+        let target = store.target(store.config().repo(repo).unwrap(), None).unwrap();
+        let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+        let never = CancellationToken::new();
+        let done = engine.restic.run(&target, &arguments, None, None, None, false, &never).await;
+        assert_eq!(done.unwrap().exit_code, 0, "{arguments:?}");
+    };
+    for repo in [&plan.id, &copy] {
+        restic(repo, &["init"]).await;
+    }
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    let tag = format!("--tag={}", plan.tag());
+    restic(&plan.id, &["backup", "--time=2096-01-01 00:00:00", &tag, "--", &data]).await;
+    let years = async |repo: &str| {
+        let target = store.target(store.config().repo(repo).unwrap(), None).unwrap();
+        let listed = engine
+            .restic
+            .json(&target, &["snapshots", &tag], &CancellationToken::new())
+            .await
+            .unwrap();
+        let ahead = |one: &&Value| one["time"].as_str().unwrap().starts_with("2096");
+        let all = listed.as_array().unwrap();
+        (all.len(), all.iter().filter(ahead).count())
+    };
+    for night in 1..=2 {
+        let op = run(&engine, BACKUP, &plan.id, Some(&plan.id), Value::Null).await;
+        assert_eq!(
+            (op.status(), op.error_code()),
+            (WARNING.to_string(), Some("clock_wrong".into()))
+        );
+        assert_eq!((years(&plan.id).await, years(&copy).await), ((night + 1, 1), (night + 1, 1)));
+    }
 }
 
 /// A backup that has no key says why: none is set, or the file with all of them cannot be read, where to
