@@ -55,7 +55,12 @@ pub async fn start(dir: &FsPath, peers: Option<Vec<u32>>, protect: bool) -> Core
 
 /// Start a core API as start does, its configuration as code in declared.
 pub async fn start_with(dir: &FsPath, peers: Option<Vec<u32>>, protect: bool, declared: Option<PathBuf>) -> Core {
-    let store = Arc::new(store_in(dir));
+    start_on(store_in(dir), dir, peers, protect, declared).await
+}
+
+/// Start a core API as start_with does, on a store in dir with roots of its own.
+async fn start_on(store: Store, dir: &FsPath, peers: Option<Vec<u32>>, protect: bool, declared: Option<PathBuf>) -> Core {
+    let store = Arc::new(store);
     if store.broken().is_none() {
         store.set_global_key("global-key-123").await.unwrap();
     }
@@ -1526,6 +1531,109 @@ async fn repositories_plans_and_operations() {
         404
     );
     core.stop.cancel();
+}
+
+/// The repositories of this machine among the folders of a plan are told where they matter: with the plan,
+/// in the count of a draft, and before a restore, which does not go over them.
+#[tokio::test]
+async fn the_repositories_among_the_files_are_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let top = std::fs::canonicalize(dir.path()).unwrap();
+    let at = |name: &str| top.join(name).to_string_lossy().into_owned();
+    let srv = vec![at("srv")];
+    let roots = crate::config::Roots {
+        backup: srv.clone(),
+        restore: vec![at("restore")],
+        inplace: srv.clone(),
+        repo: srv.clone(),
+    };
+    for name in ["srv/docs", "srv/backups"] {
+        std::fs::create_dir_all(top.join(name)).unwrap();
+    }
+    std::fs::write(top.join("srv/docs/a.txt"), "hello").unwrap();
+    let core = start_on(crate::store::tests::store_with(&top, roots), &top, None, false, None).await;
+    let socket = &core.socket;
+    let document = json!({"name": "Disk", "kind": "local", "location": at("srv/backups")}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+    let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+    let mut document = json!({"name": "All", "storage": storage, "path": "own", "paths": srv, "forget": false});
+    let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document.to_string()).await;
+    assert_eq!(status, 201, "{}", parsed(&body));
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    let own = at("srv/backups/own");
+    let held = json!([{"path": own, "plan": id, "left_out": true}]);
+    let config = parsed(&call(socket, "GET", "/api/v1/config", &[], "").await.2);
+    assert_eq!(config["plans"][0]["repositories"], held);
+    document["id"] = json!(id);
+    let (_, _, body) = call(socket, "POST", "/api/v1/plans/dry-run", &[], &document.to_string()).await;
+    assert_eq!(parsed(&body)["repositories"], held, "{}", parsed(&body));
+    let (status, _, _) = call(socket, "POST", &format!("/api/v1/plans/{id}/run"), &[], "").await;
+    assert_eq!(status, 202);
+    idle(&core).await;
+    let restore = json!({"snapshot": "latest", "paths": srv, "into": "in_place", "existing": "replace"}).to_string();
+    let path = format!("/api/v1/repos/{id}/restore/preview");
+    let (status, _, body) = call(socket, "POST", &path, &[], &restore).await;
+    assert_eq!(
+        (status, parsed(&body)["untouched"].clone()),
+        (200, json!([own])),
+        "{}",
+        parsed(&body)
+    );
+}
+
+/// A file is found by a pattern that starts with a dash, which is no option of the engine.
+#[tokio::test]
+async fn a_name_that_starts_with_a_dash_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let store = &core.parts.store;
+    std::fs::write(dir.path().join("data/-x.txt"), "x").unwrap();
+    let disk = crate::store::tests::local_storage(store, dir.path(), "disk").await;
+    let plan = crate::store::tests::plan_on(store, dir.path(), &disk, "main", json!({}))
+        .await
+        .id;
+    let made = test_and_record(&core.parts, &plan, true).await;
+    assert_eq!(made["state"], "ok");
+    let (status, _, _) = call(&core.socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await;
+    assert_eq!(status, 202);
+    idle(&core).await;
+    let (status, _, body) = call(
+        &core.socket,
+        "GET",
+        &format!("/api/v1/repos/{plan}/find?pattern=-x*"),
+        &[],
+        "",
+    )
+    .await;
+    let found = parsed(&body);
+    assert_eq!((status, found["found"].as_array().map(Vec::len)), (200, Some(1)), "{found}");
+}
+
+/// The own key of a repository that was brought back without it is asked for: one made at random would open
+/// nothing.
+#[tokio::test]
+async fn a_key_that_is_missing_is_not_made_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let store = &core.parts.store;
+    let disk = crate::store::tests::local_storage(store, dir.path(), "disk").await;
+    let plan = crate::store::tests::plan_on(store, dir.path(), &disk, "main", json!({}))
+        .await
+        .id;
+    store.edit_config(|config| {
+        config.plans[0].own_key = true;
+        config.repos[0].own_key = true;
+    });
+    let path = format!("/api/v1/repos/{plan}/key");
+    let (status, _, body) = call(
+        &core.socket,
+        "POST",
+        &path,
+        &[(HEADER_REAUTH, "1")],
+        "{\"use_global\": false}",
+    )
+    .await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("own_key_missing")));
 }
 
 /// A plan saved with other folders, or filters, is not compared with what the repository has, where nothing
@@ -3673,6 +3781,8 @@ async fn disk_plugged_in_when_needed() {
     idle(&core).await;
     assert_eq!((ran(&docs).as_deref(), ran(&copy).as_deref()), (Some("0"), Some("0")));
     assert_ne!(ran(&mail).as_deref(), Some("0"), "its storage is here");
+    // One that is due again there is the schedule's, not the plug's of another disk.
+    core.parts.history.set_meta(&format!("ran:verify:{mail}"), "0").unwrap();
     crate::disks::tests::usb(&paths, "sdb1", 17, "2f6c1b2e-9a7d");
     std::fs::write(
         &paths.mountinfo,
