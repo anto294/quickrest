@@ -408,7 +408,9 @@ def main():
             files, size = 1, len(content)
         closed = []
         for source in pos:
-            for root, _dirs, names in os.walk(source, onerror=closed.append):
+            # All of it before anything is copied: the repository may be among the files, and what a
+            # copy writes there would be found and copied again, with no end where it is listed last.
+            for root, _dirs, names in list(os.walk(source, onerror=closed.append)):
                 for name in names:
                     path = Path(root) / name
                     try:
