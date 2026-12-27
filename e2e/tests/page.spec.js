@@ -187,6 +187,8 @@ test.beforeEach(({ page }) => {
 test.afterEach(async ({ page }) => {
   expect(await placeholders(page), "texts whose values were not given").toEqual([]);
   expect(wrong, "errors of the page's scripts").toEqual([]);
+  // An answer changed on its way (answerWith) may be under way still: that the page is gone is no failure.
+  await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
 test("one goes from page to page faster than they fade in, and nothing goes wrong", async ({ page }) => {
@@ -1715,7 +1717,6 @@ test("a new key is shown even when the page cannot be read again after it", asyn
   await dialog.getByLabel("Current password").fill("e2e-password-123");
   await dialog.getByRole("button", { name: "Change the key" }).click();
   await expect(page.locator("dialog[open] input.key-shown")).toHaveValue(key);
-  await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
 test("a button at work for long shows it, also one that its own action stops, and says why it failed", async ({ page }) => {
