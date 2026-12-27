@@ -123,6 +123,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - A power cut while QuickRest was writing left a temporary file in its folder, for good: of `secrets.json`, or with the key just given to a repository. Only root can read them, and nobody would have looked for them. They are removed at the next start.
 - The page of a plan says why its last backup ended with a warning, as it did for one that failed; and on a phone those words had a narrow column beside the buttons.
 - The page of a plan went back to its top each time a backup started or ended, also from the middle of its snapshots. It stays where one reads it, and so does a long table that scrolls in a box of its own.
+- Behind nginx, with the settings it comes with, up to a gigabyte of each download from a backup was written on the disk of the proxy, in clear, while a slow browser took it. QuickRest now asks nginx to pass it on as it comes.
 - With a screen reader, some controls had no name: the search button on a phone, the lists of choices in the settings, the bar of the first steps. The compliance table could not be scrolled with the keyboard in Safari, and a few titles skipped a level.
 - The browser's **Back** with a dialog open changed the page under it, and left the dialog there: on a phone, where one closes things that way, a question about a storage could stay over another page. It closes now.
 - With changes to give up, a page chosen in the same moment as another could stay closed, and the one just left open anew.

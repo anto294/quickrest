@@ -289,6 +289,7 @@ async fn first_setup_login_and_forward() {
     let (status, headers, body) = send(&router, "GET", "/api/v1/status", &[cookie, (HEADER_USER, "mallory")], "", LAN).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(headers[HEADER_BUFFERING], "no", "no proxy puts it on its disk");
     assert_eq!(headers[header::SERVER], "quickrest");
     assert!(headers.contains_key(header::CONTENT_SECURITY_POLICY));
     assert_eq!(

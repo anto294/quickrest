@@ -212,6 +212,9 @@ pub const RETURN_HEADERS: &[HeaderName] = &[
     header::ACCEPT_RANGES,
     header::ETAG,
 ];
+/// Asks a reverse proxy before QuickRest (nginx reads it) to pass an answer on as it comes. By itself it puts what a
+/// slow browser has not taken yet, up to a gigabyte of it, in a file on its own disk.
+pub const HEADER_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
 /// The content security policy of every answer: no inline script or style, nothing from elsewhere,
 /// and no form sent by the browser itself (the page's scripts send what is typed).
 pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; \
@@ -1614,6 +1617,10 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
             response.headers_mut().insert(name, value.clone());
         }
     }
+    // It may be a file that the backups keep sealed, or a key: not for a disk on the way.
+    response
+        .headers_mut()
+        .insert(HEADER_BUFFERING, HeaderValue::from_static("no"));
     response
 }
 
