@@ -28,6 +28,8 @@ pub struct Turns {
     first: watch::Sender<usize>,
     /// How many of those that share it last.
     lasting: Arc<AtomicUsize>,
+    /// How many of them are downloads straight from the page.
+    downloads: Arc<AtomicUsize>,
     /// The operation that has it alone, 0 when none has.
     holder: Arc<AtomicI64>,
 }
@@ -38,6 +40,10 @@ pub struct Shared {
     lasting: Arc<AtomicUsize>,
     /// Whether it lasts: an operation, a download. A page reads for some seconds.
     lasts: bool,
+    /// How many downloads there are.
+    downloads: Arc<AtomicUsize>,
+    /// Whether it is one of them.
+    is_download: bool,
     /// Let go after it.
     _lock: OwnedRwLockReadGuard<()>,
 }
@@ -52,6 +58,17 @@ impl Shared {
         }
         self
     }
+
+    /// It is a download straight from the page: it lasts as long as whoever takes it does.
+    #[must_use]
+    pub fn of_a_download(self) -> Self {
+        let mut shared = self.that_lasts();
+        if !shared.is_download {
+            shared.is_download = true;
+            shared.downloads.fetch_add(1, Ordering::SeqCst);
+        }
+        shared
+    }
 }
 
 impl Drop for Shared {
@@ -59,6 +76,9 @@ impl Drop for Shared {
     fn drop(&mut self) {
         if self.lasts {
             self.lasting.fetch_sub(1, Ordering::SeqCst);
+        }
+        if self.is_download {
+            self.downloads.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -98,6 +118,7 @@ impl Default for Turns {
             lock: Arc::default(),
             first: watch::channel(0).0,
             lasting: Arc::default(),
+            downloads: Arc::default(),
             holder: Arc::default(),
         }
     }
@@ -109,8 +130,15 @@ impl Turns {
         Shared {
             lasting: Arc::clone(&self.lasting),
             lasts: false,
+            downloads: Arc::clone(&self.downloads),
+            is_download: false,
             _lock: lock,
         }
+    }
+
+    /// Whether somebody downloads from it now, straight from the page.
+    pub fn is_downloaded(&self) -> bool {
+        self.downloads.load(Ordering::SeqCst) > 0
     }
 
     /// Share it, in turn, for an operation.

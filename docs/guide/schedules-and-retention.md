@@ -68,7 +68,7 @@ first time only.
 - **Who waits for whom:** a backup, a copy and a restore use a repository together. A prune, a
   check and a deletion have it alone: one that is due while others use it moves after them. Whoever
   looks at a snapshot or restores never waits for one that has not begun; while one runs, a restore
-  says which it waits for. While a plan is restored, or a [download is prepared](restore.md#download-at-once-or-prepared-first)
+  says which it waits for. While a plan is restored, or somebody [downloads](restore.md#download-at-once-or-prepared-first)
   from it, none of its snapshots is removed: the retention is left to the next backup, a deletion whose
   delay is over to the hour after.
 - **Already queued:** a run due while the same run is queued, or is reading the files, is skipped.

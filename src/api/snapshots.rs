@@ -383,7 +383,7 @@ pub(super) async fn get_download(
     args.extend(latest_filter(&snapshot, &repo_plan(parts, &id)));
     args.extend(["--".to_string(), snapshot.clone(), path.clone()]);
     let shared = match read_repo(parts, &id, &mut target).await {
-        Ok(shared) => shared.that_lasts(),
+        Ok(shared) => shared.of_a_download(),
         Err(busy) => return busy,
     };
     let Ok((mut running, redact)) = parts.restic.spawn(&target, &args, None) else {

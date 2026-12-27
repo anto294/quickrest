@@ -2222,6 +2222,25 @@ async fn what_removes_snapshots_does_not_wait_for_a_restore() {
     assert_eq!(soon(&restore).await.0, SUCCESS);
     let (status, told) = soon(&chosen).await;
     assert_eq!((status.as_str(), &told["summary"]["forgot"]), (SUCCESS, &json!(1)), "{told}");
+    // Nor for a download straight from the page, which lasts as long as whoever takes it does.
+    let download = engine.turns(&repo).share_first().await.of_a_download();
+    let by_hand = engine
+        .submit(FORGET, &repo, Some(&plan), "manual", Value::Null)
+        .await
+        .unwrap();
+    left(&by_hand, "Retention left to the next backup").await;
+    let deletion = engine.submit(FORGET, &repo, None, "delayed", due.clone()).await.unwrap();
+    left(&deletion, "Not deleted yet: a restore of this plan, or a download from it").await;
+    drop(download);
+    assert!(!engine.turns(&repo).is_downloaded());
+    // One from another plan is no reason to leave it.
+    let disk = local_storage(&engine.store, dir.path(), "other").await;
+    let other = plan_on(&engine.store, dir.path(), &disk, "other", json!({})).await;
+    let elsewhere = engine.turns(&other.id).share_first().await.of_a_download();
+    let by_hand = run(&engine, FORGET, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(by_hand.status(), SUCCESS, "{}", by_hand.with_log());
+    assert!(!by_hand.with_log()["log"].to_string().contains("left to the next backup"));
+    drop(elsewhere);
     // The deletion waits for its turn when the restore is asked, and that one waits for the files.
     let files = engine.files_shared(&plan, &CancellationToken::new()).await.unwrap();
     let turn = engine.turns(&repo).share().await;

@@ -4107,6 +4107,9 @@ async fn a_long_download_keeps_nobody_from_looking() {
     let mut begun = [0; 12];
     download.read_exact(&mut begun).await.unwrap();
     assert_eq!(&begun, b"HTTP/1.1 200");
+    // What removes snapshots knows of it, and does not wait for its end (is_taken_from).
+    let downloaded = || core.parts.engine.turns(&id).is_downloaded();
+    assert!(downloaded());
     let (_, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/check"), &[], "").await;
     let check = core.parts.engine.active(parsed(&body)["id"].as_i64().unwrap()).unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -4115,6 +4118,7 @@ async fn a_long_download_keeps_nobody_from_looking() {
     drop(download);
     idle(&core).await;
     assert_eq!(check.status(), SUCCESS, "{}", check.with_log());
+    assert!(!downloaded());
 }
 
 /// A change is finished, and has its line in the audit log, though who asked went away; what

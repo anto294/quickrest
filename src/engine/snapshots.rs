@@ -20,16 +20,20 @@ fn ids_in(stdout: &[u8], what: &str) -> Vec<String> {
 }
 
 /// Why no snapshot is removed now, for the log.
-const TAKEN_FROM: &str = "a restore of this plan, or a download that is prepared from it, waits or runs";
+const TAKEN_FROM: &str = "a restore of this plan, or a download from it, waits or runs";
 
 impl Engine {
     /// Whether somebody takes files out of a plan's snapshots, from its repository or from a copy: a restore, or a
-    /// file prepared for download, that is queued or runs.
+    /// file prepared for download, that is queued or runs, or a download straight from the page.
     fn is_taken_from(&self, plan: &str) -> bool {
         let config = self.store.config();
         let of_it = |op: &Operation| config.repo(&op.repo).is_some_and(|repo| repo.plan == plan);
         let takes = |op: &Operation| [RESTORE, ARCHIVE].contains(&op.kind.as_str());
         lock(&self.active).values().any(|op| takes(op) && of_it(op))
+            || config
+                .repos
+                .iter()
+                .any(|repo| repo.plan == plan && self.turns(&repo.id).is_downloaded())
     }
 
     /// Whether the deletion of snapshots that waited their time is left for later, which the log says: while
