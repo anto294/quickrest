@@ -8,7 +8,7 @@ const LARGE_FILE = 1024 ** 3;
 
 // The address that streams an entry of a snapshot: a file as it is, a folder as a zip or a tar.
 function downloadAddress(repo, snapshot, path, archive = "") {
-  return `/api/v1/repos/${repo}/download?snapshot=${encodeURIComponent(snapshot)}&path=${encodeURIComponent(path)}${archive ? `&archive=${archive}` : ""}`;
+  return `/api/v1/repos/${encodeURIComponent(repo)}/download?snapshot=${encodeURIComponent(snapshot)}&path=${encodeURIComponent(path)}${archive ? `&archive=${encodeURIComponent(archive)}` : ""}`;
 }
 
 // What downloads an entry ({path, type, size}) of a snapshot: a link for a file, a button that
