@@ -824,6 +824,10 @@ mod tests {
         };
         assert_eq!(rate(&backups, 3), (0.75, json!(true)));
         assert_eq!(rate(&lacking, 0), (0.5, json!(false)));
+        // Nor is one dated a year later, by a clock that was wrong.
+        let mut ahead = backups.clone();
+        ahead[3].row.queued = now + 365.0 * 86400.0;
+        assert_eq!(rate(&ahead, 3).1, json!(false));
         // A day shows the worst of its backups; one with none is null.
         assert_eq!(found["plans"][0]["days"], json!(["success", "failed", "success"]));
         assert_eq!(found["plans"][1]["days"], json!([null, "warning", null]));

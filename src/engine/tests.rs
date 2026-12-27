@@ -2795,6 +2795,11 @@ async fn a_folder_that_was_deleted_comes_back_at_once() {
     while !lock(&night.state).progress.contains_key("retry_at") {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // A restore elsewhere leaves it be.
+    let root = dir.path().join("restore").to_string_lossy().into_owned();
+    let elsewhere = json!({"snapshot": snapshot, "paths": [docs], "root": root, "name": "elsewhere"});
+    assert_eq!(run(&engine, RESTORE, &repo, None, elsewhere).await.status(), SUCCESS);
+    assert!(lock(&night.state).progress.contains_key("retry_at"));
     let op = restored().await;
     assert_eq!(
         (op.status(), read()),
@@ -2823,6 +2828,23 @@ async fn a_folder_that_was_deleted_comes_back_at_once() {
         "{:?}",
         op.with_log()
     );
+    let first = engine.history.get(op.id + 1).unwrap().unwrap();
+    assert!(!first.log.unwrap().iter().any(|line| line.contains("trying again in")));
+    // One folder of two is gone: the other is backed up first.
+    let second = dir.path().join("data/more");
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::write(second.join("b.txt"), "more").unwrap();
+    std::fs::remove_file(&says).unwrap();
+    let paths = document["paths"].clone();
+    document["paths"] = json!([docs, second]);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    std::fs::remove_dir_all(&docs).unwrap();
+    let op = restored().await;
+    assert_eq!((op.status(), read()), (SUCCESS.to_string(), "hello".to_string()));
+    assert!(op.row().summary.unwrap()["backup_snapshot"].is_string());
+    document["paths"] = paths;
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    std::fs::write(&says, "Fatal: the server is on fire").unwrap();
     // One under way that fails is not the answer: what was wrong may be over.
     let night = engine
         .submit(BACKUP, &repo, Some(&plan), "schedule", Value::Null)
