@@ -4298,7 +4298,7 @@ async fn changes_do_not_need_who_asked() {
         assert_eq!(parsed(&body)["state"], "ok", "{}", String::from_utf8_lossy(&body));
     }
     // A change that takes longer than an answer may: it is said to go on, and it does.
-    std::fs::write(dir.path().join("key-slow"), "6").unwrap();
+    std::fs::write(dir.path().join("key-slow"), "11").unwrap();
     let own = format!("/api/v1/repos/{}/key", plans[0]);
     let (status, _, body) = call(socket, "POST", &own, &headers, "{}").await;
     assert_eq!((status, parsed(&body)), (202, json!({"running": true})));

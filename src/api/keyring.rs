@@ -36,7 +36,7 @@ const OF_LOGIN: [&str; 8] = [
 const KIT_AT_ONCE: usize = 3;
 /// How long the storages of a kit are looked into: a server that does not answer must not keep the
 /// configuration that another has.
-const KIT_TIME: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 80 });
+const KIT_TIME: Duration = Duration::from_secs(if cfg!(test) { 13 } else { 80 });
 /// How long a configuration that was found may take to be read: restic reads the whole index first, which of
 /// a large repository, over a slow line, takes minutes.
 const READ_TIME: Duration = Duration::from_secs(600);

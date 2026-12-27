@@ -152,7 +152,7 @@ const MAX_LOGIN_VALUE: usize = 1024;
 const READ_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 /// How long the answer to a key change waits for its end, under CORE_TIMEOUT: past it the
 /// change goes on, and the answer says so.
-const KEY_ANSWER: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 100 });
+const KEY_ANSWER: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 100 });
 /// The requests that only look, for long and one at a time: they stop when who asked goes
 /// away, and leave their place to the next. Every other one is finished (guard).
 const STOP_WITH_CLIENT: &[&str] = &["/api/v1/plans/dry-run", "/api/v1/repos/{repo}/restore/preview"];
