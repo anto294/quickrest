@@ -707,7 +707,7 @@ function advancedPart(draft) {
   const tags = textInput(draft.tags.join(", "), { oninput: (e) => (draft.tags = e.target.value.split(",").map((s) => s.trim()).filter(Boolean)) });
   const health = secretField(t("plan.healthcheck_url"), draft.healthcheck_set, { help: t("plan.healthcheck_help"), wide: true, removed: draft.healthcheck_url === "", onchange: (value) => (draft.healthcheck_url = value) });
   const hook = (key) => named(`hooks.${key}`, field(t(`plan.hook_${key}`), select(hooks, draft.hooks[key] || "", { onchange: (e) => (draft.hooks[key] = e.target.value) })));
-  const retryCounts = [...new Set([0, 1, 2, 3, 5, 10, draft.retries])].sort((a, b) => a - b).map((n) => [n, n ? t("plan.retry_times", { n }) : t("plan.retry_never")]);
+  const retryCounts = [...new Set([0, 1, 2, 3, 4, 5, draft.retries])].sort((a, b) => a - b).map((n) => [n, n ? t("plan.retry_times", { n }) : t("plan.retry_never")]);
   const delays = [...new Set([1, 5, 10, 15, 30, 60, 120, 240, draft.retry_delay])].sort((a, b) => a - b).map((n) => [n, minutes(n)]);
   const retryDelay = select(delays, draft.retry_delay, { onchange: (e) => (draft.retry_delay = Number(e.target.value)) });
   const delayField = named("retry_delay", field(t("plan.retry_delay"), retryDelay));

@@ -866,6 +866,61 @@ test("an install from the package repository, with apt, dnf or pacman, can be up
   }
 });
 
+test("whatever a plan or a storage is offered to choose, the server takes", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+  });
+  await logIn(page);
+  // The choices of each list, and the least and the most of each number, by the field they are of.
+  const offered = (place) => place.evaluate((node) => {
+    for (const part of node.querySelectorAll("details")) part.open = true;
+    const found = [];
+    // The lists of a schedule make one expression together.
+    for (const field of node.querySelectorAll("[data-field]:not([data-field$=schedule])")) {
+      const list = field.querySelector("select");
+      const box = field.querySelector('input[type="number"]');
+      if (list) found.push([field.dataset.field, [...list.options].map((option) => option.value)]);
+      if (!list && box && box.min) found.push([field.dataset.field, [box.min, box.max]]);
+    }
+    return found;
+  });
+  // Without a name nothing is saved, and the server says what else is wrong.
+  const refused = async (address, draft, fields) => {
+    const wrong = [];
+    for (const [field, values] of fields) {
+      for (const value of values.filter((one) => one !== "custom")) {
+        const data = structuredClone(draft);
+        const place = field.split(".").slice(0, -1).reduce((at, key) => at[key], data);
+        const last = field.split(".").at(-1);
+        place[last] = typeof place[last] === "number" ? Number(value) : value;
+        const answer = await page.request.post(address, { headers: { "X-Requested-With": "fetch" }, data });
+        const { problems } = await answer.json();
+        expect(problems.map((problem) => problem.field)).toContain("name");
+        wrong.push(...problems.filter((problem) => problem.field === field).map((problem) => `${field} ${value}: ${problem.code}`));
+      }
+    }
+    return wrong;
+  };
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  const ofPlan = [];
+  for (const part of ["Where", "When", "Retention", "Maintenance", "Advanced"]) {
+    await openPart(view, part);
+    ofPlan.push(...await offered(view));
+  }
+  const names = ofPlan.map(([name]) => name);
+  expect(names).toEqual(expect.arrayContaining(["compression", "start_delay", "rpo_hours", "retries", "retry_delay", "pack_size", "check_subset", "prune_budget"]));
+  expect(await refused("/api/v1/plans", await page.evaluate(() => newPlanDocument()), ofPlan)).toEqual([]);
+  await page.goto("/#/storages/new");
+  const panel = page.getByRole("dialog", { name: "New storage" });
+  await panel.getByRole("button", { name: /^REST server/ }).click();
+  await expect(panel.getByRole("button", { name: "Save and test" })).toBeVisible();
+  const ofStorage = await offered(panel);
+  expect(ofStorage.map(([name]) => name)).toEqual(expect.arrayContaining(["max_concurrent", "connections", "limit_upload", "limit_download", "wake_wait"]));
+  const storage = { name: "", kind: "rest", location: "https://backup.example.com/", max_concurrent: 1, connections: 0, limit_upload: 0, limit_download: 0, wake_wait: 120 };
+  expect(await refused("/api/v1/storages", storage, ofStorage)).toEqual([]);
+});
+
 test("a secret of more than one line is told to go on one line, not to be shorter", async ({ page }) => {
   // The advanced options shown, as to an admin who chose them; the server saves nothing.
   await answerWith(page, "/api/v1/config", (config) => {
