@@ -599,11 +599,10 @@ def main():
     elif command == "dump":
         snap = find(data, pos[0], opts.get("tag", []))
         source = folder / "data" / snap["id"] / pos[1].lstrip("/")
-        if "archive" in opts:
-            sys.stdout.buffer.write(b"ARCHIVE:" + opts["archive"][0].encode())
-        elif (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "dump-breaks").exists():
+        whole = b"ARCHIVE:" + opts["archive"][0].encode() if "archive" in opts else None
+        if (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "dump-breaks").exists():
             # The storage goes away when half of the file is written.
-            content = source.read_bytes()
+            content = whole or source.read_bytes()
             sys.stdout.buffer.write(content[: len(content) // 2])
             sys.stdout.flush()
             print("Fatal: the storage went away", file=sys.stderr)
@@ -615,7 +614,7 @@ def main():
             # With a file dump-short in FAKE_RESTIC_STATE, no more bytes than it says; with one dump-hangs,
             # it goes on after them.
             state = Path(os.environ.get("FAKE_RESTIC_STATE", "."))
-            content, short = source.read_bytes(), state / "dump-short"
+            content, short = whole or source.read_bytes(), state / "dump-short"
             sys.stdout.buffer.write(content[:int(short.read_text())] if short.exists() else content)
             if (state / "dump-hangs").exists():
                 sys.stdout.buffer.flush()
@@ -712,7 +711,7 @@ def main():
         if "delete" in opts and target.is_dir():
             deleted = unexpected(target, base)
         out({"message_type": "summary", "files_restored": restored, "total_files": restored, "files_skipped": skipped,
-             "files_deleted": deleted, "bytes_restored": written})
+             "files_deleted": deleted, "bytes_restored": written, "total_bytes": written})
         if errors:
             wrong({"message_type": "exit_error", "code": 1, "message": f"Fatal: There were {errors} errors"})
             sys.exit(1)

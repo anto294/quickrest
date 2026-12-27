@@ -47,6 +47,7 @@ Everything is written with mode 0600 and folders 0700 (the core runs with umask 
 | `home/` | root | the home of restic, rclone and ssh (`RESTIC_HOME`); `home/.ssh/known_hosts` for the SFTP storages that keep no host key of their own |
 | `hooks/` | root | hook programs (`HOOKS_DIR`) |
 | `staging/` | root | local copies of storage folders that plans back up (`STAGING_DIR`) |
+| `downloads/` | root | files prepared for download (`DOWNLOADS_DIR`), in clear: each goes by itself, after 24 hours unless the settings say otherwise |
 | `tmp/` | root | temporary files |
 | `update-request`, `update-result.json` | root | an update asked from the page, and how it went |
 | `cli.sock` | root | the core's Unix socket for the [command line](cli.md), there while QuickRest runs |

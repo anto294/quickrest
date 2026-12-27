@@ -31,8 +31,8 @@ program) are listed with a note: the plan's retention leaves them alone.
 
 **Browse** opens the snapshot's folders as a tree. From any file or folder:
 
-- **Download** a file, or a folder as a **zip** or **tar** archive (streamed by `restic dump`:
-  nothing is written on the server). Who downloaded what is in the
+- **Download** a file, or a folder as a **zip** or **tar** archive: [at once, or prepared
+  first](#download-at-once-or-prepared-first). Who downloaded what is in the
   [audit log](monitoring.md#audit-log);
 - **Restore** it, alone or with the other entries ticked ([below](#restore));
 - **Put back** it where it was, in one step ([below](#put-back-one-file)), where root opened
@@ -48,6 +48,31 @@ up as they are, and shown with `�` in the place of each byte that cannot be re
 is restored like the others, with its own name; a restore takes every one that is shown with the same
 name. It cannot be downloaded alone: restore it, or download the folder that holds it. The
 [restore tests](#restore-tests) leave these files out.
+
+### Download: at once, or prepared first
+
+A file goes at once. For a folder, or a file larger than 1 GiB, QuickRest asks how:
+
+| | Good for | How it goes |
+|---|---|---|
+| **Download now** | what is small, or on a storage nearby | it begins at once and nothing is written on QuickRest's machine. It lasts as long as the storage takes to give it, with the browser open and no size to show. If the connection breaks, it begins again |
+| **Prepare it** | what is large, or on a storage far away | QuickRest makes the file on its own machine, while you do something else, and tells you when it is ready. The download then has its size and the time left, and goes on from where it broke off |
+
+A **ZIP** opens everywhere. A **TAR** keeps owners and permissions, and is made sooner: 2.3 GB of small files
+took 18 seconds as a tar and 41 as a zip on a test machine, and the zip was less than half as large.
+
+What is ready is on the plan's page, under **Ready to download**, for anyone who may restore from that plan:
+its size, who asked for it, when it is deleted, **Download** and **Delete now**. It can be downloaded as many
+times as you like.
+
+**It is deleted by itself** after 24 hours: **Settings → General → Files prepared for download** has it
+from an hour to a week. It goes with its plan too.
+
+What was prepared is on QuickRest's machine as it is, **not encrypted**, unlike the backups. Only root can read
+it there, and no backup takes it along; still, press **Delete now** once you have it. It is kept in
+[`DOWNLOADS_DIR`](../reference/environment.md#folders-and-roots), on the disk of QuickRest's configuration unless
+you say otherwise. One that would leave that disk with less than 512 MiB is refused. They are prepared one at
+a time; one that a restart stops is to be asked for again.
 
 ## Find a lost file
 

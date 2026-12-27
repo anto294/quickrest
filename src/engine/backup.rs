@@ -543,6 +543,10 @@ impl Engine {
             args.push("--ignore-inode".into());
         }
         args.extend(plan.sources().filter_args());
+        // Nor what somebody has ready to download: it comes from the backups.
+        for path in self.downloads_in(plan.into()).await {
+            args.push(format!("--exclude={}", crate::restoring::literal(&path)));
+        }
         // Not its own repository, nor one that grows with it.
         for held in self
             .repositories_in(plan.into())

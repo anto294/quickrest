@@ -1264,6 +1264,36 @@ button.menu {
   display: block;
 }
 
+/* Two ways to the same thing, each with what it means and its button. */
+.way {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 1rem;
+  padding: 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.way > .way-text,
+.archives > li > .way-text {
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+
+.archives > li {
+  flex-wrap: wrap;
+}
+
+.archives .break {
+  overflow-wrap: anywhere;
+}
+
+.archives .row-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+
 dl.facts {
   display: grid;
   grid-template-columns: minmax(110px, max-content) 1fr;

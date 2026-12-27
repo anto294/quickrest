@@ -393,6 +393,18 @@ The copies live in `STAGING_DIR` (`staging/` in `CONFIG_DIR`), set by whoever in
 
 restic backs up the copy as `.` from inside it, so the snapshot holds the folder's content at its top, as it is in the storage, and does not depend on where `STAGING_DIR` is. A download that leaves the copy empty (a wrong or emptied folder) fails the backup: empty snapshots would otherwise pile up and the retention would keep them in place of the good ones. rclone deletes in the copy only after every transfer went well, so a failed download leaves the copy as it was. A folder that holds a repository (the plan's own, a replica, another plan's) cannot be chosen: the backups would copy themselves.
 
+## A download at once, and one prepared first
+
+A download was a stream alone: `restic dump` into the answer, nothing written on the machine. That is still the best for a file and for what is small, and it stays the way for them. For what is large, or on a cloud, it has three faults that cannot be mended where they are: how large it will be is not known before the end, so no browser tells how long it takes; it lasts as long as the storage takes to give it, with a browser open and nothing on the way that cuts a long answer; and a connection that breaks after two hours begins again, since restic cannot start a zip from its middle.
+
+So a folder, or a file larger than 1 GiB, can be prepared first: an operation writes it in `DOWNLOADS_DIR`, and it is then a file like any other, with its size, an `ETag` and `Range`. Asking which of the two is one click more than before for a small folder. Choosing by the size was the other way, but the size of a folder is not known without asking restic, for seconds, and a person knows better than a number whether they are leaving the house.
+
+**What it costs is that the content of a backup lies on the machine in clear**, where the repository has it sealed. It is kept as little as can be: root's alone (the folder 0700, the files 0600, made so and never opened to others later), not in the gateway's reach, which gets it from the core as any answer; gone by itself after a day (from an hour to a week: nobody can choose for ever); **Delete now** beside each download; no backup takes it, wherever the folder is, and no restore goes over it. Who may have one prepared, take it and delete it is who could have downloaded the same files anyway, a restorer of that plan. Each of the three is in the audit log.
+
+The folder must be QuickRest's own: it is marked when it is first used, and only if it is empty, as `STAGING_DIR` is, since what is in it is deleted. A file is named by a random ID, never by what is in it, and is there for the page only once a second file says so, written last: what a power cut left halfway has none, and goes at the next start. The room is looked at before, with 512 MiB to spare, and again while it is written: a full disk would stop the history and the backups. That is also why they are prepared one at a time: two that look at the same room at once would both see it free.
+
+A restart stops one that is being prepared, and does not begin it again: whoever asked may not want it any more, and it would take the storage for hours.
+
 ## The snapshot list is kept, and read again when it may have changed
 
 Listing a repository's snapshots means reading every snapshot file on its storage: on a cloud storage it takes seconds, and the Snapshots tab and Find a file asked for it each time. The list is now kept in history.db (meta `snapshots:<repo>`, with when it was read), and read again only when it may be wrong:

@@ -495,6 +495,8 @@ impl Scheduler {
             self.watch_objectives(minute).await;
         }
         self.queue_deletions(minute).await;
+        #[allow(clippy::cast_precision_loss)]
+        self.engine.expire_archives(minute as f64).await;
         if minute - self.last_purge.load(Ordering::SeqCst) >= HOUSEKEEPING_PERIOD {
             self.last_purge.store(minute, Ordering::SeqCst);
             let keys = schedules.iter().map(|schedule| schedule.key.as_str());

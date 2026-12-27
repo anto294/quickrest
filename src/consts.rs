@@ -68,6 +68,8 @@ pub const RCLONE_CONFIG: &str = "rclone/rclone.conf";
 pub const TMP_DIR: &str = "tmp";
 /// The local copies of the storage folders plans back up, unless STAGING_DIR says otherwise.
 pub const STAGING_DIR: &str = "staging";
+/// The files prepared for download, unless DOWNLOADS_DIR says otherwise.
+pub const DOWNLOADS_DIR: &str = "downloads";
 /// The gateway's own folder in the configuration folder.
 pub const WEB_DIR: &str = "web";
 

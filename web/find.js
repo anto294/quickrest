@@ -112,15 +112,11 @@ function findItem(planId, group) {
     const kept = v.newest.id === v.oldest.id
       ? t("find.kept_one", { time: snapTime(v.newest) })
       : t("find.kept", { first: snapTime(v.oldest), last: snapTime(v.newest) });
-    const query = `snapshot=${encodeURIComponent(v.newest.id)}&path=${encodeURIComponent(group.path)}`;
-    const downloads = folder
-      ? [["zip", "ZIP"], ["tar", "TAR"]].map(([kind, label]) => el("a", { href: `/api/v1/repos/${planId}/download?${query}&archive=${kind}`, download: "", class: "button secondary small", text: label }))
-      : [el("a", { href: `/api/v1/repos/${planId}/download?${query}`, download: "", class: "button secondary small" }, icon("download"), t("action.download"))];
     return el("li", {},
       el("div", { class: "find-version-text" },
         el("span", { text: folder ? t("find.folder_version") : t("find.version", { size: bytes(v.size || 0), time: v.mtime ? when(Date.parse(v.mtime) / 1000) : "—" }) }),
         el("small", { class: "muted", text: kept })),
-      el("div", { class: "row-actions" }, ...downloads,
+      el("div", { class: "row-actions" }, downloadControl(planId, v.newest.id, { path: group.path, type: group.type, size: v.size || 0 }, "button secondary small"),
         canPutBack(planId, group.path) ? button(t("action.put_back"), () => putBackDialog(planId, v.newest, group.path, !folder, () => {
           closeDialog();
           toast(t("find.restore_queued"), "ok");

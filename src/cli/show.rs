@@ -34,6 +34,7 @@ const SUMMARY_HIDDEN: &[&str] = &[
     "lacks",
     "cuts",
     "stopped",
+    "ready",
 ];
 /// The fields of a summary shown at the end of a command, in this order: `log` has all.
 const SUMMARY_SHORT: &[&str] = &[

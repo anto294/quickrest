@@ -33,6 +33,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `selfbackup.rs` | QuickRest's own state: copies in `backups/`, and a file sealed with a passphrase to export or import |
 | `store.rs`, `storage.rs` | Atomic, private files |
 | `engine/` | Operations: locks per repository, concurrency limits (global and per storage), cancellation, progress saved and interrupted backups resumed (`mod.rs`); backups (`backup.rs`), what their folders stand on from one to the next (`stands.rs`), snapshots dated later than now (`ahead.rs`), who uses a repository before whom (`turns.rs`), removing and pinning snapshots (`snapshots.rs`), the other operations (`upkeep.rs`) |
+| `archives.rs` | The files prepared for download: their folder, how long each is kept, what a stop left halfway |
 | `signin.rs` | Signing in to a cloud from the page: rclone's `authorize`, the address that the browser comes back to, the token until its storage is saved |
 | `restic.rs`, `rclone.rs`, `procs.rs` | Programs started without a shell, their output and their stop |
 | `console.rs` | The restic console of a plan: the commands and flags that may run, a closed list |
@@ -90,6 +91,7 @@ Plain JavaScript files loaded in order, no build step, no `innerHTML` for server
 | `containers.js` | The containers of this machine to choose for a plan, project by project, and what of a plan's no plan backs up |
 | `places.js` | The storages to choose one from for a plan, what each shares with the files, the marks of the 3-2-1 rule, and what to warn of |
 | `changes.js` | What changes in a plan before it is saved, in words, with what comes of it |
+| `archives.js` | Downloading a file or a folder, at once or prepared first; those that are ready, in the plan's page |
 | `signin.js` | Signing in to the service of a storage: the access of Google Drive, the page to open, the address to bring back |
 | `restore.js`, `find.js` | Restoring files of a snapshot; finding a lost file by its name in every backup |
 | `console.js` | The restic console of a plan |

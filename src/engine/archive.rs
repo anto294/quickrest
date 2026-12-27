@@ -1,0 +1,312 @@
+//! A file prepared for download (archives.rs): a folder of a snapshot as a zip or a tar, or a file of it,
+//! written on this machine, to be taken from the page later.
+
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+use super::{
+    Arc, DUMP, Duration, EXIT_OK, Engine, Map, OpError, OpResult, Operation, SOURCE_QUICKREST, Signal, Target, Value, history,
+    json, lock, paths, snapshot_id,
+};
+use crate::archives::{Archive, Archives, Part};
+use crate::config::latest_filter;
+use crate::procs::read_end;
+use crate::restic::{NOT_IN_SNAPSHOT, code_of};
+use crate::restoring;
+use crate::text::size as shown;
+
+/// The room that is left on the disk of the archives, in bytes: QuickRest's own files may be there, and
+/// the history that cannot be written stops the backups.
+const RESERVE: u64 = if cfg!(test) { 1024 } else { 512 * 1024 * 1024 };
+/// What an archive has for each file beside what is in it, in bytes: its name, its times, what fills a block.
+const EACH: u64 = 1024;
+/// Read at once from restic, in bytes.
+const CHUNK: usize = 256 * 1024;
+/// How often the page is told how far it is, and the room is looked at.
+const LOOK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 500 });
+/// The end of what restic says on stderr that is kept, in bytes.
+const SAID_KEPT: usize = 64 * 1024;
+
+/// What is to be prepared.
+struct Asked {
+    /// The snapshot.
+    snapshot: String,
+    /// The path in it.
+    path: String,
+    /// "zip", "tar", or "" for a file as it is.
+    archive: String,
+    /// Who asked for it.
+    by: String,
+}
+
+/// How much there is in a path of a snapshot.
+struct Amount {
+    /// Whether it is a folder.
+    folder: bool,
+    /// How many files and folders.
+    files: u64,
+    /// Their bytes.
+    bytes: u64,
+}
+
+impl Engine {
+    /// Let files be prepared for download, in a folder.
+    pub fn set_archives(&self, archives: Arc<Archives>) {
+        let _ = self.archives.set(archives);
+    }
+
+    /// Those that are ready; None when there is no folder for them.
+    pub fn archives(&self) -> Option<&Arc<Archives>> {
+        self.archives.get()
+    }
+
+    /// Prepare a folder of a snapshot as a zip or a tar, or a file of it. One at a time on this machine: what
+    /// each takes of the disk is known when the next one looks for room.
+    pub(super) async fn archive(&self, op: &Operation) -> OpResult<()> {
+        let archives = Arc::clone(self.archives().ok_or_else(|| OpError::failed("downloads_invalid", ""))?);
+        let params = lock(&op.params).clone();
+        let text = |name: &str| params.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
+        let mut asked = Asked {
+            snapshot: snapshot_id(Some(&text("snapshot"))).ok_or_else(|| OpError::failed("snapshot_invalid", ""))?,
+            path: text("path"),
+            archive: text("archive"),
+            by: text("by"),
+        };
+        // For the page to say what it is, from now on.
+        op.summary(|s| {
+            s.insert("path".into(), json!(asked.path));
+            if !asked.archive.is_empty() {
+                s.insert("archive".into(), json!(asked.archive));
+            }
+        });
+        let (repo, target) = self.repo(&op.repo)?;
+        let _turn = tokio::select! {
+            turn = archives.turn.lock() => turn,
+            () = op.cancel.cancelled() => return Err(OpError::Cancelled),
+        };
+        let _shared = self.shared_first(op, &repo.id).await?;
+        let target = self.with_key_now(&target, &repo.id);
+        self.start(op);
+        op.phase("counts");
+        let amount = self.amount(op, &target, &repo.plan, &mut asked).await?;
+        if amount.folder == asked.archive.is_empty() {
+            return Err(OpError::failed("archive_invalid", ""));
+        }
+        let room = Arc::clone(&archives);
+        let made = tokio::task::spawn_blocking(move || (room.begin(), paths::free_space(room.folder()))).await;
+        let (part, free) = made.map_err(|err| OpError::failed("internal_error", &err.to_string()))?;
+        let mut part = part.map_err(|err| OpError::failed(err.code, &err.path))?;
+        let needs = amount.bytes + amount.files * EACH;
+        if free.is_some_and(|free| free < needs + RESERVE) {
+            let words = format!(
+                "{} are needed, and {} are free",
+                shown(needs + RESERVE),
+                shown(free.unwrap_or(0))
+            );
+            return Err(OpError::failed("archive_no_room", &words));
+        }
+        op.phase("archive");
+        // How large a zip will be is not known before it is made.
+        let whole = (asked.archive != "zip").then_some(amount.bytes);
+        let size = self
+            .write_out(op, &target, &repo.plan, &asked, &mut part, archives.folder(), whole)
+            .await?;
+        let archive = Archive {
+            id: part.id.clone(),
+            repo: repo.id.clone(),
+            snapshot: asked.snapshot,
+            path: asked.path,
+            archive: asked.archive,
+            size,
+            made: history::now(),
+            by: asked.by,
+        };
+        let id = archive.id.clone();
+        let keeps = Arc::clone(&archives);
+        let kept = tokio::task::spawn_blocking(move || keeps.keep(&part, archive)).await;
+        kept.map_err(|err| err.to_string())
+            .and_then(|kept| kept.map_err(|err| err.to_string()))
+            .map_err(|err| OpError::failed("downloads_invalid", &err))?;
+        op.summary(|s| {
+            s.insert("ready".into(), json!(id));
+            s.insert("size".into(), json!(size));
+        });
+        let hours = self.store.config().settings.archive_hours;
+        self.log(
+            op,
+            &format!("Ready to download, {}: it is deleted in {hours} hours", shown(size)),
+            SOURCE_QUICKREST,
+        );
+        Ok(())
+    }
+
+    /// How much there is in the path asked for: a file by its size, a folder by what a restore of it would
+    /// write. Neither reads the files themselves. "latest" becomes the snapshot that it is now: a backup may
+    /// make another one before this is over.
+    async fn amount(&self, op: &Operation, target: &Target, plan: &str, asked: &mut Asked) -> OpResult<Amount> {
+        let (mut found, mut which) = (None, None);
+        let mut args = vec!["ls".to_string(), "--json".into()];
+        args.extend(latest_filter(&asked.snapshot, plan));
+        args.extend(["--".to_string(), asked.snapshot.clone(), asked.path.clone()]);
+        let mut on_json = |line: &Value| {
+            if which.is_none() && line["struct_type"] == "snapshot" {
+                which = snapshot_id(line["id"].as_str());
+            }
+            if found.is_none() && line["path"] == asked.path.as_str() {
+                found = Some((line["type"] == "dir", line["size"].as_u64().unwrap_or(0)));
+            }
+        };
+        let outcome = self
+            .restic
+            .run(target, &args, Some(&mut on_json), None, None, false, &op.cancel)
+            .await?;
+        if outcome.exit_code != EXIT_OK {
+            return Err(OpError::failed(&outcome.code("restic_failed"), &outcome.error_text()));
+        }
+        if let Some(id) = which {
+            asked.snapshot = id;
+        }
+        let top = asked.path == "/";
+        match found {
+            Some((false, bytes)) => {
+                return Ok(Amount {
+                    folder: false,
+                    files: 1,
+                    bytes,
+                });
+            }
+            None if !top && restoring::untold(&asked.path) => return Err(OpError::failed("name_untold", "")),
+            None if !top => return Err(OpError::failed("path_missing", &asked.path)),
+            _ => {}
+        }
+        let folder = if top {
+            asked.snapshot.clone()
+        } else {
+            format!("{}:{}", asked.snapshot, asked.path)
+        };
+        // Nothing is written by a dry run: a place that is not there.
+        let mut args = vec!["restore".to_string(), "--json".into(), "--dry-run".into()];
+        args.push("--target=/nonexistent/quickrest".into());
+        args.extend(latest_filter(&asked.snapshot, plan));
+        args.extend(["--".to_string(), folder]);
+        let mut amount = Amount {
+            folder: true,
+            files: 0,
+            bytes: 0,
+        };
+        let mut on_json = |line: &Value| {
+            if line["message_type"] == "summary" {
+                amount.files = line["total_files"].as_u64().unwrap_or(0);
+                amount.bytes = line["total_bytes"].as_u64().unwrap_or(0);
+            }
+        };
+        let outcome = self
+            .restic
+            .run(target, &args, Some(&mut on_json), None, None, false, &op.cancel)
+            .await?;
+        if outcome.exit_code != EXIT_OK {
+            return Err(OpError::failed(&outcome.code("restic_failed"), &outcome.error_text()));
+        }
+        Ok(amount)
+    }
+
+    /// Write what restic dumps to a part, telling how far it is of the whole when that is known: the bytes
+    /// written.
+    #[allow(clippy::too_many_arguments)]
+    async fn write_out(
+        &self,
+        op: &Operation,
+        target: &Target,
+        plan: &str,
+        asked: &Asked,
+        part: &mut Part,
+        folder: &std::path::Path,
+        whole: Option<u64>,
+    ) -> OpResult<u64> {
+        let mut args = DUMP.map(String::from).to_vec();
+        if !asked.archive.is_empty() {
+            args.push(format!("--archive={}", asked.archive));
+        }
+        args.extend(latest_filter(&asked.snapshot, plan));
+        args.extend(["--".to_string(), asked.snapshot.clone(), asked.path.clone()]);
+        let no_room = || OpError::failed("archive_no_room", "the disk filled up while it was written");
+        let failed = |err: std::io::Error| match err.kind() {
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => no_room(),
+            _ => OpError::failed("downloads_invalid", &err.to_string()),
+        };
+        let started = self.restic.spawn(target, &args, None);
+        let (mut running, redact) = started.map_err(|err| OpError::failed("restic_missing", &err.to_string()))?;
+        let (Some(mut stdout), Some(stderr)) = (running.child().stdout.take(), running.child().stderr.take()) else {
+            return Err(OpError::failed("internal_error", ""));
+        };
+        // Read to its end, so that restic never waits for it.
+        let said = tokio::spawn(read_end(stderr, SAID_KEPT));
+        let mut file = tokio::fs::File::from_std(part.file.take().ok_or_else(|| OpError::failed("internal_error", ""))?);
+        let mut chunk = vec![0u8; CHUNK];
+        let (mut written, began, mut looked) = (0u64, std::time::Instant::now(), std::time::Instant::now());
+        let ended = loop {
+            let read = tokio::select! {
+                read = stdout.read(&mut chunk) => read,
+                () = op.cancel.cancelled() => break Err(OpError::Cancelled),
+            };
+            let count = match read {
+                Ok(0) => break Ok(()),
+                Ok(count) => count,
+                Err(err) => break Err(OpError::failed("restic_failed", &err.to_string())),
+            };
+            if let Err(err) = file.write_all(&chunk[..count]).await {
+                break Err(failed(err));
+            }
+            written += count as u64;
+            if looked.elapsed() < LOOK {
+                continue;
+            }
+            looked = std::time::Instant::now();
+            op.progress(told(written, whole, began.elapsed()));
+            // What another program writes there meanwhile counts too.
+            if paths::free_space(folder).is_some_and(|free| free < RESERVE / 2) {
+                break Err(no_room());
+            }
+        };
+        if let Err(err) = ended {
+            running.stop(Signal::SIGINT).await;
+            return Err(err);
+        }
+        file.flush().await.map_err(failed)?;
+        let status = running
+            .wait()
+            .await
+            .map_err(|err| OpError::failed("restic_failed", &err.to_string()))?;
+        if status.success() {
+            return Ok(written);
+        }
+        let text = redact.apply(&String::from_utf8_lossy(&said.await.unwrap_or_default()));
+        if restoring::untold(&asked.path) && text.contains(NOT_IN_SNAPSHOT) {
+            return Err(OpError::failed("name_untold", ""));
+        }
+        let code = code_of(status.code().unwrap_or(-1), &text, "restic_failed");
+        Err(OpError::failed(&code, text.trim()))
+    }
+}
+
+// ---------------------------
+//   told
+// ---------------------------
+/// How far it is, for the page: the bytes written, and of how many when that is known.
+#[allow(clippy::cast_precision_loss)]
+fn told(written: u64, whole: Option<u64>, since: Duration) -> Map<String, Value> {
+    let mut progress = Map::new();
+    progress.insert("bytes_done".into(), json!(written));
+    progress.insert("seconds_elapsed".into(), json!(since.as_secs()));
+    if let Some(whole) = whole.filter(|whole| *whole > 0) {
+        // An archive is a little more than what is in it.
+        let done = (written as f64 / whole as f64).min(1.0);
+        progress.insert("total_bytes".into(), json!(whole.max(written)));
+        progress.insert("percent_done".into(), json!(done));
+        if done > 0.0 {
+            let left = since.as_secs_f64() * (1.0 - done) / done;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            progress.insert("seconds_remaining".into(), json!(left as u64));
+        }
+    }
+    progress
+}

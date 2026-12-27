@@ -40,7 +40,8 @@ The script and every package:
 - A browser that reaches port `28470` of the machine (from a private network by default).
 - Disk space in `/var/lib/quickrest` for the restic cache (grows with the repositories) and,
   for plans that back up a storage's folder, room for that folder's local copy
-  (`STAGING_DIR`).
+  (`STAGING_DIR`); room too for what you have [prepared for
+  download](../guide/restore.md#download-at-once-or-prepared-first) (`DOWNLOADS_DIR`).
 
 ## The install script (recommended)
 

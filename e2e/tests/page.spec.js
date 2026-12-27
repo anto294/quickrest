@@ -4988,3 +4988,118 @@ test("what a cloud cannot do without is on the simple page", async ({ page }) =>
     await page.goto("/#/storages");
   }
 });
+
+test("a folder is downloaded at once or prepared first, and what is ready says for how long", async ({ page }) => {
+  let revision = 1;
+  const now = Date.now() / 1000;
+  const long = "a-folder-with-a-name-longer-than-the-screen-of-a-phone-and-then-some-more-of-it";
+  const one = { id: "aaaaaaaaaaaa", snapshot: "abcd1234", path: `/srv/${long}`, archive: "tar", name: `${long}.tar`, size: 5 * 1024 ** 3, made: now - 3600, ends: now + 5 * 3600, by: "anna" };
+  let ready = [one];
+  const asked = [];
+  let answer = { status: 409, json: { error: "state_changing", problems: [] } };
+  await answerWith(page, "/api/v1/status", (status) => (status.archives = revision));
+  await page.route(/\/api\/v1\/repos\/[a-z0-9]{8}\/archives(\/[a-z0-9]{12})?$/, (route) => {
+    const repo = route.request().url().split("/repos/")[1].slice(0, 8);
+    const method = route.request().method();
+    if (method === "GET") return route.fulfill({ json: { archives: ready.map((each) => ({ ...each, repo })), hours: 24 } });
+    asked.push([method, route.request().postDataJSON()]);
+    if (method === "DELETE") ready = [];
+    return route.fulfill(method === "DELETE" ? { json: {} } : answer);
+  });
+  await logIn(page);
+  await page.goto("/#/plans");
+  await page.getByText("Documents", { exact: true }).first().click();
+  const card = page.locator(".card", { hasText: "Ready to download" });
+  await expect(card.locator("li")).toHaveCount(1);
+  await expect(card).toContainText("5 GiB");
+  await expect(card).toContainText("by anna");
+  await expect(card).toContainText("deleted in 5 hours");
+  await expect(card.getByRole("link", { name: "Download" })).toHaveAttribute("href", /\/archives\/aaaaaaaaaaaa$/);
+  expect(await overflows(page)).toEqual([]);
+
+  // A file goes at once; a folder asks how, with what each way means.
+  await page.getByRole("button", { name: "Browse", exact: true }).first().click();
+  const dialog = page.getByRole("dialog");
+  await dialog.locator("table.files").getByRole("button", { name: "Download" }).first().click();
+  await expect(dialog.getByText("Prepared first")).toBeVisible();
+  const atOnce = dialog.getByRole("link", { name: "Download now" });
+  await expect(atOnce).toHaveAttribute("href", /\/download\?snapshot=[0-9a-f]+&path=[^&]+&archive=zip$/);
+  await dialog.getByText("TAR", { exact: true }).click();
+  await expect(atOnce).toHaveAttribute("href", /&archive=tar$/);
+  expect(await overflows(page)).toEqual([]);
+  // Refused, it says why and asks again.
+  await dialog.getByRole("button", { name: "Prepare it" }).click();
+  await expect(dialog.getByRole("alert")).not.toBeEmpty();
+  answer = { status: 202, json: { id: 1, kind: "archive" } };
+  await dialog.getByRole("button", { name: "Prepare it" }).click();
+  await expect(dialog.locator("table.files")).toBeVisible();
+  expect(asked[1]).toEqual(["POST", { snapshot: expect.stringMatching(/^[0-9a-f]+$/), path: expect.stringMatching(/^\//), archive: "tar" }]);
+  await expect(page.locator("#toasts")).toContainText("is being prepared: you are told when it is ready.");
+  await page.keyboard.press("Escape");
+
+  // Another one is made: the card has it without the page being opened again.
+  ready = [{ ...one, id: "aaaaaaaaaaab", name: "photos.zip", archive: "zip" }, one];
+  revision = 2;
+  await expect(card.locator("li")).toHaveCount(2);
+  await card.getByRole("button", { name: "Delete now" }).first().click();
+  await expect(card).toBeHidden();
+  expect(asked.at(-1)[0]).toBe("DELETE");
+});
+
+test("an older answer that comes last does not bring back what was deleted", async ({ page }) => {
+  let revision = 1;
+  const now = Date.now() / 1000;
+  const made = (letter) => ({ id: letter.repeat(12), snapshot: "abcd1234", path: `/srv/${letter}`, archive: "zip", name: `${letter}.zip`, size: 1024, made: now, ends: now + 3600, by: "" });
+  let ready = [made("a"), made("b"), made("c")];
+  let late = null;
+  await answerWith(page, "/api/v1/status", (status) => (status.archives = revision));
+  await page.route(/\/api\/v1\/repos\/[a-z0-9]{8}\/archives(\/[a-z0-9]{12})?$/, async (route) => {
+    const repo = route.request().url().split("/repos/")[1].slice(0, 8);
+    if (route.request().method() === "DELETE") {
+      ready = ready.slice(1);
+      return route.fulfill({ json: {} });
+    }
+    const answer = { json: { archives: ready.map((each) => ({ ...each, repo })), hours: 24 } };
+    // The one asked for after the first deletion comes once the second is over.
+    if (ready.length === 2) await new Promise((come) => (late = come));
+    return route.fulfill(answer);
+  });
+  await logIn(page);
+  await page.goto("/#/plans");
+  await page.getByText("Documents", { exact: true }).first().click();
+  const card = page.locator(".card", { hasText: "Ready to download" });
+  await expect(card.locator("li")).toHaveCount(3);
+  await card.getByRole("button", { name: "Delete now" }).nth(0).click();
+  await expect.poll(() => late !== null).toBe(true);
+  await card.getByRole("button", { name: "Delete now" }).nth(1).click();
+  await expect(card.locator("li")).toHaveCount(1);
+  const last = page.waitForResponse((answer) => answer.url().endsWith("/archives") && answer.request().method() === "GET");
+  late();
+  await (await last).finished();
+  await page.evaluate(() => new Promise((drawn) => requestAnimationFrame(() => requestAnimationFrame(drawn))));
+  await expect(card.locator("li")).toHaveCount(1);
+  await expect(card).toContainText("c.zip");
+});
+
+test("how long what is prepared stays is chosen in the settings", async ({ page }) => {
+  const sent = [];
+  await page.route("**/api/v1/settings", (route) => {
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({ json: {} });
+  });
+  await logIn(page);
+  await page.goto("/#/settings/general");
+  const row = page.locator('[data-field="archive_hours"]');
+  await expect(row.getByRole("combobox")).toHaveValue("24");
+  await row.getByRole("combobox").selectOption({ label: "1 hour" });
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0].archive_hours).toBe(1);
+  // The page is drawn again once that is saved.
+  await expect(page.locator("#toasts")).toContainText("Saved");
+  // Every other save of the settings keeps it.
+  const name = page.locator('[data-field="instance_name"] input');
+  await name.fill("Another name");
+  await name.blur();
+  await expect.poll(() => sent.length).toBe(2);
+  expect(sent[1].archive_hours).toBe(24);
+});

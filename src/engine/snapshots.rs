@@ -2,7 +2,7 @@
 //! imported repository.
 
 use super::{
-    ADOPT_CHUNK, Arc, CONFIG_TAG, EXIT_OK, Engine, OpError, OpResult, Operation, PIN_TAG, Plan, RESTORE, RETENTION_WAITS,
+    ADOPT_CHUNK, ARCHIVE, CONFIG_TAG, EXIT_OK, Engine, OpError, OpResult, Operation, PIN_TAG, Plan, RESTORE, RETENTION_WAITS,
     Repo, SOURCE_QUICKREST, SOURCE_RESTIC, Target, Value, config, first_id, has_tag, is_pinned, json, local_time, lock,
     now_seconds, same_snapshot, snapshot_id,
 };
@@ -19,37 +19,40 @@ fn ids_in(stdout: &[u8], what: &str) -> Vec<String> {
     ids.map(str::to_string).collect()
 }
 
+/// Why no snapshot is removed now, for the log.
+const TAKEN_FROM: &str = "a restore of this plan, or a download that is prepared from it, waits or runs";
+
 impl Engine {
-    /// The restores of a plan's snapshots that are queued or run, from its repository or from a copy.
-    fn restores_of(&self, plan: &str) -> Vec<Arc<Operation>> {
+    /// Whether somebody takes files out of a plan's snapshots, from its repository or from a copy: a restore, or a
+    /// file prepared for download, that is queued or runs.
+    fn is_taken_from(&self, plan: &str) -> bool {
         let config = self.store.config();
         let of_it = |op: &Operation| config.repo(&op.repo).is_some_and(|repo| repo.plan == plan);
-        let active = lock(&self.active);
-        let found = active.values().filter(|op| op.kind == RESTORE && of_it(op));
-        found.cloned().collect()
+        let takes = |op: &Operation| [RESTORE, ARCHIVE].contains(&op.kind.as_str());
+        lock(&self.active).values().any(|op| takes(op) && of_it(op))
     }
 
-    /// Whether the deletion of snapshots that waited their time is left for later, which the log says: while a
-    /// restore of the plan waits or runs, for one of them may be the one restored. They are asked for again
-    /// within the hour.
+    /// Whether the deletion of snapshots that waited their time is left for later, which the log says: while
+    /// somebody takes files out of the plan's snapshots, for one of them may be the one. They are asked for
+    /// again within the hour.
     fn deletion_left(&self, op: &Operation, plan: &str) -> bool {
-        let left = !self.restores_of(plan).is_empty();
+        let left = self.is_taken_from(plan);
         if left {
             self.start(op);
-            self.log(op, "Not deleted yet: a restore of this plan waits, or runs", SOURCE_QUICKREST);
+            self.log(op, &format!("Not deleted yet: {TAKEN_FROM}"), SOURCE_QUICKREST);
         }
         left
     }
 
-    /// Whether a plan's retention is left to its next backup, which the log says: while a restore of the plan
-    /// waits or runs, for the snapshot that it is of may be the next to go.
+    /// Whether a plan's retention is left to its next backup, which the log says: while somebody takes files out
+    /// of its snapshots, for the one that they are of may be the next to go.
     pub(super) fn retention_left(&self, op: &Operation, plan: &str) -> bool {
-        let left = !self.restores_of(plan).is_empty();
+        let left = self.is_taken_from(plan);
         if left {
             self.start(op);
             self.log(
                 op,
-                "Retention left to the next backup: a restore of this plan waits, or runs",
+                &format!("Retention left to the next backup: {TAKEN_FROM}"),
                 SOURCE_QUICKREST,
             );
         }

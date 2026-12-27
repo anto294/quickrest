@@ -77,6 +77,7 @@ Two kinds of default appear below:
 | Copies of the state: when | cron or off | every night 00:15 (`15 0 * * *`) |
 | Copies of the state: kept | 0–365 | 14 |
 | Delay of deletions | 0–720 hours | 0 (off) |
+| Files prepared for download: kept | 1–168 hours | 24 |
 | Mode | basic, advanced | chosen at the first login |
 | Notification language | English | English |
 

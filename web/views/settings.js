@@ -368,6 +368,7 @@ function settingsBody(changes) {
     email_user: s.email_user || "", email_from: s.email_from || "", email_to: s.email_to || [],
     state_copy_schedule: s.state_copy_schedule ?? "15 0 * * *", state_copies: s.state_copies ?? 14, ui_mode: s.ui_mode || "",
     summary_schedule: s.summary_schedule ?? SUMMARY_DEFAULT, delete_delay: s.delete_delay ?? 0,
+    archive_hours: s.archive_hours ?? 24,
     rev: s.rev,
     ...changes,
   };
@@ -581,6 +582,11 @@ function generalPane(pane) {
   const mode = select([["basic", t("mode.basic")], ["advanced", t("mode.advanced")]], advancedMode() ? "advanced" : "basic", { onchange: async (e) => {
     if (await saveSettings({ ui_mode: e.target.value }, root, error, s)) toast(t("message.saved"), "ok");
   } });
+  const kept = s.archive_hours ?? 24;
+  const hours = [...new Set([1, 6, 24, 72, 168, kept])].sort((a, b) => a - b).map((n) => [n, delayText(n)]);
+  const archiveHours = select(hours, kept, { onchange: async (e) => {
+    if (await saveSettings({ archive_hours: Number(e.target.value) }, root, error, s)) toast(t("message.saved"), "ok");
+  } });
   const advanced = advancedMode();
   // A part of advanced mode is false in basic mode: left out.
   root.append(...[
@@ -589,6 +595,8 @@ function generalPane(pane) {
       settingRow(t("mode.title"), t("mode.help"), mode, "ui_mode")),
     advanced && settingGroup("activity", t("settings.operations"),
       settingRow(t("settings.max_concurrent"), t("settings.max_concurrent_help"), concurrent, "max_concurrent")),
+    settingGroup("file", t("archive.setting_title"),
+      settingRow(t("archive.setting"), t("archive.setting_help"), archiveHours, "archive_hours")),
     settingGroup("download", t("settings.updates"), updateRow()),
     error,
     advanced && more(t("settings.environment"), t("help.environment"),
@@ -1675,7 +1683,7 @@ function settingsTabs() {
 // The settings the search finds, by part: [part, key of the words shown]. Opening one goes
 // to its part and lights it up (settingsPage).
 const SETTINGS_INDEX = [
-  ["general", ["settings.instance_name", "mode.title", "settings.max_concurrent", "settings.updates", "settings.environment"]],
+  ["general", ["settings.instance_name", "mode.title", "settings.max_concurrent", "archive.setting", "settings.updates", "settings.environment"]],
   ["notifications", ["settings.notify_format", "settings.notify_url", "settings.email_host", "settings.notify_on", "settings.summary_schedule"]],
   ["backup", ["selfbackup.copies_title", "selfbackup.export_title", "selfbackup.import_title", "bring_back.title", "declared.title"]],
   ["system", ["system.programs", "system.server", "system.space"]],

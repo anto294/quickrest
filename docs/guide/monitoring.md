@@ -195,6 +195,16 @@ too. Opening folders and searching are not written: they show names, not content
 Download from snapshot 3fa9c1d2 of Documents by "anna" from "192.0.2.20": "/srv/documents/contract.pdf"
 ```
 
+A file [prepared first](restore.md#download-at-once-or-prepared-first) has a line when it is asked for, one
+each time it is downloaded (one that goes on from where it broke off is the same download), and one when
+somebody deletes it:
+
+```text
+File prepared for download from snapshot 3fa9c1d2 of Documents by "anna" from "192.0.2.20": "/srv/documents" as zip
+Download of a file prepared from snapshot 3fa9c1d2 of Documents by "anna" from "192.0.2.20": "/srv/documents" as zip
+Deleted, a file prepared for download from snapshot 3fa9c1d2 of Documents by "anna" from "192.0.2.20": "/srv/documents" as zip
+```
+
 Everyone who can log in reads the log, viewers too: they see the names of the files that were
 downloaded, as they see those of a restore over files.
 
