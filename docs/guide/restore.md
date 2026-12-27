@@ -172,8 +172,9 @@ Activity says for which operation, only for:
 
 - a **prune** or a **check** that is running, which has the repository alone. To go on now, stop it in
   Activity: nothing is lost, and it is made again at its next time;
-- with **Where they were**, a backup of the plan that is reading the same files, or another restore that
-  is writing them.
+- with **Where they were**, a backup of the plan that is reading the same files, or that has not ended yet
+  when a [command](databases-snapshots-hooks.md#hooks) comes after it, or another restore that is writing
+  them.
 
 ### Safeguards of a restore over files
 
@@ -181,9 +182,9 @@ Activity says for which operation, only for:
   second admin who sees where the restore writes and how.
 - **Back up first** (ticked): the plan backs up the files as they are now before anything is
   written, so the restore itself can be undone from that snapshot. It makes no copies, since you wait:
-  the next backup does. If that backup fails, nothing is
-  restored: untick it when there is nothing to keep of the files that are there now. It is unticked
-  by itself when the plan's own repository is lost, or its disk away, and you restore from a copy.
+  the next backup does. If that backup fails, nothing is restored: untick it when there is nothing to
+  keep of the files that are there now. It is unticked by itself when the plan's own repository is
+  lost, or its disk away, and you restore from a copy.
   With none of the plan's folders there, as after one was deleted, there is nothing to back up, and
   the restore goes on. It removes no snapshot, not even the oldest: the
   [retention](schedules-and-retention.md) goes on with the backup after it. What the plan leaves
