@@ -217,6 +217,10 @@ async fn a_copy_takes_the_place_of_the_repository() {
     refused("disk", "this plan has no copy on \"disk\". Its copies:").await;
     refused("far", "This copy has no snapshot of the plan yet: back the plan up first.").await;
     bench.ok(&["backup", "Data"]).await;
+    // After a first backup the recovery keys are given, by operations of their own: until then the plan is in use.
+    while bench.core.parts.engine.active_count() > 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(
         bench.ok(&["use-copy", "data", "FAR"]).await,
         "From now on Data backs up on far, in copy, with every snapshot that was copied there.\n\
