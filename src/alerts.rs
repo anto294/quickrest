@@ -21,8 +21,8 @@ use crate::assets;
 use crate::config::LANGUAGES;
 use crate::consts::SOURCE_ALERTS;
 use crate::email::{self, Email};
-use crate::engine::{BACKUP, CHECK, FORGET, MAINTAIN, Operation, PRUNE, RESTORE, VERIFY};
-use crate::history::{FAILED, History, SUCCESS, WARNING};
+use crate::engine::{BACKUP, CHECK, CUTS, FORGET, MAINTAIN, Operation, PRUNE, RESTORE, VERIFY};
+use crate::history::{FAILED, History, Record, SUCCESS, WARNING};
 use crate::notify::{self, NOTIFY_UNANSWERED, NotifyError};
 use crate::procs::{LogBuffer, lock};
 use crate::store::Store;
@@ -523,16 +523,36 @@ impl Notifier {
     /// even begin, which no other message would tell. Queued unless notifications are off,
     /// always urgent. Never fails, never waits.
     pub fn unwritten(&self, error: &str) {
-        self.of_the_history("notify.history_unwritable", error);
+        self.alarm("notify.history_unwritable", &[("{error}", error)]);
     }
 
     /// The history was damaged (error), and a new one was begun: the disk may be failing.
     pub fn damaged(&self, error: &str) {
-        self.of_the_history("notify.history_damaged", error);
+        self.alarm("notify.history_damaged", &[("{error}", error)]);
     }
 
-    /// A message on the history itself, by its text, with what went wrong.
-    fn of_the_history(&self, key: &str, error: &str) {
+    /// An operation that a restart stopped and that does not go on (Engine::resume): a restore, that looks
+    /// as if it had ended, or a backup stopped too many times in a row.
+    pub fn left(&self, old: &Record) {
+        let config = self.store.config();
+        let plan = old.row.plan.as_deref().and_then(|id| config.plan(id)).map(|plan| &plan.name);
+        let repo = old.row.repo.as_deref().and_then(|id| config.repo(id)).map(|repo| &repo.name);
+        let name = plan.or(repo).cloned().unwrap_or_default();
+        let told = |key: &str| old.row.summary.as_ref().and_then(|summary| summary.get(key));
+        if old.row.kind == RESTORE {
+            let place = told("target").and_then(Value::as_str);
+            let name = place.map_or_else(|| name.clone(), |place| format!("{name} ({place})"));
+            self.alarm("notify.restore_interrupted", &[("{name}", &name)]);
+        } else {
+            let times = told(CUTS).and_then(Value::as_u64).unwrap_or(0) + 1;
+            let values = [("{name}", name.as_str()), ("{count}", &times.to_string())];
+            self.alarm("notify.backup_given_up", &values);
+        }
+    }
+
+    /// Something that nothing else would tell, by its text and what goes in it: queued unless notifications
+    /// are off, always urgent.
+    fn alarm(&self, key: &str, values: &[(&str, &str)]) {
         let settings = self.store.config().settings.clone();
         if settings.notify_on == "never" {
             return;
@@ -541,11 +561,10 @@ impl Notifier {
             return;
         };
         let table = texts(&settings.notify_language);
-        let text = table
-            .get(key)
-            .cloned()
-            .unwrap_or_else(|| key.to_string())
-            .replace("{error}", error);
+        let mut text = table.get(key).cloned().unwrap_or_else(|| key.to_string());
+        for (place, value) in values {
+            text = text.replace(place, value);
+        }
         let text = named(&settings.instance_name, text);
         let Some(queue) = lock(&self.queue).clone() else {
             return;
@@ -923,6 +942,61 @@ mod tests {
         assert!(lock(&notifier.queue).clone().unwrap().try_send(message).is_ok());
         notifier.stop().await;
         assert!(notifier.undelivered().is_object());
+    }
+
+    /// A restore that a restart stopped looks as if it had ended, and nobody tries again a backup stopped too
+    /// many times: both are told, whatever the notifications are on but for never.
+    #[tokio::test]
+    async fn what_a_restart_left_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(store_in(dir.path()));
+        store.set_global_key("global-key-123").await.unwrap();
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        let plan = plan_on(&store, dir.path(), &disk, "main", json!({"name": "Main"})).await.id;
+        let (sender, mut queue) = mpsc::channel(8);
+        let notifier = Notifier {
+            store: Arc::clone(&store),
+            logs: LogBuffer::new(10, false),
+            queue: Mutex::new(Some(sender)),
+            task: Mutex::new(None),
+        };
+        let mut old = |kind: &str, summary: Value| {
+            let row = crate::history::OpRow {
+                kind: kind.into(),
+                plan: (kind == BACKUP).then(|| plan.clone()),
+                repo: Some(plan.clone()),
+                summary: Some(summary),
+                ..Default::default()
+            };
+            notifier.left(&Record {
+                id: 7,
+                row,
+                progress: None,
+                log: None,
+            });
+            queue.try_recv().ok().map(|(_, text, urgent)| (text, urgent))
+        };
+        let restore = json!({"target": "/srv/restore/x"});
+        assert!(old(RESTORE, restore.clone()).is_none(), "no address yet");
+        let settings = json!({"notify_format": "json", "notify_url": "https://notify.invalid/hook"});
+        store.save_settings(&settings).await.unwrap();
+        let (text, urgent) = old(RESTORE, restore.clone()).unwrap();
+        assert!(
+            urgent && text.contains("stopped the restore of Main (/srv/restore/x): what it had"),
+            "{text}"
+        );
+        let (text, _) = old(RESTORE, json!({})).unwrap();
+        assert!(text.contains("stopped the restore of Main: what it had"), "{text}");
+        let (text, _) = old(BACKUP, json!({"resumes": 9, "cuts": 3})).unwrap();
+        assert!(
+            text.contains("went down 4 times in a row during the backup of Main"),
+            "{text}"
+        );
+        store
+            .save_settings(&json!({"notify_format": "json", "notify_on": "never"}))
+            .await
+            .unwrap();
+        assert!(old(RESTORE, restore).is_none());
     }
 
     #[tokio::test]

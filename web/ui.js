@@ -271,10 +271,11 @@ function minutes(count) {
   return count % 60 === 0 && count >= 60 ? t("time.hours", { n: count / 60 }) : t("time.minutes", { n: count });
 }
 
-// A duration in seconds, short: "3m 20s", "1h 5m", "2d 3h".
+// A duration in seconds, short: "3m 20s", "1h 5m", "2d 3h". None is shorter than nothing, also
+// when the clock of the server was set back meanwhile.
 function duration(seconds) {
   if (typeof seconds !== "number") return "—";
-  const s = Math.round(seconds);
+  const s = Math.max(0, Math.round(seconds));
   const d = Math.floor(s / 86400);
   const h = Math.floor((s % 86400) / 3600);
   const m = Math.floor((s % 3600) / 60);
@@ -521,6 +522,8 @@ function openDialog(title, body, onclose) {
   // The browser tells that a dialog closed a moment after: what waits for it runs now, not
   // when this one closes.
   if (dialog.onclose) dialog.onclose(null);
+  // One opened from the alerts, which close: the button that was pressed is not there to go back to.
+  const fromAlerts = document.getElementById("alerts").matches(":popover-open");
   document.getElementById("dialog-title").textContent = title;
   clear(document.getElementById("dialog-body")).append(body);
   dialog.onclose = (event) => {
@@ -528,12 +531,21 @@ function openDialog(title, body, onclose) {
     if (event && dialog.open) return;
     dialogTurns += 1;
     dialog.onclose = null;
+    if (fromAlerts) keyboardToBell();
     if (onclose) onclose();
     // Not when another takes its place: the view is drawn when that one closes.
     if (event) redrawIfStale();
   };
   dialog.at = location.hash;
   if (!dialog.open) dialog.showModal();
+}
+
+// Where the keyboard goes on after a button of the alerts, which close with it: from the bell, and not
+// from the top of the page. What was just closed still has it for a moment, while it fades.
+function keyboardToBell() {
+  const held = document.activeElement;
+  const closed = held === document.body || held.closest("dialog:not([open]), [popover]:not(:popover-open)");
+  if (closed) document.getElementById("alerts-button").focus({ preventScroll: true });
 }
 
 // Close the dialog.

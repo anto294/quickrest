@@ -52,7 +52,9 @@ async function setEnabled(plan, enabled) {
 
 // Delete a plan after a confirmation (its backups stay in the storage).
 async function deletePlan(plan) {
-  if (!(await confirmDialog(t("plan.delete_title", { name: plan.name }), t("plan.delete_text"), t("action.delete"), true))) return false;
+  const runs = ((STATE.status && STATE.status.operations) || []).some((op) => op.plan === plan.id && op.kind !== "restore");
+  const text = runs ? `${t("plan.delete_text")} ${t("plan.delete_running")}` : t("plan.delete_text");
+  if (!(await confirmDialog(t("plan.delete_title", { name: plan.name }), text, t("action.delete"), true))) return false;
   const answer = await api("DELETE", `/api/v1/plans/${plan.id}`);
   if (!answer.ok) {
     toast(errorText(answer.data), "error");

@@ -853,13 +853,10 @@ impl Store {
         if !check_secret(&keys.global) {
             refused.push(secret_problem("key", Some(&keys.global), MAX_SECRET));
         }
-        for (id, key) in keys.own.iter().chain(&keys.recovery) {
-            if !check_secret(key) {
-                refused.push(secret_problem(
-                    &format!("keys.{}", crate::text::clip(id, 64)),
-                    Some(key),
-                    MAX_SECRET,
-                ));
+        for repo in &keys.repos {
+            for key in [&repo.own, &repo.recovery].into_iter().filter(|key| !check_secret(key)) {
+                let field = format!("keys.{}", crate::text::clip(&repo.id, 64));
+                refused.push(secret_problem(&field, Some(key), MAX_SECRET));
             }
         }
         if !refused.is_empty() {
@@ -910,18 +907,16 @@ impl Store {
             }
         }
         let mut missing = Vec::new();
-        for repo in restored.repos.iter().filter(|r| r.own_key) {
-            match keys.own.get(&repo.id).filter(|k| !k.is_empty()) {
-                Some(key) => {
-                    change.repos.insert(repo.id.clone(), key.clone());
-                }
-                None => missing.push(repo.id.clone()),
-            }
-        }
-        // Each still opens its repository: the kit that they come from stays good.
         for repo in &restored.repos {
-            if let Some(key) = keys.recovery.get(&repo.id).filter(|key| !key.is_empty()) {
-                change.recovery.insert(repo.id.clone(), key.clone());
+            let (own, recovery) = keys.of(repo).map_or(("", ""), |one| (&one.own, &one.recovery));
+            if repo.own_key && own.is_empty() {
+                missing.push(repo.id.clone());
+            } else if repo.own_key {
+                change.repos.insert(repo.id.clone(), own.to_string());
+            }
+            // It still opens its repository: the kit that it comes from stays good.
+            if !recovery.is_empty() {
+                change.recovery.insert(repo.id.clone(), recovery.to_string());
             }
         }
         let summary = json!({
@@ -1185,13 +1180,20 @@ impl Store {
     /// the key of each go to the other. With keep the repository of before stays, as a copy; else it is left
     /// out of the plan, and its keys stay in the vault as those of a copy that is taken away do. The plan as
     /// it is now. What the history keeps of the two is the caller's to follow (dashboard::repositories_swapped).
-    pub async fn use_copy(&self, copy: &str, keep: bool) -> Result<Plan, StoreError> {
+    ///
+    /// seen is the plan as the caller looked at it, and at what is in the copy: with its repositories in other
+    /// places by now, another change came first and nothing is exchanged.
+    pub async fn use_copy(&self, seen: &Plan, copy: &str, keep: bool) -> Result<Plan, StoreError> {
         let _guard = self.save_lock.lock().await;
         let mut next = (*self.config()).clone();
         let of_it = |replica: &config::Replica| replica.id == copy;
-        let Some(plan) = next.plans.iter_mut().find(|plan| plan.replicas.iter().any(of_it)) else {
+        let plan = next.plans.iter_mut().find(|plan| plan.id == seen.id);
+        let Some(plan) = plan.filter(|plan| plan.replicas.iter().any(of_it)) else {
             return Err(StoreError::not_found());
         };
+        if plan.places() != seen.places() {
+            return Err(StoreError::changed_elsewhere());
+        }
         for replica in plan.replicas.iter_mut().filter(|replica| of_it(replica)) {
             std::mem::swap(&mut plan.storage, &mut replica.storage);
             std::mem::swap(&mut plan.path, &mut replica.path);
@@ -1742,14 +1744,20 @@ pub mod tests {
         // A new install, with a storage of its own made to reach the old one.
         let fresh = store_in(&dir.path().join("b"));
         let temporary = local_storage(&fresh, &dir.path().join("b"), "tmp").await;
+        let of = |id: &str, own: &str, recovery: &str| recovery::RepoKeys {
+            id: id.into(),
+            own: own.into(),
+            recovery: recovery.into(),
+            ..recovery::RepoKeys::default()
+        };
         let keys = recovery::Keys {
             global: "global-key-123".into(),
-            own: BTreeMap::from([(own.id.clone(), "own-key-123456".to_string())]),
-            recovery: BTreeMap::from([
-                (shared.id.clone(), "recovery-key-1".to_string()),
-                (db.id.clone(), String::new()),
-                ("a-plan-of-before".to_string(), "recovery-key-2".to_string()),
-            ]),
+            repos: vec![
+                of(&own.id, "own-key-123456", ""),
+                of(&shared.id, "", "recovery-key-1"),
+                of(&db.id, "", ""),
+                of("a-plan-of-before", "", "recovery-key-2"),
+            ],
         };
         let summary = fresh.restore_bundle(&bundle, &keys, false).await.unwrap();
         assert_eq!(summary["plans"], 3);
@@ -2443,10 +2451,15 @@ pub mod tests {
         let mut bundle = crate::recovery::bundle(&good.config(), &good.vault(), "h");
         bundle["secrets"]["storages"][&disk] = json!({"pass": "a\nssh = x"});
         let into = store_in(&dir.path().join("e"));
+        let one = |id: &str, own: &str, recovery: &str| recovery::RepoKeys {
+            id: id.into(),
+            own: own.into(),
+            recovery: recovery.into(),
+            ..recovery::RepoKeys::default()
+        };
         let keys = recovery::Keys {
             global: "ok\nnope".into(),
-            own: BTreeMap::from([("r1".to_string(), "a\nb".to_string())]),
-            recovery: BTreeMap::from([("r2".to_string(), "c\nd".to_string())]),
+            repos: vec![one("r1", "a\nb", ""), one("r2", "", "c\nd")],
         };
         // Each said once: the storage's secret, the global key, the own key, the recovery key.
         assert_eq!(
@@ -2605,7 +2618,7 @@ pub mod tests {
         let before = vec![of(&plan.id, "main", "main"), of(&copy, "copy", "copy")];
         let after = vec![of(&plan.id, "copy", "copy"), of(&copy, "main", "main")];
         assert_eq!(places_of(&store, &plan.id), before);
-        let now = store.use_copy(&copy, true).await.unwrap();
+        let now = store.use_copy(&plan, &copy, true).await.unwrap();
         assert_eq!(
             (now.storage.as_str(), now.replicas[0].storage.as_str()),
             (plan.replicas[0].storage.as_str(), plan.storage.as_str())
@@ -2616,16 +2629,22 @@ pub mod tests {
             assert_eq!(places_of(store, &plan.id), after);
             assert_eq!((store.config().plan(&plan.id), store.vault().swapped()), (Some(&now), None));
         }
-        assert_eq!(store.use_copy(&copy, true).await.unwrap(), plan);
+        // The same request once more, of who had not seen the first: it does not undo it.
+        assert_eq!(
+            codes(store.use_copy(&plan, &copy, true).await.unwrap_err()),
+            ["changed_elsewhere"]
+        );
+        assert_eq!(places_of(&store, &plan.id), after);
+        assert_eq!(store.use_copy(&now, &copy, true).await.unwrap(), plan);
         assert_eq!(places_of(&store, &plan.id), before);
         // Neither one that is no copy, nor the repository of the plan itself.
         for other in ["nope0000", plan.id.as_str()] {
             assert!(matches!(
-                store.use_copy(other, true).await,
+                store.use_copy(&plan, other, true).await,
                 Err(StoreError::Invalid(404, "not_found", _))
             ));
         }
-        let alone = store.use_copy(&copy, false).await.unwrap();
+        let alone = store.use_copy(&plan, &copy, false).await.unwrap();
         assert!(alone.replicas.is_empty() && alone.path == "copy");
         assert_eq!(places_of(&store, &plan.id), after[..1]);
         assert_eq!(store.vault().repo_password(&copy), "main-key-12345");
@@ -2639,10 +2658,40 @@ pub mod tests {
             json!({"name": "Two", "replicas": own}),
         )
         .await;
-        let now = store.use_copy(&two.replicas[0].id, true).await.unwrap();
+        let now = store.use_copy(&two, &two.replicas[0].id, true).await.unwrap();
         assert_eq!((now.own_key, now.replicas[0].own_key), (true, false));
         let keys: Vec<String> = places_of(&store, &two.id).into_iter().map(|(_, _, key, _)| key).collect();
         assert_eq!(keys, ["copy-key-67890", "global-key-123"]);
+    }
+
+    /// A kit that was saved before the two changed place, or after the configuration was: each repository comes
+    /// back with the keys that open it, though in the kit they are under the ID of the other.
+    #[tokio::test]
+    async fn an_old_kit_has_the_keys_of_repositories_that_changed_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let (plan, copy) = plan_with_copy(&store, dir.path(), true, "copy").await;
+        let saved = |store: &Store| {
+            let (config, vault) = store.config_and_vault();
+            (recovery::kit(&config, &vault, "h"), recovery::bundle(&config, &vault, "h"))
+        };
+        let (kit_before, bundle_before) = saved(&store);
+        let before = places_of(&store, &plan.id);
+        store.use_copy(&plan, &copy, true).await.unwrap();
+        let (kit_after, bundle_after) = saved(&store);
+        let after = places_of(&store, &plan.id);
+        assert_ne!(before, after);
+        for (at, kit, bundle, places) in [
+            ("before", &kit_before, &bundle_after, &after),
+            ("after", &kit_after, &bundle_before, &before),
+            ("same", &kit_after, &bundle_after, &after),
+        ] {
+            let fresh = store_in(&dir.path().join(at));
+            let (keys, _) = recovery::read_kit(kit).unwrap();
+            let summary = fresh.restore_bundle(bundle, &keys, false).await.unwrap();
+            assert_eq!(summary["own_keys_missing"], json!([]), "{at}");
+            assert_eq!(&places_of(&fresh, &plan.id), places, "{at}");
+        }
     }
 
     /// The two files that say it are written one after the other. Stopped in between, or with a disk that is
@@ -2684,7 +2733,7 @@ pub mod tests {
             (before.clone(), None)
         );
         // Both were, and what says so was still there.
-        let now = again.use_copy(&copy, true).await.unwrap();
+        let now = again.use_copy(&plan, &copy, true).await.unwrap();
         let after = places_of(&again, &plan.id);
         let mark = Change {
             swapped: Some(why),
@@ -2694,13 +2743,16 @@ pub mod tests {
         let again = store_in(dir.path());
         assert_eq!((places_of(&again, &plan.id), again.vault().swapped()), (after, None));
         assert_eq!(again.config().plan(&plan.id), Some(&now));
-        again.use_copy(&copy, true).await.unwrap();
+        again.use_copy(&now, &copy, true).await.unwrap();
         // Neither file can be written over a folder: the secrets first, then the configuration alone.
         for (file, name) in [(&secrets, "secrets"), (&dir.path().join("config.json"), "config")] {
             let kept = std::fs::read(file).unwrap();
             std::fs::remove_file(file).unwrap();
             std::fs::create_dir_all(file.join("in the way")).unwrap();
-            assert!(matches!(again.use_copy(&copy, true).await, Err(StoreError::Io(_))), "{name}");
+            assert!(
+                matches!(again.use_copy(&plan, &copy, true).await, Err(StoreError::Io(_))),
+                "{name}"
+            );
             assert_eq!(
                 (places_of(&again, &plan.id), again.vault().swapped()),
                 (before.clone(), None),

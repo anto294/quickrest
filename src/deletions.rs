@@ -21,6 +21,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
+use crate::clock::SLACK;
 use crate::{random, storage};
 
 /// The list, in the core's folder.
@@ -279,13 +280,16 @@ impl Deletions {
     /// A run of a plan's retention on a repository, which would remove the snapshots remove:
     /// its deletions no longer in remove are dropped, those new are written down (due delay
     /// hours from now, up to MAX_DELETIONS), and those due and not kept are to be deleted now
-    /// (a snapshot chosen in the page waits for its own time).
+    /// (a snapshot chosen in the page waits for its own time). One written down later than now, by a
+    /// clock that was wrong, would wait for years: its wait starts again.
     pub async fn retention(&self, repo: &str, plan: &str, remove: &[String], now: i64, delay: i64) -> Result<Marked, Failure> {
         let (marked, changed) = {
             let mut items = lock(&self.items);
             let before = items.len();
             let ours = |d: &Deletion| d.repo == repo && d.plan.as_deref() == Some(plan);
-            items.retain(|d| !ours(d) || remove.iter().any(|s| same_snapshot(&d.snapshot, s)));
+            let of_another_time = |d: &Deletion| d.kept_by.is_empty() && d.asked > now + SLACK;
+            let removed = |d: &Deletion| remove.iter().any(|s| same_snapshot(&d.snapshot, s));
+            items.retain(|d| !ours(d) || (removed(d) && !of_another_time(d)));
             let mut changed = items.len() != before;
             let mut marked = Marked::default();
             for snapshot in remove {
@@ -394,7 +398,7 @@ impl Deletions {
             let mut due: Vec<Due> = Vec::new();
             for d in items
                 .iter_mut()
-                .filter(|d| d.kept_by.is_empty() && d.due <= now && d.tried + RETRY_AFTER <= now)
+                .filter(|d| d.kept_by.is_empty() && d.due <= now && !(-SLACK..RETRY_AFTER).contains(&(now - d.tried)))
             {
                 d.tried = now;
                 changed = true;
@@ -475,6 +479,36 @@ mod tests {
         let (broken, problem) = Deletions::open(dir.path());
         assert!(problem.is_some() && broken.list().is_empty());
         assert!(dir.path().join("deletions.json.broken").exists());
+    }
+
+    /// What a clock ten years ahead wrote down does not wait for ten years once the clock is right: a
+    /// deletion of the retention starts its wait again, unless it was kept, and one that was tried is
+    /// tried again.
+    #[tokio::test]
+    async fn what_a_wrong_clock_wrote_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let (list, _) = Deletions::open(dir.path());
+        let years = 3650 * 86400;
+        list.retention("r1", "p1", &[A.into(), B.into()], years, 1).await.unwrap();
+        let kept = list.list().into_iter().find(|d| d.snapshot == B).unwrap().id;
+        list.keep(&[kept], "ann").await.unwrap();
+        let marked = list.retention("r1", "p1", &[A.into(), B.into()], 1000, 1).await.unwrap();
+        assert_eq!((marked.added, marked.waiting, marked.next), (1, 1, Some(4600)));
+        assert_eq!(
+            list.list().iter().map(|d| (d.asked, d.kept_by.as_str())).collect::<Vec<_>>(),
+            [(1000, ""), (years, "ann")]
+        );
+        // Written down a little later than now, by a clock that was put right since: it keeps its wait.
+        let marked = list
+            .retention("r1", "p1", &[A.into(), B.into()], 1000 - SLACK, 1)
+            .await
+            .unwrap();
+        assert_eq!((marked.added, marked.next), (0, Some(4600)));
+        // Queued by the clock of then, and not made.
+        assert_eq!(list.due(years, |_| true).await.unwrap().len(), 1);
+        assert!(list.due(4599, |_| true).await.unwrap().is_empty());
+        assert_eq!(list.due(4600, |_| true).await.unwrap().len(), 1);
+        assert!(list.due(4600 + RETRY_AFTER - 1, |_| true).await.unwrap().is_empty());
     }
 
     /// Two repositories that change place: what waits in each is of the other, after a restart too.

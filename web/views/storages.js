@@ -232,7 +232,7 @@ function storageForm(kind, existing, onsaved) {
       root.append(hostKeys.node);
     }
   }
-  const concurrent = numberInput(storage.max_concurrent, 1, 64);
+  const concurrent = numberInput(storage.max_concurrent, 1, 32);
   const up = numberInput(storage.limit_upload, 0, 10000000);
   const down = numberInput(storage.limit_download, 0, 10000000);
   // The window of the limits: both times, or neither (the limits always hold).

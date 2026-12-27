@@ -25,7 +25,16 @@ const SHORT_ID: usize = 8;
 /// The most letters of the plan's name in the name of a restore's folder.
 const SLUG_MAX: usize = 25;
 /// The fields of a summary not shown, as in the page: they say how it ran, not what it did.
-const SUMMARY_HIDDEN: &[&str] = &["message_type", "dry_run", "phase", "percent_done", "current", "lacks"];
+const SUMMARY_HIDDEN: &[&str] = &[
+    "message_type",
+    "dry_run",
+    "phase",
+    "percent_done",
+    "current",
+    "lacks",
+    "cuts",
+    "stopped",
+];
 /// The fields of a summary shown at the end of a command, in this order: `log` has all.
 const SUMMARY_SHORT: &[&str] = &[
     "snapshot_id",
@@ -257,7 +266,7 @@ fn local_when(at: &Value, format: &str) -> String {
 }
 
 /// A time restic wrote as a local date and time.
-fn when_text(at: &Value) -> String {
+pub fn when_text(at: &Value) -> String {
     local_when(at, WHEN)
 }
 

@@ -41,8 +41,9 @@ QuickRest never installs anything by itself.
 The page knows how it was installed and shows the right command under **How to update**.
 
 During an update the service restarts: running backups are stopped and, with **Resume after a
-restart** on, start again first; what was already uploaded is not uploaded again. Everyone
-logs in again (sessions live in memory).
+restart** on, start again first; what was already uploaded is not uploaded again. A restore does not go
+on after a restart, and a notification says so: the page does not update while one is under way, and
+from a terminal look first (`quickrest status`). Everyone logs in again (sessions live in memory).
 
 ## From the page
 

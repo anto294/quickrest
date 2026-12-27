@@ -572,6 +572,34 @@ test("the maintenance of an append-only storage asks for the login that may dele
   expect(sent.login).toEqual({ user: "admin", key_pem: "-----BEGIN KEY-----\nabc\n-----END KEY-----\n" });
 });
 
+test("a restore says what it waits for, and what becomes of the files when it is stopped", async ({ page }) => {
+  await answerWith(page, "/api/v1/status", (status) => {
+    const plan = status.plans[0]?.id || null;
+    status.operations = [
+      { id: 999998, kind: "check", plan: null, repo: plan, status: "running", queued: 1, started: 1, progress: {} },
+      { id: 999999, kind: "restore", plan: null, repo: plan, status: "queued", queued: 2, progress: { phase: "waits_repository" } },
+    ];
+  });
+  await logIn(page);
+  const row = (kind) => page.locator(".op").filter({ hasText: kind });
+  await expect(row("Restore")).toContainText("Waiting for an operation that has the repository alone");
+  // What can be done with each stays on one line, at its end, however narrow it is.
+  for (const kind of ["Restore", "Check"]) {
+    const [details, stop, whole] = await Promise.all([row(kind).getByRole("button", { name: "Details" }), row(kind).getByRole("button", { name: "Cancel" }), row(kind)].map((one) => one.boundingBox()));
+    expect(Math.abs(details.y + details.height / 2 - stop.y - stop.height / 2)).toBeLessThan(6);
+    expect(whole.x + whole.width - stop.x - stop.width).toBeLessThan(12);
+  }
+  for (const [kind, told] of [["Restore", true], ["Check", false]]) {
+    await row(kind).getByRole("button", { name: "Cancel" }).click();
+    const dialog = page.locator("dialog[open]");
+    await expect(dialog).toContainText("restic stops cleanly");
+    expect((await dialog.innerText()).includes("The files it has written so far stay")).toBe(told);
+    expect(await overflows(page)).toEqual([]);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+  }
+});
+
 test("the dot of a running operation keeps its beat when its row is drawn again", async ({ page }) => {
   // A backup that runs for as long as the test looks: the page draws it again on each status.
   await answerWith(page, "/api/v1/status", (status) => {
@@ -864,6 +892,86 @@ test("an install from the package repository, with apt, dnf or pacman, can be up
     expect(await overflows(page)).toEqual([]);
     await confirm.getByRole("button", { name: "Cancel" }).click();
   }
+});
+
+test("a schedule made with the picker is one that the server takes, and is read back as it was made", async ({ page }) => {
+  await logIn(page);
+  const made = await page.evaluate(() => {
+    const states = [{ mode: "off" }];
+    for (const minute of [0, 7, 59]) {
+      for (const hours of [[0], [3, 15], [1, 9, 23]]) states.push({ mode: "daily", hours, minute });
+      for (const days of [[0], [1, 3, 5], [0, 1, 2, 3, 4, 5, 6]]) states.push({ mode: "weekly", days, hour: 23, minute });
+      for (const day of ["first", "last", "2", "31"]) states.push({ mode: "monthly", day, hour: 0, minute });
+      for (const every of EVERY_HOURS) states.push({ mode: "custom", kind: "hours", every, minute });
+      for (const nth of [1, 5]) for (const [weekday] of WEEKDAYS) states.push({ mode: "custom", kind: "nth", weekday, nth, hour: 12, minute });
+    }
+    for (const every of EVERY_MINUTES) for (const [from, to] of [[0, 23], [8, 18], [9, 9]]) states.push({ mode: "custom", kind: "minutes", every, from, to });
+    return states.map((state) => ({ state, cron: scheduleCron(state), again: parseSchedule(scheduleCron(state)), words: describeSchedule(scheduleCron(state)) }));
+  });
+  for (const { state, cron, again, words } of made) {
+    expect(again, cron).toEqual(state);
+    expect(words, cron).not.toMatch(/\{|undefined|NaN|Invalid/);
+  }
+  for (const { cron } of made.filter((one) => one.cron)) {
+    expect((await page.request.get(`/api/v1/cron?expr=${encodeURIComponent(cron)}`)).status(), cron).toBe(200);
+  }
+  // Sunday written twice is one day: Saturday is not in it.
+  expect(await page.evaluate(() => describeSchedule("30 2 * * 0,1,2,3,4,5,7"))).toMatch(/^(?!.*Saturday).*Friday, Sunday/);
+});
+
+test("whatever a plan or a storage is offered to choose, the server takes", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+  });
+  await logIn(page);
+  // The choices of each list, and the least and the most of each number, by the field they are of.
+  const offered = (place) => place.evaluate((node) => {
+    for (const part of node.querySelectorAll("details")) part.open = true;
+    const found = [];
+    // The lists of a schedule make one expression together.
+    for (const field of node.querySelectorAll("[data-field]:not([data-field$=schedule])")) {
+      const list = field.querySelector("select");
+      const box = field.querySelector('input[type="number"]');
+      if (list) found.push([field.dataset.field, [...list.options].map((option) => option.value)]);
+      if (!list && box && box.min) found.push([field.dataset.field, [box.min, box.max]]);
+    }
+    return found;
+  });
+  // Without a name nothing is saved, and the server says what else is wrong.
+  const refused = async (address, draft, fields) => {
+    const wrong = [];
+    for (const [field, values] of fields) {
+      for (const value of values.filter((one) => one !== "custom")) {
+        const data = structuredClone(draft);
+        const place = field.split(".").slice(0, -1).reduce((at, key) => at[key], data);
+        const last = field.split(".").at(-1);
+        place[last] = typeof place[last] === "number" ? Number(value) : value;
+        const answer = await page.request.post(address, { headers: { "X-Requested-With": "fetch" }, data });
+        const { problems } = await answer.json();
+        expect(problems.map((problem) => problem.field)).toContain("name");
+        wrong.push(...problems.filter((problem) => problem.field === field).map((problem) => `${field} ${value}: ${problem.code}`));
+      }
+    }
+    return wrong;
+  };
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  const ofPlan = [];
+  for (const part of ["Where", "When", "Retention", "Maintenance", "Advanced"]) {
+    await openPart(view, part);
+    ofPlan.push(...await offered(view));
+  }
+  const names = ofPlan.map(([name]) => name);
+  expect(names).toEqual(expect.arrayContaining(["compression", "start_delay", "rpo_hours", "retries", "retry_delay", "pack_size", "check_subset", "prune_budget"]));
+  expect(await refused("/api/v1/plans", await page.evaluate(() => newPlanDocument()), ofPlan)).toEqual([]);
+  await page.goto("/#/storages/new");
+  const panel = page.getByRole("dialog", { name: "New storage" });
+  await panel.getByRole("button", { name: /^REST server/ }).click();
+  await expect(panel.getByRole("button", { name: "Save and test" })).toBeVisible();
+  const ofStorage = await offered(panel);
+  expect(ofStorage.map(([name]) => name)).toEqual(expect.arrayContaining(["max_concurrent", "connections", "limit_upload", "limit_download", "wake_wait"]));
+  const storage = { name: "", kind: "rest", location: "https://backup.example.com/", max_concurrent: 1, connections: 0, limit_upload: 0, limit_download: 0, wake_wait: 120 };
+  expect(await refused("/api/v1/storages", storage, ofStorage)).toEqual([]);
 });
 
 test("a secret of more than one line is told to go on one line, not to be shorter", async ({ page }) => {
@@ -1441,6 +1549,15 @@ test("what changes under a dialog is drawn once the dialog is closed", async ({ 
   await page.locator("#dialog-close").click();
   await expect(dialog).toBeHidden();
   await expect(rows).toHaveCount(1);
+});
+
+test("an operation in which the clock was set back took no time, not a day less", async ({ page }) => {
+  await answerWith(page, "/api/v1/operations?*", (told) => {
+    for (const op of Array.isArray(told) ? told : told.operations) op.started = op.ended + 3600;
+  });
+  await logIn(page);
+  await page.goto("/#/activity");
+  await expect(page.locator(".op-duration").first()).toHaveText("0s");
 });
 
 test("how an operation ended is told under the bell, and to a screen reader", async ({ page }) => {
@@ -4041,6 +4158,40 @@ test("with the storage of a plan lost the page says how a copy takes its place",
   const place = page.getByText("do not create it again, empty: a copy of this plan has its snapshots, and can take its place");
   await expect(place).toBeVisible();
   expect(await overflows(page)).toEqual([]);
+  // The notice is under the bell, and closes when its button is used: who gives up with the keyboard goes
+  // on from the bell, not from the top of the page.
+  await page.getByRole("button", { name: "Use the copy" }).press("Enter");
+  const dialog = page.getByRole("dialog", { name: "Make this copy the main repository?" });
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(page.locator("#alerts-button")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(place).toBeVisible();
+  // A restore from the copy, where the files were: nothing can be backed up first, and it says why.
+  const backUpFirst = page.getByRole("switch", { name: /^Back up first/ });
+  const restoreFrom = (repo) => page.evaluate((id) => {
+    const [plan] = STATE.config.plans;
+    openDialog("Restore", restoreBox(id || plan.id, { id: "0".repeat(64) }, () => [plan.paths[0]], closeDialog, { into: "in_place", existing: "replace" }));
+  }, repo);
+  await restoreFrom("copyone1");
+  await expect(backUpFirst).not.toBeChecked();
+  await expect(page.getByRole("dialog").getByText("The plan's own repository cannot be used now, so nothing can be backed up")).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  await restoreFrom("");
+  await expect(backUpFirst).toBeChecked();
+  // Nor with the disk of that repository away.
+  await page.evaluate(() => {
+    const [main] = STATE.config.repos;
+    main.tested = { state: "ok", at: 1, code: "" };
+    STATE.status.disks = { [main.storage]: { present: false, running: [] } };
+  });
+  await restoreFrom("copyone1");
+  await expect(backUpFirst).not.toBeChecked();
+  await page.evaluate(() => (STATE.status.disks = {}));
+  await restoreFrom("copyone1");
+  await expect(backUpFirst).toBeChecked();
+  await page.keyboard.press("Escape");
   copy = "failed";
   await page.reload();
   const again = page.getByText("If its storage is reachable and the folder was emptied, create it again");
@@ -4212,7 +4363,7 @@ test("a copy is made the main repository from the notice or from its menu, once 
   await expect(make).toBeDisabled();
   await which.selectOption("copyone1");
   await make.click();
-  await expect(dialog.getByRole("alert")).toHaveText("An operation of this plan is queued or running: try again when it ends, in Activity.");
+  await expect(dialog.getByRole("alert")).toHaveText("An operation of this plan is queued or running: try again when it ends, or stop it in Activity.");
   answer = { status: 200, json: { plan: {}, tested: {} } };
   const keep = dialog.getByRole("switch", { name: /^Keep .* as a copy/ });
   await expect(keep).toBeChecked();

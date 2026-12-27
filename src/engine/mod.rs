@@ -3,11 +3,13 @@
 //! Each operation is queued, then run in a task of its own, and recorded in history.db. Three
 //! limits order them:
 //!
-//! - a lock per plan's files: its backups share it, a restore that puts files back in place
-//!   holds it alone, so a backup never reads a folder half restored (it waits, queued);
+//! - a lock per plan's files: its backups share it until they have read them, a restore that
+//!   puts files back in place holds it alone, so a backup never reads a folder half restored
+//!   (it waits, queued); one that read nothing yet gives way to it (give_way);
 //! - a lock per repository: operations that only add or read (backup, copy into it, restore,
 //!   stats) share it; those that remove or rewrite (forget, prune, check, unlock, key change)
-//!   take it alone, and once one waits, new sharers wait behind it. restic has locks of its
+//!   take it alone, and once one waits, new sharers wait behind it, but for a restore and
+//!   whatever else somebody waits for (turns.rs). restic has locks of its
 //!   own; this keeps quickrest from starting what restic would make wait or refuse. Two
 //!   locks are always taken in the order of the repositories' IDs, so a copy between two
 //!   repositories can never wait on another going the other way;
@@ -25,7 +27,9 @@
 //! key is wrong or the repository missing), forget with the plan's retention (unless
 //! PROTECT_SNAPSHOTS), the copy to each replica and forget there, then the "after" or
 //! "failure" hook, the ping and the notification. A backup whose source could not be read
-//! whole (exit 3) is a warning: the snapshot exists, without what was unreadable.
+//! whole (exit 3) is a warning: the snapshot exists, without what was unreadable. The copies may
+//! go on for days: another backup of the plan is made beside them, and leaves its own to that
+//! one (Stage).
 //!
 //! Every path is checked again here, as real paths, before restic or a hook starts
 //! (paths.rs): the configuration may predate a change of the roots.
@@ -63,9 +67,9 @@
 //! totals from the scan before) is saved in history.db every PROGRESS_SAVE. At the next start,
 //! resume() queues again, before anything else, each backup a stop interrupted, when its plan
 //! has resume on (trigger "resume"). restic does not upload again what the interrupted run
-//! already indexed in the repository. One queued again MAX_RESUMES times in a row, and
-//! interrupted each time, is left: a backup that brings the host down must not do it at every
-//! start.
+//! already indexed in the repository. One that was under way more than MAX_RESUMES times in a row
+//! when the host went down is left: a backup that brings it down must not do it at every start.
+//! The times that QuickRest was stopped do not count.
 //!
 //! This file holds the queue, the slots and locks, and what every operation shares; the
 //! operations themselves are in backup.rs, snapshots.rs and upkeep.rs, each an `impl Engine`.
@@ -91,7 +95,7 @@ use crate::consts::{
     CACHE_DIR, CONFIG_FILE, HISTORY_DB, SECRETS_FILE, SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, WEB_DIR,
 };
 use crate::deletions::{Deletions, MAX_DELAY_HOURS, local_time, now as now_seconds, same_snapshot};
-use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, SUCCESS, WARNING};
+use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, Record, SUCCESS, WARNING};
 use crate::keys;
 use crate::notify;
 use crate::paths;
@@ -105,11 +109,15 @@ use crate::restic::{
 };
 use crate::store::{KeyMissing, Store};
 
+use self::turns::{Exclusive, Shared, Turns};
+
+pub mod ahead;
 mod backup;
 mod snapshots;
 mod stands;
 #[cfg(test)]
 mod tests;
+pub mod turns;
 mod upkeep;
 
 pub use stands::lacks;
@@ -196,15 +204,24 @@ const PROGRESS_SAVE: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const PROGRESS_SAVE: Duration = Duration::from_millis(100);
 /// The configuration snapshots kept in each repository.
-const CONFIG_KEEP: u32 = 10;
+const CONFIG_KEEP: usize = 10;
 /// How long a key change waits for a repository another operation holds, before it fails with
 /// repo_not_free and nothing changed: whoever asked waits for the answer, and a long backup does not end soon.
 const KEY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 /// The keys with the same password a key change removes, at most: an earlier change that
 /// stopped halfway may have left one more.
 const SAME_KEYS: usize = 5;
-/// How many times in a row a backup that a stop interrupted is queued again.
+/// How long an operation that somebody waits for waits for another one before it says which.
+const TOLD_AFTER: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2000 });
+/// How many times in a row a backup that was under way when the machine went down is queued again.
 const MAX_RESUMES: u64 = 3;
+/// In the summary of a backup: that QuickRest was stopped while it ran, as when the machine is turned off.
+const STOPPED: &str = "stopped";
+/// In the summary of a backup: how many times in a row it was under way when the machine went down, or
+/// QuickRest was killed.
+pub const CUTS: &str = "cuts";
+/// The trigger of a backup that a restore in place waits for.
+const FOR_RESTORE: &str = "restore";
 /// The trigger of a backup queued again after a stop.
 pub const RESUME: &str = "resume";
 /// The fields of a status line of restic the page shows.
@@ -344,6 +361,26 @@ pub enum SubmitError {
 }
 
 // ---------------------------
+//   Stage
+// ---------------------------
+/// How far a backup is, for another one of its plan that is made beside it once it has read the files: its
+/// copies may go on for days, as the first one to a server far away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// It reads the files, or is to. In a plan with a command that comes after it, until its end.
+    Reads,
+    /// It let go of them, and is at the rest: the retention, the copies.
+    Rest,
+    /// So it is, and another one, made meanwhile, left its own rest to it: it does it once more.
+    More,
+    /// It does it once more, and no more than once: with a backup every hour it would never end, and what goes
+    /// wrong with its copies would never be told.
+    Last,
+    /// It ends, or left its rest to another one.
+    Over,
+}
+
+// ---------------------------
 //   OpState
 // ---------------------------
 /// What changes while an operation runs.
@@ -356,6 +393,13 @@ struct OpState {
     /// Whether the older backups are to stay, whatever the retention: this one lacks something that
     /// they had, a disk that is not mounted for example (stands.rs).
     holds_old: bool,
+    /// How far a backup is.
+    stage: Stage,
+    /// The repositories that a backup works with, or waits to, by their IDs and addresses: that of its plan, and
+    /// the copy that it makes.
+    places: Vec<(String, String)>,
+    /// Whether QuickRest ended it by itself, to be made again (Engine::end_those): no failure.
+    made_again: bool,
     /// The last status line of restic.
     progress: Map<String, Value>,
     /// What it is doing ("backup", "retention", "replicas", a hook...), empty before it starts.
@@ -463,6 +507,22 @@ impl Operation {
         lock(&self.state).row.error_code.clone()
     }
 
+    /// Whether a restore waits for it: a backup made first.
+    fn is_for_restore(&self) -> bool {
+        lock(&self.state).row.trigger == FOR_RESTORE
+    }
+
+    /// Whether it reads the files of a plan, or is to.
+    fn reads(&self, plan: &str) -> bool {
+        self.kind == BACKUP && self.plan.as_deref() == Some(plan) && lock(&self.state).stage == Stage::Reads
+    }
+
+    /// Whether it waits for a time to come: its random delay, or the next try of a backup that failed.
+    fn waits_for_a_time(&self) -> bool {
+        let state = lock(&self.state);
+        state.progress.contains_key("retry_at") || state.extra.contains_key("starts_at")
+    }
+
     /// Wait until it ended and was recorded.
     pub async fn finished(&self) {
         let mut receiver = self.done.subscribe();
@@ -514,10 +574,10 @@ impl Operation {
     }
 }
 
-/// A repository's lock held to share it.
-type Shared = OwnedRwLockReadGuard<()>;
-/// A repository's lock held alone.
-type Exclusive = OwnedRwLockWriteGuard<()>;
+/// The lock of a plan's files shared.
+type FilesShared = OwnedRwLockReadGuard<()>;
+/// The lock of a plan's files held alone.
+type FilesAlone = OwnedRwLockWriteGuard<()>;
 /// Called with each operation that ended.
 pub type OnDone = Box<dyn Fn(&Operation) + Send + Sync>;
 /// Called when snapshots of a repository start to wait to be deleted: its name, how many,
@@ -556,8 +616,8 @@ pub struct Engine {
     /// Held while an operation is queued, from the look for one like it to its place among the
     /// active ones: two of the same asked at the same instant are one, and the other is told.
     submitting: tokio::sync::Mutex<()>,
-    /// The lock of each repository.
-    locks: Mutex<HashMap<String, Arc<RwLock<()>>>>,
+    /// The turns on each repository.
+    turns: Mutex<HashMap<String, Arc<Turns>>>,
     /// The lock of each plan's files: shared by its backups, held alone by a restore that
     /// puts files back in place, so no backup reads a folder half restored.
     files: Mutex<HashMap<String, Arc<RwLock<()>>>>,
@@ -652,7 +712,7 @@ impl Engine {
             delay_forced: OnceLock::new(),
             active: Mutex::new(BTreeMap::new()),
             submitting: tokio::sync::Mutex::new(()),
-            locks: Mutex::new(HashMap::new()),
+            turns: Mutex::new(HashMap::new()),
             files: Mutex::new(HashMap::new()),
             slots: Mutex::new((size, Arc::new(Semaphore::new(usize::try_from(size).unwrap_or(1))))),
             storage_slots: Mutex::new(HashMap::new()),
@@ -853,9 +913,15 @@ impl Engine {
         disks.not_mounted(storage).await.then(|| storage.name.clone())
     }
 
-    /// The lock of a repository.
+    /// The turns on a repository.
+    pub fn turns(&self, repo_id: &str) -> Arc<Turns> {
+        Arc::clone(lock(&self.turns).entry(repo_id.to_string()).or_default())
+    }
+
+    /// The lock of a repository, for a test to hold it as an operation does.
+    #[cfg(test)]
     pub fn repo_lock(&self, repo_id: &str) -> Arc<RwLock<()>> {
-        Arc::clone(lock(&self.locks).entry(repo_id.to_string()).or_default())
+        Arc::clone(&self.turns(repo_id).lock)
     }
 
     /// Follow a change of max_concurrent (for the operations queued from now on).
@@ -877,7 +943,14 @@ impl Engine {
         lock(&self.active).len()
     }
 
-    /// Queue an operation; Duplicate when the same one (kind, plan or repository) is queued or running.
+    /// Whether a restore is queued or runs.
+    pub fn is_restoring(&self) -> bool {
+        lock(&self.active).values().any(|op| op.kind == RESTORE)
+    }
+
+    /// Queue an operation; Duplicate when the same one (kind, plan or repository) is queued or running. One
+    /// that waits for a time to come, as a backup for its next try, ends when somebody asks for it: this one
+    /// begins now, with the plan and the storage as they are, where what was wrong may have been put right.
     pub async fn submit(
         self: &Arc<Self>,
         kind: &str,
@@ -889,15 +962,23 @@ impl Engine {
         if self.closing.load(Ordering::SeqCst) {
             return Err(SubmitError::ShuttingDown);
         }
+        if trigger == "manual" {
+            let same = |op: &Operation| op.kind == kind && op.repo == repo && op.plan.as_deref() == plan;
+            self.end_waiting(&same, "asked for again").await;
+        }
         let _gate = self.gate.read().await;
         if self.held.load(Ordering::SeqCst) {
             return Err(SubmitError::Held);
         }
         // Its row is written between the look and the insert: one submission at a time.
         let _one = self.submitting.lock().await;
+        // A backup is made beside one that has read the files (Stage).
         let same = lock(&self.active)
             .values()
-            .find(|op| kind != RESTORE && op.kind == kind && op.repo == repo && op.plan.as_deref() == plan)
+            .find(|op| {
+                let is_it = op.kind == kind && op.repo == repo && op.plan.as_deref() == plan;
+                kind != RESTORE && is_it && lock(&op.state).stage == Stage::Reads
+            })
             .cloned();
         if let Some(op) = same
             && !op.written().await
@@ -930,6 +1011,9 @@ impl Engine {
                 row,
                 warned: false,
                 holds_old: false,
+                stage: Stage::Reads,
+                places: Vec::new(),
+                made_again: false,
                 progress: Map::new(),
                 phase: String::new(),
                 extra: Map::new(),
@@ -951,7 +1035,13 @@ impl Engine {
     /// Not an async fn: submit starts operations, and one of them calling submit back would
     /// make its future hold itself. The box ends that loop.
     fn submit_backup<'a>(self: &'a Arc<Self>, plan: &'a str) -> Submitted<'a> {
-        Box::pin(self.submit(BACKUP, plan, Some(plan), "restore", json!({})))
+        Box::pin(self.submit(BACKUP, plan, Some(plan), FOR_RESTORE, json!({})))
+    }
+
+    /// Queue again a backup of a plan that gave way to a restore, by what it was started by; boxed as
+    /// submit_backup is.
+    fn submit_again<'a>(self: &'a Arc<Self>, plan: &'a str, trigger: &'a str) -> Submitted<'a> {
+        Box::pin(self.submit(BACKUP, plan, Some(plan), trigger, Value::Null))
     }
 
     /// Queue the recovery key of a repository that a backup has just written; boxed as submit_backup is.
@@ -998,6 +1088,83 @@ impl Engine {
         Arc::clone(&self.key_changes).try_lock_owned().ok()
     }
 
+    /// End the operations of a plan that wait for a time to come, as a backup for its next try.
+    pub async fn stop_waiting(&self, plan: &str, why: &str) {
+        self.end_waiting(&|op| op.plan.as_deref() == Some(plan), why).await;
+    }
+
+    /// Have the backups of a plan that read none of its files yet give way to a restore in place: one that
+    /// waits for its next try or for its turn, or for a server that does not answer, would hold the files for
+    /// as long. What each was started by, for it to be made again after.
+    async fn give_way(&self, plan: &str) -> Vec<String> {
+        let reads_nothing = |op: &Operation| {
+            let state = lock(&op.state);
+            let opens = state.phase == "backup" && state.progress.is_empty();
+            state.row.trigger != FOR_RESTORE && (state.row.status == QUEUED || opens)
+        };
+        let of_it = |op: &Operation| op.kind == BACKUP && op.plan.as_deref() == Some(plan) && reads_nothing(op);
+        self.end_those(&of_it, "a restore of this plan waits, and it is made again after")
+            .await
+    }
+
+    /// End those, among some, that wait for a time to come.
+    async fn end_waiting(&self, of_them: &(dyn Fn(&Operation) -> bool + Sync), why: &str) {
+        self.end_those(&|op| of_them(op) && op.waits_for_a_time(), why).await;
+    }
+
+    /// Make again at once the backups of some plans that wait for their next try, when the plan or its storage
+    /// was changed: that may have put right what was wrong, and the try would go with what they were.
+    pub async fn try_again_now(self: &Arc<Self>, plans: &[String]) {
+        let waits = |plan: &String| {
+            let active = lock(&self.active);
+            let mut of_it = active
+                .values()
+                .filter(|op| op.kind == BACKUP && op.plan.as_ref() == Some(plan));
+            of_it.any(|op| lock(&op.state).progress.contains_key("retry_at"))
+        };
+        for plan in plans.iter().filter(|plan| waits(plan)) {
+            // One refused, by a stop for example, is told by what refuses it.
+            let _ = self.submit(BACKUP, plan, Some(plan), "manual", Value::Null).await;
+        }
+    }
+
+    /// End the backups that are at work where their plan does not back up any more, on a repository that is
+    /// elsewhere now or on a copy that was taken away, and make them again as the plan is now. They would go on
+    /// for days where nobody wants them, and end as a backup of the plan, that has none where it is.
+    pub async fn follow_places(self: &Arc<Self>) {
+        let config = self.store.config();
+        let gone = |(id, url): &(String, String)| config.repo(id).is_none_or(|repo| repo.url != *url);
+        let left = |op: &Operation| lock(&op.state).places.iter().any(gone);
+        let of_them: Vec<Arc<Operation>> = lock(&self.active).values().filter(|op| left(op)).cloned().collect();
+        self.end_those(&left, "the plan does not back up there any more").await;
+        let plans = of_them.iter().filter_map(|op| op.plan.as_deref());
+        for plan in plans.filter(|id| config.plan(id).is_some_and(|plan| plan.enabled)) {
+            // One refused, by a stop for example, is told by what refuses it.
+            let _ = self.submit(BACKUP, plan, Some(plan), "manual", Value::Null).await;
+        }
+    }
+
+    /// End the operations of a plan that is no more, with these repositories: a first backup would go on
+    /// writing for days. Not a restore, which somebody waits for.
+    pub async fn end_of_plan(&self, plan: &str, repos: &[String]) {
+        let of_it = |op: &Operation| op.plan.as_deref() == Some(plan) || repos.contains(&op.repo);
+        self.end_those(&|op| op.kind != RESTORE && of_it(op), "the plan was deleted")
+            .await;
+    }
+
+    /// End some operations, and wait for their end; their log says why. What each was started by.
+    async fn end_those(&self, those: &(dyn Fn(&Operation) -> bool + Sync), why: &str) -> Vec<String> {
+        let active: Vec<Arc<Operation>> = lock(&self.active).values().cloned().collect();
+        let mut ended = Vec::new();
+        for op in active.iter().filter(|op| those(op)) {
+            self.log(op, &format!("Stopped: {why}"), SOURCE_QUICKREST);
+            lock(&op.state).made_again = true;
+            self.cancel(op.id).await;
+            ended.push(op.row().trigger);
+        }
+        ended
+    }
+
     /// Whether a hold is in force: the state is being replaced.
     pub fn is_held(&self) -> bool {
         self.held.load(Ordering::SeqCst)
@@ -1037,35 +1204,44 @@ impl Engine {
     }
 
     /// Queue again each backup a stop interrupted, for plans with resume on; call once, at the start.
-    pub async fn resume(self: &Arc<Self>) {
+    ///
+    /// What does not go on is given back, for who waits for it to be told: the restores, whose files are half
+    /// there, and the backups stopped too many times in a row.
+    pub async fn resume(self: &Arc<Self>) -> Vec<Record> {
         let history = Arc::clone(&self.history);
         let interrupted = tokio::task::spawn_blocking(move || history.take_interrupted())
             .await
             .unwrap_or_default();
         let config = self.store.config();
-        for old in interrupted.iter().filter(|r| r.row.kind == BACKUP) {
+        let (mut left, stopped): (Vec<Record>, _) = interrupted.into_iter().partition(|old| old.row.kind == RESTORE);
+        for old in &left {
+            self.logs.add(
+                SOURCE_RESTIC,
+                &format!("#{} was a restore, stopped by a restart: it does not go on", old.id),
+            );
+        }
+        for old in stopped.into_iter().filter(|old| old.row.kind == BACKUP) {
             let Some(plan) = old.row.plan.as_deref().and_then(|id| config.plan(id)) else {
                 continue;
             };
             if !plan.resume {
                 continue;
             }
-            let resumes = old
-                .row
-                .summary
-                .as_ref()
-                .and_then(|s| s.get("resumes"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                + 1;
-            if resumes > MAX_RESUMES {
+            let told = |key: &str| old.row.summary.as_ref().and_then(|summary| summary.get(key));
+            let number = |key: &str| told(key).and_then(Value::as_u64).unwrap_or(0);
+            let resumes = number("resumes") + 1;
+            // On a machine that is turned off each evening the first one goes on for many days: it does not
+            // bring the machine down.
+            let cuts = if told(STOPPED).is_some() { 0 } else { number(CUTS) + 1 };
+            if cuts > MAX_RESUMES {
                 self.logs.add(
                     SOURCE_RESTIC,
-                    &format!("#{} interrupted {resumes} times in a row: not queued again", old.id),
+                    &format!("#{} interrupted {cuts} times in a row: not queued again", old.id),
                 );
+                left.push(old);
                 continue;
             }
-            let mut params = json!({"resumes": resumes, "resumed_from": old.id});
+            let mut params = json!({"resumes": resumes, CUTS: cuts, "resumed_from": old.id});
             if let Some(estimate) = old.progress.as_ref().and_then(estimate_of_progress) {
                 params["estimate"] = Value::Object(estimate);
             }
@@ -1073,11 +1249,17 @@ impl Engine {
                 Ok(op) => self
                     .logs
                     .add(SOURCE_RESTIC, &format!("#{} queued again as #{}", old.id, op.id)),
+                // Two of a plan, one beside the copies of the other.
+                Err(SubmitError::Duplicate(one)) => self.logs.add(
+                    SOURCE_RESTIC,
+                    &format!("#{} is not queued again: #{} does the same", old.id, one["id"]),
+                ),
                 Err(err) => self
                     .logs
                     .add(SOURCE_RESTIC, &format!("#{} cannot be queued again: {err:?}", old.id)),
             }
         }
+        left
     }
 
     /// Run an operation to its end, saving its progress every PROGRESS_SAVE, and record it.
@@ -1126,15 +1308,20 @@ impl Engine {
             }
         };
         let stopped = result == Err(OpError::Cancelled) && self.closing.load(Ordering::SeqCst);
-        // One stopped with the core is not told as a failure: it goes on at the next start.
-        // If it does not, its health check warns by itself that nothing came.
-        if op.kind == BACKUP && !stopped {
+        // One stopped with the core is not told as a failure: it goes on at the next start. Nor is one that
+        // gave way to another operation, or to the plan as it was changed. If nothing follows, its health
+        // check warns by itself that nothing came.
+        let made_again = lock(&op.state).made_again && result == Err(OpError::Cancelled);
+        if op.kind == BACKUP && !stopped && !made_again {
             self.ping_end(&op, &result).await;
         }
         if stopped {
             // Stopped with the core: left queued or running in history.db, with its progress,
             // so the next start sees it interrupted (and resume() may queue it again).
             self.log(&op, "Interrupted by a stop of quickrest", SOURCE_RESTIC);
+            op.summary(|s| {
+                s.insert(STOPPED.into(), json!(true));
+            });
             // It may have changed them before it was stopped (a backup in its replicas).
             let changed = self.changed_repos(&op);
             if !changed.is_empty() {
@@ -1322,7 +1509,7 @@ impl Engine {
         let mut ids: Vec<&str> = repos.to_vec();
         ids.sort_unstable();
         ids.dedup();
-        ids.into_iter().map(|id| self.repo_lock(id).try_read_owned().ok()).collect()
+        ids.into_iter().map(|id| self.turns(id).try_share()).collect()
     }
 
     /// The places of a heavy operation and its repositories shared, both or neither: a place is
@@ -1352,18 +1539,18 @@ impl Engine {
     /// The places of a heavy operation and its repository held alone, both or neither: see slot_and_shared.
     async fn slot_and_exclusive(
         &self,
+        op: &Operation,
         kind: &str,
         storages: &[&str],
         repo: &str,
-        cancel: &CancellationToken,
     ) -> OpResult<(Vec<OwnedSemaphorePermit>, Exclusive)> {
         loop {
-            let permits = self.slot(kind, storages, cancel).await?;
-            if let Ok(guard) = self.repo_lock(repo).try_write_owned() {
+            let permits = self.slot(kind, storages, &op.cancel).await?;
+            if let Some(guard) = self.turns(repo).try_alone(op.id) {
                 return Ok((permits, guard));
             }
             drop(permits);
-            let guard = self.exclusive(repo, cancel).await?;
+            let guard = self.exclusive(op, repo).await?;
             if let Some(permits) = self.try_slot(kind, storages) {
                 return Ok((permits, guard));
             }
@@ -1419,26 +1606,54 @@ impl Engine {
         ids.dedup();
         let mut guards = Vec::new();
         for id in ids {
-            let lock = self.repo_lock(id);
+            let turns = self.turns(id);
             tokio::select! {
-                guard = lock.read_owned() => guards.push(guard),
+                guard = turns.share() => guards.push(guard),
                 () = cancel.cancelled() => return Err(OpError::Cancelled),
             }
         }
         Ok(guards)
     }
 
-    /// Hold the lock of a repository alone.
-    async fn exclusive(&self, repo: &str, cancel: &CancellationToken) -> OpResult<Exclusive> {
-        let lock = self.repo_lock(repo);
+    /// Share a repository for an operation that somebody waits for: before those that wait to have it alone
+    /// (turns.rs). While one has it, for hours perhaps when it is a check, this one says which.
+    async fn shared_first(&self, op: &Operation, repo: &str) -> OpResult<Shared> {
+        let turns = self.turns(repo);
+        let mut turn = std::pin::pin!(turns.share_first());
+        let phase = lock(&op.state).phase.clone();
+        let mut told = false;
+        loop {
+            tokio::select! {
+                shared = &mut turn => {
+                    op.phase(&phase);
+                    return Ok(shared.that_lasts());
+                }
+                () = op.cancel.cancelled() => return Err(OpError::Cancelled),
+                () = tokio::time::sleep(TOLD_AFTER), if !told => {}
+            }
+            told = true;
+            if let Some(other) = turns.holder().and_then(|id| self.active(id)) {
+                op.phase("waits_repository");
+                let text = format!(
+                    "Waiting for operation {} ({}) to end: it has the repository alone. To go on now, stop it in Activity",
+                    other.id, other.kind
+                );
+                self.log(op, &text, SOURCE_QUICKREST);
+            }
+        }
+    }
+
+    /// Have a repository alone.
+    async fn exclusive(&self, op: &Operation, repo: &str) -> OpResult<Exclusive> {
+        let turns = self.turns(repo);
         tokio::select! {
-            guard = lock.write_owned() => Ok(guard),
-            () = cancel.cancelled() => Err(OpError::Cancelled),
+            guard = turns.alone(op.id) => Ok(guard),
+            () = op.cancel.cancelled() => Err(OpError::Cancelled),
         }
     }
 
     /// Share the lock of a plan's files (a backup reads them).
-    async fn files_shared(&self, plan: &str, cancel: &CancellationToken) -> OpResult<Shared> {
+    async fn files_shared(&self, plan: &str, cancel: &CancellationToken) -> OpResult<FilesShared> {
         let lock = Arc::clone(lock(&self.files).entry(plan.to_string()).or_default());
         tokio::select! {
             guard = lock.read_owned() => Ok(guard),
@@ -1447,7 +1662,7 @@ impl Engine {
     }
 
     /// Hold the lock of a plan's files alone (a restore in place writes them).
-    async fn files_alone(&self, plan: &str, cancel: &CancellationToken) -> OpResult<Exclusive> {
+    async fn files_alone(&self, plan: &str, cancel: &CancellationToken) -> OpResult<FilesAlone> {
         let lock = Arc::clone(lock(&self.files).entry(plan.to_string()).or_default());
         tokio::select! {
             guard = lock.write_owned() => Ok(guard),

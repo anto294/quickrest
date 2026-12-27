@@ -131,8 +131,9 @@ and key is there again. A plan made after the kit was saved comes back too. It s
 taken and of when it is, and which storages could not be looked into, where a newer one may be. In the
 storages nothing is changed.
 
-If a login or a certificate changed after the kit was saved, add that storage first, as it is now: one
-that is here at the same address is used in place of the kit's. If the address changed too, go on by hand.
+If a login, a certificate or the host key of a server changed after the kit was saved, add that storage
+first, as it is now: one that is here at the same address is used where the kit's is refused. If the address
+changed too, go on by hand.
 
 **By hand**, with a printed kit or the global key alone:
 

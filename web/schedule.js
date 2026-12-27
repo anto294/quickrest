@@ -61,7 +61,8 @@ function parseSchedule(expression) {
   if (dom === "*" && hours.length === 1) {
     const days = dow.split(",").map((x) => cronNumber(x, 7));
     if (days.some(Number.isNaN)) return raw;
-    return { mode: "weekly", days: days.map((d) => d % 7), hour: hours[0], minute };
+    // Sunday is 0 and 7: once, or six days would be told as seven.
+    return { mode: "weekly", days: [...new Set(days.map((d) => d % 7))], hour: hours[0], minute };
   }
   if (dow === "*" && hours.length === 1) {
     if (dom.toUpperCase() === "L") return { mode: "monthly", day: "last", hour: hours[0], minute };

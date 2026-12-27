@@ -77,7 +77,9 @@ Browse or Find). Then choose **where to**:
 | **A folder I choose** | writes into a folder of your choice, made if it is not there | the folder is inside `RESTORE_INPLACE_ROOTS` |
 | **Where they were** | puts the files back at the paths they were backed up from | those paths are inside `RESTORE_INPLACE_ROOTS`, and still among the folders the plan backs up |
 
-A new folder is restored at once. Ownership, permissions and times are restored as they were.
+A new folder is restored at once. Ownership, permissions and times are restored as they were. The owner
+is a number (the UID, and the GID of the group): on another machine the same number may be somebody
+else's, so make its users with the numbers they had, or change the owner afterwards.
 
 **The environment decides, not the page.** A restore over existing files is closed until root
 names the folders it may write in, in `/etc/quickrest/env` (or the container's environment),
@@ -163,15 +165,33 @@ there all the same**, or `--without-disk` from a terminal: the preview then says
 A plan with a [command before a restore](databases-snapshots-hooks.md#hooks) is looked at after that
 command, which may mount it.
 
+### When it waits
+
+A restore begins at once, also while a backup or a copy that lasts for days goes on. It waits, and
+Activity says for which operation, only for:
+
+- a **prune** or a **check** that is running, which has the repository alone. To go on now, stop it in
+  Activity: nothing is lost, and it is made again at its next time;
+- with **Where they were**, a backup of the plan that is reading the same files, or that has not ended yet
+  when a [command](databases-snapshots-hooks.md#hooks) comes after it, or another restore that is writing
+  them.
+
 ### Safeguards of a restore over files
 
 - **The password again**, and with [four eyes](../admin/safeguards.md) on, the approval of a
   second admin who sees where the restore writes and how.
 - **Back up first** (ticked): the plan backs up the files as they are now before anything is
-  written, so the restore itself can be undone from that snapshot. If that backup fails,
-  nothing is restored.
-- **No backup of the same plan runs meanwhile**: it waits for the restore to end, so no
-  snapshot holds files half written.
+  written, so the restore itself can be undone from that snapshot. It makes no copies, since you wait:
+  the next backup does. If that backup fails, nothing is restored: untick it when there is nothing to
+  keep of the files that are there now. It is unticked by itself when the plan's own repository is
+  lost, or its disk away, and you restore from a copy.
+  With none of the plan's folders there, as after one was deleted, there is nothing to back up, and
+  the restore goes on. It removes no snapshot, not even the oldest: the
+  [retention](schedules-and-retention.md) goes on with the backup after it. What the plan leaves
+  out today is not in it: such a file, when the older snapshot has it, is replaced for good.
+- **No backup of the same plan reads them meanwhile**: it waits for the restore to end, so no
+  snapshot holds files half written. A restore waits for one that is reading them, and says so; one that
+  has not begun to gives way, and is made again after the restore.
 - **Only under what the plan backs up now**, for **Where they were**: a path the plan no longer
   reads is restored into a folder instead.
 - **Never over a repository**, nor over the files of QuickRest's own state: those of this machine that

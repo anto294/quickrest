@@ -1859,6 +1859,40 @@ async fn a_newest_snapshot_that_lacks_something_is_not_taken_unseen() {
     assert!(back("fourth").is_file());
 }
 
+/// Nor is one dated later than now, by a clock that was wrong: the last backup made is another one.
+#[tokio::test]
+async fn a_newest_snapshot_of_the_future_is_not_taken_unseen() {
+    let bench = Bench::new().await;
+    let docs = bench.path("data/docs");
+    bench.ok(&["backup", "Data"]).await;
+    let store = &bench.core.parts.store;
+    let target = store.target(store.config().repo(&bench.plan).unwrap(), None).unwrap();
+    let tag = format!("--tag=qr-plan-{}", bench.plan);
+    let arguments = ["backup", "--time=2096-01-01 00:00:00", &tag, "--", &docs].map(str::to_string);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let made = bench
+        .core
+        .parts
+        .restic
+        .run(&target, &arguments, None, None, None, false, &stop)
+        .await;
+    assert_eq!(made.unwrap().exit_code, 0);
+    let list = bench.json(&["snapshots", "Data", "--json"]).await;
+    for more in [&["--to", "second"][..], &["--preview"], &["--in-place"]] {
+        let (code, _, err) = bench.run(&[&["restore", "Data", &docs], more].concat()).await;
+        assert_eq!(code, EXIT_FAILED, "{more:?}: {err}");
+        for words in ["dated 2096-01-01", "later than now: the clock was wrong", "--snapshot ID"] {
+            assert!(err.contains(words), "{more:?}: {err}");
+        }
+    }
+    let ours = list[1]["short_id"].as_str().unwrap();
+    for (name, snapshot) in [("first", ours), ("second", "latest")] {
+        bench
+            .ok(&["restore", "Data", &docs, "--to", name, "--snapshot", snapshot])
+            .await;
+    }
+}
+
 /// A preview says what a restore would write, and writes nothing.
 #[tokio::test]
 async fn a_restore_seen_before() {

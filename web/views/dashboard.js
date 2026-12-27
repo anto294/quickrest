@@ -55,14 +55,16 @@ function operationRow(op) {
       el("strong", {}, t(`kind.${op.kind}`), " · ", target),
       statusBadge(op.status),
       progress.phase ? el("span", { class: "muted small", text: t(`phase.${progress.phase}`) }) : null,
-      el("span", { class: "spacer" }),
-      button(t("action.details"), () => showOperation(op.id), "link"),
-      !can("run") ? null : iconButton("close", t("action.cancel"), async () => {
-        if (!(await confirmDialog(t("operation.cancel_title"), t("operation.cancel_text", { kind: t(`kind.${op.kind}`), target }), t("action.cancel_operation"), true))) return;
-        const answer = await api("POST", `/api/v1/operations/${op.id}/cancel`);
-        if (!answer.ok) toast(errorText(answer.data), "error");
-        await loadStatus();
-      }, "ghost")));
+      // Together, also where they go on a line of their own.
+      el("span", { class: "op-actions" },
+        button(t("action.details"), () => showOperation(op.id), "link"),
+        !can("run") ? null : iconButton("close", t("action.cancel"), async () => {
+          const text = [t("operation.cancel_text", { kind: t(`kind.${op.kind}`), target }), ...(op.kind === "restore" ? [t("operation.cancel_restore")] : [])].join(" ");
+          if (!(await confirmDialog(t("operation.cancel_title"), text, t("action.cancel_operation"), true))) return;
+          const answer = await api("POST", `/api/v1/operations/${op.id}/cancel`);
+          if (!answer.ok) toast(errorText(answer.data), "error");
+          await loadStatus();
+        }, "ghost"))));
   const fraction = typeof progress.percent_done === "number" ? progress.percent_done : null;
   if (fraction !== null) {
     row.append(el("div", { class: "progress" }, el("i", { style: null })));
@@ -113,7 +115,7 @@ function runningCard(filter) {
 // ---------------------------
 
 // The fields of a summary not shown: they say how it ran, not what it did.
-const SUMMARY_HIDDEN = ["message_type", "dry_run", "phase", "percent_done", "current", "lacks"];
+const SUMMARY_HIDDEN = ["message_type", "dry_run", "phase", "percent_done", "current", "lacks", "cuts", "stopped"];
 
 // A field of an operation's summary in words: its name and its value, read for a person (a
 // size, a duration, a time, the copies made).

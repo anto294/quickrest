@@ -149,11 +149,16 @@ function restoreBox(repo, snap, paths, done = closeDialog, preset = {}) {
   const roots = STATE.config.roots;
   const newRoots = roots.restore || [];
   const overRoots = roots.inplace || [];
+  // With the plan's own repository lost, or its disk away, which is what one restores from a copy
+  // for, nothing can be backed up first.
+  const main = STATE.config.repos.find((one) => plan && one.id === plan.id && one.id !== repo);
+  const disk = main && STATE.status && STATE.status.disks && STATE.status.disks[main.storage];
+  const lost = Boolean(main && ((disk && !disk.present) || (main.tested && main.tested.state === "failed")));
   const state = {
     into: preset.into || (newRoots.length ? "new" : overRoots.length ? "folder" : "new"),
     existing: preset.existing || "keep",
     fullPaths: false,
-    backupFirst: true,
+    backupFirst: !lost,
     keepCurrent: preset.keepCurrent !== false,
     // Asked for where the disk is not mounted, once the page said so.
     withoutDisk: false,
@@ -238,7 +243,7 @@ function restoreBox(repo, snap, paths, done = closeDialog, preset = {}) {
       }), "", true), help);
     }
     if (state.into === "in_place") {
-      options.append(toggle(t("restore.backup_first"), state.backupFirst, t("restore.backup_first_help"), (e) => {
+      options.append(toggle(t("restore.backup_first"), state.backupFirst, t(lost ? "restore.backup_first_lost" : "restore.backup_first_help"), (e) => {
         state.backupFirst = e.target.checked;
         changed();
       }));

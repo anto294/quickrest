@@ -105,7 +105,7 @@ their repositories' snapshots and operations, and nothing else.
 | `GET /api/v1/report?days=N` | V | the compliance report over N days (1 to 365) |
 | `GET /api/v1/disks` | V | disks plugged in, for USB storages |
 | `POST /api/v1/update/check` | A | ask GitHub for the latest release now |
-| `POST /api/v1/update/install` | A, P | install it (package repository: apt, dnf, pacman; `UPDATE_FROM_UI=true`) |
+| `POST /api/v1/update/install` | A, P | install it (package repository: apt, dnf, pacman; `UPDATE_FROM_UI=true`); 409 `update_restore` while a restore is under way |
 
 ### Login and people (the gateway's)
 
@@ -197,7 +197,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | Method and path | Role | Does |
 |---|---|---|
 | `POST /api/v1/plans` | A | create a plan: `{"plan", "tested", "links"}`, with the test of each of its repositories, and its folders that are links, as a dry run tells them |
-| `PUT /api/v1/plans/{plan}`, `DELETE` | A | change (P when it keeps fewer snapshots), delete it (its backups stay) |
+| `PUT /api/v1/plans/{plan}`, `DELETE` | A | change (P when it keeps fewer snapshots), delete it (its backups stay; what runs for it ends, but for a restore) |
 | `POST /api/v1/plans/dry-run` | A | count what a backup of a draft would take, folder by folder (one that is in another folder of the draft says so, `inside`, and is counted once in the total); `missing` are the folders that are not there, and `links` (`[{"path", "to"}]`) those that are links, of which a backup would have the link alone; `repositories` (`[{"path", "plan", "left_out"}]`) those of this machine that are among the folders: the draft's own is left out, with its `id`; with `apart: {"name": ["pattern", …]}` (up to 8 names) nothing more is left out, and each folder also says how much of it those patterns match: `apart: [{names, files, bytes}]`, a file that several names match being in the one line that has them all |
 | `POST /api/v1/plans/same-disk` | A | what the files of a draft have in common with each storage, and would take both away: `{"paths": ["/data/docs", …]}`, or `{"source": "<storage>"}` for those of a storage. The answer is `{"offsite", "storages": {"<storage>": {"same", "folders", "unknown"}}}`: `same` is `disk`, `disks` (a RAID, a pool), `server`, `storage` (the source itself), `none` or `unknown` (nobody can tell); `folders` are those of `paths` that make it so, `unknown` those of which nobody can tell; `offsite` says whether all the files are off this machine. Nothing is read of the folders. While another one is being told, or when a share does not answer in 5 seconds, `storages` is empty |
 | `POST /api/v1/plans/{plan}/run` | O | back up now |
@@ -213,7 +213,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `GET /api/v1/repos/{repo}/snapshots` | V | its snapshots |
 | `POST /api/v1/repos/{repo}/test` | O | test the repository |
 | `POST /api/v1/repos/{repo}/check`, `prune`, `verify`, `stats`, `unlock` | O | check, prune, restore test, measure, unlock |
-| `POST /api/v1/repos/{repo}/use` | A | let this copy take the place of the repository of its plan: `{"keep": true}` (or nothing) keeps that one as a copy, `false` leaves it out of the plan. The two change IDs, so the plan's own repository still has the plan's, and each keeps its keys and what is known of it. The answer is that of a plan saved, `{"plan", "tested"}`. `409` when the copy does not open (with the code of why), has no snapshot of the plan (`copy_empty`), or an operation of the plan is queued or runs (`plan_busy`) |
+| `POST /api/v1/repos/{repo}/use` | A | let this copy take the place of the repository of its plan: `{"keep": true}` (or nothing) keeps that one as a copy, `false` leaves it out of the plan. The two change IDs, so the plan's own repository still has the plan's, and each keeps its keys and what is known of it. The answer is that of a plan saved, `{"plan", "tested"}`. `409` when the copy does not open (with the code of why), has no snapshot of the plan (`copy_empty`), an operation of the plan is queued or runs (`plan_busy`), or the plan was changed while the copy was looked at (`changed_elsewhere`) |
 | `POST /api/v1/repos/{repo}/snapshots/pin` | O | pin a snapshot |
 | `POST /api/v1/repos/{repo}/snapshots/unpin` | A, P | unpin it |
 | `POST /api/v1/repos/{repo}/snapshots/forget` | A, P | delete snapshots (or start their wait) |
@@ -224,7 +224,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `GET /api/v1/repos/{repo}/find?pattern=` | R | find files across snapshots |
 | `GET /api/v1/repos/{repo}/diff?from=&to=` | R | compare two snapshots |
 | `GET /api/v1/repos/{repo}/download?snapshot=&path=&archive=` | R | a file, or a folder as `zip` or `tar`; each one is in the audit log |
-| `POST /api/v1/repos/{repo}/restore` | R, P when it writes over files | restore `paths` (1–100) of `snapshot`. `into`: `"new"` (the default; with `root`, `name`), `"folder"` (with `folder`, inside `RESTORE_INPLACE_ROOTS`) or `"in_place"`. `existing`: `keep` (the default), `newer`, `replace`, or `rollback` (in place only). `full_paths` (default `true`): `false` restores entries of one folder by name. In place: `backup_first`, and `keep_current` for one file. 409 `restore_unmounted` where [the disk is not mounted](../guide/restore.md#when-the-disk-is-not-mounted), here and in the preview, unless `without_disk` is `true` |
+| `POST /api/v1/repos/{repo}/restore` | R, P when it writes over files | restore `paths` (1–100) of `snapshot`. `into`: `"new"` (the default; with `root`, `name`), `"folder"` (with `folder`, inside `RESTORE_INPLACE_ROOTS`) or `"in_place"`. `existing`: `keep` (the default), `newer`, `replace`, or `rollback` (in place only). `full_paths` (default `true`): `false` restores entries of one folder by name. In place: `backup_first`, and `keep_current` for one file. 409 `restore_unmounted` where [the disk is not mounted](../guide/restore.md#when-the-disk-is-not-mounted), here and in the preview, unless `without_disk` is `true`. 409 `restore_no_backup_first` from a copy, when the plan's own repository, where that backup would go, cannot be used now |
 | `POST /api/v1/repos/{repo}/restore/preview` | R | what that restore would do, nothing written: `{"add", "replace", "delete", "same", "bytes", "free", "changes": [{"action", "path"}], "truncated", "partial", "spared", "untouched"}`; `spared` lists the folders a rollback keeps though the snapshot does not hold them, since they hold files the plan leaves out (the operation's summary has the same list). One at a time (`409 preview_busy`), 90 seconds at most |
 | `GET /api/v1/restore/folders?path=` | R | the folders inside one of `RESTORE_INPLACE_ROOTS` (without `path`: the roots) |
 

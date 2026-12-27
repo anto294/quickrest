@@ -2,9 +2,9 @@
 //! imported repository.
 
 use super::{
-    ADOPT_CHUNK, CONFIG_TAG, EXIT_OK, Engine, OpError, OpResult, Operation, PIN_TAG, Plan, RETENTION_WAITS, Repo,
-    SOURCE_RESTIC, Target, Value, config, first_id, has_tag, is_pinned, json, local_time, lock, now_seconds, same_snapshot,
-    snapshot_id,
+    ADOPT_CHUNK, Arc, CONFIG_TAG, EXIT_OK, Engine, OpError, OpResult, Operation, PIN_TAG, Plan, RESTORE, RETENTION_WAITS,
+    Repo, SOURCE_QUICKREST, SOURCE_RESTIC, Target, Value, config, first_id, has_tag, is_pinned, json, local_time, lock,
+    now_seconds, same_snapshot, snapshot_id,
 };
 
 // ---------------------------
@@ -20,9 +20,54 @@ fn ids_in(stdout: &[u8], what: &str) -> Vec<String> {
 }
 
 impl Engine {
+    /// The restores of a plan's snapshots that are queued or run, from its repository or from a copy.
+    fn restores_of(&self, plan: &str) -> Vec<Arc<Operation>> {
+        let config = self.store.config();
+        let of_it = |op: &Operation| config.repo(&op.repo).is_some_and(|repo| repo.plan == plan);
+        let active = lock(&self.active);
+        let found = active.values().filter(|op| op.kind == RESTORE && of_it(op));
+        found.cloned().collect()
+    }
+
+    /// Whether the deletion of snapshots that waited their time is left for later, which the log says: while a
+    /// restore of the plan waits or runs, for one of them may be the one restored. They are asked for again
+    /// within the hour.
+    fn deletion_left(&self, op: &Operation, plan: &str) -> bool {
+        let left = !self.restores_of(plan).is_empty();
+        if left {
+            self.start(op);
+            self.log(op, "Not deleted yet: a restore of this plan waits, or runs", SOURCE_QUICKREST);
+        }
+        left
+    }
+
+    /// Whether a plan's retention is left to its next backup, which the log says: while a restore of the plan
+    /// waits or runs, for the snapshot that it is of may be the next to go.
+    pub(super) fn retention_left(&self, op: &Operation, plan: &str) -> bool {
+        let left = !self.restores_of(plan).is_empty();
+        if left {
+            self.start(op);
+            self.log(
+                op,
+                "Retention left to the next backup: a restore of this plan waits, or runs",
+                SOURCE_QUICKREST,
+            );
+        }
+        left
+    }
+
     /// restic forget with the plan's retention, on its snapshots only; how many were removed.
-    /// With deletions that wait (or some written down before), delayed_forget does it.
+    /// With deletions that wait (or some written down before), delayed_forget does it. None is, with a
+    /// warning, while the newest snapshot is dated later than now (ahead.rs); nor while the plan is restored.
     pub(super) async fn forget(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<u64> {
+        if self.retention_left(op, &plan.id) {
+            return Ok(0);
+        }
+        if let Some(words) = self.ahead(op, plan, repo, target).await {
+            self.log(op, &format!("Retention not applied: {words}"), SOURCE_QUICKREST);
+            op.warn("clock_wrong", &words);
+            return Ok(0);
+        }
         let delay = self.delete_delay();
         if delay > 0 || self.deletions.has(&repo.id) {
             return self.delayed_forget(op, plan, repo, target, delay).await;
@@ -205,9 +250,17 @@ impl Engine {
             if let Some(code) = self.keeps_all(&repo) {
                 return Err(OpError::failed(code, ""));
             }
-            let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+            // Before its turn too: a restore that has the repository may take hours, and who waits to have it
+            // alone keeps the backups of the plan behind.
+            if delayed && self.deletion_left(op, &repo.plan) {
+                return Ok(());
+            }
+            let _alone = self.exclusive(op, &repo.id).await?;
             let target = self.with_key_now(&target, &repo.id);
             self.start(op);
+            if delayed && self.deletion_left(op, &repo.plan) {
+                return Ok(());
+            }
             let ids = if delayed {
                 self.chosen_due(op, &repo, &target, &ids).await?
             } else {
@@ -256,7 +309,14 @@ impl Engine {
         if let Some(code) = self.keeps_all(&repo) {
             return Err(OpError::failed(code, ""));
         }
-        let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+        // Before its turn too, as a deletion that is due.
+        if self.retention_left(op, &plan.id) {
+            op.summary(|s| {
+                s.insert("forgot".into(), json!(0));
+            });
+            return Ok(());
+        }
+        let _alone = self.exclusive(op, &repo.id).await?;
         let target = self.with_key_now(&target, &repo.id);
         self.start(op);
         let removed = self.forget(op, &plan, &repo, &target).await?;
@@ -290,7 +350,7 @@ impl Engine {
             return Err(OpError::failed(code, ""));
         }
         let first = {
-            let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+            let _alone = self.exclusive(op, &repo.id).await?;
             let target = self.with_key_now(&target, &repo.id);
             self.start(op);
             let listed = self.restic.json(&target, &["snapshots"], &op.cancel).await?;
@@ -332,7 +392,7 @@ impl Engine {
                 }
                 let (other, other_target) = self.repo(&other.id)?;
                 self.wake(op, &other.storage).await;
-                let _alone = self.exclusive(&other.id, &op.cancel).await?;
+                let _alone = self.exclusive(op, &other.id).await?;
                 let other_target = self.with_key_now(&other_target, &other.id);
                 let listed = self.restic.json(&other_target, &["snapshots"], &op.cancel).await?;
                 let same: Vec<Value> = listed
@@ -382,7 +442,7 @@ impl Engine {
             return Err(OpError::failed(code, ""));
         }
         let tag = format!("{}{}", config::PLAN_TAG_PREFIX, repo.plan);
-        let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+        let _alone = self.exclusive(op, &repo.id).await?;
         let target = self.with_key_now(&target, &repo.id);
         self.start(op);
         let listed = self.restic.json(&target, &["snapshots"], &op.cancel).await?;
@@ -443,7 +503,7 @@ impl Engine {
     pub(super) async fn simple(&self, op: &Operation, kind: &str, args: &[&str], record: bool) -> OpResult<()> {
         let (repo, target) = self.repo(&op.repo)?;
         {
-            let (_slot, _alone) = self.slot_and_exclusive(kind, &[&repo.storage], &repo.id, &op.cancel).await?;
+            let (_slot, _alone) = self.slot_and_exclusive(op, kind, &[&repo.storage], &repo.id).await?;
             let target = self.with_key_now(&target, &repo.id);
             self.start(op);
             let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();

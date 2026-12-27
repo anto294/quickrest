@@ -45,6 +45,7 @@ use crate::consts::{
     COMMAND_SOCKET, CONFIG_FILE, DEFAULT_CONFIG_DIR, Env, HEADER_USER, SOURCE_ALERTS, SOURCE_AUDIT, SOURCE_GATEWAY,
     SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, SOURCE_SCHEDULER, WEB_DIR, env_text,
 };
+use crate::engine::ahead::is_ahead;
 use crate::gateway;
 use crate::history::{DONE, SUCCESS, WARNING};
 
@@ -1100,7 +1101,7 @@ async fn restore(asked: &Asked, service: &Service, console: &mut Console<'_>, st
             roots.join(", ")
         )));
     }
-    let snapshot = restored_from(asked, service, &plan).await?;
+    let snapshot = restored_from(asked, service, (&plan, &repo)).await?;
     let paths = &asked.words[1..];
     let without = asked.has(&WITHOUT_DISK);
     let body =
@@ -1117,22 +1118,35 @@ async fn restore(asked: &Asked, service: &Service, console: &mut Console<'_>, st
 
 /// The snapshot to restore from: the one asked for, or the newest. Not the newest unseen when its backup
 /// lacked something that the older ones may have, a disk or all of the files: a restore of what is
-/// not in it writes nothing, and ends well.
-async fn restored_from(asked: &Asked, service: &Service, plan: &str) -> Step<String> {
+/// not in it writes nothing, and ends well. Nor one dated later than now, by a clock that was wrong: the
+/// last one made may be another.
+async fn restored_from(asked: &Asked, service: &Service, (plan, repo): (&str, &str)) -> Step<String> {
     if let Some(snapshot) = asked.choice(&SNAPSHOT) {
         return Ok(snapshot.to_string());
     }
     let status = service.ask("GET", "/api/v1/status", None).await?;
     let now = status["plans"].as_array().into_iter().flatten().find(|one| one["id"] == plan);
-    let Some(now) = now.filter(|now| now["lacks"] == true) else {
-        return Ok("latest".into());
+    let doubt = if let Some(now) = now.filter(|now| now["lacks"] == true) {
+        let why = now["last"]["error"]
+            .as_str()
+            .map_or_else(String::new, |why| format!(" ({})", clean(why)));
+        format!("the newest snapshot lacks something that the older ones may have{why}")
+    } else {
+        // What cannot be listed cannot be restored either, which says why.
+        let listed = service.send("GET", &format!("/api/v1/repos/{repo}/snapshots"), None).await?.1;
+        let newest = &listed[0];
+        if !is_ahead(newest) {
+            return Ok("latest".into());
+        }
+        format!(
+            "the newest snapshot is dated {}, later than now: the clock was wrong when it was made, or it is now, and \
+             the last one made may be another",
+            show::when_text(&newest["time"])
+        )
     };
-    let why = now["last"]["error"]
-        .as_str()
-        .map_or_else(String::new, |why| format!(" ({})", clean(why)));
     let name = asked.word(0);
     Err(Halt::Failed(format!(
-        "the newest snapshot lacks something that the older ones may have{why}.\n\
+        "{doubt}.\n\
          Choose one of quickrest snapshots {name}, and name it: --snapshot ID (or --snapshot latest, to take the newest)"
     )))
 }

@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+use crate::clock::younger;
 use crate::consts::{Env, SOURCE_QUICKREST, VERSION, env_flag, env_text};
 use crate::history::{self, History};
 use crate::notify;
@@ -337,7 +338,7 @@ impl Updates {
             && self
                 .found()
                 .and_then(|f| f["checked"].as_f64())
-                .is_none_or(|checked| checked + CHECK_EVERY <= now)
+                .is_none_or(|checked| !younger(checked, now, CHECK_EVERY))
     }
 
     /// Check when due, until stop; each failure and each new release goes to the log.
@@ -395,16 +396,16 @@ fn request_update(dir: &Path, path_unit: &Path) -> Result<(), (&'static str, Str
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or(Value::Null);
-    let running = last["running"] == true && last["time"].as_f64().is_some_and(|t| history::now() - t < RUN_LOST_AFTER);
+    let begun = last["time"].as_f64().filter(|_| last["running"] == true);
+    let running = begun.is_some_and(|at| younger(at, history::now(), RUN_LOST_AFTER));
     if running {
         return Err(("update_running", String::new()));
     }
     let path = dir.join(REQUEST_FILE);
     let never_taken = std::fs::symlink_metadata(&path)
         .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|at| at.elapsed().ok())
-        .is_some_and(|age| age > REQUEST_LOST_AFTER);
+        // One dated later than now, by a clock that was wrong, would be a new one for years.
+        .is_ok_and(|at| at.elapsed().unwrap_or_else(|ahead| ahead.duration()) > REQUEST_LOST_AFTER);
     if never_taken {
         let _ = std::fs::remove_file(&path);
     }
@@ -1020,6 +1021,7 @@ mod tests {
         up.check_now().await.unwrap();
         assert!(!up.due(history::now()));
         assert!(up.due(history::now() + CHECK_EVERY));
+        assert!(up.due(history::now() - 86400.0), "one of tomorrow, by a clock that was ahead");
         let status = up.status();
         assert_eq!(status["latest"]["version"], "999.0.0");
         assert_eq!(status["newer"], true);
@@ -1054,29 +1056,31 @@ mod tests {
         assert!(dir.path().join(REQUEST_FILE).exists());
         assert_eq!(up.install().await.map_err(|(c, _)| c), Err("update_running"));
         // A request never taken (the path unit was off) is asked again, not refused for ever.
-        let old = std::time::SystemTime::now() - REQUEST_LOST_AFTER - std::time::Duration::from_secs(1);
-        std::fs::File::options()
-            .write(true)
-            .open(dir.path().join(REQUEST_FILE))
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
-        assert_eq!(up.install().await, Ok(()));
-        let age = std::fs::metadata(dir.path().join(REQUEST_FILE))
-            .unwrap()
-            .modified()
-            .unwrap()
-            .elapsed()
-            .unwrap();
-        assert!(age < REQUEST_LOST_AFTER);
+        // Nor is one written by a clock that was ahead.
+        let (now, day) = (std::time::SystemTime::now(), std::time::Duration::from_secs(86400));
+        for at in [now - REQUEST_LOST_AFTER - std::time::Duration::from_secs(1), now + day] {
+            let request = std::fs::File::options().write(true).open(dir.path().join(REQUEST_FILE));
+            request.unwrap().set_modified(at).unwrap();
+            assert_eq!(up.install().await, Ok(()));
+            let age = std::fs::metadata(dir.path().join(REQUEST_FILE))
+                .unwrap()
+                .modified()
+                .unwrap()
+                .elapsed()
+                .unwrap();
+            assert!(age < REQUEST_LOST_AFTER);
+        }
         std::fs::remove_file(dir.path().join(REQUEST_FILE)).unwrap();
         // One running (and not lost) is not asked for again.
         let running = json!({"time": history::now(), "running": true}).to_string();
         std::fs::write(dir.path().join(RESULT_FILE), &running).unwrap();
         assert_eq!(up.install().await.map_err(|(c, _)| c), Err("update_running"));
-        let lost = json!({"time": history::now() - RUN_LOST_AFTER - 1.0, "running": true}).to_string();
-        std::fs::write(dir.path().join(RESULT_FILE), lost).unwrap();
-        assert_eq!(up.install().await, Ok(()));
+        for at in [history::now() - RUN_LOST_AFTER - 1.0, history::now() + 86400.0] {
+            let lost = json!({"time": at, "running": true}).to_string();
+            std::fs::write(dir.path().join(RESULT_FILE), lost).unwrap();
+            assert_eq!(up.install().await, Ok(()));
+            std::fs::remove_file(dir.path().join(REQUEST_FILE)).unwrap();
+        }
     }
 
     #[tokio::test]

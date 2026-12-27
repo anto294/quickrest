@@ -62,10 +62,12 @@ and waits for **Save the changes**:
 
 - **another storage, or another folder in it**: the snapshots made so far stay where they are, and
   the plan no longer shows or cleans them. The next backup starts from zero in the new place,
-  unless you brought the repository there yourself: then the plan goes on with it;
+  unless you brought the repository there yourself: then the plan goes on with it. A backup that is
+  under way ends, and begins again there;
 - **folders no longer backed up**, or another source: the snapshots that hold them keep them, new
   ones will not have them;
-- **a copy** taken away, or moved to another folder;
+- **a copy** taken away, or moved to another folder: a backup that is copying to it ends, and begins
+  again without it;
 - **no more backups, checks or restore tests by themselves**: a schedule turned off.
 
 A retention that keeps fewer snapshots says how many go, and asks for the password.
@@ -315,7 +317,9 @@ storage's own maintenance" (see [append-only storages](storages.md#append-only-s
 | Try again | 2 times | 0 (report at once) to 5 |
 | Wait between tries | 10 minutes | 1 minute to 24 hours |
 
-A network or disk hiccup often passes: QuickRest tries again before reporting the failure.
+A network or disk hiccup often passes: QuickRest tries again before reporting the failure. When you put
+right what was wrong, **Run it** does not wait for the next try; saving the plan, or its storage once it
+answers, makes that backup again at once by itself.
 
 ### When a disk is not mounted
 
@@ -391,8 +395,10 @@ notified, and the [report](monitoring.md#compliance-report) counts it.
 copies). Each copy is a repository of its own, with the global key or a key of its own. The
 plan's retention applies to each copy too, and pinned snapshots stay pinned in them. When the
 retention of the plan's own repository fails, the copies are made all the same; the operation
-then ends as failed, with the retention's error. When the storage of the plan's own repository is lost, a
-copy [takes its place](../admin/troubleshooting.md#a-storage-that-is-lost), with a button.
+then ends as failed, with the retention's error. The first copy to a place far away may last for days:
+the backups [go on meanwhile](schedules-and-retention.md#how-runs-share-the-machine). When the storage
+of the plan's own repository is lost, a copy
+[takes its place](../admin/troubleshooting.md#a-storage-that-is-lost), with a button.
 
 Over the copies, three marks fill as you choose:
 
@@ -420,7 +426,7 @@ compression), whether it is restorable and when that was tested, and the actions
 | Check now, Prune now, Measure now, Unlock | operator | that operation on a repository |
 | Pause / Resume | admin | turns the schedule off or on |
 | Duplicate | admin | opens a new plan with the choices of this one ([above](#duplicate-a-plan)) |
-| Edit, Delete | admin | deleting the plan leaves its backups in the storage, where they can be brought back |
+| Edit, Delete | admin | deleting the plan stops what runs for it, and leaves its backups in the storage, where they can be brought back |
 | Restic console | admin | restic commands on the plan's repositories ([below](#restic-console)) |
 | Change the key | admin | a new key for a repository |
 | Maintenance with a login… | admin | retention and prune of an append-only storage, with a login that may delete |

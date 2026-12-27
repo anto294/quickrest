@@ -9,9 +9,11 @@ use super::{
     PLAN_TAG_PREFIX, Parts, Path, Query, RESTORE, Response, ResticError, SNAPSHOT_LIST_MAX_AGE, SOURCE_AUDIT,
     SOURCE_QUICKREST, State, Value, append_only, blocking, clean_path, error, error_with, header, header_name, header_text,
     history, json, latest_filter, paths, query, read_json, read_repo, repo_plan, repo_target, restic_error, run_error,
-    snapshot_id, submit, utf8_percent_encode,
+    snapshot_id, submit, test_and_record, utf8_percent_encode,
 };
+use crate::clock::younger;
 use crate::deletions::SHORT_ID;
+use crate::engine::ahead::made_at;
 use crate::restoring::{self, Request};
 
 // ---------------------------
@@ -51,7 +53,7 @@ pub(super) async fn get_snapshots(
         && let Some(kept) = parts.engine.cached_snapshot_list(&id).await
         && kept["at"]
             .as_f64()
-            .is_some_and(|at| history::now() - at < SNAPSHOT_LIST_MAX_AGE.as_secs_f64())
+            .is_some_and(|at| younger(at, history::now(), SNAPSHOT_LIST_MAX_AGE.as_secs_f64()))
     {
         return answer(kept, true);
     }
@@ -82,20 +84,10 @@ pub(super) async fn get_snapshots(
         })
         .map(snapshot_view)
         .collect();
-    snapshots.sort_by_cached_key(|s| std::cmp::Reverse(made(s)));
+    snapshots.sort_by_cached_key(|s| std::cmp::Reverse(made_at(s)));
     let list = json!({"snapshots": snapshots, "at": at});
     parts.engine.keep_snapshot_list(&id, generation, list.clone()).await;
     answer(list, false)
-}
-
-// ---------------------------
-//   made
-// ---------------------------
-/// When a snapshot of restic's list was made, to order them. Not its text: that is in the time
-/// zone of the machine that made it, and two of the hour that comes twice when the daylight
-/// saving time ends, or of machines in two zones, have texts in another order.
-pub(super) fn made(snapshot: &Value) -> Option<jiff::Timestamp> {
-    snapshot["time"].as_str()?.parse().ok()
 }
 
 // ---------------------------
@@ -391,7 +383,7 @@ pub(super) async fn get_download(
     args.extend(latest_filter(&snapshot, &repo_plan(parts, &id)));
     args.extend(["--".to_string(), snapshot.clone(), path.clone()]);
     let shared = match read_repo(parts, &id, &mut target).await {
-        Ok(shared) => shared,
+        Ok(shared) => shared.that_lasts(),
         Err(busy) => return busy,
     };
     let Ok((mut running, redact)) = parts.restic.spawn(&target, &args, None) else {
@@ -446,7 +438,7 @@ pub(super) async fn get_download(
         );
     };
     let stream = futures_util::stream::unfold(
-        (Some(Bytes::from(first)), stdout, running, shared, Some(broke_off)),
+        (Some(Bytes::from(first)), stdout, running, Some(shared), Some(broke_off)),
         |(first, mut stdout, mut running, shared, broke_off)| async move {
             if let Some(first) = first.filter(|f| !f.is_empty()) {
                 return Some((Ok(first), (None, stdout, running, shared, broke_off)));
@@ -465,7 +457,7 @@ pub(super) async fn get_download(
                         // Never a complete-looking file: the connection breaks.
                         Some((
                             Err(std::io::Error::other("restic dump failed")),
-                            (None, stdout, running, shared_none(), None),
+                            (None, stdout, running, None, None),
                         ))
                     }
                 }
@@ -490,13 +482,6 @@ pub(super) async fn get_download(
     // An empty file: restic has ended, and there is nothing more to read or to wait for.
     let body = if empty { Body::empty() } else { Body::from_stream(stream) };
     (headers, body).into_response()
-}
-
-/// A lock guard that holds nothing, for the end of a failed download.
-pub(super) fn shared_none() -> tokio::sync::OwnedRwLockReadGuard<()> {
-    Arc::new(tokio::sync::RwLock::new(()))
-        .try_read_owned()
-        .expect("a new lock is free")
 }
 
 // ---------------------------
@@ -528,6 +513,29 @@ async fn restore_asked(parts: &Parts, id: &str, body: &Bytes) -> Result<Request,
 }
 
 // ---------------------------
+//   no_backup_first
+// ---------------------------
+/// Why the backup asked before a restore from a copy cannot be made: the repository of the plan cannot be
+/// used now, as when its storage is lost, which is what one restores from a copy for. Asked of it here, in a
+/// moment: that backup would go on trying for minutes, with somebody who waits.
+async fn no_backup_first(parts: &Arc<Parts>, id: &str) -> Option<Response> {
+    let config = parts.store.config();
+    let copy = config.repo(id).filter(|repo| repo.id != repo.plan)?;
+    let (plan, main) = (config.plan(&copy.plan)?, config.repo(&copy.plan)?);
+    if parts.engine.nothing_there(plan).await {
+        return None;
+    }
+    let tested = test_and_record(parts, &main.id, false).await;
+    let code = match tested["waiting"].as_str() {
+        Some(waiting) => waiting,
+        None if tested["state"] == "ok" => return None,
+        None => tested["code"].as_str().unwrap_or("restic_failed"),
+    };
+    let problem = json!([{"field": main.name, "code": code, "params": tested["params"]}]);
+    Some(error_with(409, "restore_no_backup_first", &problem))
+}
+
+// ---------------------------
 //   post_restore
 // ---------------------------
 /// Queue a restore of paths of a snapshot (restoring.rs): into a new folder, into a
@@ -546,6 +554,11 @@ pub(super) async fn post_restore(State(app): State<App>, Path(id): Path<String>,
     if request.writes_over() {
         if headers.get(HEADER_REAUTH).is_none_or(|v| v != "1") {
             return error(403, "reauth_required");
+        }
+        if request.backup_first
+            && let Some(refused) = no_backup_first(parts, &id).await
+        {
+            return refused;
         }
         let name = parts.store.config().repo(&id).map(|r| r.name.clone()).unwrap_or_default();
         parts.logs.add(
@@ -1263,7 +1276,7 @@ pub(super) async fn get_find(
         .into_iter()
         .flatten()
         .filter(|s| !s["tags"].as_array().is_some_and(|tags| tags.iter().any(|t| t == CONFIG_TAG)))
-        .filter_map(|s| Some((made(s), s["id"].as_str()?.to_string())))
+        .filter_map(|s| Some((made_at(s), s["id"].as_str()?.to_string())))
         .collect();
     snapshots.sort_unstable_by(|a, b| b.cmp(a));
     let own_name = !patterns[0].contains('/');
@@ -1335,6 +1348,6 @@ pub(super) async fn get_find(
         .filter(|s| s["id"].as_str().is_some_and(|id| seen.binary_search(&id).is_ok()))
         .map(snapshot_view)
         .collect();
-    matched.sort_by_cached_key(|s| std::cmp::Reverse(made(s)));
+    matched.sort_by_cached_key(|s| std::cmp::Reverse(made_at(s)));
     Json(json!({"found": found, "snapshots": matched, "truncated": truncated})).into_response()
 }

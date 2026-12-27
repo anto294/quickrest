@@ -17,7 +17,7 @@
 //! file for each area (snapshots, storages, plans, activity, system, keyring, state,
 //! metrics).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -47,6 +47,7 @@ use crate::consts::{
 };
 use crate::cron;
 use crate::dashboard;
+use crate::engine::turns::Shared;
 use crate::engine::{
     ADOPT, BACKUP, CHECK, COMMAND, Engine, FORGET, Hold, MAINTAIN, PIN, PRUNE, RECOVERY, RESTORE, STATS, SubmitError, UNLOCK,
     VERIFY,
@@ -58,7 +59,7 @@ use crate::procs::{LogBuffer, lock};
 use crate::rclone::Rclone;
 use crate::rclone::{JOTTACLOUD, LOGIN_TOKEN};
 use crate::recovery::{self, SealError};
-use crate::restic::{DUMP, EXIT_NO_REPO, EXIT_OK, Outcome, Redactor, Restic, ResticError, Target, snapshot_id};
+use crate::restic::{DUMP, EXIT_LOCKED, EXIT_NO_REPO, EXIT_OK, Outcome, Redactor, Restic, ResticError, Target, snapshot_id};
 use crate::roles;
 use crate::selfbackup::{self, STATE_SEAL};
 use crate::store::{Store, StoreError};
@@ -96,7 +97,7 @@ use self::snapshots::{
     post_restore_preview, post_unpin_snapshot,
 };
 #[cfg(test)]
-use self::snapshots::{download_name, find_patterns, made, name_matches};
+use self::snapshots::{download_name, find_patterns, name_matches};
 use self::state::{
     delete_state_copy, get_state_copies, post_state_copy, post_state_copy_restore, post_state_export, post_state_import,
 };
@@ -1060,6 +1061,10 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// take, and says nothing meanwhile: after PATIENCE the server is asked beside it, and one
 /// that cannot be reached ends the test with the reason and the address. Only while nothing
 /// was written: a creation is never cut short for it.
+///
+/// It takes a lock, as a backup would, so one where nothing can be written is told. Not while an operation of
+/// here has the repository alone, a check of some hours for example: restic would refuse it, and that is no
+/// problem of the repository, that somebody would unlock.
 async fn run_test(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Result<(), Failure> {
     let Some(repo) = parts.store.config().repo(repo_id).cloned() else {
         return Err(Failure::coded("not_found"));
@@ -1081,7 +1086,14 @@ async fn run_test(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Result<(), F
         .map_err(|err| Failure::coded(err.code()))?;
     target.asked = true;
     let cancel = CancellationToken::new();
-    let cat = ["cat".to_string(), "config".into()];
+    let turns = parts.engine.turns(repo_id);
+    let cat = |alone: bool| {
+        let words = ["cat", "config", "--no-lock"];
+        words[..if alone { 3 } else { 2 }]
+            .iter()
+            .map(|word| (*word).to_string())
+            .collect::<Vec<_>>()
+    };
     let unreached = async {
         tokio::time::sleep(PATIENCE).await;
         match storages::unreached(parts, &repo.storage).await {
@@ -1091,8 +1103,18 @@ async fn run_test(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Result<(), F
         }
     };
     let attempt = async {
+        let opened = async {
+            let alone = turns.holder().is_some();
+            let result = parts.restic.run(&target, &cat(alone), None, None, None, true, &cancel).await;
+            // One took it in the meantime.
+            let locked = result.as_ref().is_ok_and(|result| result.exit_code == EXIT_LOCKED);
+            if locked && !alone && turns.holder().is_some() {
+                return parts.restic.run(&target, &cat(true), None, None, None, true, &cancel).await;
+            }
+            result
+        };
         let mut result = tokio::select! {
-            result = parts.restic.run(&target, &cat, None, None, None, true, &cancel) => result?,
+            result = opened => result?,
             failure = unreached => return Err(failure),
         };
         if result.exit_code == EXIT_NO_REPO && init {
@@ -1116,7 +1138,10 @@ async fn run_test(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Result<(), F
             let _ = blocking(move || dashboard::repository_moved(&history, &id, history::now())).await;
             // A new repository gets its recovery key at once; one that failed shows in the kit's state.
             let _ = parts.engine.submit(RECOVERY, &repo.id, None, "auto", Value::Null).await;
-            result = parts.restic.run(&target, &cat, None, None, None, true, &cancel).await?;
+            result = parts
+                .restic
+                .run(&target, &cat(false), None, None, None, true, &cancel)
+                .await?;
         }
         if result.exit_code != EXIT_OK {
             return Err(ResticError::exited(&result.error_text(), result.exit_code, "restic_failed").into());
@@ -1264,12 +1289,12 @@ fn append_only(config: &crate::config::Config, repo: &str) -> bool {
 // ---------------------------
 //   read_repo
 // ---------------------------
-/// Share a repository with the other reads, waiting at most READ_WAIT for an operation
-/// that holds it alone; else repo_busy, rather than the gateway's timeout. target then has
+/// Share a repository before the operations that wait to have it alone, waiting at most READ_WAIT for
+/// one that has it; else repo_busy, rather than the gateway's timeout. target then has
 /// the key of now: the operation waited for may have changed it. And it is asked: a lock that
 /// another machine, or a run that did not end, left in the repository is told in seconds too.
-async fn read_repo(parts: &Parts, id: &str, target: &mut Target) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, Response> {
-    let shared = tokio::time::timeout(READ_WAIT, parts.engine.repo_lock(id).read_owned())
+async fn read_repo(parts: &Parts, id: &str, target: &mut Target) -> Result<Shared, Response> {
+    let shared = tokio::time::timeout(READ_WAIT, parts.engine.turns(id).share_first())
         .await
         .map_err(|_| error(409, "repo_busy"))?;
     if let Some(key) = parts.store.key_now(id) {

@@ -1736,7 +1736,7 @@ pub(crate) mod tests {
     async fn a_daemon_that_tells_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let state = |sockets: Sockets, docker: &str| {
-            let store = Arc::new(store_in(&tempfile::tempdir().unwrap().keep()));
+            let store = Arc::new(store_in(&tempfile::tempdir_in(dir.path()).unwrap().keep()));
             store.set_sockets(sockets);
             store.set_dump_programs(crate::dbdump::Programs {
                 docker: docker.into(),

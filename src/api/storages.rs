@@ -1,7 +1,6 @@
 //! The storages: their tests, saving and deleting them, signing in to a provider,
 //! their certificates, the repositories already in them and their folders.
 
-use super::snapshots::made;
 use super::{
     App, Arc, Bytes, CONFIG_TAG, CancellationToken, FOLDER_LIMIT, Failure, HashMap, ID, IntoResponse, JOTTACLOUD, Json,
     LOGIN_TOKEN, PLAN_TAG_PREFIX, PROBE_NAMES, Parts, Path, Query, Redactor, Response, SOURCE_RCLONE, State, StatusCode,
@@ -9,6 +8,7 @@ use super::{
     read_json, restic_error, store_error,
 };
 
+use crate::engine::ahead::made_at;
 use crate::proxy;
 use crate::reach::{self, Server};
 
@@ -251,18 +251,24 @@ pub(super) async fn write_storage(app: &App, id: Option<&str>, body: &Bytes) -> 
 //   storage_saved
 // ---------------------------
 /// After a storage is saved (from the page or the file): its repositories' snapshots read
-/// again (they may be somewhere else now), and the storage tested: the test's result.
+/// again (they may be somewhere else now), and the storage tested: the test's result. When it answers, the
+/// backups there that wait for their next try are made again.
 pub async fn storage_saved(parts: &Arc<Parts>, storage: &crate::config::Storage) -> Value {
-    let repos: Vec<String> = parts
-        .store
-        .config()
-        .repos
-        .iter()
-        .filter(|r| r.storage == storage.id)
-        .map(|r| r.id.clone())
-        .collect();
-    parts.engine.drop_snapshot_lists(repos).await;
-    test_storage_now(parts, &storage.id).await
+    let config = parts.store.config();
+    let here = config.repos.iter().filter(|repo| repo.storage == storage.id);
+    parts
+        .engine
+        .drop_snapshot_lists(here.map(|repo| repo.id.clone()).collect())
+        .await;
+    let tested = test_storage_now(parts, &storage.id).await;
+    parts.engine.follow_places().await;
+    if tested["state"] == "ok" {
+        // Those that write to it, and those that read their files from it.
+        let uses = |plan: &&crate::config::Plan| plan.enabled && [&plan.storage, &plan.source].contains(&&storage.id);
+        let plans: Vec<String> = config.plans.iter().filter(uses).map(|plan| plan.id.clone()).collect();
+        parts.engine.try_again_now(&plans).await;
+    }
+    tested
 }
 
 // ---------------------------
@@ -516,7 +522,7 @@ pub(super) fn repository_summary(listed: &Value) -> Value {
     let all: Vec<&Value> = listed.as_array().into_iter().flatten().collect();
     let config = all.iter().any(|s| has(s, &|t| t == CONFIG_TAG));
     let mut snapshots: Vec<&Value> = all.into_iter().filter(|s| !has(s, &|t| t == CONFIG_TAG)).collect();
-    snapshots.sort_by_cached_key(|s| made(s));
+    snapshots.sort_by_cached_key(|s| made_at(s));
     let mut hosts: Vec<&str> = snapshots.iter().filter_map(|s| s["hostname"].as_str()).collect();
     hosts.sort_unstable();
     hosts.dedup();

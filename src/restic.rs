@@ -121,12 +121,22 @@ static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\t\S+\.(go|s):\d+$
 /// How restic's check ends when it found something wrong: in the data, the index or the snapshots.
 const ERRORS_FOUND: &str = "repository contains errors";
 /// What restic says that has a code of the page: with a check, with "latest" where a plan has no
-/// snapshot, and with the ID of one that is not there.
+/// snapshot, with the ID of one that is not there, and in a restore over what became something else since:
+/// a folder that is a file or a link now, a file that is a folder with something in it.
 const SAID: &[(&str, &str)] = &[
     (ERRORS_FOUND, "repo_damaged"),
     ("no snapshot found", "no_snapshot"),
     ("no matching ID found", "snapshot_unknown"),
+    ("not a directory", "in_the_way"),
+    ("directory not empty", "in_the_way"),
 ];
+/// What restic says of a folder that a snapshot does not have, asked to restore from there (`snapshot:folder`).
+static NO_FOLDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bpath [^"\n]+: not found\b"#).expect("a valid pattern"));
+/// What it says of a snapshot that is not there when it is asked for by its whole ID, as the page does: on
+/// this machine and on a server. By a short one it says that nothing matches (SAID).
+static NO_SNAPSHOT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"failed to load snapshot [0-9a-f]+: .*(no such file or directory|does not exist)").expect("a valid pattern")
+});
 /// Where restic sends who has a damaged repository: to its own list of bugs. A disk or a server is what
 /// damages one, and what to do is in the documentation.
 static ASK_RESTIC: LazyLock<Regex> = LazyLock::new(|| {
@@ -146,7 +156,10 @@ pub fn code_of(exit_code: i32, said: &str, default: &str) -> String {
         EXIT_WRONG_PASSWORD => "repo_wrong_password",
         _ => {
             let known = || SAID.iter().find(|(words, _)| said.contains(words)).map(|(_, code)| *code);
-            no_room(said).or_else(known).unwrap_or(default)
+            let gone = || NO_SNAPSHOT.is_match(said).then_some("snapshot_unknown");
+            let lacks = || NO_FOLDER.is_match(said).then_some("restore_nothing");
+            let codes = no_room(said).or_else(known).or_else(gone).or_else(lacks);
+            codes.unwrap_or(default)
         }
     }
     .to_string()
@@ -1484,6 +1497,28 @@ pub mod tests {
         assert_eq!(code_of(1, none, "x"), "no_snapshot");
         let unknown = "Fatal: failed to find snapshot: no matching ID found for prefix \"deadbeef\"";
         assert_eq!(code_of(1, unknown, "x"), "snapshot_unknown");
+        let whole = "Fatal: failed to find snapshot: failed to load snapshot 3be0c6cc: ";
+        for why in [
+            "<snapshot/3be0c6ccd6> does not exist",
+            "open /r/snapshots/3be0: no such file or directory",
+        ] {
+            assert_eq!(code_of(1, &format!("{whole}{why}"), "x"), "snapshot_unknown", "{why}");
+        }
+        assert_eq!(code_of(1, &format!("{whole}ciphertext verification failed"), "x"), "x");
+        // As a line of text, and as one of JSON.
+        for said in [
+            "path srv/docs: not found",
+            r#"{"message_type":"exit_error","code":1,"message":"Fatal: path srv/docs: not found"}"#,
+        ] {
+            assert_eq!(code_of(1, said, "x"), "restore_nothing", "{said}");
+        }
+        assert_eq!(code_of(1, "exec: \"rclone\": executable file not found", "x"), "x");
+        for words in [
+            "lstat /srv/docs/a: not a directory",
+            "remove /srv/docs/a: directory not empty",
+        ] {
+            assert_eq!(code_of(1, &format!("{words}\nFatal: There were 1 errors"), "x"), "in_the_way");
+        }
         assert_eq!(snapshot_id(Some("latest")).as_deref(), Some("latest"));
         assert_eq!(snapshot_id(Some("abc")), None);
         assert_eq!(snapshot_id(Some("--x")), None);
@@ -2562,10 +2597,14 @@ exit 3
             let outcome = restic.run(&to, &dump, None, None, None, true, &cancel).await.unwrap();
             assert_eq!(outcome.stdout, b"{\"a\": 1}", "{url}: {:?}", outcome.stderr);
             // One that is not there, and the latest of a plan that has none: each has its code.
+            let whole = "deadbeef".repeat(8);
             for (asked, code) in [
                 (["ls", "--json", "deadbeef"], "snapshot_unknown"),
+                (["ls", "--json", &whole], "snapshot_unknown"),
                 (["ls", "--tag=qr-plan-none", "latest"], "no_snapshot"),
                 (["restore", "--target=/nonexistent", "deadbeef"], "snapshot_unknown"),
+                (["restore", "--target=/nonexistent", &whole], "snapshot_unknown"),
+                (["restore", "--target=/nonexistent", "latest:/nowhere"], "restore_nothing"),
             ] {
                 let failed = restic.json(&to, &asked, &cancel).await.unwrap_err();
                 assert_eq!(failed.code, code, "{asked:?}: {failed:?}");

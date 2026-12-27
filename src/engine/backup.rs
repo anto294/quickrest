@@ -6,13 +6,14 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::ahead::older;
 use super::stands::{INCOMPLETE, Looked, Stood};
 use super::{
-    Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CancellationToken, Duration, EXIT_INCOMPLETE, EXIT_NO_REPO,
-    EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, FileErrors, HOOK_TIMEOUT, MISSING_NAMED, OpError, OpResult,
-    Operation, PathBuf, Plan, QUEUED, RETENTION_WAITS, Redactor, Repo, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC,
-    SUCCESS, SUMMARY_KEYS, Target, Value, WARNING, config, config_mark, download_progress, estimate_of_summary, history, json,
-    lock, paths, pick, progress_of, recovery,
+    Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CUTS, CancellationToken, Duration, EXIT_INCOMPLETE,
+    EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, FileErrors, HOOK_TIMEOUT, MISSING_NAMED, OpError,
+    OpResult, Operation, OwnedSemaphorePermit, PathBuf, Plan, QUEUED, RETENTION_WAITS, Redactor, Repo, SOURCE_QUICKREST,
+    SOURCE_RCLONE, SOURCE_RESTIC, SUCCESS, SUMMARY_KEYS, Shared, Stage, Target, Value, WARNING, config, config_mark,
+    download_progress, estimate_of_summary, history, json, lock, paths, pick, progress_of, recovery,
 };
 use crate::ground::Stand;
 use crate::history::LACKS;
@@ -78,11 +79,14 @@ impl Before {
     }
 }
 
+/// The turn of a backup: its places, and the repository shared.
+type Turn = (Vec<OwnedSemaphorePermit>, Vec<Shared>);
+
 impl Engine {
     // ---- backup ----
 
-    /// A backup with its hooks, retention and replicas.
-    pub(super) async fn backup(&self, op: &Operation) -> OpResult<()> {
+    /// The plan of a backup as it is now, checked again, with its repository.
+    async fn planned(&self, op: &Operation) -> OpResult<(Plan, Repo, Target)> {
         let config = self.store.config();
         let plan = config
             .plan(op.plan.as_deref().unwrap_or_default())
@@ -105,8 +109,35 @@ impl Engine {
         }
         let (repo, mut target) = self.repo(&plan.id)?;
         target.low_priority = plan.low_priority;
+        lock(&op.state).places = vec![(repo.id.clone(), repo.url.clone())];
+        Ok((plan, repo, target))
+    }
+
+    /// The turn of a backup on its repository, with a place of its storage and one of the node: these are for
+    /// those that nobody waits for.
+    async fn turn(&self, op: &Operation, repo: &Repo) -> OpResult<Turn> {
+        if op.is_for_restore() {
+            return Ok((Vec::new(), vec![self.shared_first(op, &repo.id).await?]));
+        }
+        self.slot_and_shared(BACKUP, &[&repo.storage], &[&repo.id], &op.cancel).await
+    }
+
+    /// A backup with its hooks, retention and replicas.
+    pub(super) async fn backup(&self, op: &Operation) -> OpResult<()> {
+        let (plan, repo, _) = self.planned(op).await?;
         // Waits while a restore puts the plan's files back in place.
-        let _files = self.files_shared(&plan.id, &op.cancel).await?;
+        let mut files = Some(self.files_shared(&plan.id, &op.cancel).await?);
+        // And for its turn, before anything is done for it: the plan's own command may stop what uses the
+        // files, which would stand still for as long as others are at work. Not when the files come from a
+        // storage, with a place of that one: no place is held while another is waited for.
+        let turn = if plan.source.is_empty() {
+            Some(self.turn(op, &repo).await?)
+        } else {
+            None
+        };
+        // It may have been changed in the meantime, to one whose files come from a storage too.
+        let (plan, repo, target) = self.planned(op).await?;
+        let turn = turn.filter(|_| plan.source.is_empty());
         self.prepare_backup(op, &plan).await;
         self.ping_start(op).await;
         let result = async {
@@ -121,18 +152,30 @@ impl Engine {
                 self.hook(op, &plan, &repo, &plan.hooks.before, "before", "", &op.cancel, HOOK_TIMEOUT)
                     .await?;
             }
-            let backed = self.backup_with_retries(op, &plan, &repo, &target, &stands).await;
+            let backed = self.backup_with_retries(op, &plan, &repo, &target, &stands, turn).await;
             if !plan.source.is_empty() && !plan.source_keep {
                 self.tidy_copies(Some(&plan.id)).await;
             }
             backed?;
+            // They are read: the copies may go on for days, and neither a restore nor the next backup waits
+            // for them, unless a command of the plan is to come, which may start what uses the files.
+            let left = self.rest_left(op, &plan);
+            if plan.hooks.after.is_empty() && plan.hooks.failure.is_empty() {
+                files = None;
+                lock(&op.state).stage = if left.is_some() { Stage::Over } else { Stage::Rest };
+            }
             for gap in &gaps {
                 self.log(op, gap, SOURCE_QUICKREST);
             }
             if !gaps.is_empty() {
                 op.warn("containers_uncovered", &gaps.join("; "));
             }
-            self.after_backup(op, &plan, &repo, &target).await
+            if let Some(whom) = left {
+                let text = format!("Its retention and its copies are left to {whom}");
+                self.log(op, &text, SOURCE_QUICKREST);
+                return Ok(());
+            }
+            self.rest(op, &plan, &repo, &target).await
         }
         .await;
         if let Err(err) = result {
@@ -167,6 +210,51 @@ impl Engine {
         Ok(())
     }
 
+    /// What comes after a backup, and once more when another one, made meanwhile, left its own to this (Stage).
+    async fn rest(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<()> {
+        loop {
+            // As it is now: a copy may have been added or taken away while the files were read.
+            let now = self.store.config().plan(&plan.id).cloned();
+            self.after_backup(op, now.as_ref().unwrap_or(plan), repo, target).await?;
+            {
+                let mut state = lock(&op.state);
+                state.stage = match state.stage {
+                    Stage::More => Stage::Last,
+                    Stage::Reads => Stage::Reads,
+                    Stage::Rest | Stage::Last | Stage::Over => Stage::Over,
+                };
+                if state.stage != Stage::Last {
+                    return Ok(());
+                }
+            }
+            self.log(op, "Once more, for the backups made meanwhile", SOURCE_QUICKREST);
+        }
+    }
+
+    /// Whom a backup leaves its retention and its copies to: to an earlier one that is still at its own, and
+    /// makes them once more, for two copies at once would send the same data twice; or to the next one, when
+    /// that one does so already, or somebody waits for this. Each copies all that a copy lacks. None when it
+    /// makes them itself. The older backups stay for that one too when this one lacks something of theirs.
+    fn rest_left(&self, op: &Operation, plan: &Plan) -> Option<String> {
+        let holds_old = lock(&op.state).holds_old;
+        let takes = |one: &Arc<Operation>| {
+            // Under its lock, or it could end in between.
+            let mut state = lock(&one.state);
+            let of_it = one.id != op.id && one.kind == BACKUP && one.plan.as_deref() == Some(&plan.id);
+            match state.stage {
+                Stage::Rest | Stage::More if of_it => {
+                    state.stage = Stage::More;
+                    state.holds_old |= holds_old;
+                    Some(format!("operation {}, which is at its own", one.id))
+                }
+                Stage::Last if of_it => Some(format!("the next backup: operation {} is still at its own", one.id)),
+                _ => None,
+            }
+        };
+        let earlier = lock(&self.active).values().find_map(takes);
+        earlier.or_else(|| op.is_for_restore().then(|| "the next backup: a restore waits".into()))
+    }
+
     /// What the containers a plan was made for keep that no plan backs up, a volume added since for
     /// example, and those that are gone, in words. The backup is made all the same, and ends with a
     /// warning: what is written in the plan is backed up, and nobody would look otherwise.
@@ -182,10 +270,11 @@ impl Engine {
     /// Before a backup: note a resumed one in its log and summary, and set the estimate of the
     /// totals (from the interrupted run's scan, else from the last backup that ended).
     pub(super) async fn prepare_backup(&self, op: &Operation, plan: &Plan) {
-        let (resumes, resumed_from, estimate) = {
+        let (resumes, cuts, resumed_from, estimate) = {
             let params = lock(&op.params);
             (
                 params.get("resumes").and_then(Value::as_u64),
+                params.get(CUTS).and_then(Value::as_u64).unwrap_or(0),
                 params.get("resumed_from").and_then(Value::as_i64),
                 params.get("estimate").and_then(Value::as_object).cloned(),
             )
@@ -193,6 +282,7 @@ impl Engine {
         if let (Some(resumes), Some(from)) = (resumes, resumed_from) {
             op.summary(|s| {
                 s.insert("resumes".into(), json!(resumes));
+                s.insert(CUTS.into(), json!(cuts));
                 s.insert("resumed_from".into(), json!(from));
             });
             self.log(
@@ -200,6 +290,8 @@ impl Engine {
                 &format!("Resuming the backup #{from}, interrupted by a stop"),
                 SOURCE_RESTIC,
             );
+            // Written down now, not in some seconds: it may be this one that brings the host down at once.
+            self.record(op).await;
         }
         let estimate = if estimate.is_some() {
             estimate
@@ -220,8 +312,9 @@ impl Engine {
         }
     }
 
-    /// restic backup, tried again after retry_delay minutes while it fails in a way that may pass.
-    /// stands is what the plan's folders stood on before its own command.
+    /// restic backup, tried again after retry_delay minutes while it fails in a way that may pass; not the
+    /// one that a restore waits for, and somebody with it. stands is what the plan's folders stood on
+    /// before its own command, turn is that of the first try.
     pub(super) async fn backup_with_retries(
         &self,
         op: &Operation,
@@ -229,6 +322,7 @@ impl Engine {
         repo: &Repo,
         target: &Target,
         stands: &BTreeMap<String, Stand>,
+        mut turn: Option<Turn>,
     ) -> OpResult<()> {
         loop {
             let attempt = async {
@@ -237,9 +331,10 @@ impl Engine {
                 } else {
                     Some(self.download(op, plan).await?)
                 };
-                let (_slot, _shared) = self
-                    .slot_and_shared(BACKUP, &[&repo.storage], &[&repo.id], &op.cancel)
-                    .await?;
+                let _turn = match turn.take() {
+                    Some(turn) => turn,
+                    None => self.turn(op, repo).await?,
+                };
                 let target = self.with_key_now(target, &repo.id);
                 self.start(op);
                 op.phase("backup");
@@ -256,7 +351,7 @@ impl Engine {
                         self.tested(repo, false, &code).await;
                     }
                     let attempt = lock(&op.state).row.attempt;
-                    if !retry || attempt > plan.retries {
+                    if !retry || op.is_for_restore() || attempt > plan.retries {
                         return Err(OpError::Failed { code, text, retry });
                     }
                     let wait = u64::try_from(plan.retry_delay * 60).unwrap_or(60);
@@ -279,7 +374,9 @@ impl Engine {
                         () = tokio::time::sleep(Duration::from_secs(wait)) => {}
                         () = op.cancel.cancelled() => return Err(OpError::Cancelled),
                     }
-                    lock(&op.state).row.attempt += 1;
+                    let mut state = lock(&op.state);
+                    state.progress.clear();
+                    state.row.attempt += 1;
                 }
                 Err(OpError::Cancelled) => return Err(OpError::Cancelled),
             }
@@ -696,8 +793,8 @@ impl Engine {
                 &format!("Retention not applied in {}: its storage is append-only", repo.name),
                 SOURCE_RESTIC,
             );
-        } else if forget {
-            let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+        } else if forget && !self.retention_left(op, &plan.id) {
+            let _alone = self.exclusive(op, &repo.id).await?;
             let target = self.with_key_now(target, &repo.id);
             op.phase("retention");
             match self.forget(op, plan, repo, &target).await {
@@ -715,6 +812,10 @@ impl Engine {
         self.measure(op, repo, target).await?;
         let mut replicas = Vec::new();
         for replica_id in plan.replicas.iter().map(|r| &r.id) {
+            // Taken away from the plan in the meantime.
+            if self.store.config().repo(replica_id).is_none() {
+                continue;
+            }
             // A copy on a disk that is away waits for it to be plugged in: not a failure.
             if let Some(name) = self.waits_for_disk(replica_id) {
                 self.log(
@@ -730,6 +831,11 @@ impl Engine {
                     return Err(OpError::failed("disk_not_mounted", &name));
                 }
                 let (replica, mut replica_target) = self.repo(replica_id)?;
+                {
+                    let mut state = lock(&op.state);
+                    state.places.truncate(1);
+                    state.places.push((replica.id.clone(), replica.url.clone()));
+                }
                 replica_target.low_priority = plan.low_priority;
                 self.wake(op, &replica.storage).await;
                 {
@@ -758,8 +864,11 @@ impl Engine {
                     op.phase("replicas");
                     self.log(op, &format!("Copying to {}", replica.name), SOURCE_RESTIC);
                     // A repository that lets nothing go has every snapshot there was: those that the
-                    // copy has forgotten would go there again each night, to be forgotten again.
-                    let args = if forget && self.keeps_all(repo).is_some() && self.keeps_all(&replica).is_none() {
+                    // copy has forgotten would go there again each night, to be forgotten again. With one
+                    // dated later than now the retention would keep that, and the one just made would not
+                    // be copied; it waits in the copy too.
+                    let chosen = forget && self.keeps_all(repo).is_some() && self.keeps_all(&replica).is_none();
+                    let args = if chosen && self.ahead(op, plan, repo, &source).await.is_none() {
                         let kept = self.kept_by_retention(op, plan, &source).await?;
                         ["copy", "--"].map(str::to_string).into_iter().chain(kept).collect()
                     } else {
@@ -767,8 +876,8 @@ impl Engine {
                     };
                     self.restic(op, &replica_target, &args, None, Some(&source)).await?;
                 }
-                if forget && self.keeps_all(&replica).is_none() {
-                    let _alone = self.exclusive(&replica.id, &op.cancel).await?;
+                if forget && self.keeps_all(&replica).is_none() && !self.retention_left(op, &plan.id) {
+                    let _alone = self.exclusive(op, &replica.id).await?;
                     let replica_target = self.with_key_now(&replica_target, &replica.id);
                     self.forget(op, plan, &replica, &replica_target).await?;
                 }
@@ -893,18 +1002,23 @@ impl Engine {
                         .add(SOURCE_RESTIC, &format!("#{} cannot note the configuration saved", op.id));
                 }
             }
-            if self.keeps_all(repo).is_none() {
-                let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+            // The old ones can wait for the next to be saved: a long restore may be using the repository.
+            if self.keeps_all(repo).is_none()
+                && let Some(_alone) = self.turns(&repo.id).try_alone(op.id)
+            {
                 let target = self.with_key_now(target, &repo.id);
-                let args = vec![
-                    "forget".to_string(),
-                    format!("--tag={CONFIG_TAG}"),
-                    "--group-by=".into(),
-                    format!("--keep-last={CONFIG_KEEP}"),
-                ];
-                let outcome = self.restic.run(&target, &args, None, None, None, true, &op.cancel).await?;
-                if outcome.exit_code != EXIT_OK {
-                    return Err(OpError::failed(&outcome.code("config_backup_failed"), &outcome.error_text()));
+                // Not by a count of restic's, which goes by the dates: those of a clock that was ahead would
+                // take the place of each new one.
+                let asked = ["snapshots", &format!("--tag={CONFIG_TAG}")];
+                let mut all = self.restic.json(&target, &asked, &op.cancel).await?;
+                let all = all.as_array_mut().map(std::mem::take).unwrap_or_default();
+                let old = older(all, CONFIG_KEEP);
+                if !old.is_empty() {
+                    let args: Vec<String> = ["forget", "--"].map(str::to_string).into_iter().chain(old).collect();
+                    let outcome = self.restic.run(&target, &args, None, None, None, true, &op.cancel).await?;
+                    if outcome.exit_code != EXIT_OK {
+                        return Err(OpError::failed(&outcome.code("config_backup_failed"), &outcome.error_text()));
+                    }
                 }
             }
             Ok(true)

@@ -65,9 +65,17 @@ first time only.
 - **Queue and limits:** a heavy operation (backup, prune, check) starts when both its storage
   and the node have room ([limits](storages.md#concurrency-and-limits)); otherwise it waits,
   queued, in order.
-- **One repository, one operation:** operations on the same repository never overlap. A
-  prune or a check due while the plan's backup runs moves after it.
-- **Already queued:** a run due while the same run is still queued is not queued twice.
+- **Who waits for whom:** a backup, a copy and a restore use a repository together. A prune, a
+  check and a deletion have it alone: one that is due while others use it moves after them. Whoever
+  looks at a snapshot or restores never waits for one that has not begun; while one runs, a restore
+  says which it waits for. While a plan is restored none of its snapshots is removed: the retention is
+  left to the next backup, a deletion whose delay is over to the hour after.
+- **Already queued:** a run due while the same run is queued, or is reading the files, is skipped.
+- **Long copies:** the first copy to a server far away may last for days. The backups of the plan go
+  on meanwhile, when there is [room](storages.md#concurrency-and-limits) for both, and what they made
+  is copied right after it. A plan with a [command after the
+  backup](databases-snapshots-hooks.md#hooks), or after a failure, waits for that command instead: its
+  runs that are due before are skipped.
 - **Random start delay:** a plan can wait up to 120 minutes after its time, so plans set for
   the same minute do not all start at once.
 - **Missed runs:** a run missed while QuickRest was stopped, or the machine suspended, is made
@@ -76,7 +84,9 @@ first time only.
   needs no other times. The nightly copy of QuickRest's own state and the summary of the week are made up
   in any case.
 - **Resumed backups:** a backup interrupted by a stop is queued again first at the next start
-  (per plan, on by default).
+  (per plan, on by default), as many times as it takes on a machine that is turned off each evening.
+  One that was under way four times in a row when the machine went down by itself waits for its next
+  run instead, and a notification says so: it may be what brings it down.
 - **USB disks away:** scheduled runs of a plan whose disk is not plugged in are not queued;
   the plan backs up when the disk is plugged in, if that option is on, and the prunes, checks and
   restore tests that were due there meanwhile are made after it.
@@ -138,6 +148,8 @@ the snapshots there now: "N of M stay, K removed".
 - Anything on an **append-only** storage: there it runs only as a maintenance with a login
   that may delete.
 - Anything at all with `PROTECT_SNAPSHOTS=true`.
+- Anything while the newest snapshot is dated later than now, as a clock that was wrong
+  leaves it: the backup ends with a warning ([what to do](../admin/troubleshooting.md#backups-and-other-operations)).
 
 With **delayed deletions** on, what the retention would remove waits the delay first, with a
 notification, and can be kept until then. See [Safeguards](../admin/safeguards.md#delayed-deletions).

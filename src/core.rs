@@ -505,7 +505,9 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
             );
         }
         // Before the scheduler: the interrupted backups take the first places.
-        parts.engine.resume().await;
+        for left in parts.engine.resume().await {
+            parts.notifier.left(&left);
+        }
     }
     let kept = |what: &'static str| (what, Arc::clone(&logs), stop.clone());
     let (with, until) = (Arc::clone(&core.scheduler), stop.clone());
@@ -692,7 +694,10 @@ mod tests {
             std::fs::write(path, "a secret").unwrap();
         }
         let other = std::os::unix::net::UnixListener::bind(config.join(COMMAND_SOCKET)).unwrap();
-        drop(build(&env, &logs, Path::new("/bin/true")).await.unwrap());
+        // One that never serves does not take its socket's folder away.
+        let early = build(&env, &logs, Path::new("/bin/true")).await.unwrap();
+        std::fs::remove_dir_all(early.socket.as_ref().unwrap().parent().unwrap()).unwrap();
+        drop(early);
         assert!(halves.iter().all(|path| path.exists()));
         drop(other);
         // For an instant more it is open in what a test beside this one starts at that moment.

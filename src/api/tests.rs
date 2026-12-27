@@ -1,6 +1,7 @@
 //! Tests, and a client over a Unix socket the gateway's tests use too.
 use super::*;
 use crate::containers::{Containers, Here};
+use crate::engine::ahead::made_at;
 use crate::procs::LogBuffer;
 use crate::restic::tests::{fake_restic, leave_lock, leave_lock_until};
 use crate::store::tests::store_in;
@@ -665,6 +666,15 @@ async fn repositories_plans_and_operations() {
     let board = parsed(&call(socket, "GET", "/api/v1/dashboard", &[], "").await.2);
     assert_eq!(board["plans"][0]["state"], "warned");
     core.parts.history.remove(&[made]).unwrap();
+    // The clock set back while one ran: it took no time, not less than none.
+    let whole = core.parts.history.last_good(BACKUP, &plan).unwrap().unwrap();
+    let mut back = whole.row.clone();
+    back.ended = back.started.map(|at| at - 3600.0);
+    core.parts.history.update(whole.id, &back, None).unwrap();
+    let metrics = String::from_utf8(call(socket, "GET", "/metrics", &[], "").await.2).unwrap();
+    let took = format!("quickrest_backup_last_duration_seconds{{plan=\"Data\",id=\"{plan}\"}} 0");
+    assert!(metrics.lines().any(|line| line == took), "{metrics}");
+    core.parts.history.update(whole.id, &whole.row, None).unwrap();
     // A check that found errors: said in the status, on the dashboard and in the metrics.
     let mut look = crate::history::OpRow {
         kind: "check".into(),
@@ -1107,6 +1117,28 @@ async fn repositories_plans_and_operations() {
     crate::procs::tests::program(&dir.path().join("hooks/mount.sh"), "#!/bin/sh\n");
     core.parts.store.save_plan(Some(&plan), &document).await.unwrap();
     assert_eq!(call(socket, "POST", &preview_path, &[], &back).await.0, 200);
+    // While one is under way QuickRest does not update itself: that would stop it halfway.
+    let go = dir.path().join("go");
+    let waits = format!("#!/bin/sh\nwhile [ ! -e {} ]; do sleep 0.05; done\nexit 1\n", go.display());
+    crate::procs::tests::program(&dir.path().join("hooks/mount.sh"), &waits);
+    assert_eq!(
+        call(socket, "POST", &restore_path, &[(HEADER_REAUTH, "1")], &back).await.0,
+        202
+    );
+    let update = async || {
+        let answer = call(socket, "POST", "/api/v1/update/install", &[(HEADER_REAUTH, "1")], "").await;
+        parsed(&answer.2)["error"].clone()
+    };
+    assert_eq!(update().await, "update_restore");
+    std::fs::write(&go, "").unwrap();
+    idle(&core).await;
+    // Anything else goes on after it, or is asked again.
+    let engine = &core.parts.engine;
+    let other = engine
+        .submit(crate::engine::UNLOCK, &plan, None, "schedule", json!({"delay": 600}))
+        .await;
+    assert_eq!(update().await, "update_not_allowed");
+    assert!(engine.cancel(other.ok().unwrap().id).await);
     document["hooks"] = json!({});
     core.parts.store.save_plan(Some(&plan), &document).await.unwrap();
     std::fs::remove_file(&fstab).unwrap();
@@ -1216,6 +1248,19 @@ async fn repositories_plans_and_operations() {
         let (status, _, body) = call(socket, "GET", &path, &[], "").await;
         assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("repo_busy")), "{path}");
     }
+    drop(held);
+    // One that waits to have it alone, behind a long operation, does not keep the page from reading.
+    let long = core.parts.engine.turns(&id).share().await;
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/repos/{id}/check"), &[], "").await.0,
+        202
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (status, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots?refresh=1"), &[], "").await;
+    assert_eq!((status, core.parts.engine.active_count()), (200, 1), "{}", parsed(&body));
+    drop(long);
+    idle(&core).await;
+    let held = core.parts.engine.repo_lock(&id).write_owned().await;
     assert_eq!(
         call(socket, "POST", &format!("/api/v1/repos/{id}/prune"), &[], "").await.0,
         202
@@ -2040,10 +2085,10 @@ async fn snapshots_go_by_the_instant_they_were_made() {
     assert_eq!((&found["first"], &found["last"]), (&json!(times[0].1), &json!(times[3].1)));
     assert_eq!(found["paths"], json!(["dddddddd"]), "of the newest");
     let mut newest_first = listed;
-    newest_first.sort_by_cached_key(|s| std::cmp::Reverse(made(s)));
+    newest_first.sort_by_cached_key(|s| std::cmp::Reverse(made_at(s)));
     let ids: Vec<_> = newest_first.iter().filter_map(|s| s["short_id"].as_str()).collect();
     assert_eq!(ids, ["dddddddd", "cccccccc", "bbbbbbbb", "aaaaaaaa"]);
-    assert_eq!(made(&json!({"time": "yesterday"})), None);
+    assert_eq!(made_at(&json!({"time": "yesterday"})), None);
 }
 
 #[test]
@@ -2736,17 +2781,19 @@ struct Lost {
     recovery_key: String,
 }
 
-/// Save something that is no configuration where one is looked for, as from a machine.
-async fn save_garbage(core: &Core, plan: &str, host: &str) {
+/// Save something that is no configuration where one is looked for, as from a machine, at a time ("now", or
+/// one that restic takes).
+async fn save_garbage(core: &Core, plan: &str, host: &str, time: &str) {
     let store = &core.parts.store;
     let target = store.target(store.config().repo(plan).unwrap(), None).unwrap();
-    let host = format!("--host={host}");
+    let (host, time) = (format!("--host={host}"), format!("--time={time}"));
     let arguments = [
         "backup",
         "--stdin",
         "--stdin-filename=quickrest-config.json",
         "--tag=qr-config",
         &host,
+        &time,
     ];
     let (arguments, stop) = (arguments.map(String::from), CancellationToken::new());
     let made = core.parts.restic.run_input(&target, &arguments, b"{}".to_vec(), &stop).await;
@@ -2786,7 +2833,9 @@ impl Lost {
             idle(&core).await;
         }
         // Another machine wrote there before.
-        save_garbage(&core, &plans[2], "machine-of-before").await;
+        save_garbage(&core, &plans[2], "machine-of-before", "now").await;
+        // Nor is it one of the same machine, on a day when its clock was wrong.
+        save_garbage(&core, &plans[2], "testhost", "2096-01-01 00:00:00").await;
         for plan in [0, 2] {
             let run = format!("/api/v1/plans/{}/run", plans[plan]);
             assert_eq!(call(&core.socket, "POST", &run, &[], "").await.0, 202);
@@ -2938,7 +2987,7 @@ async fn a_kit_brings_the_configuration_back() {
     }
     std::fs::remove_file(lost.at("far/two/never-answers")).unwrap();
     // Nor one whose configuration cannot be read.
-    save_garbage(&lost.core, &lost.plans[2], "testhost").await;
+    save_garbage(&lost.core, &lost.plans[2], "testhost", "now").await;
     lost.again().await;
     let (status, done) = lost.bring_back(&lost.kit).await;
     assert_eq!((status, &done["from"]["path"]), (200, &json!("one")), "{done}");
@@ -3019,6 +3068,64 @@ async fn a_kit_that_leads_nowhere_leaves_nothing() {
     assert_eq!(told, expected);
     assert_eq!(ids(), here);
     lost.core.stop.cancel();
+}
+
+/// The login of a server changed after the kit was saved, or its host key: the storage that is here as it is
+/// now is looked into where the kit's is refused, and one of another server is not. Where the one here is
+/// refused, as one that an attempt cut short left without its password, the kit's own is.
+#[tokio::test]
+async fn a_storage_with_the_login_of_now_is_used_in_the_place_of_the_kits() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let store = &core.parts.store;
+    let server = |name: &str, host: &str, user: &str, pass: &str| json!({"name": name, "kind": "rclone", "location": "", "rclone_type": "sftp", "options": {"host": host, "user": user}, "secrets": {"pass": pass}});
+    let kit = |user: &str| {
+        let mut nas = server("Nas", "nas.lan", user, "x");
+        nas["id"] = json!("oldnas00");
+        json!({"format": recovery::KIT_FORMAT, "version": recovery::KIT_VERSION, "global_key": "global-key-123", "storages": [nas],
+            "repositories": [{"id": "planplan", "storage": "oldnas00", "url": "rclone:oldnas00:docs", "key": "global", "recovery_key": ""}]})
+    };
+    let ask = async |kit: Value| {
+        let body = json!({"kit": kit}).to_string();
+        let (status, _, body) = call(&core.socket, "POST", RECOVERY_PATH, &[(HEADER_REAUTH, "1")], &body).await;
+        assert_eq!((status, &parsed(&body)["error"]), (409, &json!("kit_leads_nowhere")));
+        unread(&parsed(&body)["problems"])
+    };
+    let why = |place: &str, code: &str| vec![(place.to_string(), code.to_string())];
+    let refused = why("Nas", "storage_auth");
+    assert_eq!(ask(kit("refused")).await, refused);
+    let mut here = Vec::new();
+    for (name, host, user, pass, asked, told) in [
+        ("Another", "other.lan", "me", "x", "refused", &refused),
+        ("Refused too", "nas.lan", "refused-again", "x", "refused", &refused),
+        ("Left behind", "nas.lan", "me", "wrong", "refused", &refused),
+        (
+            "Left behind",
+            "nas.lan",
+            "me",
+            "wrong",
+            "me",
+            &why("Nas/docs", "repo_missing"),
+        ),
+        (
+            "Nas now",
+            "nas.lan",
+            "me",
+            "x",
+            "refused",
+            &why("Nas now/docs", "repo_missing"),
+        ),
+        ("Nas now", "nas.lan", "me", "x", "me", &why("Nas now/docs", "repo_missing")),
+    ] {
+        if store.config().storages.last().is_none_or(|last| last.name != name) {
+            here.push(store.save_storage(None, &server(name, host, user, pass)).await.unwrap().id);
+        }
+        assert_eq!(&ask(kit(asked)).await, told, "{name}, {asked}");
+        // The kit's is never left behind.
+        let ids: Vec<String> = store.config().storages.iter().map(|one| one.id.clone()).collect();
+        assert_eq!(ids, here);
+    }
+    core.stop.cancel();
 }
 
 #[tokio::test]
@@ -3412,6 +3519,293 @@ async fn a_repository_out_of_reach_says_why_without_waiting_for_restic() {
     core.stop.cancel();
 }
 
+/// A backup that failed and waits for its next try is made again at once when its plan, or its storage, is
+/// saved, with what they are now: that is how one puts right what was wrong. Not that of a paused plan.
+#[tokio::test]
+async fn what_is_put_right_is_tried_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let (socket, engine) = (&core.socket, &core.parts.engine);
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let data = dir.path().join("data");
+    std::fs::write(data.join("a.txt"), "one").unwrap();
+    let ask = async |method: &str, path: String, body: Value| {
+        let (status, _, body) = call(socket, method, &path, &[], &body.to_string()).await;
+        assert!(status < 300, "{method} {path}: {}", String::from_utf8_lossy(&body));
+        parsed(&body)
+    };
+    let document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [data]});
+    let made = ask("POST", "/api/v1/plans".into(), document).await["plan"].clone();
+    let plan = made["id"].as_str().unwrap().to_string();
+    idle(&core).await;
+    let says = dir.path().join("says-backup");
+    let waiting = async || {
+        std::fs::write(&says, "Fatal: dial tcp 192.0.2.1:22: connect: connection refused").unwrap();
+        let op = engine
+            .submit(crate::engine::BACKUP, &plan, Some(&plan), "schedule", Value::Null)
+            .await;
+        let op = op.ok().unwrap();
+        while !op.public()["progress"]["retry_at"].is_number() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::fs::remove_file(&says).unwrap();
+        op
+    };
+    let storage = json!({"name": "Disk", "kind": "local", "location": dir.path().join("repos/disk")});
+    for (path, body) in [
+        (format!("/api/v1/storages/{disk}"), storage),
+        (format!("/api/v1/plans/{plan}"), {
+            let mut now = made.clone();
+            now["tags"] = json!(["put-right"]);
+            now
+        }),
+    ] {
+        let op = waiting().await;
+        ask("PUT", path.clone(), body).await;
+        assert_eq!(op.status(), "cancelled", "{path}");
+        idle(&core).await;
+        let last = core.parts.history.last(BACKUP, Some(&plan), None, DONE).unwrap().unwrap();
+        assert!(last.id > op.id && last.row.status == SUCCESS, "{path}: {last:?}");
+    }
+    let op = waiting().await;
+    let mut paused = core.parts.store.config().plan(&plan).map(|plan| json!(plan)).unwrap();
+    paused["enabled"] = json!(false);
+    ask("PUT", format!("/api/v1/plans/{plan}"), paused).await;
+    assert_eq!((op.status(), engine.active_count()), ("queued".to_string(), 1));
+    engine.cancel(op.id).await;
+}
+
+/// What runs for a plan ends with it: a first backup would go on for days for a plan that is no more. A
+/// restore, which somebody waits for, does not.
+#[tokio::test]
+async fn a_plan_that_is_deleted_ends_what_runs_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let (socket, engine) = (&core.socket, &core.parts.engine);
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let data = dir.path().join("data");
+    std::fs::write(data.join("a.txt"), "one").unwrap();
+    let post = async |path: String, body: Value| {
+        let (_, _, body) = call(socket, "POST", &path, &[], &body.to_string()).await;
+        parsed(&body)
+    };
+    let mut ids = Vec::new();
+    for name in ["goes", "stays"] {
+        let made = post(
+            "/api/v1/plans".into(),
+            json!({"name": name, "storage": disk, "path": name, "paths": [data]}),
+        )
+        .await;
+        ids.push(made["plan"]["id"].as_str().unwrap().to_string());
+    }
+    let [goes, stays] = ids.try_into().unwrap();
+    idle(&core).await;
+    post(format!("/api/v1/plans/{goes}/run"), Value::Null).await;
+    idle(&core).await;
+    let held = (
+        engine.repo_lock(&goes).write_owned().await,
+        engine.repo_lock(&stays).write_owned().await,
+    );
+    let root = dir.path().join("restore").to_string_lossy().into_owned();
+    let back = json!({"snapshot": "latest", "paths": [data], "root": root, "name": "back"});
+    let mut queued = Vec::new();
+    for (path, body) in [
+        (format!("/api/v1/plans/{goes}/run"), Value::Null),
+        (format!("/api/v1/repos/{goes}/check"), Value::Null),
+        (format!("/api/v1/repos/{goes}/restore"), back),
+        (format!("/api/v1/plans/{stays}/run"), Value::Null),
+    ] {
+        let op = post(path, body).await;
+        queued.push(engine.active(op["id"].as_i64().unwrap()).unwrap());
+    }
+    assert_eq!(call(socket, "DELETE", &format!("/api/v1/plans/{goes}"), &[], "").await.0, 200);
+    let now = || queued.iter().map(|op| op.status()).collect::<Vec<_>>();
+    assert_eq!(now()[..2], ["cancelled", "cancelled"]);
+    assert!(
+        queued[0].with_log()["log"]
+            .to_string()
+            .contains("Stopped: the plan was deleted")
+    );
+    drop(held);
+    idle(&core).await;
+    assert_eq!(now()[2..], [SUCCESS, SUCCESS], "{}", queued[2].with_log());
+    assert!(dir.path().join("restore/back").is_dir());
+}
+
+/// A backup under way goes where its plan does: one that writes to the storage of before, or to a copy that was
+/// taken away, ends, and begins again. A copy taken away before its turn is not one that failed.
+#[tokio::test]
+async fn a_backup_follows_its_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let (socket, store, engine) = (&core.socket, &core.parts.store, &core.parts.engine);
+    let disk = crate::store::tests::local_storage(store, dir.path(), "disk").await;
+    let far = crate::store::tests::local_storage(store, dir.path(), "far").await;
+    let docs = dir.path().join("data/docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("a.txt"), "one").unwrap();
+    let ask = async |method: &str, path: String, body: &Value| {
+        let (status, _, body) = call(socket, method, &path, &[], &body.to_string()).await;
+        assert!(status < 300, "{path}: {status} {}", parsed(&body));
+        parsed(&body)
+    };
+    let mut document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [docs], "replicas": [{"storage": far, "path": "copy"}]});
+    let made = ask("POST", "/api/v1/plans".into(), &document).await["plan"].clone();
+    let plan = made["id"].as_str().unwrap().to_string();
+    document["replicas"] = made["replicas"].clone();
+    idle(&core).await;
+    // Under way, with the command of restic that waits, in the phase it is named by.
+    let begun = async |command: &str, phase: &str| {
+        let waits = dir.path().join(format!("{command}-waits"));
+        std::fs::write(&waits, "").unwrap();
+        let op = ask("POST", format!("/api/v1/plans/{plan}/run"), &Value::Null).await["id"]
+            .as_i64()
+            .unwrap();
+        while engine.active(op).unwrap().public()["progress"]["phase"] != phase {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (engine.active(op).unwrap(), waits)
+    };
+    // What is made in its place, once it is changed: how that one ended.
+    let changed = async |path: String, body: &Value, (op, waits): (Arc<crate::engine::Operation>, PathBuf)| {
+        ask("PUT", path, body).await;
+        assert_eq!(op.status(), "cancelled", "{}", op.with_log());
+        let log = op.with_log()["log"].to_string();
+        assert!(log.contains("Stopped: the plan does not back up there any more"), "{log}");
+        std::fs::remove_file(waits).unwrap();
+        idle(&core).await;
+        let last = core
+            .parts
+            .history
+            .last("backup", Some(&plan), None, crate::history::DONE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (last.id > op.id, last.row.status.as_str(), last.row.trigger.as_str()),
+            (true, SUCCESS, "manual"),
+            "{:?} {:?}",
+            last.row.error,
+            last.row.error_code
+        );
+        last.row.summary.unwrap()
+    };
+    let put = format!("/api/v1/plans/{plan}");
+    let at = |place: &str| dir.path().join("repos").join(place).join("data");
+    let (op, waits) = begun("backup", "backup").await;
+    document["path"] = json!("elsewhere");
+    changed(put.clone(), &document, (op, waits)).await;
+    assert!(!at("disk/docs").exists() && at("disk/elsewhere").exists());
+    // The storage itself is somewhere else, with what is in it.
+    let begun_there = begun("backup", "backup").await;
+    let other = dir.path().join("repos/other");
+    std::fs::rename(dir.path().join("repos/disk"), &other).unwrap();
+    let mut storage = ask("GET", "/api/v1/config".into(), &Value::Null).await["storages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|one| one["id"] == disk)
+        .unwrap()
+        .clone();
+    storage["location"] = json!(other);
+    changed(format!("/api/v1/storages/{disk}"), &storage, begun_there).await;
+    assert!(at("other/elsewhere").exists());
+    // The copy that it is making is taken away; and then one that it was to make.
+    let copying = begun("copy", "replicas").await;
+    document["replicas"] = json!([]);
+    let summary = changed(put.clone(), &document, copying).await;
+    assert_eq!(summary.get("replicas"), None);
+    // What the plan has when their turn comes is what counts for the other ones: one taken away while the
+    // first is made, and one added while the files are read.
+    let copies = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| json!({"storage": far, "path": name}))
+            .collect::<Value>()
+    };
+    let ended = async |(op, waits): (Arc<crate::engine::Operation>, PathBuf)| {
+        std::fs::remove_file(waits).unwrap();
+        idle(&core).await;
+        let told = op.with_log();
+        assert_eq!(
+            (op.status().as_str(), told["log"].to_string().contains("Replica")),
+            (SUCCESS, false),
+            "{told}"
+        );
+    };
+    document["replicas"] = copies(&["one", "two"]);
+    let kept = ask("PUT", put.clone(), &document).await["plan"]["replicas"].clone();
+    idle(&core).await;
+    let copying = begun("copy", "replicas").await;
+    document["replicas"] = json!([kept[0]]);
+    ask("PUT", put.clone(), &document).await;
+    ended(copying).await;
+    assert!(at("far/one").exists() && !at("far/two").exists());
+    let reading = begun("backup", "backup").await;
+    document["replicas"] = json!([kept[0], {"storage": far, "path": "three"}]);
+    ask("PUT", put.clone(), &document).await;
+    ended(reading).await;
+    assert!(at("far/three").exists());
+    // It is at its copies, and the plan moves: nothing more is done where it was.
+    let copying = begun("copy", "replicas").await;
+    document["path"] = json!("again");
+    changed(put.clone(), &document, copying).await;
+    assert!(at("other/again").exists());
+    // One that is paused as it moves only ends.
+    let (op, waits) = begun("backup", "backup").await;
+    document["path"] = json!("docs");
+    document["enabled"] = json!(false);
+    ask("PUT", put, &document).await;
+    let backups = engine.status().iter().filter(|op| op["kind"] == "backup").count();
+    assert_eq!((op.status().as_str(), backups), ("cancelled", 0));
+    std::fs::remove_file(waits).unwrap();
+}
+
+/// A backup asked before a restore from a copy goes to the plan's own repository: with that one lost, as when
+/// one restores from a copy, the answer says so at once, and nothing is queued. Not when there is nothing to
+/// back up.
+#[tokio::test]
+async fn a_backup_asked_before_a_restore_from_a_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let (socket, store) = (&core.socket, &core.parts.store);
+    let disk = crate::store::tests::local_storage(store, dir.path(), "disk").await;
+    let far = crate::store::tests::local_storage(store, dir.path(), "far").await;
+    let docs = dir.path().join("data/docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("a.txt"), "one").unwrap();
+    let document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [docs], "replicas": [{"storage": far, "path": "copy"}]});
+    let (_, _, made) = call(socket, "POST", "/api/v1/plans", &[], &document.to_string()).await;
+    let made = parsed(&made)["plan"].clone();
+    let (plan, copy) = (made["id"].as_str().unwrap(), made["replicas"][0]["id"].as_str().unwrap());
+    idle(&core).await;
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await.0,
+        202
+    );
+    idle(&core).await;
+    let (_, _, listed) = call(socket, "GET", &format!("/api/v1/repos/{copy}/snapshots"), &[], "").await;
+    let snapshot = parsed(&listed)[0]["id"].clone();
+    let restore = async |first: bool| {
+        let body =
+            json!({"snapshot": snapshot, "paths": [docs], "into": "in_place", "existing": "replace", "backup_first": first});
+        let path = format!("/api/v1/repos/{copy}/restore");
+        let (status, _, body) = call(socket, "POST", &path, &[(HEADER_REAUTH, "1")], &body.to_string()).await;
+        let queued = core.parts.engine.active_count();
+        idle(&core).await;
+        (status, parsed(&body), queued)
+    };
+    assert_eq!(restore(true).await.0, 202);
+    std::fs::rename(dir.path().join("repos/disk/docs"), dir.path().join("gone")).unwrap();
+    let (status, told, queued) = restore(true).await;
+    assert_eq!((status, &told["error"], queued), (409, &json!("restore_no_backup_first"), 0));
+    assert_eq!(told["problems"][0]["code"], "repo_missing", "{told}");
+    assert_eq!(told["problems"][0]["field"], store.config().repo(plan).unwrap().name);
+    assert_eq!(restore(false).await.0, 202);
+    std::fs::remove_dir_all(&docs).unwrap();
+    assert_eq!(restore(true).await.0, 202);
+    assert_eq!(std::fs::read_to_string(docs.join("a.txt")).unwrap(), "one");
+}
+
 /// The storage of a plan is lost: a copy takes the place of its repository, once it is seen that it has
 /// something. What was seen of the copy is said of the plan from then on; the repository of before stays as
 /// a copy, which each backup fills again, or is left out of the plan.
@@ -3520,8 +3914,19 @@ async fn a_copy_takes_the_place_of_a_lost_repository() {
     drop(gate);
     core.parts.engine.cancel(waits["id"].as_i64().unwrap()).await;
 
+    // The backup that found it lost, and waits for its next try, is no reason to wait.
+    let says = dir.path().join("says-backup");
+    std::fs::write(&says, "Fatal: dial tcp 192.0.2.1:22: connect: connection refused").unwrap();
+    let (_, night) = post(format!("/api/v1/plans/{plan}/run"), Value::Null).await;
+    let night = core.parts.engine.active(night["id"].as_i64().unwrap()).unwrap();
+    while !night.public()["progress"]["retry_at"].is_number() {
+        assert!(night.public()["ended"].is_null(), "{}", night.with_log());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let (status, told) = post(take(&copy), Value::Null).await;
     assert_eq!(status, 200, "{told}");
+    assert_eq!(night.status(), "cancelled");
+    std::fs::remove_file(&says).unwrap();
     let places = |config: &crate::config::Config| {
         let places = config.plan(&plan).unwrap().places().into_iter();
         places
@@ -3631,6 +4036,18 @@ async fn a_locked_repository_is_told_to_who_asks() {
     let (_, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/test"), &[], "").await;
     assert_eq!(parsed(&body)["code"], "repo_locked", "{}", parsed(&body));
     assert!(left.exists());
+    // Not when it is an operation of here that has it alone, a check that goes on for hours.
+    let waits = dir.path().join("check-waits");
+    std::fs::write(&waits, "").unwrap();
+    let (_, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/check"), &[], "").await;
+    let check = core.parts.engine.active(parsed(&body)["id"].as_i64().unwrap()).unwrap();
+    while check.status() != "running" {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (_, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/test"), &[], "").await;
+    assert_eq!(parsed(&body)["state"], "ok", "{}", parsed(&body));
+    assert!(core.parts.engine.cancel(check.id).await);
+    std::fs::remove_file(&waits).unwrap();
     // Once unlocked, all is as before.
     assert_eq!(
         call(socket, "POST", &format!("/api/v1/repos/{id}/unlock"), &[], "").await.0,
@@ -3661,6 +4078,41 @@ async fn ask_and_leave(socket: &FsPath, uri: &str, headers: &[(&str, &str)], bod
     let request = format!("POST {uri} HTTP/1.1\r\n{}\r\n{body}", lines.concat());
     stream.write_all(request.as_bytes()).await.unwrap();
     begun.await;
+}
+
+/// A check that waits for a long download to end keeps nobody from looking: it steps aside, as for the copy of
+/// a backup, and is made once the download is over, or given up.
+#[tokio::test]
+async fn a_long_download_keeps_nobody_from_looking() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let data = dir.path().join("data");
+    std::fs::write(data.join("a.txt"), "one").unwrap();
+    let document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [data]}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    idle(&core).await;
+    call(socket, "POST", &format!("/api/v1/plans/{id}/run"), &[], "").await;
+    idle(&core).await;
+    std::fs::write(dir.path().join("dump-hangs"), "").unwrap();
+    let mut download = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let path = format!("/api/v1/repos/{id}/download?snapshot=latest&path={}/a.txt", data.display());
+    let request = format!("GET {path} HTTP/1.1\r\nhost: core\r\n\r\n");
+    download.write_all(request.as_bytes()).await.unwrap();
+    let mut begun = [0; 12];
+    download.read_exact(&mut begun).await.unwrap();
+    assert_eq!(&begun, b"HTTP/1.1 200");
+    let (_, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/check"), &[], "").await;
+    let check = core.parts.engine.active(parsed(&body)["id"].as_i64().unwrap()).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (status, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots?refresh=1"), &[], "").await;
+    assert_eq!((status, check.status().as_str()), (200, "queued"), "{}", parsed(&body));
+    drop(download);
+    idle(&core).await;
+    assert_eq!(check.status(), SUCCESS, "{}", check.with_log());
 }
 
 /// A change is finished, and has its line in the audit log, though who asked went away; what

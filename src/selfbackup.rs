@@ -274,25 +274,26 @@ impl Copies {
     /// Keep the newest keep scheduled copies and the newest BEFORE_KEPT made before a change,
     /// remove the older ones: how many went. The copies made by hand stay until removed by
     /// hand; 0 keeps every copy. spare is never removed, nor counted (the copy being
-    /// brought back).
+    /// brought back). Those dated later than now, by a clock that was wrong, are the first to go:
+    /// as the newest they would take the place of each new one.
     pub fn prune(&self, keep: usize, spare: Option<&str>) -> io::Result<usize> {
         if keep == 0 {
             return Ok(0);
         }
         let mut gone = 0;
-        let scheduled: Vec<Value> = self
-            .list()
-            .into_iter()
-            .filter(|e| e["reason"] == "schedule")
-            .filter(|e| spare.is_none_or(|name| e["name"] != name))
-            .collect();
-        let before: Vec<Value> = self
-            .list()
-            .into_iter()
-            .filter(|e| e["reason"].as_str().is_some_and(|r| r.starts_with("before-")))
-            .filter(|e| spare.is_none_or(|name| e["name"] != name))
-            .collect();
-        for entry in scheduled.iter().skip(keep).chain(before.iter().skip(BEFORE_KEPT)) {
+        let mut all = self.list();
+        all.retain(|entry| spare.is_none_or(|name| entry["name"] != name));
+        let latest = crate::clock::utc_text("state-%Y%m%dT%H%M%SZ", crate::clock::SLACK);
+        // In the order of the list otherwise.
+        all.sort_by_key(|entry| {
+            entry["name"]
+                .as_str()
+                .is_some_and(|name| copy_order(name).0 > latest.as_str())
+        });
+        let made = |why: fn(&str) -> bool| all.iter().filter(move |entry| entry["reason"].as_str().is_some_and(why));
+        let scheduled = made(|reason| reason == "schedule").skip(keep);
+        let before = made(|reason| reason.starts_with("before-")).skip(BEFORE_KEPT);
+        for entry in scheduled.chain(before) {
             if let Some(name) = entry["name"].as_str()
                 && self.remove(name)?
             {
@@ -441,6 +442,27 @@ mod tests {
         assert!(copies.remove(&second).unwrap());
         assert!(!copies.remove(&second).unwrap());
         assert_eq!(copies.list().len(), 1);
+    }
+
+    /// The copies of a week with a clock ten years ahead are the first to go: as the newest they would
+    /// take the place of each new one.
+    #[test]
+    fn copies_of_the_future_go_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, copies) = (store_in(dir.path()), Copies::new(dir.path()));
+        let scheduled = document(&store.config(), &store.vault(), "host", "schedule");
+        let text = scheduled.to_string();
+        let earlier = copies.make(&scheduled, None).unwrap();
+        for day in 1..=3 {
+            let name = crate::clock::utc_text("state-%Y%m%dT%H%M%SZ", (3650 + day) * 86400);
+            fs::write(copies.dir().join(format!("{name}.json")), &text).unwrap();
+        }
+        let last = copies.make(&scheduled, None).unwrap();
+        assert_eq!(copies.prune(3, None).unwrap(), 2);
+        let names: Vec<Value> = copies.list().into_iter().map(|copy| copy["name"].clone()).collect();
+        assert_eq!((names.len(), &names[1], &names[2]), (3, &json!(last), &json!(earlier)));
+        assert_eq!(copies.prune(1, None).unwrap(), 2);
+        assert_eq!(copies.list()[0]["name"], json!(last));
     }
 
     #[test]
