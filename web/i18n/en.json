@@ -701,6 +701,7 @@
   "error.download_failed": "The folder of the storage could not be downloaded.",
   "error.downloads_invalid": "The folder of the files prepared for download (DOWNLOADS_DIR) cannot be used.",
   "error.downloads_not_empty": "The folder of the files prepared for download (DOWNLOADS_DIR) holds other things: give it one of its own.",
+  "error.downloads_open": "The folder of the files prepared for download (DOWNLOADS_DIR) is on a disk that keeps no permissions, and other users of this machine could read what is in it. Mount that disk for root alone (umask=077), or choose another folder.",
   "error.drive_api_off": "The Google Drive API is off in the project of your access: turn it on, and test again in a few minutes.",
   "error.dry_run_busy": "Another dry run is counting: try again when it ends.",
   "error.dry_run_folders_only": "A dry run counts folders of this machine only.",

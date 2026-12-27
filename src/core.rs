@@ -445,10 +445,17 @@ pub async fn startup_checks(parts: &Parts) -> Vec<Value> {
     // user can change lets that user have root write elsewhere. Said in the log and in the
     // settings (quiet: no banner on the dashboard, a share a person owns is a choice).
     if nix::unistd::geteuid().is_root() {
+        // Those chosen apart: in the configuration folder they are as open as it is.
+        let apart = |path: Option<&Path>| -> Vec<String> {
+            let path = path.filter(|path| !path.starts_with(parts.store.dir()));
+            path.map(|path| path.to_string_lossy().into_owned()).into_iter().collect()
+        };
         let named = [
             ("RESTORE_ROOTS", roots.restore.clone()),
             ("RESTORE_INPLACE_ROOTS", roots.inplace.clone()),
             ("REPO_ROOTS", roots.repo.clone()),
+            ("STAGING_DIR", apart(parts.engine.staging())),
+            ("DOWNLOADS_DIR", apart(parts.engine.archives().map(|all| all.folder()))),
         ];
         let open = tokio::task::spawn_blocking(move || {
             let mut open = Vec::new();

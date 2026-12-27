@@ -233,6 +233,10 @@ impl Archives {
             self.load();
         }
         fs::set_permissions(&self.folder, fs::Permissions::from_mode(0o700)).map_err(invalid)?;
+        // Asked again: a disk that keeps no permissions takes them without a word.
+        if !is_closed(fs::metadata(&self.folder).map_err(invalid)?.permissions().mode()) {
+            return Err(PathError::new("downloads_open", &self.folder.to_string_lossy()));
+        }
         let id = crate::random::choice(ID_CHARS, ID_LENGTH);
         let path = self.at(&id, "part");
         let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path);
@@ -356,6 +360,15 @@ impl Archives {
 }
 
 // ---------------------------
+//   is_closed
+// ---------------------------
+/// Whether a folder of this mode keeps everybody out but its owner. One on a FAT or exFAT disk, or on some shares,
+/// has the mode of the mount, whatever it is given.
+fn is_closed(mode: u32) -> bool {
+    mode.trailing_zeros() >= 6
+}
+
+// ---------------------------
 //   is_id
 // ---------------------------
 /// Whether a text may be the ID of one: it is part of a file's name.
@@ -416,6 +429,7 @@ mod tests {
         for name in files(&folder) {
             assert_eq!(mode(&folder.join(&name)), 0o600, "{name}");
         }
+        assert!(is_closed(mode(&folder)) && ![0o777, 0o701, 0o750, 0o704].into_iter().any(is_closed));
         assert!(all.open("r2", &first.id).is_none() && all.open("r1", "../../etc/passwd").is_none());
         std::thread::sleep(std::time::Duration::from_millis(50));
         let again = Archives::new(folder);
