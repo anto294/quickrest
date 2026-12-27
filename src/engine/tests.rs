@@ -2841,6 +2841,32 @@ async fn a_folder_that_was_deleted_comes_back_at_once() {
     );
     assert_eq!(night.status(), FAILED);
     assert!(op.row().summary.unwrap()["backup_snapshot"].is_string());
+    // Without a backup first it waits for one that runs, which may take days, and says so.
+    let (hooks, go) = (dir.path().join("hooks"), dir.path().join("go"));
+    std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = format!("#!/bin/sh\nwhile [ ! -e {} ]; do sleep 0.05; done\n", go.display());
+    program(&hooks.join("wait.sh"), &script);
+    document["hooks"] = json!({"before": "wait.sh"});
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let phase = async |op: &Operation, wanted: &str| {
+        while lock(&op.state).phase != wanted {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let long = engine
+        .submit(BACKUP, &repo, Some(&plan), "schedule", Value::Null)
+        .await
+        .unwrap();
+    phase(&long, "before_hook").await;
+    let mut now = back.clone();
+    now["backup_first"] = json!(false);
+    let op = engine.submit(RESTORE, &repo, None, "manual", now).await.unwrap();
+    phase(&op, "waits_backup").await;
+    std::fs::write(&go, "").unwrap();
+    op.finished().await;
+    assert_eq!((op.status(), long.status()), (SUCCESS.to_string(), SUCCESS.to_string()));
+    let waited = format!("Waiting for the backup of the plan to end (operation {})", long.id);
+    assert!(op.with_log()["log"].to_string().contains(&waited), "{:?}", op.with_log());
 }
 
 #[tokio::test]

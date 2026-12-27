@@ -4,7 +4,7 @@
 
 use super::ahead::newest_first;
 use super::{
-    Arc, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, DUMP, Duration, EXIT_OK,
+    Arc, BACKUP, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, DUMP, Duration, EXIT_OK,
     EXIT_WRONG_PASSWORD, Engine, FileErrors, HOOK_LAST_WORDS, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError, OpResult,
     Operation, PRUNE, Plan, RETENTION_WAITS, Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RESTIC,
     SPACE_EVERY, SUCCESS, Signal, SubmitError, Target, VERIFY, VERIFY_FILES, VERIFY_MAX_SIZE, VERIFY_PART, Value, WAKE_FRESH,
@@ -356,6 +356,13 @@ impl Engine {
         if request.backup_first {
             op.phase("backup_first");
             self.backup_before(op, &plan).await?;
+        }
+        // A backup may run for days, the first one: who asked is told what is waited for.
+        let runs = |one: &&Arc<Operation>| one.kind == BACKUP && one.plan.as_deref() == Some(&plan.id);
+        if let Some(backup) = lock(&self.active).values().find(runs).map(|one| one.id) {
+            op.phase("waits_backup");
+            let text = format!("Waiting for the backup of the plan to end (operation {backup})");
+            self.log(op, &text, SOURCE_QUICKREST);
         }
         let _alone = self.files_alone(&plan.id, &op.cancel).await?;
         let result = async {
