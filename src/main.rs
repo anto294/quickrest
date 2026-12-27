@@ -32,9 +32,24 @@ fn stop_on_signals() -> std::io::Result<CancellationToken> {
 // ---------------------------
 //   main
 // ---------------------------
+/// Run what was asked. The core and the gateway give up, for themselves and for all that they start, gaining a privilege
+/// from a program (setuid, file capabilities): before any thread is there, since each has that of its own.
+fn main() -> ExitCode {
+    let asked = std::env::args_os().nth(1);
+    if asked.is_none_or(|first| first == "gateway")
+        && let Err(err) = nix::sys::prctl::set_no_new_privs()
+    {
+        eprintln!("quickrest: cannot give up new privileges: {err}");
+    }
+    run()
+}
+
+// ---------------------------
+//   run
+// ---------------------------
 /// Run the core, or the gateway with the argument "gateway", until SIGTERM or SIGINT; or a command.
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn run() -> ExitCode {
     // Everything written (configuration, secrets, history, the gateway's credentials) is its owner's alone.
     nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
     let env: Env = std::env::vars().collect();

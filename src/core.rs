@@ -69,6 +69,8 @@ pub struct Core {
     pub gateway: Option<Daemon>,
     /// The configuration folder.
     pub config_dir: PathBuf,
+    /// Whether it can stop its own programs (procs::signals_pass).
+    pub signals: bool,
 }
 
 // ---------------------------
@@ -341,6 +343,7 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
         user,
         gateway,
         config_dir,
+        signals: crate::procs::signals_pass(&engine_bin).await,
     })
 }
 
@@ -490,7 +493,10 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
             &format!("quickrest {}: core started, the gateway runs as {}", *VERSION, user.name),
         ),
     }
-    let checks = startup_checks(&core.parts).await;
+    let mut checks = startup_checks(&core.parts).await;
+    if !core.signals {
+        checks.insert(0, json!({"code": "signals_refused", "params": {}}));
+    }
     for check in &checks {
         logs.add(
             SOURCE_QUICKREST,
@@ -559,6 +565,15 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
     }
     let commands = follow_commands(&core, &stop);
     stop.cancelled().await;
+    if !core.signals {
+        // Its programs cannot be told to stop, and would be waited for until somebody kills them all: in a
+        // container they end with this one.
+        let audits = [server.map(|(_, audit)| audit), commands.map(|(_, audit, _)| audit)];
+        for audit in audits.into_iter().flatten() {
+            audit.flush();
+        }
+        return Ok(());
+    }
     if let Some(gateway) = &core.gateway {
         gateway.stop().await;
     }
@@ -761,6 +776,7 @@ mod tests {
         assert!(codes.contains(&"roots_unset".to_string()));
         assert!(codes.contains(&"snapshots_protected".to_string()));
         assert!(!codes.contains(&"restic_missing".to_string()), "{codes:?}");
+        assert!(core.signals);
         let stop = CancellationToken::new();
         let parts = std::sync::Arc::clone(&core.parts);
         let task = tokio::spawn(serve(core, stop.clone()));
@@ -829,5 +845,44 @@ mod tests {
         if let Some(folder) = core.socket.as_ref().and_then(|s| s.parent()) {
             std::fs::remove_dir_all(folder).unwrap();
         }
+    }
+
+    /// Where the system refuses the signals to its own programs, as in some containers of Podman's, that is said, and
+    /// the core ends at once when it is asked to: it would wait for its gateway until somebody kills them both.
+    #[tokio::test]
+    async fn signals_that_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gateway, there) = (dir.path().join("gateway"), dir.path().join("there"));
+        // One that no signal stops, as if it was refused; it ends with this test.
+        let text = format!(
+            "#!/bin/sh\ntrap '' TERM\ntouch '{0}'\nwhile [ -e '{0}' ]; do sleep 0.1; done\n",
+            there.display()
+        );
+        crate::procs::tests::program(&gateway, &text);
+        let env: Env = [
+            ("CONFIG_DIR", dir.path().join("config").to_string_lossy().into_owned()),
+            ("ENGINE_BIN", "/nonexistent/quickrest-engine".into()),
+        ]
+        .map(|(name, value)| (name.to_string(), value))
+        .into();
+        let logs = LogBuffer::new(500, false);
+        let mut core = build(&env, &logs, &gateway).await.unwrap();
+        assert!(core.signals, "they pass here");
+        core.signals = false;
+        let folder = core.socket.as_ref().and_then(|s| s.parent()).map(Path::to_path_buf);
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(serve(core, stop.clone()));
+        while !there.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        stop.cancel();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(10), task).await;
+        ended.expect("it does not wait for the gateway").unwrap().unwrap();
+        let said = logs
+            .since(0)
+            .into_iter()
+            .any(|line| line.text == "WARNING: signals_refused {}");
+        assert!(said, "{:?}", logs.since(0));
+        std::fs::remove_dir_all(folder.unwrap()).unwrap();
     }
 }

@@ -310,6 +310,7 @@
   "check.roots_open": "{name}: {path} can be changed by others than root ({who}). QuickRest writes there as root, so whoever that is could have it write anywhere on this machine. If that is not wanted, give the folder to root (chown root, chmod 755).",
   "check.roots_read_only": "{name}: {path} cannot be written by the service (a read-only disk, or the service's own protection, which keeps /etc and /usr closed): a restore over the files there fails. Restore them into a folder instead.",
   "check.roots_unset": "{name} is not set.",
+  "check.signals_refused": "The system does not let QuickRest stop its own programs: Cancel has no effect on what is running, and the container is not stopped as it should be. With Podman this comes from AppArmor: take no-new-privileges out of the options of the container and make it again. If this notice stays, add apparmor=unconfined to them.",
   "check.snapshots_protected": "PROTECT_SNAPSHOTS is on: no snapshot is ever deleted.",
   "checklist.done": "{done} of {count} done",
   "checklist.key": "Set the global key",
