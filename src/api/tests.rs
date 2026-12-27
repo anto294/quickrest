@@ -1132,7 +1132,13 @@ async fn repositories_plans_and_operations() {
     assert_eq!(update().await, "update_restore");
     std::fs::write(&go, "").unwrap();
     idle(&core).await;
+    // Anything else goes on after it, or is asked again.
+    let engine = &core.parts.engine;
+    let other = engine
+        .submit(crate::engine::UNLOCK, &plan, None, "schedule", json!({"delay": 600}))
+        .await;
     assert_eq!(update().await, "update_not_allowed");
+    assert!(engine.cancel(other.ok().unwrap().id).await);
     document["hooks"] = json!({});
     core.parts.store.save_plan(Some(&plan), &document).await.unwrap();
     std::fs::remove_file(&fstab).unwrap();

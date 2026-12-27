@@ -2798,8 +2798,13 @@ async fn a_folder_that_was_deleted_comes_back_at_once() {
     // A restore elsewhere leaves it be.
     let root = dir.path().join("restore").to_string_lossy().into_owned();
     let elsewhere = json!({"snapshot": snapshot, "paths": [docs], "root": root, "name": "elsewhere"});
-    assert_eq!(run(&engine, RESTORE, &repo, None, elsewhere).await.status(), SUCCESS);
+    let held = engine.repo_lock(&repo).write_owned().await;
+    let other = engine.submit(RESTORE, &repo, None, "manual", elsewhere).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
     assert!(lock(&night.state).progress.contains_key("retry_at"));
+    drop(held);
+    other.finished().await;
+    assert_eq!(other.status(), SUCCESS, "{:?}", other.with_log());
     let op = restored().await;
     assert_eq!(
         (op.status(), read()),
@@ -2863,6 +2868,20 @@ async fn a_folder_that_was_deleted_comes_back_at_once() {
     );
     assert_eq!(night.status(), FAILED);
     assert!(op.row().summary.unwrap()["backup_snapshot"].is_string());
+    // One of another plan is nothing to wait for.
+    let disk = engine.store.config().storages[0].id.clone();
+    let another = plan_on(&engine.store, dir.path(), &disk, "another", json!({})).await.id;
+    let late = json!({"delay": 600});
+    let another = engine
+        .submit(BACKUP, &another, Some(&another), "schedule", late)
+        .await
+        .unwrap();
+    let mut now = back.clone();
+    now["backup_first"] = json!(false);
+    let op = run(&engine, RESTORE, &repo, None, now).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert!(!op.with_log()["log"].to_string().contains("Waiting for the backup"));
+    assert!(engine.cancel(another.id).await);
     // Without a backup first it waits for one that runs, which may take days, and says so.
     let (hooks, go) = (dir.path().join("hooks"), dir.path().join("go"));
     std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3688,6 +3707,22 @@ async fn asked_for_by_hand_a_backup_waits_no_more() {
     std::fs::remove_file(&says).unwrap();
     hurried(Arc::clone(&op)).await;
     assert_eq!(op.row().attempt, 2);
+    // Once it goes on it is one like any other: asked for again, it is under way already.
+    std::fs::write(&says, "Fatal: the server is on fire").unwrap();
+    let op = ask("schedule", Value::Null).await.ok().unwrap();
+    while !lock(&op.state).progress.contains_key("retry_at") {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::remove_file(&says).unwrap();
+    let held = engine.repo_lock(&repo).write_owned().await;
+    assert!(ask("manual", Value::Null).await.is_ok());
+    while lock(&op.state).progress.contains_key("retry_at") {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(matches!(ask("manual", Value::Null).await, Err(SubmitError::Duplicate(_))));
+    drop(held);
+    op.finished().await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
     let op = ask("schedule", json!({"delay": 600})).await.ok().unwrap();
     while !op.public()["progress"]["starts_at"].is_number() {
         tokio::time::sleep(Duration::from_millis(20)).await;
