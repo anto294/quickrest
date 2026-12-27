@@ -2389,6 +2389,23 @@ async fn a_storage_is_asked_why_where_restic_does_not_know() {
     assert_eq!((status.as_str(), code), (WARNING, &json!("storage_auth")), "{told}");
 }
 
+/// Where restic cannot remove its own lock, the log of the operation says what the login has to be allowed.
+#[tokio::test]
+async fn a_lock_that_stays_is_explained() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let explained = async || {
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{}", op.with_log());
+        let log = op.with_log()["log"].to_string();
+        ["error while unlocking", "in the folder locks of a repository"].map(|words| log.matches(words).count())
+    };
+    assert_eq!(explained().await, [0, 0]);
+    std::fs::write(dir.path().join("locks-stay"), "").unwrap();
+    let [left, why] = explained().await;
+    assert!(left > 0 && why == left, "{left} {why}");
+}
+
 /// A plan backing up a folder of a storage: downloaded into its local copy, the copy backed
 /// up; an empty copy fails; a copy not kept is removed after the backup.
 #[tokio::test]
@@ -5157,6 +5174,15 @@ async fn maintains_append_only_storages() {
     assert_eq!(target.env["RCLONE_CONFIG_BKT00000_ACCESS_KEY_ID"], "a");
     let refused = maintenance_target(&storage, &repo, &mut target, None, &login(&[("type", "local")]));
     assert_eq!(refused.unwrap_err().code(), "option_not_allowed");
+    // On Backblaze B2 what a maintenance deletes is gone; for all the rest restic's locks are hidden.
+    let b2 = json!({"name": "B2", "kind": "rclone", "rclone_type": "b2", "options": {"account": "a"}, "append_only": true});
+    let b2 = engine.store.save_storage(None, &b2).await.unwrap();
+    let on_b2 = plan_on(&engine.store, dir.path(), &b2.id, "bucket/b2", json!({})).await;
+    let on_b2 = engine.store.config().repo(&on_b2.id).unwrap().clone();
+    let mut target = engine.store.target(&on_b2, None).unwrap();
+    assert!(target.hides && !engine.store.target(&repo, None).unwrap().hides);
+    maintenance_target(&b2, &on_b2, &mut target, None, &login(&[("key", "k")])).unwrap();
+    assert!(!target.hides);
     // A password of rclone is given obscured, as rclone reads it; a key as it is.
     engine.set_sources(
         Arc::new(crate::rclone::tests::fake_rclone(dir.path())),

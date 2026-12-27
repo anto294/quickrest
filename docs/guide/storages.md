@@ -278,14 +278,16 @@ Whoever takes root on this machine has the repositories' passwords and the stora
 credentials: nothing on this machine can keep them from deleting the backups. A storage can:
 
 - a **REST server** started with `rest-server --append-only`;
-- a **bucket with Object Lock**, or an access key that cannot delete.
+- a **bucket with Object Lock**: what is deleted there is only hidden, and stays for the time of the lock;
+- an **access key that cannot delete**, but for [restic's own locks](#a-key-that-cannot-delete).
 
 Mark such a storage **Append-only**. QuickRest then:
 
 - never forgets nor prunes there (the plan's retention shows "Not applied here: the storage
   is append-only");
-- checks, at each test, that the server really refuses deletions: it sends the DELETE of a key
-  no repository holds, so nothing is ever deleted to find out;
+- checks, at each test of a REST server, that it really refuses deletions: it sends the DELETE of a key
+  no repository holds, so nothing is ever deleted to find out. A bucket cannot be asked: it is as you
+  mark it;
 - runs the retention and the prune as a **maintenance**, with a login that may delete (a user
   and password, or other keys of the bucket or the server), typed on the plan's page for that
   one maintenance and kept only in that operation's memory (never in the history, the log or
@@ -293,6 +295,23 @@ Mark such a storage **Append-only**. QuickRest then:
 
 For a REST server, **Address for the maintenance** names a second server on the same
 repositories, started without `--append-only` and reachable only by those who maintain them.
+
+### A key that cannot delete
+
+restic writes a lock in the repository at each run, and removes it at the end. With a key that may not
+do even that each run waits a minute more, and the locks pile up; the log of the operation says so. So
+allow it that, and nothing else:
+
+- **On AWS and what is like it**, `s3:ListBucket` on the bucket, `s3:GetObject` and `s3:PutObject` on
+  what is in it, and `s3:DeleteObject` on `my-bucket/*/locks/*` alone. Turn on the **versioning** of the
+  bucket too: who may write a file may write over it, and only a bucket that keeps versions has the one
+  of before.
+- **On Backblaze B2** a key without *deleteFiles* is enough: once the storage is marked **Append-only**
+  the locks are hidden, which such a key may do. Leave the lifecycle of the bucket at *Keep all
+  versions*.
+
+A lifecycle rule that removes the older versions after some days leaves those days to notice that somebody
+deleted, or wrote over, the backups.
 
 ## Edit or delete
 

@@ -90,10 +90,11 @@ Whoever takes root on this machine has every repository's password and every sto
 credentials: nothing on this machine can stop them from deleting the backups. A storage can:
 
 - a REST server started with `rest-server --append-only`;
-- an S3 bucket with Object Lock, or an access key that cannot delete.
+- an S3 bucket with Object Lock, or an access key that may delete nothing but
+  [restic's own locks](../guide/storages.md#a-key-that-cannot-delete).
 
 Mark it **Append-only** in QuickRest: it then never forgets nor prunes there, and checks at
-each test that the storage really refuses deletions. Retention and prune run as a
+each test of a REST server that it really refuses deletions. Retention and prune run as a
 **maintenance** with a login that may delete, typed for that one run and never kept. See
 [Storages](../guide/storages.md#append-only-storages-ransomware-protection).
 

@@ -332,6 +332,8 @@ pub struct Target {
     /// Somebody waits for the answer, a request of the page: a lock is waited for
     /// RETRY_LOCK_ASKED only, and one left by a run that is no more is told, not removed.
     pub asked: bool,
+    /// What is deleted there is hidden instead (config::Storage::hides).
+    pub hides: bool,
 }
 
 // ---------------------------
@@ -657,6 +659,10 @@ impl Restic {
         let rclone = std::iter::once(target).chain(source).any(|t| t.url.starts_with("rclone:"));
         if rclone && !self.rclone_program.is_empty() {
             args.push(format!("--option=rclone.program={}", self.rclone_program));
+        }
+        // restic starts rclone with these words and --b2-hard-delete, which no option of the storage undoes.
+        if std::iter::once(target).chain(source).any(|t| t.hides) {
+            args.push("--option=rclone.args=serve restic --stdio".into());
         }
         if target.limit_upload > 0 {
             args.push(format!("--limit-upload={}", target.limit_upload));
@@ -1622,6 +1628,16 @@ pub mod tests {
             "08:00,512K:off 23:00,off"
         );
         assert!(!slowed.secrets().contains(&slowed.bwlimit));
+        // Where what is deleted is hidden, rclone is not told to delete it for good; so it is for a copy to there.
+        let mut hides = target("rclone:b2:bucket/repo");
+        hides.hides = true;
+        let started = "--option=rclone.args=serve restic --stdio".to_string();
+        assert_eq!(
+            restic.global_args(&hides, None),
+            ["--retry-lock=5m".to_string(), started.clone()]
+        );
+        assert!(restic.global_args(&hides, Some(&to)).contains(&started));
+        assert!(!restic.global_args(&cloud, None).contains(&started));
         // A storage's certificates: to restic for a REST server, to rclone for an rclone
         // storage, each once, the system's bundle with them; nothing for the others.
         let bundle: Vec<String> = crate::certs::system_bundle().into_iter().collect();

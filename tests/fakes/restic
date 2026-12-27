@@ -383,6 +383,10 @@ def main():
         save(folder, {"keys": [new_key(password, {})], "snapshots": []})
         print(f"created restic repository 1234abcd at {url}")
         return
+    # With a file locks-stay in FAKE_RESTIC_STATE, no command can remove its own lock at its end.
+    if (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "locks-stay").exists():
+        print("Remove(<lock/1234abcd>) returned error, retrying after 43s: unexpected HTTP response (500): 500 Internal Server Error", file=sys.stderr)
+        print("error while unlocking: context canceled", file=sys.stderr)
     if command == "key":
         folder, data = load(url, password)
         key_command(folder, data, password, pos[0], opts, pos[1:])

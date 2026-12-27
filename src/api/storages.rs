@@ -753,6 +753,7 @@ pub(super) async fn post_probe_repository(State(app): State<App>, Path(id): Path
         ca_cert: parts.store.ca_file(&storage),
         low_priority: false,
         asked: true,
+        hides: storage.hides(),
     };
     let (address, roots) = (target.url.clone(), parts.store.roots.repo.clone());
     match blocking(move || check_local_repo(&address, &roots)).await {

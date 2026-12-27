@@ -756,7 +756,7 @@ impl Engine {
             Some("summary") => op.summary(|summary| summary.extend(pick(data, SUMMARY_KEYS))),
             _ => {}
         };
-        let mut on_text = |text: &str| self.log(op, text, SOURCE_RESTIC);
+        let mut on_text = self.heard(op);
         let outcome = self
             .restic
             .run_fed(target, &args, Some(&mut on_json), Some(&mut on_text), &dump, &op.cancel)

@@ -377,6 +377,7 @@ async fn last_saved(
         ca_cert: parts.store.ca_file(storage),
         low_priority: false,
         asked: true,
+        hides: storage.hides(),
     };
     let (url, roots) = (target.url.clone(), parts.store.roots.repo.clone());
     let checked = blocking(move || check_local_repo(&url, &roots)).await;

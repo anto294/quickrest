@@ -202,6 +202,11 @@ const FILE_ERRORS_LOGGED: u64 = 50;
 const REASON_LIMIT: usize = 300;
 /// The folders of a plan that are not there, named in the reason of a warning; the rest are counted.
 const MISSING_NAMED: usize = 5;
+/// How restic ends when it could not remove its own lock, after a minute of tries.
+const LOCK_LEFT: &str = "error while unlocking: ";
+/// What the log says after it.
+const WHY_LOCK_LEFT: &str = "restic could not remove its own lock, which stays in the repository, and tried for a minute. If each run \
+                             says so, the login of the storage may not delete it: it has to be allowed to, in the folder locks of a repository";
 /// What the log says when the retention waits (stands.rs).
 const RETENTION_WAITS: &str = "Retention not applied: the older backups may have what the last one lacks";
 /// How often the progress of a running operation is saved in history.db.
@@ -1781,6 +1786,16 @@ impl Engine {
         target
     }
 
+    /// What takes the lines of restic to the log of an operation, with the reason where its own lock stays.
+    fn heard<'a>(&'a self, op: &'a Operation) -> impl FnMut(&str) + 'a {
+        |text| {
+            self.log(op, text, SOURCE_RESTIC);
+            if text.starts_with(LOCK_LEFT) {
+                self.log(op, WHY_LOCK_LEFT, SOURCE_QUICKREST);
+            }
+        }
+    }
+
     /// Run restic for an operation, its text into the log; the exit code (0 or 3).
     async fn restic(
         &self,
@@ -1803,7 +1818,7 @@ impl Engine {
         on_json: Option<crate::restic::OnJson<'_>>,
         source: Option<&Target>,
     ) -> OpResult<i32> {
-        let mut on_text = |text: &str| self.log(op, text, SOURCE_RESTIC);
+        let mut on_text = self.heard(op);
         let outcome = match dir {
             Some(dir) => {
                 self.restic
@@ -1836,7 +1851,7 @@ impl Engine {
         on_json: crate::restic::OnJson<'_>,
         binds: &crate::fssnap::Binds,
     ) -> OpResult<i32> {
-        let mut on_text = |text: &str| self.log(op, text, SOURCE_RESTIC);
+        let mut on_text = self.heard(op);
         let outcome = self
             .restic
             .run_bound(target, args, Some(on_json), Some(&mut on_text), binds, &op.cancel)
@@ -2160,6 +2175,8 @@ fn maintenance_target(
                 };
                 kept.insert(storage.rclone_variable(name), value.clone());
             }
+            // This login may delete: what goes now is not hidden.
+            target.hides = false;
         }
         _ => return Err(invalid("append_only_not_here")),
     }

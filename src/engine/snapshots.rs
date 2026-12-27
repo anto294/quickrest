@@ -88,7 +88,7 @@ impl Engine {
             format!("--keep-tag={PIN_TAG}"),
         ];
         args.extend(plan.retention.args());
-        let mut on_text = |text: &str| self.log(op, text, SOURCE_RESTIC);
+        let mut on_text = self.heard(op);
         let outcome = self
             .restic
             .run(target, &args, None, Some(&mut on_text), None, true, &op.cancel)

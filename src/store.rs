@@ -380,6 +380,8 @@ impl Store {
     /// target, opened with this key: one not known here yet.
     pub fn target_opened(&self, repo: &Repo, vault: &Vault, password: &str) -> Target {
         let limits = config::limits_now(repo, minute_of_day());
+        let config = self.config();
+        let storage = config.storage(&repo.storage);
         Target {
             url: repo.url.clone(),
             password: password.to_string(),
@@ -390,13 +392,10 @@ impl Store {
             limit_download: limits.download,
             pack_size: repo.pack_size,
             bwlimit: limits.rclone,
-            ca_cert: self
-                .config()
-                .storage(&repo.storage)
-                .map(|s| self.ca_file(s))
-                .unwrap_or_default(),
+            ca_cert: storage.map(|s| self.ca_file(s)).unwrap_or_default(),
             low_priority: false,
             asked: false,
+            hides: storage.is_some_and(config::Storage::hides),
         }
     }
 

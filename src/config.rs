@@ -788,6 +788,21 @@ impl Storage {
         providers::find(&self.rclone_type).map_or("", |kind| kind.first_folder.as_str())
     }
 
+    /// Whether what is deleted here is hidden instead: a key of Backblaze B2 that may not delete a file may
+    /// hide it, and restic's own locks have to go from an append-only storage too.
+    pub fn hides(&self) -> bool {
+        self.append_only && self.rclone_type == "b2"
+    }
+
+    /// Its options as rclone has them.
+    fn options_there(&self) -> BTreeMap<String, String> {
+        let mut options = self.options.clone();
+        if self.hides() {
+            options.remove("hard_delete");
+        }
+        options
+    }
+
     /// The variable that rclone reads an option of this storage from, before what rclone.conf says.
     pub fn rclone_variable(&self, option: &str) -> String {
         format!(
@@ -1248,7 +1263,7 @@ impl Config {
                 id: s.id.clone(),
                 name: s.id.clone(),
                 kind: s.rclone_type.clone(),
-                options: s.options.clone(),
+                options: s.options_there(),
                 secret_names: s.secret_names.clone(),
                 ca_cert: !s.ca_cert.is_empty(),
             })
@@ -4051,5 +4066,22 @@ mod tests {
         assert_eq!(problems[2].field, "storages.ssss0000.name");
         assert_eq!(from_json(&json!(1)).1.len(), 1);
         assert_eq!(new_id().len(), 8);
+    }
+
+    /// A key of Backblaze B2 that may not delete a file may hide it: on an append-only storage restic's own locks
+    /// go so, whatever its options say. Any other storage is as they say.
+    #[test]
+    fn an_append_only_storage_of_backblaze_hides() {
+        let there = |kind: &str, append_only: bool| {
+            let document = json!({"name": "Cloud", "kind": "rclone", "rclone_type": kind, "options": {"hard_delete": "true"}, "append_only": append_only});
+            let storage = storage_from_json(&document, "cccc0000", None).unwrap();
+            let hides = storage.hides();
+            assert_eq!(storage.options["hard_delete"], "true");
+            let config = Config::new(Settings::default(), vec![storage], Vec::new());
+            (hides, config.remotes[0].options.contains_key("hard_delete"))
+        };
+        assert_eq!(there("b2", false), (false, true));
+        assert_eq!(there("b2", true), (true, false));
+        assert_eq!(there("jottacloud", true), (false, true));
     }
 }

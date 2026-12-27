@@ -232,8 +232,13 @@ EXTRA_OPTIONS = {
     ],
 }
 
-# Options the page shows among the advanced ones, since quickrest sets them itself.
-SET_BY_QUICKREST = {("jottacloud", "client_id"), ("jottacloud", "client_secret")}
+# Options the page shows among the advanced ones, since quickrest sets them itself, or restic does.
+SET_BY_QUICKREST = {("b2", "hard_delete"), ("jottacloud", "client_id"), ("jottacloud", "client_secret")}
+
+# What is said of an option in the place of rclone's words, where they are not so here.
+OWN_HELP = {
+    ("b2", "hard_delete"): "Without effect here: restic deletes for good on Backblaze B2, and on an append-only storage its locks are hidden.",
+}
 
 # Defaults rclone takes from the machine that runs this script (the current user): left
 # out, so the file is the same wherever it is built. At run time rclone runs as root.
@@ -289,7 +294,7 @@ def option_of(option, presets, kind):
     """The page's description of an option of a backend (kind); presets are its PRESETS."""
     found = {
         "name": option["Name"],
-        "help": first_paragraph(option.get("Help")),
+        "help": OWN_HELP.get((kind, option["Name"])) or first_paragraph(option.get("Help")),
         "type": option.get("Type") or "string",
     }
     if option.get("DefaultStr") and (kind, option["Name"]) not in MACHINE_DEFAULTS:
