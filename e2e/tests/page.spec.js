@@ -4060,6 +4060,19 @@ test("with the storage of a plan lost the page says how a copy takes its place",
   await expect(page.locator("#alerts-button")).toBeFocused();
   await page.keyboard.press("Enter");
   await expect(place).toBeVisible();
+  // A restore from the copy, where the files were: nothing can be backed up first, and it says why.
+  const backUpFirst = page.getByRole("switch", { name: /^Back up first/ });
+  const restoreFrom = (repo) => page.evaluate((id) => {
+    const [plan] = STATE.config.plans;
+    openDialog("Restore", restoreBox(id || plan.id, { id: "0".repeat(64) }, () => [plan.paths[0]], closeDialog, { into: "in_place", existing: "replace" }));
+  }, repo);
+  await restoreFrom("copyone1");
+  await expect(backUpFirst).not.toBeChecked();
+  await expect(page.getByRole("dialog").getByText("The plan's own repository cannot be used now, so nothing can be backed up")).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  await restoreFrom("");
+  await expect(backUpFirst).toBeChecked();
+  await page.keyboard.press("Escape");
   copy = "failed";
   await page.reload();
   const again = page.getByText("If its storage is reachable and the folder was emptied, create it again");

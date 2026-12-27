@@ -3484,6 +3484,52 @@ async fn a_repository_out_of_reach_says_why_without_waiting_for_restic() {
     core.stop.cancel();
 }
 
+/// A backup asked before a restore from a copy goes to the plan's own repository: with that one lost, as when
+/// one restores from a copy, the answer says so at once, and nothing is queued. Not when there is nothing to
+/// back up.
+#[tokio::test]
+async fn a_backup_asked_before_a_restore_from_a_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let (socket, store) = (&core.socket, &core.parts.store);
+    let disk = crate::store::tests::local_storage(store, dir.path(), "disk").await;
+    let far = crate::store::tests::local_storage(store, dir.path(), "far").await;
+    let docs = dir.path().join("data/docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("a.txt"), "one").unwrap();
+    let document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [docs], "replicas": [{"storage": far, "path": "copy"}]});
+    let (_, _, made) = call(socket, "POST", "/api/v1/plans", &[], &document.to_string()).await;
+    let made = parsed(&made)["plan"].clone();
+    let (plan, copy) = (made["id"].as_str().unwrap(), made["replicas"][0]["id"].as_str().unwrap());
+    idle(&core).await;
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await.0,
+        202
+    );
+    idle(&core).await;
+    let (_, _, listed) = call(socket, "GET", &format!("/api/v1/repos/{copy}/snapshots"), &[], "").await;
+    let snapshot = parsed(&listed)[0]["id"].clone();
+    let restore = async |first: bool| {
+        let body =
+            json!({"snapshot": snapshot, "paths": [docs], "into": "in_place", "existing": "replace", "backup_first": first});
+        let path = format!("/api/v1/repos/{copy}/restore");
+        let (status, _, body) = call(socket, "POST", &path, &[(HEADER_REAUTH, "1")], &body.to_string()).await;
+        let queued = core.parts.engine.active_count();
+        idle(&core).await;
+        (status, parsed(&body), queued)
+    };
+    assert_eq!(restore(true).await.0, 202);
+    std::fs::rename(dir.path().join("repos/disk/docs"), dir.path().join("gone")).unwrap();
+    let (status, told, queued) = restore(true).await;
+    assert_eq!((status, &told["error"], queued), (409, &json!("restore_no_backup_first"), 0));
+    assert_eq!(told["problems"][0]["code"], "repo_missing", "{told}");
+    assert_eq!(told["problems"][0]["field"], store.config().repo(plan).unwrap().name);
+    assert_eq!(restore(false).await.0, 202);
+    std::fs::remove_dir_all(&docs).unwrap();
+    assert_eq!(restore(true).await.0, 202);
+    assert_eq!(std::fs::read_to_string(docs.join("a.txt")).unwrap(), "one");
+}
+
 /// The storage of a plan is lost: a copy takes the place of its repository, once it is seen that it has
 /// something. What was seen of the copy is said of the plan from then on; the repository of before stays as
 /// a copy, which each backup fills again, or is left out of the plan.

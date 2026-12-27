@@ -423,6 +423,13 @@ impl Engine {
         Ok(runs)
     }
 
+    /// Whether none of the folders of a plan is there.
+    pub async fn nothing_there(&self, plan: &Plan) -> bool {
+        let folders = plan.paths.clone();
+        let look = move || folders.iter().all(|folder| std::fs::symlink_metadata(folder).is_err());
+        tokio::task::spawn_blocking(look).await.unwrap_or(false)
+    }
+
     /// Back up plan and wait for it, before a restore in place writes over its files; a
     /// backup of the plan queued or running already is waited for instead. Its snapshot goes
     /// to the restore's summary: restoring that one in place undoes the restore.
@@ -431,9 +438,7 @@ impl Engine {
     /// is the empty folder of a disk that is away: the restore can take nothing away then.
     async fn backup_before(self: &Arc<Self>, op: &Operation, plan: &Plan) -> OpResult<()> {
         let nothing = |why: &str| self.log(op, &format!("Nothing to back up first: {why}"), SOURCE_QUICKREST);
-        let folders = plan.paths.clone();
-        let there = move || folders.iter().any(|folder| std::fs::symlink_metadata(folder).is_ok());
-        if !tokio::task::spawn_blocking(there).await.unwrap_or(true) {
+        if self.nothing_there(plan).await {
             nothing("none of the plan's folders is there");
             return Ok(());
         }

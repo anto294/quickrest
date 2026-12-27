@@ -9,7 +9,7 @@ use super::{
     PLAN_TAG_PREFIX, Parts, Path, Query, RESTORE, Response, ResticError, SNAPSHOT_LIST_MAX_AGE, SOURCE_AUDIT,
     SOURCE_QUICKREST, State, Value, append_only, blocking, clean_path, error, error_with, header, header_name, header_text,
     history, json, latest_filter, paths, query, read_json, read_repo, repo_plan, repo_target, restic_error, run_error,
-    snapshot_id, submit, utf8_percent_encode,
+    snapshot_id, submit, test_and_record, utf8_percent_encode,
 };
 use crate::clock::younger;
 use crate::deletions::SHORT_ID;
@@ -520,6 +520,29 @@ async fn restore_asked(parts: &Parts, id: &str, body: &Bytes) -> Result<Request,
 }
 
 // ---------------------------
+//   no_backup_first
+// ---------------------------
+/// Why the backup asked before a restore from a copy cannot be made: the repository of the plan cannot be
+/// used now, as when its storage is lost, which is what one restores from a copy for. Asked of it here, in a
+/// moment: that backup would go on trying for minutes, with somebody who waits.
+async fn no_backup_first(parts: &Arc<Parts>, id: &str) -> Option<Response> {
+    let config = parts.store.config();
+    let copy = config.repo(id).filter(|repo| repo.id != repo.plan)?;
+    let (plan, main) = (config.plan(&copy.plan)?, config.repo(&copy.plan)?);
+    if parts.engine.nothing_there(plan).await {
+        return None;
+    }
+    let tested = test_and_record(parts, &main.id, false).await;
+    let code = match tested["waiting"].as_str() {
+        Some(waiting) => waiting,
+        None if tested["state"] == "ok" => return None,
+        None => tested["code"].as_str().unwrap_or("restic_failed"),
+    };
+    let problem = json!([{"field": main.name, "code": code, "params": tested["params"]}]);
+    Some(error_with(409, "restore_no_backup_first", &problem))
+}
+
+// ---------------------------
 //   post_restore
 // ---------------------------
 /// Queue a restore of paths of a snapshot (restoring.rs): into a new folder, into a
@@ -538,6 +561,11 @@ pub(super) async fn post_restore(State(app): State<App>, Path(id): Path<String>,
     if request.writes_over() {
         if headers.get(HEADER_REAUTH).is_none_or(|v| v != "1") {
             return error(403, "reauth_required");
+        }
+        if request.backup_first
+            && let Some(refused) = no_backup_first(parts, &id).await
+        {
+            return refused;
         }
         let name = parts.store.config().repo(&id).map(|r| r.name.clone()).unwrap_or_default();
         parts.logs.add(
