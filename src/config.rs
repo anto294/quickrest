@@ -788,6 +788,15 @@ impl Storage {
         providers::find(&self.rclone_type).map_or("", |kind| kind.first_folder.as_str())
     }
 
+    /// The variable that rclone reads an option of this storage from, before what rclone.conf says.
+    pub fn rclone_variable(&self, option: &str) -> String {
+        format!(
+            "RCLONE_CONFIG_{}_{}",
+            self.id.to_ascii_uppercase(),
+            option.to_ascii_uppercase()
+        )
+    }
+
     /// What restic is given as the repository at path (clean) inside this storage.
     pub fn repo_url(&self, path: &str) -> String {
         match self.kind.as_str() {

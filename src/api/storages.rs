@@ -2,6 +2,8 @@
 //! or a person through a browser), their certificates, the repositories already in them and
 //! their folders.
 
+use std::collections::BTreeMap;
+
 use super::{
     App, Arc, Bytes, CONFIG_TAG, CancellationToken, FOLDER_LIMIT, Failure, HashMap, ID, IntoResponse, JOTTACLOUD, Json,
     LOGIN_TOKEN, PLAN_TAG_PREFIX, PROBE_NAMES, Parts, Path, Query, Redactor, Response, SOURCE_RCLONE, State, StatusCode,
@@ -717,6 +719,7 @@ pub(super) async fn post_probe_repository(State(app): State<App>, Path(id): Path
         url,
         password: password.to_string(),
         env: parts.store.vault().storage_secrets(&storage.id, &storage.env_names()),
+        plain: BTreeMap::new(),
         options: Vec::new(),
         limit_upload: storage.limit_upload,
         limit_download: storage.limit_download,

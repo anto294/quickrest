@@ -2150,19 +2150,15 @@ fn maintenance_target(
         }
         "rclone" => {
             let provider = crate::providers::find(&storage.rclone_type).ok_or_else(|| invalid("storage_unknown"))?;
-            let allowed: Vec<&str> = provider.plain().into_iter().chain(provider.secrets()).collect();
+            let (plain, secrets) = (provider.plain(), provider.secrets());
             for (name, value) in login {
-                if !allowed.contains(&name.as_str()) {
-                    return Err(invalid("option_not_allowed"));
-                }
-                target.env.insert(
-                    format!(
-                        "RCLONE_CONFIG_{}_{}",
-                        storage.id.to_ascii_uppercase(),
-                        name.to_ascii_uppercase()
-                    ),
-                    value.clone(),
-                );
+                // Only a secret is hidden in the log: the name of a user is in the paths of the files too.
+                let kept = match name.as_str() {
+                    secret if secrets.contains(&secret) => &mut target.env,
+                    shown if plain.contains(&shown) => &mut target.plain,
+                    _ => return Err(invalid("option_not_allowed")),
+                };
+                kept.insert(storage.rclone_variable(name), value.clone());
             }
         }
         _ => return Err(invalid("append_only_not_here")),

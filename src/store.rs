@@ -384,6 +384,7 @@ impl Store {
             url: repo.url.clone(),
             password: password.to_string(),
             env: vault.storage_secrets(&repo.storage, &repo.env_names),
+            plain: BTreeMap::new(),
             options: config::connections_option(&repo.url, repo.connections).into_iter().collect(),
             limit_upload: limits.upload,
             limit_download: limits.download,

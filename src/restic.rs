@@ -311,8 +311,10 @@ pub struct Target {
     pub url: String,
     /// RESTIC_PASSWORD.
     pub password: String,
-    /// The backend variables.
+    /// The backend variables that hold its secrets: a log hides their values.
     pub env: BTreeMap<String, String>,
+    /// Those that hold none.
+    pub plain: BTreeMap<String, String>,
     /// Extra "-o" options (sftp's ssh arguments), made by config::backend_options.
     pub options: Vec<String>,
     /// KiB/s, 0 for none.
@@ -626,6 +628,7 @@ impl Restic {
     pub fn environment(&self, target: &Target, source: Option<&Target>) -> BTreeMap<String, String> {
         let mut env = self.base_env.clone();
         env.extend(target.env.clone());
+        env.extend(target.plain.clone());
         env.insert("RESTIC_REPOSITORY".into(), target.url.clone());
         env.insert("RESTIC_PASSWORD".into(), target.password.clone());
         // rclone, started by restic, reads its timetable from the environment it inherits.
@@ -639,6 +642,7 @@ impl Restic {
         }
         if let Some(source) = source {
             env.extend(source.env.clone());
+            env.extend(source.plain.clone());
             env.insert("RESTIC_FROM_REPOSITORY".into(), source.url.clone());
             env.insert("RESTIC_FROM_PASSWORD".into(), source.password.clone());
         }
@@ -1599,12 +1603,15 @@ pub mod tests {
             url: "/s".into(),
             password: "p2".into(),
             env: [("A".to_string(), "1".to_string())].into_iter().collect(),
+            plain: [("B".to_string(), "from-here".to_string())].into_iter().collect(),
             ..Target::default()
         };
         let env = restic.environment(&to, Some(&from));
         assert_eq!(env["RESTIC_REPOSITORY"], "/r");
         assert_eq!(env["RESTIC_FROM_PASSWORD"], "p2");
-        assert_eq!(env["A"], "1");
+        assert_eq!((env["A"].as_str(), env["B"].as_str()), ("1", "from-here"));
+        assert_eq!(restic.environment(&from, None)["B"], "from-here");
+        assert_eq!(from.secrets(), ["p2", "1"]);
         assert_eq!(env["PATH"], "/bin");
         assert!(!env.contains_key("RCLONE_BWLIMIT"));
         // rclone's timetable goes in its environment, and is not hidden as a secret.

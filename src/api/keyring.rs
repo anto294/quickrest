@@ -1,6 +1,8 @@
 //! The keys: the global key, a repository's own, revealing one, and the recovery kit and
 //! what it brings back.
 
+use std::collections::BTreeMap;
+
 use futures_util::StreamExt as _;
 use tokio::time::Instant;
 
@@ -366,6 +368,7 @@ async fn last_saved(
         url: storage.repo_url(&path),
         password: key.to_string(),
         env: parts.store.vault().storage_secrets(&storage.id, &storage.env_names()),
+        plain: BTreeMap::new(),
         options: Vec::new(),
         limit_upload: storage.limit_upload,
         limit_download: storage.limit_download,

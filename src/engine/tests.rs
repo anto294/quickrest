@@ -5176,6 +5176,11 @@ async fn maintains_append_only_storages() {
         (typed["user"].as_str(), typed["pass"].as_str()),
         ("admin", "obscured-2retnuh")
     );
+    // The name of who logs in may be that of a folder: the log hides the password alone.
+    let mut target = Target::default();
+    maintenance_target(&sftp, &repo, &mut target, None, &typed).unwrap();
+    assert_eq!(target.plain["RCLONE_CONFIG_SFTP0000_USER"], "admin");
+    assert_eq!(target.secrets(), ["", "obscured-2retnuh"]);
     let typed = engine
         .maintenance_login(&storage, login(&[("secret_access_key", "s")]))
         .await
