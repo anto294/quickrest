@@ -69,8 +69,9 @@ first time only.
   check and a deletion have it alone: one that is due while others use it moves after them. Whoever
   looks at a snapshot or restores never waits for one that has not begun; while one runs, a restore
   says which it waits for. While a plan is restored, or somebody [downloads](restore.md#download-at-once-or-prepared-first)
-  from it, none of its snapshots is removed: the retention is left to the next backup, a deletion whose
-  delay is over to the hour after.
+  from it, its backups go on, before a prune or a check that waits for the end of that; and none of its
+  snapshots is removed: the retention is left to the next backup, a deletion whose delay is over to the
+  hour after.
 - **Already queued:** a run due while the same run is queued, or is reading the files, is skipped.
 - **Long copies:** the first copy to a server far away may last for days. The backups of the plan go
   on meanwhile, when there is [room](storages.md#concurrency-and-limits) for both, and what they made

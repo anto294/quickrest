@@ -4121,6 +4121,49 @@ async fn a_long_download_keeps_nobody_from_looking() {
     assert!(!downloaded());
 }
 
+/// A download that is left paused in the browser, which keeps its connection, ends after a while: restic is stopped
+/// and the repository is free, for a prune that waits for it.
+#[tokio::test]
+async fn a_download_left_paused_ends() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let data = dir.path().join("data");
+    // More than what the connection holds by itself.
+    let whole = 32 << 20;
+    std::fs::File::create(data.join("film")).unwrap().set_len(whole).unwrap();
+    let document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [data]}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    idle(&core).await;
+    call(socket, "POST", &format!("/api/v1/plans/{id}/run"), &[], "").await;
+    idle(&core).await;
+    let mut download = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let path = format!("/api/v1/repos/{id}/download?snapshot=latest&path={}/film", data.display());
+    let request = format!("GET {path} HTTP/1.1\r\nhost: core\r\nconnection: close\r\n\r\n");
+    download.write_all(request.as_bytes()).await.unwrap();
+    let mut begun = [0; 12];
+    download.read_exact(&mut begun).await.unwrap();
+    assert_eq!(&begun, b"HTTP/1.1 200");
+    let downloaded = || core.parts.engine.turns(&id).is_downloaded();
+    assert!(downloaded());
+    for _ in 0..200 {
+        if !downloaded() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!downloaded(), "nobody took it");
+    let said = |line: &crate::procs::LogLine| line.text.contains("stood still for an hour");
+    assert!(core.parts.logs.since(0).iter().any(said));
+    // Who goes on later does not take what there is for the whole.
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), download.read_to_end(&mut rest)).await;
+    assert!((rest.len() as u64) < whole && !rest.ends_with(b"0\r\n\r\n"), "{}", rest.len());
+}
+
 /// A change is finished, and has its line in the audit log, though who asked went away; what
 /// only looks stops instead, and leaves its place to the next.
 #[tokio::test]

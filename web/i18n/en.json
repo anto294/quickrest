@@ -1313,6 +1313,7 @@
   "phase.size": "Measuring",
   "phase.snapshot": "Taking a snapshot",
   "phase.waits_archive": "Waiting for another file to be prepared",
+  "phase.waits_download": "Waiting for a download from it to end",
   "phase.waits_plan": "Waiting for another operation of this plan to end",
   "phase.waits_repository": "Waiting for an operation that has the repository alone",
   "plan.all_states": "Every state",

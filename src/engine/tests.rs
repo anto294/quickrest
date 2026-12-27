@@ -2255,6 +2255,42 @@ async fn what_removes_snapshots_does_not_wait_for_a_restore() {
     assert_eq!(soon(&restore).await.0, SUCCESS);
 }
 
+/// A download from the page may be left halfway in a browser for days: a prune that becomes due waits for its end,
+/// and says so, while the backups of the plan go on.
+#[tokio::test]
+async fn a_download_left_halfway_stops_no_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let download = engine.turns(&repo).share_first().await.of_a_download();
+    let prune = engine.submit(PRUNE, &repo, None, "schedule", Value::Null).await.unwrap();
+    while lock(&prune.state).phase != "waits_download" {
+        assert_eq!(prune.status(), QUEUED, "{}", prune.with_log());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for _ in 0..2 {
+        let backup = engine.submit(BACKUP, &repo, Some(&plan), "schedule", Value::Null).await;
+        let (status, told) = soon(&backup.unwrap()).await;
+        assert_eq!((status.as_str(), prune.status().as_str()), (SUCCESS, QUEUED), "{told}");
+    }
+    // Once it is over, what the prune waits for is an operation again, that one can see.
+    let other = engine.turns(&repo).share().await;
+    drop(download);
+    while lock(&prune.state).phase == "waits_download" {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!((prune.status().as_str(), lock(&prune.state).phase.as_str()), (QUEUED, ""));
+    drop(other);
+    let (status, told) = soon(&prune).await;
+    assert_eq!(status, SUCCESS, "{told}");
+    let said = told["log"].to_string();
+    assert_eq!(
+        said.matches("Waiting for a download from this repository to end").count(),
+        1,
+        "{said}"
+    );
+}
+
 /// A plan backing up a folder of a storage: downloaded into its local copy, the copy backed
 /// up; an empty copy fails; a copy not kept is removed after the backup.
 #[tokio::test]

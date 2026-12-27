@@ -9,10 +9,10 @@
 //! - a lock per repository: operations that only add or read (backup, copy into it, restore,
 //!   stats) share it; those that remove or rewrite (forget, prune, check, unlock, key change)
 //!   take it alone, and once one waits, new sharers wait behind it, but for a restore and
-//!   whatever else somebody waits for (turns.rs). restic has locks of its
-//!   own; this keeps quickrest from starting what restic would make wait or refuse. Two
-//!   locks are always taken in the order of the repositories' IDs, so a copy between two
-//!   repositories can never wait on another going the other way;
+//!   whatever else somebody waits for, and for all of them while that lasts (turns.rs).
+//!   restic has locks of its own; this keeps quickrest from starting what restic would make
+//!   wait or refuse. Two locks are always taken in the order of the repositories' IDs, so a
+//!   copy between two repositories can never wait on another going the other way;
 //! - places for the heavy ones (backup, prune, check): one of the storage's max_concurrent
 //!   (of each storage, for a copy between two), then one of settings.max_concurrent, so
 //!   neither a storage nor the host is swamped; a restore or a listing never waits behind
@@ -1694,12 +1694,28 @@ impl Engine {
         }
     }
 
-    /// Have a repository alone.
+    /// Have a repository alone. While a download straight from the page keeps it from that the operation says so:
+    /// a download is not among the operations, where one would look for what this one waits for.
     async fn exclusive(&self, op: &Operation, repo: &str) -> OpResult<Exclusive> {
         let turns = self.turns(repo);
-        tokio::select! {
-            guard = turns.alone(op.id) => Ok(guard),
-            () = op.cancel.cancelled() => Err(OpError::Cancelled),
+        let mut turn = std::pin::pin!(turns.alone(op.id));
+        let phase = lock(&op.state).phase.clone();
+        let mut told = false;
+        loop {
+            tokio::select! {
+                guard = &mut turn => {
+                    op.phase(&phase);
+                    return Ok(guard);
+                }
+                () = op.cancel.cancelled() => return Err(OpError::Cancelled),
+                () = tokio::time::sleep(TOLD_AFTER) => {}
+            }
+            let downloaded = turns.is_downloaded();
+            op.phase(if downloaded { "waits_download" } else { &phase });
+            if downloaded && !told {
+                told = true;
+                self.log(op, "Waiting for a download from this repository to end", SOURCE_QUICKREST);
+            }
         }
     }
 

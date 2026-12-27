@@ -2,6 +2,7 @@
 //! restores, deletions, pins, the delayed deletions, maintenance with a login typed for it,
 //! and finding a file by its name.
 
+use super::idle::{IDLE, while_taken};
 use super::{
     ADOPT, App, Arc, AsyncReadExt, Body, Bytes, CONFIG_TAG, CancellationToken, DOWNLOAD_CHUNK, DUMP, EXIT_OK, FIND_BATCH,
     FIND_PATTERN_MAX, FIND_TIME, FORGET, FORGET_MAX, HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, HashMap, HeaderMap,
@@ -430,6 +431,15 @@ pub(super) async fn get_download(
     // The answer has begun when it fails: only the log can still say why.
     let logs = Arc::clone(&parts.logs);
     let asked = format!("{path:?} from {repo}");
+    let stood_still = {
+        let (logs, asked) = (Arc::clone(&logs), asked.clone());
+        move || {
+            logs.add(
+                SOURCE_QUICKREST,
+                &format!("The download of {asked} stood still for an hour, as one that is paused does: it is over"),
+            );
+        }
+    };
     let broke_off = async move |code: i32| {
         let text = redact.apply(&String::from_utf8_lossy(&errors.await.unwrap_or_default()));
         logs.add(
@@ -480,7 +490,11 @@ pub(super) async fn get_download(
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
     // An empty file: restic has ended, and there is nothing more to read or to wait for.
-    let body = if empty { Body::empty() } else { Body::from_stream(stream) };
+    let body = if empty {
+        Body::empty()
+    } else {
+        Body::from_stream(while_taken(stream, IDLE, stood_still))
+    };
     (headers, body).into_response()
 }
 
