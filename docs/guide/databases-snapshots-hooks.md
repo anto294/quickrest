@@ -119,7 +119,7 @@ A plan can run programs at five moments:
 
 | Hook | When | Its failure |
 |---|---|---|
-| Before the backup | before restic starts | stops the backup, which is reported as failed (and the failure hook runs) |
+| Before the backup | once the backup has [its turn](schedules-and-retention.md#how-runs-share-the-machine), before restic starts | stops the backup, which is reported as failed (and the failure hook runs) |
 | After a backup | after a backup that went well (with or without warnings), its retention and its copies | the operation ends as failed |
 | After a failure | after a failed or cancelled backup (a failed before hook included) | written in the log; the operation stays failed |
 | Before a restore in place | before a restore writes files back [where they were](restore.md#restore) (after its own backup, when one is taken first) | stops the restore: nothing is written (the hook after it still runs) |

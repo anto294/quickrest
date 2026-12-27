@@ -3116,6 +3116,41 @@ async fn a_restore_goes_before_a_check_that_waits() {
     }
 }
 
+/// The plan's own command, which may stop what uses the files, runs once the turn of the backup has come, and
+/// the plan is backed up as it is then.
+#[tokio::test]
+async fn the_command_before_a_backup_waits_for_its_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let hooks = dir.path().join("hooks");
+    std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ran = dir.path().join("ran");
+    program(&hooks.join("stop.sh"), &format!("#!/bin/sh\ntouch {}\n", ran.display()));
+    let more = dir.path().join("data/more");
+    std::fs::create_dir_all(&more).unwrap();
+    std::fs::write(more.join("b.txt"), "more").unwrap();
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["hooks"] = json!({"before": "stop.sh"});
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    engine.store.save_settings(&json!({"max_concurrent": 1})).await.unwrap();
+    engine.resize();
+    let never = CancellationToken::new();
+    let place = engine.slot(BACKUP, &[], &never).await.unwrap();
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan), "schedule", Value::Null)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!((op.status().as_str(), ran.exists()), (QUEUED, false), "{}", op.with_log());
+    document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["paths"].as_array_mut().unwrap().push(json!(more));
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    drop(place);
+    let (status, told) = soon(&op).await;
+    assert_eq!((status.as_str(), ran.exists()), (SUCCESS, true), "{told}");
+    assert_eq!(told["summary"]["total_files_processed"], 3, "{told}");
+}
+
 #[tokio::test]
 async fn a_restore_in_place_runs_its_hooks_and_holds_the_backups() {
     let dir = tempfile::tempdir().unwrap();
@@ -3299,12 +3334,9 @@ async fn operations_use_the_key_of_their_turn() {
     ] {
         waiting.push(engine.submit(kind, &repo, None, "manual", params).await.unwrap());
     }
-    waiting.push(
-        engine
-            .submit(FORGET, &repo, Some(&plan), "manual", Value::Null)
-            .await
-            .unwrap(),
-    );
+    for kind in [FORGET, BACKUP] {
+        waiting.push(engine.submit(kind, &repo, Some(&plan), "manual", Value::Null).await.unwrap());
+    }
     tokio::time::sleep(Duration::from_millis(100)).await;
     drop(held);
     let report = change.await.unwrap().unwrap();
@@ -3313,7 +3345,8 @@ async fn operations_use_the_key_of_their_turn() {
         op.finished().await;
         assert_eq!(op.status(), SUCCESS, "{} {:?}", op.kind, op.with_log());
     }
-    // A backup in its first hook, with a copy: both keys change before it goes on.
+    // A backup in its first hook, with a copy: the key of the copy changes before it goes on, and that of its
+    // own repository, which it has already, does not.
     let hook = dir.path().join("hooks/wait.sh");
     std::fs::set_permissions(dir.path().join("hooks"), std::fs::Permissions::from_mode(0o755)).unwrap();
     let go = dir.path().join("go");
@@ -3339,9 +3372,9 @@ async fn operations_use_the_key_of_their_turn() {
     while backup.public()["progress"]["phase"] != "before_hook" {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    for id in [&repo, &copy] {
+    for (id, changes) in [(&copy, true), (&repo, false)] {
         let report = keys::change_repo(&engine, id, false, Some("third-key-1234")).await.unwrap();
-        assert_eq!(report["repos"][0]["ok"], true, "{report}");
+        assert_eq!(report["repos"][0]["ok"], changes, "{report}");
     }
     std::fs::write(&go, "").unwrap();
     backup.finished().await;

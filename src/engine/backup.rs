@@ -11,9 +11,9 @@ use super::stands::{INCOMPLETE, Looked, Stood};
 use super::{
     Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CancellationToken, Duration, EXIT_INCOMPLETE, EXIT_NO_REPO,
     EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, FileErrors, HOOK_TIMEOUT, MISSING_NAMED, OpError, OpResult,
-    Operation, PathBuf, Plan, QUEUED, RETENTION_WAITS, Redactor, Repo, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC,
-    SUCCESS, SUMMARY_KEYS, Stage, Target, Value, WARNING, config, config_mark, download_progress, estimate_of_summary,
-    history, json, lock, paths, pick, progress_of, recovery,
+    Operation, OwnedSemaphorePermit, PathBuf, Plan, QUEUED, RETENTION_WAITS, Redactor, Repo, SOURCE_QUICKREST, SOURCE_RCLONE,
+    SOURCE_RESTIC, SUCCESS, SUMMARY_KEYS, Shared, Stage, Target, Value, WARNING, config, config_mark, download_progress,
+    estimate_of_summary, history, json, lock, paths, pick, progress_of, recovery,
 };
 use crate::ground::Stand;
 use crate::history::LACKS;
@@ -79,11 +79,14 @@ impl Before {
     }
 }
 
+/// The turn of a backup: its places, and the repository shared.
+type Turn = (Vec<OwnedSemaphorePermit>, Vec<Shared>);
+
 impl Engine {
     // ---- backup ----
 
-    /// A backup with its hooks, retention and replicas.
-    pub(super) async fn backup(&self, op: &Operation) -> OpResult<()> {
+    /// The plan of a backup as it is now, checked again, with its repository.
+    async fn planned(&self, op: &Operation) -> OpResult<(Plan, Repo, Target)> {
         let config = self.store.config();
         let plan = config
             .plan(op.plan.as_deref().unwrap_or_default())
@@ -106,8 +109,33 @@ impl Engine {
         }
         let (repo, mut target) = self.repo(&plan.id)?;
         target.low_priority = plan.low_priority;
+        Ok((plan, repo, target))
+    }
+
+    /// The turn of a backup on its repository, with a place of its storage and one of the node: these are for
+    /// those that nobody waits for.
+    async fn turn(&self, op: &Operation, repo: &Repo) -> OpResult<Turn> {
+        if op.is_for_restore() {
+            return Ok((Vec::new(), vec![self.shared_first(op, &repo.id).await?]));
+        }
+        self.slot_and_shared(BACKUP, &[&repo.storage], &[&repo.id], &op.cancel).await
+    }
+
+    /// A backup with its hooks, retention and replicas.
+    pub(super) async fn backup(&self, op: &Operation) -> OpResult<()> {
+        let (plan, repo, _) = self.planned(op).await?;
         // Waits while a restore puts the plan's files back in place.
         let mut files = Some(self.files_shared(&plan.id, &op.cancel).await?);
+        // And for its turn, before anything is done for it: the plan's own command may stop what uses the
+        // files, which would stand still for as long as others are at work. Not when the files come from a
+        // storage, with a place of that one: no place is held while another is waited for.
+        let turn = if plan.source.is_empty() {
+            Some(self.turn(op, &repo).await?)
+        } else {
+            None
+        };
+        // It may have been changed in the meantime.
+        let (plan, repo, target) = self.planned(op).await?;
         self.prepare_backup(op, &plan).await;
         self.ping_start(op).await;
         let result = async {
@@ -122,7 +150,7 @@ impl Engine {
                 self.hook(op, &plan, &repo, &plan.hooks.before, "before", "", &op.cancel, HOOK_TIMEOUT)
                     .await?;
             }
-            let backed = self.backup_with_retries(op, &plan, &repo, &target, &stands).await;
+            let backed = self.backup_with_retries(op, &plan, &repo, &target, &stands, turn).await;
             if !plan.source.is_empty() && !plan.source_keep {
                 self.tidy_copies(Some(&plan.id)).await;
             }
@@ -275,7 +303,7 @@ impl Engine {
 
     /// restic backup, tried again after retry_delay minutes while it fails in a way that may pass; not the
     /// one that a restore waits for, and somebody with it. stands is what the plan's folders stood on
-    /// before its own command.
+    /// before its own command, turn is that of the first try.
     pub(super) async fn backup_with_retries(
         &self,
         op: &Operation,
@@ -283,6 +311,7 @@ impl Engine {
         repo: &Repo,
         target: &Target,
         stands: &BTreeMap<String, Stand>,
+        mut turn: Option<Turn>,
     ) -> OpResult<()> {
         loop {
             let attempt = async {
@@ -291,12 +320,9 @@ impl Engine {
                 } else {
                     Some(self.download(op, plan).await?)
                 };
-                // The places are for those that nobody waits for.
-                let (_slot, _shared) = if op.is_for_restore() {
-                    (Vec::new(), vec![self.shared_first(op, &repo.id).await?])
-                } else {
-                    self.slot_and_shared(BACKUP, &[&repo.storage], &[&repo.id], &op.cancel)
-                        .await?
+                let _turn = match turn.take() {
+                    Some(turn) => turn,
+                    None => self.turn(op, repo).await?,
                 };
                 let target = self.with_key_now(target, &repo.id);
                 self.start(op);
