@@ -2553,6 +2553,16 @@ async fn a_broken_state_is_neither_copied_nor_exported() {
     assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("config_broken")));
     let (status, _, body) = call(socket, "POST", "/api/v1/state/copies", &[], "").await;
     assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("config_broken")));
+    // Nor is a file of configuration as code put in its place, which would take what was there for nothing.
+    let (file, declared) = ("/root/quickrest.yaml", &core.parts.declared);
+    let document = json!({"version": 1, "settings": {"ui_mode": "basic"}});
+    let checked = declared.check(&core.parts, file, &document, None);
+    let applied = declared.once(&core.parts, file, &document, None).await;
+    for told in [checked, applied] {
+        assert_eq!(told["state"], "refused", "{told}");
+        assert!(told["problems"][0].as_str().unwrap().contains("cannot be read"), "{told}");
+    }
+    assert_eq!(std::fs::read_to_string(dir.path().join("config.json")).unwrap(), "{nope");
     core.stop.cancel();
 }
 

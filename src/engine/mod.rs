@@ -1617,9 +1617,14 @@ impl Engine {
     /// not there any more.
     pub async fn expire_archives(&self, now: f64) {
         let Some(archives) = self.archives().cloned() else { return };
-        let config = self.store.config();
-        let hours = config.settings.archive_hours;
-        let expire = move || archives.expire(now, hours, |repo| config.repo(repo).is_some());
+        // Of a configuration that cannot be read nobody knows the plans, nor how long they are kept.
+        let (config, unread) = (self.store.config(), self.store.broken().is_some());
+        let hours = if unread {
+            crate::archives::HOURS_MAX
+        } else {
+            config.settings.archive_hours
+        };
+        let expire = move || archives.expire(now, hours, |repo| unread || config.repo(repo).is_some());
         for (one, deleted) in tokio::task::spawn_blocking(expire).await.unwrap_or_default() {
             let path = crate::text::one_line(&one.path);
             let said = match deleted {

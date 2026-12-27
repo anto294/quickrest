@@ -48,6 +48,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- While the configuration could not be read, as after a power cut that broke its file, the list of the snapshots that wait to be deleted was emptied, with those that somebody had said to **Keep**: once it was put right, the retention would have taken them. They stay, and so do the files ready to download.
 - **On the simple page Google Drive, OneDrive, Dropbox and ten others could not be set up at all**: it said to paste a token into a field that only the advanced page has. Nor could Google Cloud Storage, whose service account key was hidden too. And for six services it told of a command that rclone refuses for them.
 - What a prune deletes on Google Drive went to its trash, and took room there for 30 days more. A new storage deletes it at once; for one that is there turn **use trash** off.
 - The hint for a plan made without a key, in the terminal, told of a file that was then refused: it lacked `version: 1`.

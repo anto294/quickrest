@@ -377,12 +377,14 @@ pub fn is_id(text: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
+    //! Tests, and a file made ready for the tests of other modules.
+
     use super::*;
     use std::io::{Read as _, Write as _};
 
     /// One made ready at a time, with these bytes.
-    fn made(all: &Archives, repo: &str, bytes: &[u8], at: f64) -> Archive {
+    pub fn made(all: &Archives, repo: &str, bytes: &[u8], at: f64) -> Archive {
         let mut part = all.begin().unwrap();
         part.file.take().unwrap().write_all(bytes).unwrap();
         let archive = Archive {
