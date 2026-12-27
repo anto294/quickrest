@@ -2945,6 +2945,19 @@ async fn a_restore_waits_while_the_files_are_read() {
     let (status, told) = soon(&*ask().await).await;
     assert_eq!((status.as_str(), long.status().as_str()), (SUCCESS, RUNNING), "{told}");
     assert!(engine.cancel(long.id).await);
+    // With a command to come after the backup, which may start what uses the files, it waits for that too.
+    let hooks = dir.path().join("hooks");
+    std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program(&hooks.join("starts.sh"), "#!/bin/sh\n");
+    let mut document = serde_json::to_value(engine.store.config().plan(&repo).unwrap()).unwrap();
+    document["hooks"] = json!({"after": "starts.sh"});
+    engine.store.save_plan(Some(&repo), &document).await.unwrap();
+    let long = night().await;
+    phase(&long, "replicas").await;
+    let op = ask().await;
+    phase(&op, "waits_backup").await;
+    assert!(engine.cancel(long.id).await);
+    assert_eq!(soon(&op).await.0, SUCCESS);
 }
 
 #[tokio::test]

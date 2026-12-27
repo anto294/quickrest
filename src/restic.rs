@@ -131,8 +131,7 @@ const SAID: &[(&str, &str)] = &[
     ("directory not empty", "in_the_way"),
 ];
 /// What restic says of a folder that a snapshot does not have, asked to restore from there (`snapshot:folder`).
-static NO_FOLDER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^(Fatal: )?path .+: not found$").expect("a valid pattern"));
+static NO_FOLDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bpath [^"\n]+: not found\b"#).expect("a valid pattern"));
 /// What it says of a snapshot that is not there when it is asked for by its whole ID, as the page does: on
 /// this machine and on a server. By a short one it says that nothing matches (SAID).
 static NO_SNAPSHOT: LazyLock<Regex> = LazyLock::new(|| {
@@ -1506,7 +1505,13 @@ pub mod tests {
             assert_eq!(code_of(1, &format!("{whole}{why}"), "x"), "snapshot_unknown", "{why}");
         }
         assert_eq!(code_of(1, &format!("{whole}ciphertext verification failed"), "x"), "x");
-        assert_eq!(code_of(1, "Fatal: path srv/docs: not found", "x"), "restore_nothing");
+        // As a line of text, and as one of JSON.
+        for said in [
+            "path srv/docs: not found",
+            r#"{"message_type":"exit_error","code":1,"message":"Fatal: path srv/docs: not found"}"#,
+        ] {
+            assert_eq!(code_of(1, said, "x"), "restore_nothing", "{said}");
+        }
         assert_eq!(code_of(1, "exec: \"rclone\": executable file not found", "x"), "x");
         for words in [
             "lstat /srv/docs/a: not a directory",
