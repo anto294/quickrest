@@ -3682,52 +3682,53 @@ async fn a_hold_stops_new_operations() {
     engine.stop().await;
 }
 
-/// A backup that waits for its next try, or for its random delay, goes on at once when somebody asks for a
-/// backup of the plan: what was wrong was put right. Its schedule does not hurry it.
+/// A backup that waits for its next try, or for its random delay, ends when somebody asks for a backup of the
+/// plan, and that one begins at once, with the plan as it is now: what was wrong was put right. Its schedule
+/// does not hurry it; nor is one that goes on ended.
 #[tokio::test]
 async fn asked_for_by_hand_a_backup_waits_no_more() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, repo, plan) = setup(dir.path()).await;
     let says = dir.path().join("says-backup");
     let ask = async |trigger: &str, params: Value| engine.submit(BACKUP, &repo, Some(&plan), trigger, params).await;
-    let hurried = async |op: Arc<Operation>| {
+    let waits = async |op: &Operation, what: &str| {
+        while !op.public()["progress"][what].is_number() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let asked = async |old: Arc<Operation>| {
         assert!(matches!(ask("schedule", Value::Null).await, Err(SubmitError::Duplicate(_))));
-        assert_eq!(ask("manual", Value::Null).await.ok().map(|one| one.id), Some(op.id));
-        tokio::time::timeout(Duration::from_secs(20), op.finished())
-            .await
-            .expect("at once");
-        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
-        assert!(op.with_log()["log"].to_string().contains("Asked for again: it goes on now"));
+        let new = ask("manual", Value::Null).await.ok().unwrap();
+        assert_eq!((old.status(), old.id == new.id), (CANCELLED.to_string(), false));
+        assert!(old.with_log()["log"].to_string().contains("Stopped: asked for again"));
+        new.finished().await;
+        assert_eq!(new.status(), SUCCESS, "{:?}", new.with_log());
     };
     std::fs::write(&says, "Fatal: the server is on fire").unwrap();
     let op = ask("schedule", Value::Null).await.ok().unwrap();
-    while !lock(&op.state).progress.contains_key("retry_at") {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    waits(&op, "retry_at").await;
     std::fs::remove_file(&says).unwrap();
-    hurried(Arc::clone(&op)).await;
-    assert_eq!(op.row().attempt, 2);
-    // Once it goes on it is one like any other: asked for again, it is under way already.
-    std::fs::write(&says, "Fatal: the server is on fire").unwrap();
-    let op = ask("schedule", Value::Null).await.ok().unwrap();
-    while !lock(&op.state).progress.contains_key("retry_at") {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    std::fs::remove_file(&says).unwrap();
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["tags"] = json!(["put-right"]);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    asked(op).await;
+    let target = engine.store.target(engine.store.config().repo(&repo).unwrap(), None).unwrap();
+    let arguments = ["snapshots", "--tag=put-right"];
+    let made = engine
+        .restic
+        .json(&target, &arguments, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(made.as_array().unwrap().len(), 1);
+    let op = ask("schedule", json!({"delay": 600})).await.ok().unwrap();
+    waits(&op, "starts_at").await;
+    asked(op).await;
     let held = engine.repo_lock(&repo).write_owned().await;
-    assert!(ask("manual", Value::Null).await.is_ok());
-    while lock(&op.state).progress.contains_key("retry_at") {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let op = ask("schedule", Value::Null).await.ok().unwrap();
     assert!(matches!(ask("manual", Value::Null).await, Err(SubmitError::Duplicate(_))));
     drop(held);
     op.finished().await;
     assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
-    let op = ask("schedule", json!({"delay": 600})).await.ok().unwrap();
-    while !op.public()["progress"]["starts_at"].is_number() {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    hurried(op).await;
 }
 
 #[tokio::test]

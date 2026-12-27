@@ -406,6 +406,11 @@ pub(super) async fn post_use_copy(State(app): State<App>, Path(id): Path<String>
         Ok(false) => return error(409, "copy_empty"),
         Err(response) => return response,
     }
+    // The backup that found the repository lost waits for its next try, there: it is over.
+    parts
+        .engine
+        .stop_waiting(&plan.id, "a copy takes the place of the repository")
+        .await;
     let changed = {
         let Some(_still) = parts.engine.still(&plan.id).await else {
             return error(409, "plan_busy");
@@ -486,7 +491,7 @@ pub(super) async fn delete_plan(State(app): State<App>, Path(id): Path<String>) 
 //   plan_deleted
 // ---------------------------
 /// Remove a plan (from the page or the file), and what it kept here: its snapshot lists, its
-/// local copy. Its snapshots stay.
+/// local copy. What runs for it ends, but for a restore. Its snapshots stay.
 pub async fn plan_deleted(parts: &Arc<Parts>, id: &str) -> Result<(), StoreError> {
     let repos: Vec<String> = parts
         .store
@@ -497,6 +502,7 @@ pub async fn plan_deleted(parts: &Arc<Parts>, id: &str) -> Result<(), StoreError
         .map(|r| r.id.clone())
         .collect();
     parts.store.delete_plan(id).await?;
+    parts.engine.end_of_plan(id, &repos).await;
     parts.engine.drop_snapshot_lists(repos).await;
     parts.engine.tidy_copies(Some(id)).await;
     Ok(())

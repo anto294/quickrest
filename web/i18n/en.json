@@ -1287,6 +1287,7 @@
   "plan.data_added": "Data added",
   "plan.data_added_title": "Added by each backup",
   "plan.defaults": "The defaults",
+  "plan.delete_running": "What runs for it now is stopped.",
   "plan.delete_text": "The plan goes; its backups stay in the storage, and can be brought back.",
   "plan.delete_title": "Delete {name}?",
   "plan.deleted": "{name} deleted.",

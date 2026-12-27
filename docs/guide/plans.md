@@ -421,7 +421,7 @@ compression), whether it is restorable and when that was tested, and the actions
 | Check now, Prune now, Measure now, Unlock | operator | that operation on a repository |
 | Pause / Resume | admin | turns the schedule off or on |
 | Duplicate | admin | opens a new plan with the choices of this one ([above](#duplicate-a-plan)) |
-| Edit, Delete | admin | deleting the plan leaves its backups in the storage, where they can be brought back |
+| Edit, Delete | admin | deleting the plan stops what runs for it, and leaves its backups in the storage, where they can be brought back |
 | Restic console | admin | restic commands on the plan's repositories ([below](#restic-console)) |
 | Change the key | admin | a new key for a repository |
 | Maintenance with a login… | admin | retention and prune of an append-only storage, with a login that may delete |

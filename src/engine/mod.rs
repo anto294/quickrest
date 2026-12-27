@@ -424,8 +424,6 @@ pub struct Operation {
     state: Mutex<OpState>,
     /// Stops it.
     cancel: CancellationToken,
-    /// Ends a wait for a time to come: its random delay, or the next try of a backup that failed.
-    hurry: tokio::sync::Notify,
     /// True once it ended and was recorded. Set with send_replace: send drops the value
     /// when nobody listens yet, and a wait that starts after the end would never end.
     done: watch::Sender<bool>,
@@ -466,7 +464,7 @@ impl Operation {
         lock(&self.state).row.error_code.clone()
     }
 
-    /// Whether it waits for a time to come (hurry).
+    /// Whether it waits for a time to come: its random delay, or the next try of a backup that failed.
     fn waits_for_a_time(&self) -> bool {
         let state = lock(&self.state);
         state.progress.contains_key("retry_at") || state.extra.contains_key("starts_at")
@@ -892,8 +890,8 @@ impl Engine {
     }
 
     /// Queue an operation; Duplicate when the same one (kind, plan or repository) is queued or running. One
-    /// that waits for a time to come, as a backup for its next try, starts now when somebody asks for it: they
-    /// may have put right what was wrong.
+    /// that waits for a time to come, as a backup for its next try, ends when somebody asks for it: this one
+    /// begins now, with the plan and the storage as they are, where what was wrong may have been put right.
     pub async fn submit(
         self: &Arc<Self>,
         kind: &str,
@@ -904,6 +902,10 @@ impl Engine {
     ) -> Result<Arc<Operation>, SubmitError> {
         if self.closing.load(Ordering::SeqCst) {
             return Err(SubmitError::ShuttingDown);
+        }
+        if trigger == "manual" {
+            let same = |op: &Operation| op.kind == kind && op.repo == repo && op.plan.as_deref() == plan;
+            self.end_waiting(&same, "asked for again").await;
         }
         let _gate = self.gate.read().await;
         if self.held.load(Ordering::SeqCst) {
@@ -918,11 +920,6 @@ impl Engine {
         if let Some(op) = same
             && !op.written().await
         {
-            if trigger == "manual" && op.waits_for_a_time() {
-                self.log(&op, "Asked for again: it goes on now", SOURCE_QUICKREST);
-                op.hurry.notify_one();
-                return Ok(op);
-            }
             return Err(SubmitError::Duplicate(op.public()));
         }
         let row = OpRow {
@@ -958,7 +955,6 @@ impl Engine {
                 log: VecDeque::new(),
             }),
             cancel: CancellationToken::new(),
-            hurry: tokio::sync::Notify::new(),
             done: watch::channel(false).0,
         });
         lock(&self.active).insert(id, Arc::clone(&op));
@@ -1018,6 +1014,33 @@ impl Engine {
     /// another one is under way, or the state is being replaced.
     pub fn change_keys(&self) -> Option<OwnedMutexGuard<()>> {
         Arc::clone(&self.key_changes).try_lock_owned().ok()
+    }
+
+    /// End the operations of a plan that wait for a time to come, as a backup for its next try.
+    pub async fn stop_waiting(&self, plan: &str, why: &str) {
+        self.end_waiting(&|op| op.plan.as_deref() == Some(plan), why).await;
+    }
+
+    /// End those, among some, that wait for a time to come.
+    async fn end_waiting(&self, of_them: &(dyn Fn(&Operation) -> bool + Sync), why: &str) {
+        self.end_those(&|op| of_them(op) && op.waits_for_a_time(), why).await;
+    }
+
+    /// End the operations of a plan that is no more, with these repositories: a first backup would go on
+    /// writing for days. Not a restore, which somebody waits for.
+    pub async fn end_of_plan(&self, plan: &str, repos: &[String]) {
+        let of_it = |op: &Operation| op.plan.as_deref() == Some(plan) || repos.contains(&op.repo);
+        self.end_those(&|op| op.kind != RESTORE && of_it(op), "the plan was deleted")
+            .await;
+    }
+
+    /// End some operations, and wait for their end; their log says why.
+    async fn end_those(&self, those: &(dyn Fn(&Operation) -> bool + Sync), why: &str) {
+        let active: Vec<Arc<Operation>> = lock(&self.active).values().cloned().collect();
+        for op in active.iter().filter(|op| those(op)) {
+            self.log(op, &format!("Stopped: {why}"), SOURCE_QUICKREST);
+            self.cancel(op.id).await;
+        }
     }
 
     /// Whether a hold is in force: the state is being replaced.
@@ -1224,7 +1247,6 @@ impl Engine {
         self.log(op, &format!("Starts in {delay} s (random delay)"), SOURCE_RESTIC);
         tokio::select! {
             () = tokio::time::sleep(Duration::from_secs(delay)) => {}
-            () = op.hurry.notified() => {}
             () = op.cancel.cancelled() => return Err(OpError::Cancelled),
         }
         lock(&op.state).extra.remove("starts_at");

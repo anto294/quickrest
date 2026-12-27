@@ -3506,6 +3506,63 @@ async fn a_repository_out_of_reach_says_why_without_waiting_for_restic() {
     core.stop.cancel();
 }
 
+/// What runs for a plan ends with it: a first backup would go on for days for a plan that is no more. A
+/// restore, which somebody waits for, does not.
+#[tokio::test]
+async fn a_plan_that_is_deleted_ends_what_runs_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let (socket, engine) = (&core.socket, &core.parts.engine);
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let data = dir.path().join("data");
+    std::fs::write(data.join("a.txt"), "one").unwrap();
+    let post = async |path: String, body: Value| {
+        let (_, _, body) = call(socket, "POST", &path, &[], &body.to_string()).await;
+        parsed(&body)
+    };
+    let mut ids = Vec::new();
+    for name in ["goes", "stays"] {
+        let made = post(
+            "/api/v1/plans".into(),
+            json!({"name": name, "storage": disk, "path": name, "paths": [data]}),
+        )
+        .await;
+        ids.push(made["plan"]["id"].as_str().unwrap().to_string());
+    }
+    let [goes, stays] = ids.try_into().unwrap();
+    idle(&core).await;
+    post(format!("/api/v1/plans/{goes}/run"), Value::Null).await;
+    idle(&core).await;
+    let held = (
+        engine.repo_lock(&goes).write_owned().await,
+        engine.repo_lock(&stays).write_owned().await,
+    );
+    let root = dir.path().join("restore").to_string_lossy().into_owned();
+    let back = json!({"snapshot": "latest", "paths": [data], "root": root, "name": "back"});
+    let mut queued = Vec::new();
+    for (path, body) in [
+        (format!("/api/v1/plans/{goes}/run"), Value::Null),
+        (format!("/api/v1/repos/{goes}/check"), Value::Null),
+        (format!("/api/v1/repos/{goes}/restore"), back),
+        (format!("/api/v1/plans/{stays}/run"), Value::Null),
+    ] {
+        let op = post(path, body).await;
+        queued.push(engine.active(op["id"].as_i64().unwrap()).unwrap());
+    }
+    assert_eq!(call(socket, "DELETE", &format!("/api/v1/plans/{goes}"), &[], "").await.0, 200);
+    let now = || queued.iter().map(|op| op.status()).collect::<Vec<_>>();
+    assert_eq!(now()[..2], ["cancelled", "cancelled"]);
+    assert!(
+        queued[0].with_log()["log"]
+            .to_string()
+            .contains("Stopped: the plan was deleted")
+    );
+    drop(held);
+    idle(&core).await;
+    assert_eq!(now()[2..], [SUCCESS, SUCCESS], "{}", queued[2].with_log());
+    assert!(dir.path().join("restore/back").is_dir());
+}
+
 /// A backup asked before a restore from a copy goes to the plan's own repository: with that one lost, as when
 /// one restores from a copy, the answer says so at once, and nothing is queued. Not when there is nothing to
 /// back up.
@@ -3660,8 +3717,19 @@ async fn a_copy_takes_the_place_of_a_lost_repository() {
     drop(gate);
     core.parts.engine.cancel(waits["id"].as_i64().unwrap()).await;
 
+    // The backup that found it lost, and waits for its next try, is no reason to wait.
+    let says = dir.path().join("says-backup");
+    std::fs::write(&says, "Fatal: dial tcp 192.0.2.1:22: connect: connection refused").unwrap();
+    let (_, night) = post(format!("/api/v1/plans/{plan}/run"), Value::Null).await;
+    let night = core.parts.engine.active(night["id"].as_i64().unwrap()).unwrap();
+    while !night.public()["progress"]["retry_at"].is_number() {
+        assert!(night.public()["ended"].is_null(), "{}", night.with_log());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let (status, told) = post(take(&copy), Value::Null).await;
     assert_eq!(status, 200, "{told}");
+    assert_eq!(night.status(), "cancelled");
+    std::fs::remove_file(&says).unwrap();
     let places = |config: &crate::config::Config| {
         let places = config.plan(&plan).unwrap().places().into_iter();
         places

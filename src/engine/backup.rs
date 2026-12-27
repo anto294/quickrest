@@ -279,7 +279,6 @@ impl Engine {
                     self.record(op).await;
                     tokio::select! {
                         () = tokio::time::sleep(Duration::from_secs(wait)) => {}
-                        () = op.hurry.notified() => {}
                         () = self.a_restore(&plan.id) => {
                             self.log(op, "Not tried again: a restore of this plan waits", SOURCE_QUICKREST);
                             return Err(OpError::Failed { code, text, retry });
