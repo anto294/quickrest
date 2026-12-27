@@ -109,7 +109,7 @@ impl Engine {
         }
         let (repo, mut target) = self.repo(&plan.id)?;
         target.low_priority = plan.low_priority;
-        lock(&op.state).writes = Some((repo.id.clone(), repo.url.clone()));
+        lock(&op.state).places = vec![(repo.id.clone(), repo.url.clone())];
         Ok((plan, repo, target))
     }
 
@@ -824,7 +824,11 @@ impl Engine {
                     return Err(OpError::failed("disk_not_mounted", &name));
                 }
                 let (replica, mut replica_target) = self.repo(replica_id)?;
-                lock(&op.state).writes = Some((replica.id.clone(), replica.url.clone()));
+                {
+                    let mut state = lock(&op.state);
+                    state.places.truncate(1);
+                    state.places.push((replica.id.clone(), replica.url.clone()));
+                }
                 replica_target.low_priority = plan.low_priority;
                 self.wake(op, &replica.storage).await;
                 {

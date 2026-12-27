@@ -390,8 +390,9 @@ struct OpState {
     holds_old: bool,
     /// How far a backup is.
     stage: Stage,
-    /// The repository that a backup writes to, or waits to, by its ID and its address: a copy while it copies.
-    writes: Option<(String, String)>,
+    /// The repositories that a backup works with, or waits to, by their IDs and addresses: that of its plan, and
+    /// the copy that it makes.
+    places: Vec<(String, String)>,
     /// The last status line of restic.
     progress: Map<String, Value>,
     /// What it is doing ("backup", "retention", "replicas", a hook...), empty before it starts.
@@ -1004,7 +1005,7 @@ impl Engine {
                 warned: false,
                 holds_old: false,
                 stage: Stage::Reads,
-                writes: None,
+                places: Vec::new(),
                 progress: Map::new(),
                 phase: String::new(),
                 extra: Map::new(),
@@ -1119,16 +1120,13 @@ impl Engine {
         }
     }
 
-    /// End the backups that write where their plan does not back up any more, to a repository that is elsewhere
-    /// now or to a copy that was taken away, and make them again as the plan is now. They would go on for days
-    /// where nobody wants them, and end as a backup of the plan, that has none where it is.
+    /// End the backups that are at work where their plan does not back up any more, on a repository that is
+    /// elsewhere now or on a copy that was taken away, and make them again as the plan is now. They would go on
+    /// for days where nobody wants them, and end as a backup of the plan, that has none where it is.
     pub async fn follow_places(self: &Arc<Self>) {
         let config = self.store.config();
-        let left = |op: &Operation| {
-            let state = lock(&op.state);
-            let place = state.writes.as_ref();
-            place.is_some_and(|(id, url)| config.repo(id).is_none_or(|repo| repo.url != *url))
-        };
+        let gone = |(id, url): &(String, String)| config.repo(id).is_none_or(|repo| repo.url != *url);
+        let left = |op: &Operation| lock(&op.state).places.iter().any(gone);
         let of_them: Vec<Arc<Operation>> = lock(&self.active).values().filter(|op| left(op)).cloned().collect();
         self.end_those(&left, "the plan does not back up there any more").await;
         let plans = of_them.iter().filter_map(|op| op.plan.as_deref());

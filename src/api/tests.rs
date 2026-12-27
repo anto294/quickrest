@@ -3745,6 +3745,11 @@ async fn a_backup_follows_its_plan() {
     ask("PUT", put.clone(), &document).await;
     ended(reading).await;
     assert!(at("far/three").exists());
+    // It is at its copies, and the plan moves: nothing more is done where it was.
+    let copying = begun("copy", "replicas").await;
+    document["path"] = json!("again");
+    changed(put.clone(), &document, copying).await;
+    assert!(at("other/again").exists());
     // One that is paused as it moves only ends.
     let (op, waits) = begun("backup", "backup").await;
     document["path"] = json!("docs");
