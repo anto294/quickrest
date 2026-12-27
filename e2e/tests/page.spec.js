@@ -4335,7 +4335,7 @@ test("a copy is made the main repository from the notice or from its menu, once 
   await expect(make).toBeDisabled();
   await which.selectOption("copyone1");
   await make.click();
-  await expect(dialog.getByRole("alert")).toHaveText("An operation of this plan is queued or running: try again when it ends, in Activity.");
+  await expect(dialog.getByRole("alert")).toHaveText("An operation of this plan is queued or running: try again when it ends, or stop it in Activity.");
   answer = { status: 200, json: { plan: {}, tested: {} } };
   const keep = dialog.getByRole("switch", { name: /^Keep .* as a copy/ });
   await expect(keep).toBeChecked();

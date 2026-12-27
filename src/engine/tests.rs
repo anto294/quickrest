@@ -3722,7 +3722,15 @@ async fn asked_for_by_hand_a_backup_waits_no_more() {
     assert_eq!(made.as_array().unwrap().len(), 1);
     let op = ask("schedule", json!({"delay": 600})).await.ok().unwrap();
     waits(&op, "starts_at").await;
+    // That of another plan goes on waiting.
+    let disk = engine.store.config().storages[0].id.clone();
+    let other = plan_on(&engine.store, dir.path(), &disk, "other", json!({})).await.id;
+    let late = json!({"delay": 600});
+    let far = engine.submit(BACKUP, &other, Some(&other), "schedule", late).await.unwrap();
+    waits(&far, "starts_at").await;
     asked(op).await;
+    assert_eq!(far.status(), QUEUED);
+    assert!(engine.cancel(far.id).await);
     let held = engine.repo_lock(&repo).write_owned().await;
     let op = ask("schedule", Value::Null).await.ok().unwrap();
     assert!(matches!(ask("manual", Value::Null).await, Err(SubmitError::Duplicate(_))));
