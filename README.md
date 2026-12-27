@@ -30,7 +30,7 @@ Meant to be safe for everyone, from a single server to a company: guided when yo
 every option when you need it.
 
 <p align="center">
-  <img src="img/screenshots/dashboard.png" alt="The QuickRest dashboard: every plan protected and on time, the steps that make the backups safe, the backups of the last 14 days and what runs in the next 24 hours">
+  <img src="img/screenshots/dashboard.png" alt="The QuickRest dashboard: every plan protected and on time, the steps that make the backups safe, the backups of the last two weeks and what runs in the next 24 hours">
 </p>
 
 📖 **Documentation:** [docs.drsprojects.app/quickrest](https://docs.drsprojects.app/quickrest/),
@@ -53,9 +53,10 @@ or in [docs/](docs/README.md). The copy of each release is kept at
   (here or in a container), files read from ZFS or btrfs snapshots, and hooks.
   → [Plans](docs/guide/plans.md#what-the-sources), [Databases, snapshots, hooks](docs/guide/databases-snapshots-hooks.md)
 - **Restore with confidence**: browse, find a lost file across every snapshot, compare two
-  snapshots, download a folder as zip or tar, restore into a new folder, or (where root allows
-  it) into a folder you choose or back where the files were, with a preview first and a
-  rollback like a filesystem snapshot's; automatic restore tests, pinned snapshots. → [Snapshots and restore](docs/guide/restore.md)
+  snapshots, download a file or a folder, at once or prepared in the background, restore into a
+  new folder, or (where root allows it) into a folder you choose or back where the files were,
+  with a preview first and a rollback like a filesystem snapshot's; automatic restore tests,
+  pinned snapshots. → [Snapshots and restore](docs/guide/restore.md)
 - **Know it works**: a dashboard, the history of every operation, a compliance report of
   recovery point objectives, notifications (ntfy, Gotify, Discord, Slack, Telegram, email,
   webhooks), health check pings, Prometheus metrics, an audit log that can go to a SIEM.

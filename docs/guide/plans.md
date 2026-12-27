@@ -443,7 +443,7 @@ Tabs:
 - **Repositories**: the main repository and each copy: storage, format, key, size, packs,
   connections; their own actions.
 
-A chart shows the data added by each backup and the repository's size over time.
+Two charts show the repository's size over time and the data added by each backup.
 
 ### Restic console
 

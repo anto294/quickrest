@@ -342,13 +342,28 @@ A storage's **grade** is a judgement of the backend for restic repositories (con
 
 ### Tested end to end
 
-| Kind | When | What |
-|---|---|---|
-| Local folder (`local`) | 2026-12-11 | backup, restore, check, prune, find, diff |
-| Google Drive (`drive`) | 2026-12-27 | sign-in from the page with an access of one's own, backup, restore, check, restore test, prune |
-| Jottacloud (`jottacloud`) | 2026-12-11 | backup |
+| Kind | When | With | What |
+|---|---|---|---|
+| Local folder (`local`) | 2026-12-27 | ext4 | in full |
+| restic REST server (`rest`) | 2026-12-27 | rest-server 0.15, with a login; over https, with an authority of its own; append-only | in full; append-only, what deletes is refused, the rest goes well |
+| SSH/SFTP (`sftp`) | 2026-12-27 | OpenSSH | in full |
+| SMB / CIFS (`smb`) | 2026-12-27 | Samba 4.22 | in full |
+| S3 (`s3`) | 2026-12-27 | Garage 2.6, and the server of rclone | in full |
+| WebDAV (`webdav`) | 2026-12-27 | Nextcloud 35, and the server of rclone | in full |
+| FTP (`ftp`) | 2026-12-27 | vsftpd 3.0, and the server of rclone | in full |
+| Google Drive (`drive`) | 2026-12-27 | the service | sign-in from the page with an access of one's own, backup, restore, check, restore test, prune |
+| Jottacloud (`jottacloud`) | 2026-12-11 | the service | backup |
 
-Every other kind has not been tried with QuickRest yet. A report of a kind that works (or does not) is welcome.
+**In full** is: the test of the storage and the list of its folders (a REST server has none); a backup
+with its copy on another storage, two more after some changes; files and a folder downloaded, one
+prepared in the background; a file found, two snapshots compared; a restore, compared with the files; a
+check, once with all the data read, and a restore test; a snapshot deleted, the retention, a prune, and a
+check after it; a plan that makes its copy there; and, where rclone reaches it, a backup of a folder of
+the storage itself. All of it on servers of a test machine, with some hundred files and tens of MiB: how
+fast a kind is, or what a service does with a terabyte, is not in it.
+
+Every other kind has not been tried with QuickRest yet: Amazon's own S3 and the other clouds are among
+them. A report of a kind that works (or does not) is welcome.
 
 ## Every kind
 
