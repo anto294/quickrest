@@ -3035,9 +3035,9 @@ async fn plan_with_a_copy(dir: &std::path::Path) -> (Arc<Engine>, [String; 2], V
     (engine, repos, back)
 }
 
-/// Wait for an operation that has to end soon.
+/// Wait for an operation that has to end soon: in some tenths of a second, and more on a machine that is busy.
 async fn soon(op: &Operation) -> (String, Value) {
-    let ended = tokio::time::timeout(Duration::from_secs(20), op.finished()).await;
+    let ended = tokio::time::timeout(Duration::from_secs(60), op.finished()).await;
     assert!(ended.is_ok(), "still under way: {}", op.with_log());
     (op.status(), op.with_log())
 }

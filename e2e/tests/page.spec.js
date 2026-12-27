@@ -153,6 +153,16 @@ async function openPart(editor, name) {
   }).toPass();
 }
 
+/** Choose a storage in a plan's Where. That one is on the disk of the files is said a moment later: a row may move
+ * under a click, which is then of none. */
+async function chooseStorage(view, name) {
+  const one = view.page().getByRole("radio", { name, exact: true });
+  await expect(async () => {
+    await view.locator(".storage-option", { has: one }).click({ timeout: 5000 });
+    await expect(view.getByRole("radio", { name, exact: true })).toBeChecked({ timeout: 1000 });
+  }).toPass();
+}
+
 /** What the list of the plan editor says of its parts: { What: "…", Where: "…" }. */
 function outline(page) {
   return page.locator(".outline-row").evaluateAll((rows) => Object.fromEntries(rows.map((row) => [
@@ -3069,7 +3079,6 @@ test("the folder of a new plan is proposed in a bucket or a share, where the fir
   await logIn(page);
   await page.goto("/#/plans/new");
   const view = page.locator("#view");
-  const row = (name) => view.locator(".storage-option", { has: page.getByRole("radio", { name, exact: true }) });
   const path = view.getByLabel("Folder in the storage").first();
   const note = view.locator(".first-folder").first();
   const where = () => outline(page).then((now) => now.Where);
@@ -3079,12 +3088,12 @@ test("the folder of a new plan is proposed in a bucket or a share, where the fir
   await expect(path).toHaveValue("Docs");
   await expect(note).toBeHidden();
   expect(asked).toEqual([]);
-  await row("Nas").click();
+  await chooseStorage(view, "Nas");
   await expect(path).toHaveValue("backup/Docs");
   await expect(note).toBeHidden();
   // Of two buckets a person chooses; the folder still follows the name, and the storage it is on. Before
   // there is a name, and so a folder, the list of the parts says nothing of it.
-  await row("Cloud").click();
+  await chooseStorage(view, "Cloud");
   await expect(path).toHaveValue("Docs");
   await expect(note).toHaveText("On this storage the first folder is the bucket: put the plan's in one, as in my-bucket/documents.photoswork");
   await expect.poll(where).toBe("Cloud / Docs | The folder has to be in a bucket | No copy elsewhere");
@@ -3116,7 +3125,7 @@ test("the folder of a new plan is proposed in a bucket or a share, where the fir
   await expect(path).toHaveValue("photos/letters/old");
   await expect(note).toBeHidden();
   // One that does not show its top: what to write is said, and is taken for good.
-  await row("Closed").click();
+  await chooseStorage(view, "Closed");
   await expect(note).toBeHidden();
   await path.fill("letters");
   await expect(note).toHaveText("On this storage the first folder is the bucket: put the plan's in one, as in my-bucket/documents.");
@@ -3134,11 +3143,10 @@ test("a new plan goes in the bucket that the plans of the storage use, and a dup
   await logIn(page);
   await page.goto("/#/plans/new");
   const view = page.locator("#view");
-  const row = (name) => view.locator(".storage-option", { has: page.getByRole("radio", { name, exact: true }) });
   const path = view.getByLabel("Folder in the storage").first();
   await page.getByLabel("What to back up").fill("/srv/docs");
   await openPart(view, "Where");
-  await row("Cloud").click();
+  await chooseStorage(view, "Cloud");
   await expect(path).toHaveValue("work/Docs");
   await leaveHalfWritten(page, "/#/plans");
   await page.getByText("Documents", { exact: true }).first().click();
@@ -3147,10 +3155,10 @@ test("a new plan goes in the bucket that the plans of the storage use, and a dup
   await openPart(view, "Where");
   await expect(path).toHaveValue("work/home/Documents-2");
   // On another storage it is not the folder of the first plan that it goes in.
-  await row("Nas").click();
+  await chooseStorage(view, "Nas");
   await expect(path).toHaveValue("Documents-2");
   await expect(view.locator(".first-folder").first()).toContainText("one of the shares of the server");
-  await row("Cloud").click();
+  await chooseStorage(view, "Cloud");
   await expect(path).toHaveValue("work/home/Documents-2");
 });
 
@@ -3268,10 +3276,10 @@ test("a storage is chosen by what is told of it, and a backup that would be lost
   await view.locator(".replica").getByRole("button", { name: "Remove" }).click();
 
   // The one elsewhere, then one whose disk nobody knows, and too small: said, and never refused.
-  await row("NAS").click();
+  await chooseStorage(view, "NAS");
   await expect(lost).toBeHidden();
   await expect(marks).toHaveText(["Missing:2 of 3 copies", "Done:2 different disks", "Done:1 off this machine"]);
-  await row("Disk in the drawer").click();
+  await chooseStorage(view, "Disk in the drawer");
   await expect(marks).toHaveText(["Missing:2 of 3 copies", "Not known:2 different disks", "Missing:1 off this machine"]);
   await expect(view.getByText("The files are 20 GiB and Disk in the drawer has 5 GiB free: they may not fit, even compressed.")).toBeVisible();
   await expect.poll(async () => (await outline(page)).Where).toBe("Disk in the drawer / Docs | It may not fit | No copy elsewhere");

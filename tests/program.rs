@@ -1,6 +1,7 @@
 //! The program itself, as a shell runs it: what the tests of its parts do not see.
 
 use std::fs::OpenOptions;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -81,6 +82,25 @@ fn threads(pid: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
+/// A port that nobody listens at, below those that the system gives to who asks for any: one of those may be
+/// another program's by the time it is used.
+fn free_port() -> u16 {
+    let from = 20_000 + u16::try_from(std::process::id() % 10_000).unwrap();
+    let free = |port: &u16| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok();
+    (from..32_000).find(free).expect("a free port")
+}
+
+/// Whether QuickRest answers at a port: a connection alone may be to another program.
+fn answers(port: u16) -> bool {
+    let Ok(mut web) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    let mut said = [0; 12];
+    let _ = web.set_read_timeout(Some(Duration::from_secs(5)));
+    let asked = web.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    asked.is_ok() && web.read_exact(&mut said).is_ok() && said == *b"HTTP/1.1 200"
+}
+
 /// The web part that a service started: its process.
 fn gateway_of(pid: &str) -> Option<String> {
     let all = std::fs::read_dir("/proc").unwrap().flatten();
@@ -95,11 +115,7 @@ fn gateway_of(pid: &str) -> Option<String> {
 #[test]
 fn the_service_gives_up_new_privileges() {
     let dir = tempfile::tempdir().unwrap();
-    let free = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let free = free_port();
     let core = Command::new(env!("CARGO_BIN_EXE_quickrest"))
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
@@ -116,8 +132,8 @@ fn the_service_gives_up_new_privileges() {
     let mut core = Service(core);
     let pid = core.0.id().to_string();
     let limit = Instant::now() + Duration::from_secs(20);
-    // The web part listens: it is there, and it is itself.
-    while std::net::TcpStream::connect(("127.0.0.1", free)).is_err() {
+    // The web part answers: it is there, and it is itself.
+    while !answers(free) {
         assert!(
             Instant::now() < limit && core.0.try_wait().unwrap().is_none(),
             "it did not start"
