@@ -2972,11 +2972,25 @@ async fn a_restore_waits_while_the_files_are_read() {
     );
     assert!(told.0 == SUCCESS && told.1["log"].to_string().contains(&waited), "{told:?}");
     assert_eq!(soon(&one).await.0, SUCCESS);
+    // The backup that one waits for does not give way to the other.
+    let held = engine.repo_lock(&repo).write_owned().await;
+    let mut first = back.clone();
+    first["backup_first"] = json!(true);
+    let one = engine.submit(RESTORE, &repo, None, "manual", first).await.unwrap();
+    phase(&one, "backup_first").await;
+    let two = ask().await;
+    phase(&two, "waits_plan").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(held);
+    for op in [&one, &two] {
+        let (status, told) = soon(op).await;
+        assert_eq!(status, SUCCESS, "{told}");
+    }
 }
 
 /// The backup made before a restore in place is of the files as they are when the restore is asked for: not
 /// the one under way, that may have read them hours before, whether it reads them still or makes its copies.
-/// It waits for no place, and makes no copies itself; the next one does.
+/// It waits for no place, and leaves its copies to another one; so does a backup made beside a long copy.
 #[tokio::test]
 async fn the_backup_before_a_restore_is_of_now() {
     let dir = tempfile::tempdir().unwrap();
@@ -3039,6 +3053,21 @@ async fn the_backup_before_a_restore_is_of_now() {
     for log in [first.log.unwrap().join("\n"), told["log"].to_string()] {
         assert!(log.contains(&left) && !log.contains("Copying to"), "{log}");
     }
+    // One of another plan has nothing to do with it.
+    let disk = engine.store.config().storages[0].id.clone();
+    let another = plan_on(&engine.store, dir.path(), &disk, "another", json!({})).await.id;
+    let there = engine
+        .store
+        .target(engine.store.config().repo(&another).unwrap(), None)
+        .unwrap();
+    let init = engine
+        .restic
+        .run(&there, &["init".into()], None, None, None, false, &CancellationToken::new())
+        .await;
+    assert_eq!(init.unwrap().exit_code, 0);
+    let other = run(&engine, BACKUP, &another, Some(&another), Value::Null).await;
+    let (status, told) = soon(&other).await;
+    assert!(status == SUCCESS && !told["log"].to_string().contains("left to"), "{told}");
     // Which takes them in the copy once it has made its own.
     std::fs::remove_file(&copying).unwrap();
     let (status, told) = soon(&long).await;
@@ -3058,6 +3087,40 @@ async fn the_backup_before_a_restore_is_of_now() {
     for one in made {
         assert!(there.as_array().unwrap().iter().any(|there| there["id"] == one), "{there}");
     }
+}
+
+/// Nor does a backup wait for a long restore, with what its own command stopped standing still: the retention
+/// and the configurations of before are left to another one.
+#[tokio::test]
+async fn a_backup_does_not_wait_for_a_long_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, [repo, _], back) = plan_with_a_copy(dir.path()).await;
+    let waits = dir.path().join("restore-waits");
+    std::fs::write(&waits, "").unwrap();
+    let root = dir.path().join("restore").to_string_lossy().into_owned();
+    let elsewhere = json!({"snapshot": back["snapshot"], "paths": back["paths"], "root": root, "name": "long"});
+    let long = engine.submit(RESTORE, &repo, None, "manual", elsewhere).await.unwrap();
+    while long.status() != RUNNING {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    engine
+        .store
+        .save_settings(&json!({"instance_name": "another"}))
+        .await
+        .unwrap();
+    let night = engine
+        .submit(BACKUP, &repo, Some(&repo), "schedule", Value::Null)
+        .await
+        .unwrap();
+    let (status, told) = soon(&night).await;
+    let log = told["log"].to_string();
+    assert_eq!((status.as_str(), long.status().as_str()), (SUCCESS, RUNNING), "{told}");
+    assert!(
+        log.contains("Retention left to the next backup") && log.contains("Configuration saved in"),
+        "{log}"
+    );
+    std::fs::remove_file(&waits).unwrap();
+    assert_eq!(soon(&long).await.0, SUCCESS);
 }
 
 /// A check that waits for a long operation, as the first copy to a server far away, does not have the restores

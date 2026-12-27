@@ -990,8 +990,10 @@ impl Engine {
                         .add(SOURCE_RESTIC, &format!("#{} cannot note the configuration saved", op.id));
                 }
             }
-            if self.keeps_all(repo).is_none() {
-                let _alone = self.exclusive(op, &repo.id).await?;
+            // The old ones can wait for the next to be saved: a long restore may be using the repository.
+            if self.keeps_all(repo).is_none()
+                && let Some(_alone) = self.turns(&repo.id).try_alone(op.id)
+            {
                 let target = self.with_key_now(target, &repo.id);
                 // Not by a count of restic's, which goes by the dates: those of a clock that was ahead would
                 // take the place of each new one.
