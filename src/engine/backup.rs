@@ -290,6 +290,8 @@ impl Engine {
                 &format!("Resuming the backup #{from}, interrupted by a stop"),
                 SOURCE_RESTIC,
             );
+            // Written down now, not in some seconds: it may be this one that brings the host down at once.
+            self.record(op).await;
         }
         let estimate = if estimate.is_some() {
             estimate

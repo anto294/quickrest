@@ -4991,6 +4991,24 @@ while [ -e {} ]; do sleep 0.05; done
     // A second resume() finds nothing.
     engine.resume().await;
     assert_eq!(engine.active_count(), 0);
+    // How many times it was is written down before anything else is done: it may bring the host down at once.
+    std::fs::write(&flag, "").unwrap();
+    let op = engine
+        .submit(
+            BACKUP,
+            &repo,
+            Some(&plan),
+            RESUME,
+            json!({"resumes": 2, CUTS: 2, "resumed_from": 1}),
+        )
+        .await
+        .unwrap();
+    while lock(&op.state).phase != "before_hook" {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(engine.history.get(op.id).unwrap().unwrap().row.summary.unwrap()[CUTS], 2);
+    std::fs::remove_file(&flag).unwrap();
+    assert_eq!(soon(&op).await.0, SUCCESS);
     // Two of a plan were under way, one beside the copies of the other: one is enough.
     let mut row = OpRow {
         kind: BACKUP.into(),
