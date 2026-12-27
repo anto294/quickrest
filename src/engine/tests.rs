@@ -3663,6 +3663,38 @@ async fn a_hold_stops_new_operations() {
     engine.stop().await;
 }
 
+/// A backup that waits for its next try, or for its random delay, goes on at once when somebody asks for a
+/// backup of the plan: what was wrong was put right. Its schedule does not hurry it.
+#[tokio::test]
+async fn asked_for_by_hand_a_backup_waits_no_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let says = dir.path().join("says-backup");
+    let ask = async |trigger: &str, params: Value| engine.submit(BACKUP, &repo, Some(&plan), trigger, params).await;
+    let hurried = async |op: Arc<Operation>| {
+        assert!(matches!(ask("schedule", Value::Null).await, Err(SubmitError::Duplicate(_))));
+        assert_eq!(ask("manual", Value::Null).await.ok().map(|one| one.id), Some(op.id));
+        tokio::time::timeout(Duration::from_secs(20), op.finished())
+            .await
+            .expect("at once");
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        assert!(op.with_log()["log"].to_string().contains("Asked for again: it goes on now"));
+    };
+    std::fs::write(&says, "Fatal: the server is on fire").unwrap();
+    let op = ask("schedule", Value::Null).await.ok().unwrap();
+    while !lock(&op.state).progress.contains_key("retry_at") {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::remove_file(&says).unwrap();
+    hurried(Arc::clone(&op)).await;
+    assert_eq!(op.row().attempt, 2);
+    let op = ask("schedule", json!({"delay": 600})).await.ok().unwrap();
+    while !op.public()["progress"]["starts_at"].is_number() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    hurried(op).await;
+}
+
 #[tokio::test]
 async fn retries_and_cancels() {
     let dir = tempfile::tempdir().unwrap();

@@ -424,6 +424,8 @@ pub struct Operation {
     state: Mutex<OpState>,
     /// Stops it.
     cancel: CancellationToken,
+    /// Ends a wait for a time to come: its random delay, or the next try of a backup that failed.
+    hurry: tokio::sync::Notify,
     /// True once it ended and was recorded. Set with send_replace: send drops the value
     /// when nobody listens yet, and a wait that starts after the end would never end.
     done: watch::Sender<bool>,
@@ -462,6 +464,12 @@ impl Operation {
     /// The error code, when it failed.
     pub fn error_code(&self) -> Option<String> {
         lock(&self.state).row.error_code.clone()
+    }
+
+    /// Whether it waits for a time to come (hurry).
+    fn waits_for_a_time(&self) -> bool {
+        let state = lock(&self.state);
+        state.progress.contains_key("retry_at") || state.extra.contains_key("starts_at")
     }
 
     /// Wait until it ended and was recorded.
@@ -883,7 +891,9 @@ impl Engine {
         lock(&self.active).values().any(|op| op.kind == RESTORE)
     }
 
-    /// Queue an operation; Duplicate when the same one (kind, plan or repository) is queued or running.
+    /// Queue an operation; Duplicate when the same one (kind, plan or repository) is queued or running. One
+    /// that waits for a time to come, as a backup for its next try, starts now when somebody asks for it: they
+    /// may have put right what was wrong.
     pub async fn submit(
         self: &Arc<Self>,
         kind: &str,
@@ -908,6 +918,11 @@ impl Engine {
         if let Some(op) = same
             && !op.written().await
         {
+            if trigger == "manual" && op.waits_for_a_time() {
+                self.log(&op, "Asked for again: it goes on now", SOURCE_QUICKREST);
+                op.hurry.notify_one();
+                return Ok(op);
+            }
             return Err(SubmitError::Duplicate(op.public()));
         }
         let row = OpRow {
@@ -943,6 +958,7 @@ impl Engine {
                 log: VecDeque::new(),
             }),
             cancel: CancellationToken::new(),
+            hurry: tokio::sync::Notify::new(),
             done: watch::channel(false).0,
         });
         lock(&self.active).insert(id, Arc::clone(&op));
@@ -1208,6 +1224,7 @@ impl Engine {
         self.log(op, &format!("Starts in {delay} s (random delay)"), SOURCE_RESTIC);
         tokio::select! {
             () = tokio::time::sleep(Duration::from_secs(delay)) => {}
+            () = op.hurry.notified() => {}
             () = op.cancel.cancelled() => return Err(OpError::Cancelled),
         }
         lock(&op.state).extra.remove("starts_at");

@@ -315,7 +315,8 @@ storage's own maintenance" (see [append-only storages](storages.md#append-only-s
 | Try again | 2 times | 0 (report at once) to 5 |
 | Wait between tries | 10 minutes | 1 minute to 24 hours |
 
-A network or disk hiccup often passes: QuickRest tries again before reporting the failure.
+A network or disk hiccup often passes: QuickRest tries again before reporting the failure. When you put
+right what was wrong, **Run it** does not wait for the next try.
 
 ### When a disk is not mounted
 
