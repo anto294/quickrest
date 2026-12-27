@@ -583,6 +583,12 @@ test("a restore says what it waits for, and what becomes of the files when it is
   await logIn(page);
   const row = (kind) => page.locator(".op").filter({ hasText: kind });
   await expect(row("Restore")).toContainText("Waiting for an operation that has the repository alone");
+  // What can be done with each stays on one line, at its end, however narrow it is.
+  for (const kind of ["Restore", "Check"]) {
+    const [details, stop, whole] = await Promise.all([row(kind).getByRole("button", { name: "Details" }), row(kind).getByRole("button", { name: "Cancel" }), row(kind)].map((one) => one.boundingBox()));
+    expect(Math.abs(details.y + details.height / 2 - stop.y - stop.height / 2)).toBeLessThan(6);
+    expect(whole.x + whole.width - stop.x - stop.width).toBeLessThan(12);
+  }
   for (const [kind, told] of [["Restore", true], ["Check", false]]) {
     await row(kind).getByRole("button", { name: "Cancel" }).click();
     const dialog = page.locator("dialog[open]");

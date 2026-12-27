@@ -3037,6 +3037,13 @@ details > summary {
   gap: 0.5rem;
 }
 
+.op-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-left: auto;
+}
+
 .progress {
   height: 6px;
   border-radius: 999px;

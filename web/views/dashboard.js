@@ -55,15 +55,16 @@ function operationRow(op) {
       el("strong", {}, t(`kind.${op.kind}`), " · ", target),
       statusBadge(op.status),
       progress.phase ? el("span", { class: "muted small", text: t(`phase.${progress.phase}`) }) : null,
-      el("span", { class: "spacer" }),
-      button(t("action.details"), () => showOperation(op.id), "link"),
-      !can("run") ? null : iconButton("close", t("action.cancel"), async () => {
-        const text = [t("operation.cancel_text", { kind: t(`kind.${op.kind}`), target }), ...(op.kind === "restore" ? [t("operation.cancel_restore")] : [])].join(" ");
-        if (!(await confirmDialog(t("operation.cancel_title"), text, t("action.cancel_operation"), true))) return;
-        const answer = await api("POST", `/api/v1/operations/${op.id}/cancel`);
-        if (!answer.ok) toast(errorText(answer.data), "error");
-        await loadStatus();
-      }, "ghost")));
+      // Together, also where they go on a line of their own.
+      el("span", { class: "op-actions" },
+        button(t("action.details"), () => showOperation(op.id), "link"),
+        !can("run") ? null : iconButton("close", t("action.cancel"), async () => {
+          const text = [t("operation.cancel_text", { kind: t(`kind.${op.kind}`), target }), ...(op.kind === "restore" ? [t("operation.cancel_restore")] : [])].join(" ");
+          if (!(await confirmDialog(t("operation.cancel_title"), text, t("action.cancel_operation"), true))) return;
+          const answer = await api("POST", `/api/v1/operations/${op.id}/cancel`);
+          if (!answer.ok) toast(errorText(answer.data), "error");
+          await loadStatus();
+        }, "ghost"))));
   const fraction = typeof progress.percent_done === "number" ? progress.percent_done : null;
   if (fraction !== null) {
     row.append(el("div", { class: "progress" }, el("i", { style: null })));
