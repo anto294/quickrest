@@ -574,7 +574,13 @@ function generalPane(pane) {
     if (await saveSettings({ max_concurrent: Number(e.target.value) }, root, error, s)) toast(t("message.saved"), "ok");
   } });
   const instance = textInput(s.instance_name || "", { maxlength: 60, placeholder: STATE.config.host || "" });
+  const nameRow = settingRow(t("settings.instance_name"), t("settings.instance_name_help"), instance, "instance_name");
+  // While it is written the page is not drawn again: another setting may be saved meanwhile. It is saved as
+  // one leaves it, so there is nothing to ask about (ui.js, busy()).
+  instance.addEventListener("input", () => (nameRow.dataset.editing = ""));
+  instance.addEventListener("blur", () => delete nameRow.dataset.editing);
   const saveName = async () => {
+    delete nameRow.dataset.editing;
     if (instance.value.trim() === (s.instance_name || "")) return;
     if (await saveSettings({ instance_name: instance.value.trim() }, root, error, s)) toast(t("message.saved"), "ok");
   };
@@ -591,7 +597,7 @@ function generalPane(pane) {
   // A part of advanced mode is false in basic mode: left out.
   root.append(...[
     settingGroup("server", t("settings.instance"),
-      settingRow(t("settings.instance_name"), t("settings.instance_name_help"), instance, "instance_name"),
+      nameRow,
       settingRow(t("mode.title"), t("mode.help"), mode, "ui_mode")),
     advanced && settingGroup("activity", t("settings.operations"),
       settingRow(t("settings.max_concurrent"), t("settings.max_concurrent_help"), concurrent, "max_concurrent")),

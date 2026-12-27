@@ -5081,6 +5081,37 @@ test("an older answer that comes last does not bring back what was deleted", asy
   await expect(card).toContainText("c.zip");
 });
 
+test("the name that is being written stays while another setting is saved", async ({ page }) => {
+  const sent = [];
+  let go = null;
+  await page.route("**/api/v1/settings", async (route) => {
+    sent.push(route.request().postDataJSON());
+    if (sent.length === 1) await new Promise((answered) => (go = answered));
+    return route.fulfill({ json: {} });
+  });
+  await logIn(page);
+  await page.goto("/#/settings/general");
+  const name = page.locator('[data-field="instance_name"] input');
+  await page.locator('[data-field="archive_hours"]').getByRole("combobox").selectOption({ label: "1 hour" });
+  await expect.poll(() => go !== null).toBe(true);
+  await name.pressSequentially("Attic");
+  go();
+  await expect(page.locator("#toasts")).toContainText("Saved");
+  await expect(name).toHaveValue("Attic");
+  await expect(name).toBeFocused();
+  await name.blur();
+  await expect.poll(() => sent.length).toBe(2);
+  expect(sent[1].instance_name).toBe("Attic");
+  // The page drew itself again once that was saved, and does so for any other setting: nobody is writing now.
+  await expect(name).toHaveValue("");
+  await name.pressSequentially("B");
+  await name.press("Backspace");
+  await name.blur();
+  await page.locator('[data-field="archive_hours"]').getByRole("combobox").selectOption({ label: "1 hour" });
+  await expect.poll(() => sent.length).toBe(3);
+  await expect(page.locator('[data-field="archive_hours"]').getByRole("combobox")).toHaveValue("24");
+});
+
 test("how long what is prepared stays is chosen in the settings", async ({ page }) => {
   const sent = [];
   await page.route("**/api/v1/settings", (route) => {
