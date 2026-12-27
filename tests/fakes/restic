@@ -439,12 +439,18 @@ def main():
             snap["paths"] = ["/" + name]
             files, size = 1, len(content)
         closed = []
+        # With a file leaves-out in FAKE_RESTIC_STATE it takes nothing of the folders of --exclude; without it,
+        # all of them, as a version of before that asked for none.
+        leaves = (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "leaves-out").exists()
+        apart = tuple(f"{folder}/" for folder in opts.get("exclude", []) if leaves and folder.startswith("/"))
         for source in pos:
             # All of it before anything is copied: the repository may be among the files, and what a
             # copy writes there would be found and copied again, with no end where it is listed last.
             for root, _dirs, names in list(os.walk(source, onerror=closed.append)):
                 for name in names:
                     path = Path(root) / name
+                    if str(path).startswith(apart):
+                        continue
                     try:
                         content = path.read_bytes()
                     except OSError as err:

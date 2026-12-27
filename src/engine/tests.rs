@@ -4523,37 +4523,88 @@ async fn protected_snapshots_are_never_forgotten() {
     assert_eq!(op.status(), SUCCESS);
 }
 
+/// An engine with a plan of a folder, srv in dir, that holds its own repository in backups/own; and the commands
+/// that restic was given.
+async fn plan_over_its_repository(dir: &std::path::Path) -> (Arc<Engine>, String, Arc<Mutex<Vec<String>>>) {
+    let srv = dir.join("srv");
+    std::fs::create_dir_all(srv.join("docs")).unwrap();
+    std::fs::create_dir_all(srv.join("backups")).unwrap();
+    std::fs::write(srv.join("docs/a.txt"), "first").unwrap();
+    let whole = vec![srv.to_string_lossy().into_owned()];
+    let roots = crate::config::Roots {
+        backup: whole.clone(),
+        restore: vec![dir.to_string_lossy().into_owned()],
+        inplace: whole.clone(),
+        repo: whole.clone(),
+    };
+    let store = Arc::new(crate::store::tests::store_with(dir, roots));
+    store.set_global_key("global-key-123").await.unwrap();
+    let disk = json!({"name": "disk", "kind": "local", "location": srv.join("backups").to_string_lossy()});
+    let disk = store.save_storage(None, &disk).await.unwrap().id;
+    let extra = json!({"paths": whole, "forget": false, "retries": 0});
+    let plan = plan_on(&store, dir, &disk, "own", extra).await.id;
+    let (restic, commands) = fake_restic(dir);
+    let logs = LogBuffer::new(1000, false);
+    let engine = Engine::new(Arc::clone(&store), Arc::new(restic), logs, "h", dir.join("tmp"), false);
+    let (made, never) = (["init".to_string()], CancellationToken::new());
+    let target = store.target(store.config().repo(&plan).unwrap(), None).unwrap();
+    let ran = engine.restic.run(&target, &made, None, None, None, false, &never).await;
+    assert_eq!(ran.unwrap().exit_code, 0);
+    (engine, plan, commands)
+}
+
+/// The first backup of a version that leaves out the plan's own repository, after one of a version that took it:
+/// there are far fewer files, and none is missing. Those that are missing are told all the same.
+#[tokio::test]
+async fn a_backup_without_its_own_repository_lacks_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, plan, _) = plan_over_its_repository(dir.path()).await;
+    engine.set_disks(Arc::new(crate::disks::Watch::new(crate::disks::tests::paths_in(dir.path()))));
+    let (docs, packs) = (dir.path().join("srv/docs"), dir.path().join("srv/backups/own/packs"));
+    std::fs::create_dir(&packs).unwrap();
+    let fill = |folder: &std::path::Path, files: std::ops::Range<usize>| {
+        for n in files {
+            std::fs::write(folder.join(format!("f{n}")), "x").unwrap();
+        }
+    };
+    fill(&packs, 0..40);
+    fill(&docs, 0..11);
+    let backup = async || run(&engine, BACKUP, &plan, Some(&plan), Value::Null).await.with_log();
+    let told = backup().await;
+    assert_eq!(told["status"], SUCCESS, "{told}");
+    assert!(told["summary"]["total_files_processed"].as_u64().unwrap() > 50, "{told}");
+    // From here on it is left out, by a version that remembers what it finds: nothing is, as yet.
+    std::fs::write(dir.path().join("leaves-out"), "").unwrap();
+    let updated = || engine.history.delete_meta(&format!("stood:{plan}")).unwrap();
+    updated();
+    for n in 0..9 {
+        std::fs::remove_file(docs.join(format!("f{n}"))).unwrap();
+    }
+    let told = backup().await;
+    let words = "there are 3 files where there were 12 in the last backup that the repository has";
+    assert_eq!((&told["status"], &told["error"]), (&json!(WARNING), &json!(words)), "{told}");
+    // The snapshot of this one goes, and it is the first again.
+    let repo = dir.path().join("srv/backups/own/repo.json");
+    let mut kept: Value = serde_json::from_str(&std::fs::read_to_string(&repo).unwrap()).unwrap();
+    kept["snapshots"].as_array_mut().unwrap().truncate(1);
+    std::fs::write(&repo, kept.to_string()).unwrap();
+    updated();
+    fill(&docs, 0..11);
+    let told = backup().await;
+    assert_eq!((&told["status"], &told["error"]), (&json!(SUCCESS), &Value::Null), "{told}");
+    assert_eq!(told["summary"]["total_files_processed"], 12, "{told}");
+}
+
 /// A plan of a folder that holds its own repository leaves it out, and no restore goes over it: not even
 /// from the snapshots of before, which have it (the fake engine takes all, as every version did), and
 /// not when the folder is rolled back, which deleted the snapshots made since.
 #[tokio::test]
 async fn the_repository_among_the_files_is_left_alone() {
     let dir = tempfile::tempdir().unwrap();
+    let (engine, plan, commands) = plan_over_its_repository(dir.path()).await;
     let srv = dir.path().join("srv");
-    let at = |name: &str| srv.join(name).to_string_lossy().into_owned();
-    std::fs::create_dir_all(at("docs")).unwrap();
-    std::fs::create_dir_all(at("backups")).unwrap();
-    std::fs::write(at("docs/a.txt"), "first").unwrap();
     let whole = vec![srv.to_string_lossy().into_owned()];
-    let roots = crate::config::Roots {
-        backup: whole.clone(),
-        restore: vec![dir.path().to_string_lossy().into_owned()],
-        inplace: whole.clone(),
-        repo: whole.clone(),
-    };
-    let store = Arc::new(crate::store::tests::store_with(dir.path(), roots));
-    store.set_global_key("global-key-123").await.unwrap();
-    let disk = json!({"name": "disk", "kind": "local", "location": at("backups")});
-    let disk = store.save_storage(None, &disk).await.unwrap().id;
-    let extra = json!({"paths": whole, "forget": false, "retries": 0});
-    let plan = plan_on(&store, dir.path(), &disk, "own", extra).await.id;
-    let (restic, commands) = fake_restic(dir.path());
-    let logs = LogBuffer::new(1000, false);
-    let engine = Engine::new(Arc::clone(&store), Arc::new(restic), logs, "h", dir.path().join("tmp"), false);
-    let (made, never) = (["init".to_string()], CancellationToken::new());
-    let target = store.target(store.config().repo(&plan).unwrap(), None).unwrap();
-    let ran = engine.restic.run(&target, &made, None, None, None, false, &never).await;
-    assert_eq!(ran.unwrap().exit_code, 0);
+    let at = |name: &str| srv.join(name).to_string_lossy().into_owned();
     let own = at("backups/own");
     let snapshots = || {
         let text = std::fs::read_to_string(format!("{own}/repo.json")).unwrap();
