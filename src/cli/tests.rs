@@ -3602,6 +3602,22 @@ async fn keys_and_state_with_a_password() {
     let key = made.lines().next().unwrap().strip_prefix("The new key: ").unwrap();
     assert_eq!(other.core.parts.store.vault().global_password(), key);
     other.ok(&["add-plan", "New", &docs]).await;
+
+    // Or one's own, in a file with the two lines that the words tell.
+    let mine = Bench::new().await;
+    mine.ok(&["delete-plan", "Data", "--yes"]).await;
+    mine.core.parts.store.set_global_key("").await.unwrap();
+    let docs = format!("paths={}", mine.path("data/docs"));
+    let (_, _, err) = mine.run(&["add-plan", "New", &docs]).await;
+    let lines = err.split_once("two lines, ").unwrap().1;
+    let lines = lines.split_once(": quickrest config apply").unwrap().0;
+    let lines = lines.replace(" and ", "\n").replace("YOURS", "a-key-of-my-own-1");
+    let file = mine.path("key.yaml");
+    std::fs::write(&file, lines).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    mine.ok(&["config", "apply", &file]).await;
+    assert_eq!(mine.core.parts.store.vault().global_password(), "a-key-of-my-own-1");
+    mine.ok(&["add-plan", "New", &docs]).await;
     let (code, _, err) = other.run(&["change-key", "--password", &password]).await;
     assert!(code == EXIT_USAGE && err.contains("re-keys every repository"), "{err}");
     assert_eq!(other.core.parts.store.vault().global_password(), key);
