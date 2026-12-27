@@ -5856,6 +5856,16 @@ async fn files_are_prepared_for_download() {
     );
     let ready = list().await[0].clone();
     assert_eq!(done["summary"]["ready"], ready["id"]);
+    // Where they are is told with the space of its disk, as the other folders of QuickRest are.
+    let system = parsed(&call(socket, "GET", "/api/v1/system", &[], "").await.2);
+    let folder = core.parts.engine.archives().unwrap().folder().to_string_lossy().into_owned();
+    let folders = system["disks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|disk| disk["folders"].as_array().unwrap());
+    let told: Vec<&Value> = folders.filter(|one| one["use"] == "downloads").collect();
+    assert_eq!(told, [&json!({"use": "downloads", "path": folder})], "{system}");
     // The newest one when it was asked for: another may be the newest by the time that it is downloaded.
     let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
     let newest = parsed(&body)[0]["id"].clone();

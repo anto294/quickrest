@@ -2254,6 +2254,7 @@
   "system.uptime_hours": "{hours} h {minutes} min",
   "system.uptime_minutes": "{minutes} min",
   "system.use_config": "QuickRest's data",
+  "system.use_downloads": "Files prepared for download",
   "system.use_repo": "Local repositories",
   "system.use_restore": "Restores",
   "system.use_staging": "Copies of storage folders",

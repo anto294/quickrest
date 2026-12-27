@@ -50,10 +50,14 @@ pub(super) async fn get_system(State(app): State<App>) -> Response {
     let (restic, rclone) = tokio::join!(parts.restic.version(), parts.rclone.version());
     let config_dir = parts.config_dir.to_string_lossy().into_owned();
     let roots = &parts.store.roots;
-    // Each folder once, under its first use: QuickRest's data, local repositories, restores.
+    // Each folder once, under its first use: QuickRest's data, its working folders, local
+    // repositories, restores.
     let mut folders = vec![("config", config_dir.clone())];
     if let Some(staging) = parts.engine.staging() {
         folders.push(("staging", staging.to_string_lossy().into_owned()));
+    }
+    if let Some(archives) = parts.engine.archives() {
+        folders.push(("downloads", archives.folder().to_string_lossy().into_owned()));
     }
     let uses = roots
         .repo

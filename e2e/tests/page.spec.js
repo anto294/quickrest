@@ -1149,6 +1149,24 @@ test("the proxy that servers are reached through is told in Settings, System, an
   for (const text of words) expect(text).toMatch(/^The proxy (at|does not answer at) proxy\.example\.com:3128\b/);
 });
 
+test("the space tells what each folder is for, those of the files prepared for download too", async ({ page }) => {
+  const uses = { config: "QuickRest's data", staging: "Copies of storage folders", downloads: "Files prepared for download", repo: "Local repositories", restore: "Restores" };
+  const long = "/srv/a-disk-of-its-own-with-a-rather-long-name/and-a-folder-in-it-with-another-one";
+  await answerWith(page, "/api/v1/system", (system) => (system.disks = [
+    { total: 4e12, free: 1e12, folders: ["config", "staging", "repo", "restore"].map((use) => ({ use, path: `/srv/${use}` })) },
+    { total: 2e12, free: 5e11, folders: [{ use: "downloads", path: long }] },
+  ]));
+  await answerWith(page, "/api/v1/config", (config) => (config.settings.ui_mode = "advanced"));
+  await logIn(page);
+  await page.goto("/#/settings/system");
+  const disks = page.locator(".disk");
+  await expect(disks).toHaveCount(2);
+  await expect(disks.nth(1).locator("strong")).toHaveText(uses.downloads);
+  await expect(disks.locator("li .muted")).toHaveText([uses.config, uses.staging, uses.repo, uses.restore, uses.downloads]);
+  await expect(disks.locator("li .mono").last()).toHaveText(long);
+  expect(await overflows(page)).toEqual([]);
+});
+
 test("an error with the system's words is said once, with them", async ({ page }) => {
   // Nothing is saved. The host key of a server that is not there: the core's own answer.
   await logIn(page);

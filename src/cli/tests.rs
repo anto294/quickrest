@@ -1608,6 +1608,12 @@ async fn calendar_report_and_system() {
         let line = told.lines().find_map(|line| line.trim().strip_prefix("Proxy:")).unwrap();
         assert_eq!(line.trim(), said, "{told}");
     }
+    // What each folder is for, in words.
+    let uses = ["config", "staging", "downloads", "repo", "restore"];
+    let folders: Vec<Value> = uses.map(|one| json!({"use": one, "path": format!("/srv/{one}")})).to_vec();
+    let told = show::system(&json!({"disks": [{"free": 1, "total": 2, "folders": folders}]}));
+    assert!(!told.contains("system.use"), "{told}");
+    assert!(told.contains("Files prepared for download  /srv/downloads\n"), "{told}");
     for (wrong, says) in [
         (&["calendar", "--days", "63"][..], "from 1 to 62"),
         (&["report", "--days", "366"], "from 1 to 365"),
