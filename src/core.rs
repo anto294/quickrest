@@ -85,6 +85,28 @@ fn folder(path: PathBuf, logs: &LogBuffer) -> PathBuf {
     path
 }
 
+// ---------------------------
+//   can_write
+// ---------------------------
+/// Refuse a configuration folder that cannot be written: nothing works without it, and what fails first says less
+/// ("cannot open history.db"). In a container, with what is wrong there most of the times.
+fn can_write(config_dir: &Path, contained: bool) -> Result<(), String> {
+    let may = nix::unistd::AccessFlags::W_OK | nix::unistd::AccessFlags::X_OK;
+    nix::unistd::access(config_dir, may).map_err(|err| {
+        let hint = if contained {
+            ". Give the folder to that user; where SELinux is on (Fedora, RHEL) add --security-opt label=disable"
+        } else {
+            ""
+        };
+        let uid = nix::unistd::geteuid();
+        format!(
+            "{} cannot be written by uid {uid}: {}{hint}",
+            config_dir.display(),
+            err.desc()
+        )
+    })
+}
+
 /// A path of env, or the default under config_dir.
 fn path_of(env: &Env, name: &str, default: PathBuf) -> PathBuf {
     match env_text(env, name) {
@@ -150,6 +172,7 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
     let proxies = crate::proxy::Proxies::from_env(env)?;
     let config_dir = path_of(env, "CONFIG_DIR", PathBuf::from(DEFAULT_CONFIG_DIR));
     let config_dir = folder(config_dir, logs);
+    can_write(&config_dir, crate::updates::install_kind(Path::new("/"), program) == "docker")?;
     let log = |text: &str| logs.add(SOURCE_QUICKREST, text);
     if let Some(told) = proxies.words() {
         log(&told);
@@ -845,6 +868,28 @@ mod tests {
         if let Some(folder) = core.socket.as_ref().and_then(|s| s.parent()) {
             std::fs::remove_dir_all(folder).unwrap();
         }
+    }
+
+    /// A configuration folder that cannot be written stops the start, and is told as that; in a container, with the
+    /// option that is missing where SELinux is on.
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::fs::create_dir(&config).unwrap();
+        assert_eq!(can_write(&config, true), Ok(()));
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // Root writes there all the same.
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let env: Env = [("CONFIG_DIR".to_string(), config.to_string_lossy().into_owned())].into();
+        let logs = LogBuffer::new(100, false);
+        let refused = build(&env, &logs, Path::new("/bin/true")).await.err().unwrap();
+        let uid = nix::unistd::geteuid();
+        let words = format!("{} cannot be written by uid {uid}: Permission denied", config.display());
+        assert_eq!(refused, words);
+        assert!(can_write(&config, true).unwrap_err().contains("label=disable"));
     }
 
     /// Where the system refuses the signals to its own programs, as in some containers of Podman's, that is said, and

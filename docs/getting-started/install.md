@@ -170,6 +170,10 @@ safest for a backup, they can only be restored into `/restore`.
 - **Allowed networks:** with rootless Docker or Docker Desktop every client has the address
   of Docker's own gateway, a private one: limit who reaches the port by publishing it on one
   address (`"192.168.1.10:28470:28470"`) or with a firewall.
+- **Where SELinux is on** (Fedora, RHEL, Rocky, Alma), Podman needs one option more, `security_opt:
+  [label=disable]`. Without it the container can neither write its own folders, and does not start, nor
+  read yours. Do not relabel them for it (`:z`, `:Z`): `/home` and `/etc` are the system's too, and it would
+  no longer find its way in them. Docker needs it only when its daemon has SELinux on.
 - **No `no-new-privileges`:** do not add it. QuickRest gives up new privileges by itself, for
   all that it starts. As an option of the container it does harm with Podman where AppArmor is on
   (Debian, Ubuntu): the system refuses QuickRest the signals to its own programs, so **Cancel** has no
