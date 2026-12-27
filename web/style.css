@@ -865,7 +865,11 @@ body.app.nav-collapsed {
   flex: 1;
 }
 
+/* The way back and a state, side by side: not a line of text with a link that its color alone tells. */
 .crumb {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
   font-size: 0.82rem;
 }
 

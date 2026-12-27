@@ -5183,6 +5183,22 @@ test("a storage that was signed in to keeps its sign-in, and can have another", 
   expect(told.begun[1].options).toMatchObject({ client_id: "another", scope: "drive" });
 });
 
+test("the state of a plan that shows once its page is scrolled stands beside the way back, and is not a line with it", async ({ page }) => {
+  await logIn(page);
+  await page.goto("/#/plans");
+  await page.getByText("Documents", { exact: true }).first().click();
+  const crumb = page.locator("#crumb");
+  await expect(crumb.locator(".state")).toBeHidden();
+  // Down, once there is a page to go down.
+  await expect(async () => {
+    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+    await expect(crumb.locator(".state")).toBeVisible({ timeout: 500 });
+  }).toPass();
+  // In a line of text a link has to be told by more than its color.
+  expect(await crumb.evaluate((node) => [...node.children].map((child) => getComputedStyle(child).display))).toEqual(["block", "flex"]);
+  expect(await overflows(page)).toEqual([]);
+});
+
 test("what a cloud cannot do without is on the simple page", async ({ page }) => {
   await answerWith(page, "/api/v1/config", (config) => (config.settings.ui_mode = "basic"));
   await logIn(page);
