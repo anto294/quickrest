@@ -67,6 +67,7 @@ use crate::updates::Updates;
 
 mod activity;
 mod archives;
+mod dump;
 mod idle;
 mod keyring;
 mod metrics;

@@ -6,9 +6,12 @@
 // A file of more bytes than this is asked about, as a folder is.
 const LARGE_FILE = 1024 ** 3;
 
-// The address that streams an entry of a snapshot: a file as it is, a folder as a zip or a tar.
-function downloadAddress(repo, snapshot, path, archive = "") {
-  return `/api/v1/repos/${encodeURIComponent(repo)}/download?snapshot=${encodeURIComponent(snapshot)}&path=${encodeURIComponent(path)}${archive ? `&archive=${encodeURIComponent(archive)}` : ""}`;
+// The address that streams an entry of a snapshot: a folder as a zip or a tar, a file as it is. With
+// the size that the list of its folder has, the browser shows how much of a file is left, and sees
+// that one is cut short.
+function downloadAddress(repo, snapshot, path, archive = "", size = 0) {
+  const more = archive ? `&archive=${encodeURIComponent(archive)}` : size ? `&size=${encodeURIComponent(size)}` : "";
+  return `/api/v1/repos/${encodeURIComponent(repo)}/download?snapshot=${encodeURIComponent(snapshot)}&path=${encodeURIComponent(path)}${more}`;
 }
 
 // What downloads an entry ({path, type, size}) of a snapshot: a link for a file, a button that
@@ -18,7 +21,7 @@ function downloadAddress(repo, snapshot, path, archive = "") {
 function downloadControl(repo, snapshot, entry, cls = "small", back = null) {
   if (!["dir", "file"].includes(entry.type)) return null;
   if (entry.type !== "dir" && (entry.size || 0) <= LARGE_FILE) {
-    return el("a", { href: downloadAddress(repo, snapshot, entry.path), download: "", class: cls }, cls.includes("button") ? icon("download") : null, t("action.download"));
+    return el("a", { href: downloadAddress(repo, snapshot, entry.path, "", entry.size), download: "", class: cls }, cls.includes("button") ? icon("download") : null, t("action.download"));
   }
   return button(t("action.download"), () => downloadDialog(repo, snapshot, entry, back || closeDialog), cls.includes("button") ? "secondary small" : "link small", cls.includes("button") ? "download" : "");
 }
@@ -31,7 +34,7 @@ function downloadDialog(repo, snapshot, entry, over) {
   let archive = folder ? "zip" : "";
   const error = el("p", { class: "error", role: "alert" });
   const now = el("a", { class: "button secondary", download: "", onclick: () => setTimeout(over) }, icon("download"), t("archive.now"));
-  const draw = () => now.setAttribute("href", downloadAddress(repo, snapshot, entry.path, archive));
+  const draw = () => now.setAttribute("href", downloadAddress(repo, snapshot, entry.path, archive, entry.size));
   draw();
   const kinds = !folder ? null : field(t("archive.format"), segmented([["zip", "ZIP"], ["tar", "TAR"]], archive, (chosen) => {
     archive = chosen;
@@ -53,7 +56,7 @@ function downloadDialog(repo, snapshot, entry, over) {
     entry.size ? el("p", { class: "muted", text: bytes(entry.size) }) : null,
     kinds,
     way(t("archive.prepare_title"), t("archive.prepare_help", { count: hours, n: number(hours) }), prepare),
-    way(t("archive.now_title"), t("archive.now_help"), now),
+    way(t("archive.now_title"), t(folder ? "archive.now_help" : "archive.now_help_file"), now),
     error,
     el("div", { class: "actions" }, button(t("action.cancel"), over, "secondary"))));
 }

@@ -217,6 +217,7 @@
   "archive.not_ready": "{name} could not be prepared: {error}",
   "archive.now": "Download now",
   "archive.now_help": "It begins at once and lasts as long as the storage takes to give it, with no size to show. Leave the browser open: if the connection breaks, it begins again.",
+  "archive.now_help_file": "It begins at once and lasts as long as the storage takes to give it. Leave the browser open: if the connection breaks, it begins again.",
   "archive.now_title": "At once",
   "archive.prepare": "Prepare it",
   "archive.prepare_help": "For what is large, or on a storage far away. QuickRest makes the file on its own machine and tells you when it is ready; the download then has its size, and goes on from where it broke off. The file is deleted after {n} hours, or when you say so.",

@@ -10,7 +10,8 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use std::path::{Path as FsPath, PathBuf};
 
-/// Send one request over the Unix socket at path: (status, headers, body).
+/// Send one request over the Unix socket at path: (status, headers, body). The body is "<broken>" when the connection
+/// broke before its end, and the status 0 when it did before the answer.
 pub async fn call(
     socket: &FsPath,
     method: &str,
@@ -25,10 +26,10 @@ pub async fn call(
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
-    let response = sender
-        .send_request(request.body(Full::new(Bytes::from(body.to_string()))).unwrap())
-        .await
-        .unwrap();
+    let request = request.body(Full::new(Bytes::from(body.to_string()))).unwrap();
+    let Ok(response) = sender.send_request(request).await else {
+        return (0, HeaderMap::new(), b"<broken>".to_vec());
+    };
     let status = response.status().as_u16();
     let headers = response.headers().clone();
     let body = response
@@ -879,7 +880,7 @@ async fn repositories_plans_and_operations() {
             .unwrap()
             .contains("filename=\"f.txt\"")
     );
-    // One that breaks off is never taken for whole, and the log says why.
+    // One that breaks off before anything of it was given is an error like any other, and the log has it too.
     std::fs::write(dir.path().join("dump-breaks"), "").unwrap();
     let (status, _, body) = call(
         socket,
@@ -890,11 +891,20 @@ async fn repositories_plans_and_operations() {
     )
     .await;
     std::fs::remove_file(dir.path().join("dump-breaks")).unwrap();
-    assert_eq!((status, body.as_slice()), (200, b"<broken>".as_slice()));
-    let told = |l: crate::procs::LogLine| l.text.contains("f.txt") && l.text.ends_with("the storage went away");
-    assert!(core.parts.logs.since(0).into_iter().any(told));
+    let why = parsed(&body)["problems"][0]["params"]["text"].clone();
+    assert_eq!((status, why), (502, json!("Fatal: the storage went away")));
+    let logged = |name: &str, how: &str| {
+        let is_it = |line: &crate::procs::LogLine| {
+            line.text.contains(&format!("/{name}\" from "))
+                && line.text.contains(how)
+                && line.text.ends_with("the storage went away")
+        };
+        core.parts.logs.since(0).iter().filter(|line| is_it(line)).count()
+    };
+    assert_eq!(logged("f.txt", " did not begin (exit 1): "), 1);
     // An empty file is a file: restic writes nothing and ends well.
     std::fs::write(format!("{data}/nothing"), "").unwrap();
+    std::fs::write(format!("{data}/large"), "x".repeat(3 * DOWNLOAD_CHUNK)).unwrap();
     assert_eq!(
         call(socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await.0,
         202
@@ -915,7 +925,75 @@ async fn repositories_plans_and_operations() {
             .unwrap()
             .contains("filename=\"nothing\"")
     );
-    std::fs::remove_file(format!("{data}/nothing")).unwrap();
+    // Its size is told with it: the true one when it is small, that of the list of its folder when it is large. This
+    // is believed as far as it is true: one that is shorter, or longer, is never taken for whole, not even where a
+    // piece of it ends.
+    let large = 3 * DOWNLOAD_CHUNK;
+    for (name, size, whole) in [
+        ("f.txt", 7, true),
+        ("f.txt", 6, true),
+        ("f.txt", 8, true),
+        ("nothing", 3, true),
+        ("large", large, true),
+        ("large", large - 1, false),
+        ("large", large + 1, false),
+        ("large", DOWNLOAD_CHUNK, false),
+        ("large", 2 * DOWNLOAD_CHUNK, false),
+        ("large", 1, true),
+    ] {
+        let asked = format!("/api/v1/repos/{id}/download?snapshot=latest&path={data}/{name}&size={size}");
+        let (status, headers, body) = call(socket, "GET", &asked, &[], "").await;
+        let there = std::fs::read(format!("{data}/{name}")).unwrap();
+        let told = headers
+            .get(header::CONTENT_LENGTH)
+            .map(|value| value.to_str().unwrap().to_string());
+        if body == b"<broken>" {
+            assert!(!whole, "{name} {size}");
+            continue;
+        }
+        // As it is: never something else that looks whole. A size less than what came before the answer is not told.
+        assert!(
+            status == 200 && body == there,
+            "{name} {size}: {status}, {} bytes",
+            body.len()
+        );
+        let length = there.len();
+        assert!(
+            told.as_ref().is_none_or(|told| *told == length.to_string()),
+            "{name} {size}: {told:?}"
+        );
+        assert!(told.is_some() || size != length, "{name} {size}");
+    }
+    let asked = format!("/api/v1/repos/{id}/download?snapshot=latest&path={data}&archive=zip&size=3");
+    let (_, headers, body) = call(socket, "GET", &asked, &[], "").await;
+    assert_eq!(
+        (&headers[header::CONTENT_LENGTH], body.as_slice()),
+        (&HeaderValue::from(11), b"ARCHIVE:zip".as_slice())
+    );
+    let lines: Vec<String> = core.parts.logs.since(0).into_iter().map(|line| line.text).collect();
+    for why in [
+        "it is larger than its size in the snapshot",
+        "it has 1 bytes less than its size in the snapshot",
+    ] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("/large\" from ") && line.ends_with(why)),
+            "{lines:#?}"
+        );
+    }
+    // One that breaks off halfway is never taken for whole, and only the log can say why.
+    std::fs::write(dir.path().join("dump-breaks"), "").unwrap();
+    for size in [String::new(), format!("&size={large}")] {
+        let asked = format!("/api/v1/repos/{id}/download?snapshot=latest&path={data}/large{size}");
+        let (status, _, body) = call(socket, "GET", &asked, &[], "").await;
+        assert_eq!((status, body.as_slice()), (200, b"<broken>".as_slice()));
+    }
+    std::fs::remove_file(dir.path().join("dump-breaks")).unwrap();
+    assert_eq!(logged("large", " broke off (exit 1): "), 2);
+    for name in ["nothing", "large"] {
+        std::fs::remove_file(format!("{data}/{name}")).unwrap();
+    }
     assert_eq!(
         call(
             socket,
@@ -5525,6 +5603,7 @@ async fn a_download_is_in_the_audit_log() {
     std::fs::create_dir_all(&docs).unwrap();
     // A name that would show as another one: its end turned round.
     std::fs::write(docs.join("a \"b\"\u{202e}txt.exe"), "hello").unwrap();
+    std::fs::write(docs.join("film"), vec![7; 4 * DOWNLOAD_CHUNK]).unwrap();
     std::fs::write(docs.join("empty"), "").unwrap();
     let docs = docs.display();
     let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
@@ -5571,7 +5650,7 @@ async fn a_download_is_in_the_audit_log() {
         "Download from snapshot {} of Data {by}: \"{docs}/a \\\"b\\\"\\u{{202e}}txt.exe\"",
         &snapshot[..8]
     );
-    expected.push(first.clone());
+    expected.push(first);
     assert_eq!(audited(), expected);
     let folder = format!("download?snapshot=latest&path={docs}&archive=zip");
     assert_eq!(ask("GET", &folder, "admin").await.0, 200);
@@ -5579,10 +5658,12 @@ async fn a_download_is_in_the_audit_log() {
     let empty = format!("download?snapshot=latest&path={docs}/empty");
     assert_eq!(ask("GET", &empty, "restorer").await.0, 200);
     expected.push(format!("Download from the newest snapshot of Data {by}: \"{docs}/empty\""));
-    // One stopped halfway: what had gone by then was taken.
+    // One stopped halfway: what had gone by then was taken. Of one that fails before it begins nothing was.
     std::fs::write(dir.path().join("dump-breaks"), "").unwrap();
-    assert_eq!(ask("GET", &file, "restorer").await.2, b"<broken>");
-    expected.push(first);
+    assert_eq!(ask("GET", &file, "restorer").await.0, 502);
+    let film = format!("download?snapshot=latest&path={docs}/film");
+    assert_eq!(ask("GET", &film, "restorer").await.2, b"<broken>");
+    expected.push(format!("Download from the newest snapshot of Data {by}: \"{docs}/film\""));
     assert_eq!(audited(), expected);
 }
 

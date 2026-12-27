@@ -1,5 +1,6 @@
 use super::*;
-use crate::api::tests::{Core, start};
+use crate::api::tests::{Core, call, start};
+use crate::tls::{self, Admission, Admit};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tower::ServiceExt;
 
@@ -1534,6 +1535,80 @@ async fn single_sign_on() {
 
 /// Who can approve is who can log in: with the provider alone, nobody with a password;
 /// of the provider's people, one for a rule of a person, two for a rule of a group.
+/// A download at once that breaks off halfway is never taken for whole. In HTTP/1.0, which nginx speaks up to
+/// 1.29.6 unless it is told otherwise, only the size tells it; with none it is left without an end, which its proxy
+/// takes for what it is.
+#[tokio::test]
+async fn a_download_cut_off_never_looks_whole() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let (_gateway, router, _lines, core) = setup(dir.path(), &[("WEBUI_PASSWORD", "admin-pass")]).await;
+    let state = dir.path().join("core");
+    let disk = crate::store::tests::local_storage(&core.parts.store, &state, "disk").await;
+    let (data, whole) = (state.join("data"), vec![7u8; 3 << 20]);
+    std::fs::write(data.join("film"), &whole).unwrap();
+    let document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [data]}).to_string();
+    let (_, _, body) = call(&core.socket, "POST", "/api/v1/plans", &[], &document).await;
+    let plan = serde_json::from_slice::<Value>(&body).unwrap()["plan"]["id"].clone();
+    let id = plan.as_str().unwrap();
+    let idle = async || {
+        while core.parts.engine.active_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    idle().await;
+    call(&core.socket, "POST", &format!("/api/v1/plans/{id}/run"), &[], "").await;
+    idle().await;
+
+    let login = json!({"username": "admin", "password": "admin-pass"}).to_string();
+    let (status, headers, _) = send(&router, "POST", "/api/v1/login", &[FETCH], &login, LAN).await;
+    assert_eq!(status, 200);
+    let session = session_of(&headers);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (admit, stop): (Admit, _) = (Arc::new(|_| Admission::Client), tokio_util::sync::CancellationToken::new());
+    tokio::spawn(tls::serve(listener, None, admit, router, stop.clone()));
+    // What comes of it in so many seconds: the head, what follows, and whether it came to an end.
+    let take = async |version: &str, size: &str, seconds: u64| {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let path = format!(
+            "/api/v1/repos/{id}/download?snapshot=latest&path={}/film{size}",
+            data.display()
+        );
+        let request =
+            format!("GET {path} HTTP/{version}\r\nhost: nas.local\r\ncookie: {session}\r\nconnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut got = Vec::new();
+        let ended = tokio::time::timeout(Duration::from_secs(seconds), stream.read_to_end(&mut got)).await;
+        let head = got.windows(4).position(|four| four == b"\r\n\r\n").unwrap() + 4;
+        let rest = got.split_off(head);
+        (String::from_utf8(got).unwrap().to_lowercase(), rest, ended.is_ok())
+    };
+    let size = format!("&size={}", whole.len());
+    let told = format!("content-length: {}\r\n", whole.len());
+    for size in ["", &size] {
+        let (head, got, ended) = take("1.0", size, 10).await;
+        assert!(ended && got == whole, "{size}: {} bytes", got.len());
+        assert_eq!(head.contains(&told), !size.is_empty(), "{head}");
+    }
+    let (_, got, _) = take("1.1", "", 10).await;
+    assert!(got.ends_with(b"0\r\n\r\n") && got.len() > whole.len());
+
+    std::fs::write(state.join("dump-breaks"), "").unwrap();
+    let (head, got, _) = take("1.0", &size, 10).await;
+    assert!(head.contains(&told) && got.len() < whole.len(), "{} bytes", got.len());
+    let (head, got, ended) = take("1.0", "", 1).await;
+    assert!(
+        !ended && !head.contains("content-length") && got.len() < whole.len(),
+        "{head}"
+    );
+    // Not for ever: it holds a place.
+    assert!(take("1.0", "", 10).await.2);
+    let (_, got, ended) = take("1.1", "", 1).await;
+    assert!(ended && !got.ends_with(b"0\r\n\r\n") && got.len() < whole.len());
+    stop.cancel();
+}
+
 #[tokio::test]
 async fn admins_are_those_who_can_log_in() {
     let dir = tempfile::tempdir().unwrap();

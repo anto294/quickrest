@@ -240,7 +240,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `GET /api/v1/repos/{repo}/ls?snapshot=&path=` | R | list a folder of a snapshot (404 `path_missing` when the snapshot does not hold the path, 400 `path_not_folder` when it is a file) |
 | `GET /api/v1/repos/{repo}/find?pattern=` | R | find files across snapshots |
 | `GET /api/v1/repos/{repo}/diff?from=&to=` | R | compare two snapshots |
-| `GET /api/v1/repos/{repo}/download?snapshot=&path=&archive=` | R | a file, or a folder as `zip` or `tar`; each one is in the audit log |
+| `GET /api/v1/repos/{repo}/download?snapshot=&path=&archive=&size=` | R | a file, or a folder as `zip` or `tar`; each one is in the audit log. `size`, of a file, is the one that `ls` has: the answer tells it (`Content-Length`), and a file that turns out shorter or longer ends as broken |
 | `GET /api/v1/archives` | R | the files that are ready, of every plan: `id`, `repo`, `snapshot`, `path`, `archive`, `name`, `size`, `made`, `ends`, `by` |
 | `POST /api/v1/repos/{repo}/archives` | R | prepare a file for download: `{"snapshot": …, "path": …, "archive": "zip"}` (`tar`, or none for a file); the operation (202), whose summary has the ID in `ready` once it is over |
 | `GET /api/v1/repos/{repo}/archives` | R | those of a repository |

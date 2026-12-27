@@ -428,7 +428,10 @@ test("a file downloaded from a backup is in the audit log, with who took it", as
   await page.evaluate(([plan, snapshot, at]) => browseSnapshot(plan, planOf(plan), snapshot, at), [id, newest, folder]);
   const row = page.getByRole("dialog").locator("table.files tr").filter({ has: page.getByText("note.txt", { exact: true }) });
   const [file] = await Promise.all([page.waitForEvent("download"), row.getByRole("link", { name: "Download" }).click()]);
-  expect(fs.readFileSync(await file.path(), "utf8")).toContain("the end-to-end test");
+  const text = fs.readFileSync(await file.path());
+  expect(text.toString()).toContain("the end-to-end test");
+  // With its size, for the browser to tell how much is left, and one that is cut short.
+  expect(new URL(file.url()).searchParams.get("size")).toBe(String(text.length));
   // One line for one download, and none for the folders opened on the way.
   const taken = (await lines(last)).filter((line) => line.source === "audit" && line.text.startsWith("Download"));
   expect(taken.map((line) => line.text)).toEqual([expect.stringMatching(/^Download from snapshot [0-9a-f]{8} of Documents by "e2e" from "[0-9a-f.:]+": ".+"$/)]);
@@ -5071,6 +5074,19 @@ test("a folder is downloaded at once or prepared first, and what is ready says f
   await card.getByRole("button", { name: "Delete now" }).first().click();
   await expect(card).toBeHidden();
   expect(asked.at(-1)[0]).toBe("DELETE");
+});
+
+test("a large file is asked about too, and at once has its size", async ({ page }) => {
+  await logIn(page);
+  await page.evaluate(() => downloadDialog("abcdefgh", "abcd1234", { path: "/srv/a film.mkv", type: "file", size: 5000000000 }, closeDialog));
+  const dialog = page.getByRole("dialog", { name: "Download a film.mkv" });
+  await expect(dialog).toContainText("4.7 GiB");
+  await expect(dialog.getByRole("link", { name: "Download now" })).toHaveAttribute("href", "/api/v1/repos/abcdefgh/download?snapshot=abcd1234&path=%2Fsrv%2Fa%20film.mkv&size=5000000000");
+  // How large a folder will be nobody knows, and that is said.
+  await expect(dialog).toContainText("lasts as long as the storage takes to give it. Leave the browser open");
+  await page.evaluate(() => downloadDialog("abcdefgh", "abcd1234", { path: "/srv/films", type: "dir" }, closeDialog));
+  await expect(page.getByRole("dialog", { name: "Download films" })).toContainText("with no size to show");
+  expect(await overflows(page)).toEqual([]);
 });
 
 test("what was prepared is found from the message, the dashboard and its operation, as long as it is there", async ({ page }) => {

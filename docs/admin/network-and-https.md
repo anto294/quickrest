@@ -119,6 +119,7 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 1h;           # long downloads of folders
         proxy_buffering off;
+        proxy_http_version 1.1;          # by itself from nginx 1.29.7 on
     }
 }
 ```
@@ -129,6 +130,10 @@ WEBUI_HOST=127.0.0.1
 WEBUI_TRUSTED_PROXIES=127.0.0.1
 WEBUI_HOSTS=backup.example.com
 ```
+
+Up to version 1.29.6 nginx speaks HTTP/1.0 with who is behind it, unless it is told otherwise. A folder that
+is [downloaded at once](../guide/restore.md#download-at-once-or-prepared-first), and is cut off because QuickRest
+was restarted, would then look whole in the browser.
 
 ### Caddy
 
