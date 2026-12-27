@@ -68,6 +68,9 @@ pub struct Provider {
     pub options: BTreeMap<String, Setting>,
     /// Whether a person signs in to it from the page (signin.rs).
     pub sign_in: bool,
+    /// What the first folder of an address on it is, when it is none to make as one likes, but one of
+    /// the things the service keeps its files in ("bucket", "container", "share"); else "".
+    pub first_folder: String,
 }
 
 // ---------------------------
@@ -112,6 +115,9 @@ struct FileProvider {
     /// Whether a person signs in to it from the page.
     #[serde(default)]
     sign_in: bool,
+    /// What its first folder is (Provider::first_folder).
+    #[serde(default)]
+    first_folder: String,
 }
 
 /// An option in the file.
@@ -135,6 +141,7 @@ static PROVIDERS: LazyLock<BTreeMap<String, Provider>> = LazyLock::new(|| {
     for backend in file.providers {
         let mut provider = Provider {
             sign_in: backend.sign_in,
+            first_folder: backend.first_folder,
             ..Provider::default()
         };
         for option in backend.options {
@@ -197,6 +204,13 @@ mod tests {
         assert!(s3.secrets().contains(&"secret_access_key") && s3.secrets().contains(&"access_key_id"));
         assert!(obscured("sftp", "pass") && obscured("sftp", "key_file_pass") && !obscured("sftp", "key_pem"));
         assert!(!obscured("s3", "secret_access_key") && !obscured("nothing", "pass"));
+        // Where the first folder is one of the things the service keeps its files in.
+        let first = |kind: &str| find(kind).unwrap().first_folder.as_str();
+        assert_eq!(
+            ["s3", "b2", "azureblob", "smb"].map(first),
+            ["bucket", "bucket", "container", "share"]
+        );
+        assert_eq!(["sftp", "webdav", "drive", "azurefiles", "netstorage"].map(first), [""; 5]);
         // A proxy may be given in clear, or kept with its login.
         for kind in ["sftp", "ftp"] {
             let backend = find(kind).unwrap();

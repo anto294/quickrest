@@ -128,7 +128,7 @@ their repositories' snapshots and operations, and nothing else.
 
 | Method and path | Role | Does |
 |---|---|---|
-| `GET /api/v1/config` | V | settings, storages, plans, repositories, roots (never a secret); with a `rev` for each and for the whole ([below](#changing-what-was-read)). Of a storage, `offsite` says whether it is off this machine: a cloud, a server that is not this machine itself, a folder that is a share of one. Of a plan, `repositories` (`[{"path", "plan", "left_out"}]`) are those of this machine among its folders: its backups leave out its own, and that of a plan that backs up its own |
+| `GET /api/v1/config` | V | settings, storages, plans, repositories, roots (never a secret); with a `rev` for each and for the whole ([below](#changing-what-was-read)). Of a storage, `offsite` says whether it is off this machine: a cloud, a server that is not this machine itself, a folder that is a share of one; `first_folder` what the first folder of a path in it has to be, `bucket`, `container` or `share`, and nothing where any will do. Of a plan, `repositories` (`[{"path", "plan", "left_out"}]`) are those of this machine among its folders: its backups leave out its own, and that of a plan that backs up its own |
 | `PUT /api/v1/settings` | A | change settings |
 | `GET /api/v1/declared/export` | A | the configuration as a YAML file of configuration as code |
 | `POST /api/v1/notify/test` | A | send a test notification |
@@ -173,7 +173,7 @@ back up nothing by themselves: each backup looks at them as it begins, and ends 
 | `PUT /api/v1/storages/{storage}`, `DELETE` | A | change, delete it (not while plans use it); in `secrets`, `null` keeps the one saved and `""` removes it; with another server, `null` answers `secret_server_changed` |
 | `POST /api/v1/storages/sign-in` | A | begin to [sign in](#signing-in-to-a-service) to the service of a storage |
 | `GET /api/v1/storages/sign-in/{id}`, `POST`, `DELETE` | A | how it goes; bring the address that the browser came back to (`{"address": …}`); give it up |
-| `POST /api/v1/storages/{storage}/test` | O | test the connection |
+| `POST /api/v1/storages/{storage}/test` | O | test the connection: `{"state", "at", "code", "params"}`, as each storage and repository has it in the configuration (`tested`). `state` is `ok`, `failed` or `untested`; where `code` alone does not tell why, `params.text` is what the server said |
 | `GET /api/v1/storages/{storage}/folders?path=` | A | list its folders |
 | `POST /api/v1/storages/{storage}/repository` | A | look at a repository in it (for an import) |
 | `POST /api/v1/certificates` | A | fetch or read a certificate, to trust it ([when it cannot be fetched](#what-a-server-shows)) |

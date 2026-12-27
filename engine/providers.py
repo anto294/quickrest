@@ -322,6 +322,16 @@ def option_of(option, presets, kind):
     return found
 
 
+# The kinds whose first folder is none that a backup may make as it likes: it is one of the things
+# that the service keeps its files in, and that is there already. The page proposes a plan's folder
+# inside one, and a test that fails says when it is not there.
+FIRST_FOLDER = {
+    "bucket": {"b2", "gcs", "oos", "qingstor", "s3", "storj"},
+    "container": {"azureblob", "swift"},
+    "share": {"smb"},
+}
+
+
 # ---------------------------
 #   main
 # ---------------------------
@@ -338,12 +348,14 @@ def main():
         kind = backend["Prefix"]
         new += [f"{kind}.{o['Name']}" for o in backend["Options"] if not denied(o) and unread(o)]
         category = next((c for c, kinds in CATEGORIES.items() if kind in kinds), "cloud")
+        first = next((what for what, kinds in FIRST_FOLDER.items() if kind in kinds), None)
         providers.append(
             {
                 "type": kind,
                 "name": backend["Description"].split(" (")[0].split(",")[0].strip(),
                 "description": first_paragraph(backend["Description"]),
                 "category": category,
+                **({"first_folder": first} if first else {}),
                 **({"sign_in": True} if kind in SIGN_IN else {}),
                 **({"authorize": True} if kind in AUTHORIZE else {}),
                 "options": EXTRA_OPTIONS.get(kind, [])

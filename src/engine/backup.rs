@@ -346,7 +346,10 @@ impl Engine {
                     self.tested(repo, true, "").await;
                     return Ok(());
                 }
-                Err(OpError::Failed { code, text, retry }) => {
+                Err(err @ OpError::Failed { .. }) => {
+                    let OpError::Failed { code, text, retry } = self.explained(op, &repo.id, err).await else {
+                        return Err(OpError::Cancelled);
+                    };
                     if code == "repo_missing" || code == "repo_wrong_password" {
                         self.tested(repo, false, &code).await;
                     }
@@ -894,6 +897,7 @@ impl Engine {
                 Ok(()) => replicas.push(json!({"repo": replica_id, "ok": true})),
                 Err(OpError::Cancelled) => return Err(OpError::Cancelled),
                 Err(err) => {
+                    let err = self.explained(op, replica_id, err).await;
                     self.log(op, &format!("Replica {replica_id} failed: {}", err.text()), SOURCE_RESTIC);
                     replicas.push(json!({"repo": replica_id, "ok": false, "code": err.code()}));
                     op.warn("replica_failed", err.text());

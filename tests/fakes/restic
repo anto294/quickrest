@@ -355,6 +355,9 @@ def main():
                 print("Fatal: unexpected HTTP response (403): 403 Forbidden", file=sys.stderr)
                 sys.exit(1)
         url = str(state / "rest" / urlparse(url[5:]).path.strip("/"))
+    if url.startswith("rclone:"):
+        # An rclone storage: a folder of FAKE_RESTIC_STATE named by the path alone.
+        url = str(Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "rclone" / url.split(":", 2)[2])
     rest = args[1:]
     opts, pos = options(rest)
     if command == "init":
@@ -376,9 +379,12 @@ def main():
     slow = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "cat-slow"
     if command == "cat" and slow.exists():
         time.sleep(float(slow.read_text()))
-    # With a file COMMAND-waits in FAKE_RESTIC_STATE, that command goes on once it is not there any more.
+    # With a file COMMAND-waits in FAKE_RESTIC_STATE, that command goes on once it is not there any more, and
+    # says what is in it first.
     waits = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / f"{command}-waits"
     until = time.monotonic() + 120
+    if waits.exists() and waits.read_text():
+        print(waits.read_text(), file=sys.stderr, flush=True)
     while waits.exists() and time.monotonic() < until:
         time.sleep(0.02)
     folder, data = load(url, password)

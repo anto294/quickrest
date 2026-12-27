@@ -158,6 +158,7 @@ function errorHint(op) {
   const full = { storage_full: "hint.storage_full", restore_full: "", machine_full: "" }[op.error_code];
   if (op.error_code === "repo_damaged") return el("div", { class: "hint" }, icon("info"), el("p", { class: "grow", text: t("hint.repo_damaged") }));
   if (full !== undefined) return full ? el("div", { class: "hint" }, icon("info"), el("p", { class: "grow", text: t(full) }), openStorage) : null;
+  if (op.error_code === "storage_auth") return el("div", { class: "hint" }, icon("info"), el("p", { class: "grow", text: t("hint.login") }), openStorage);
   // The repository's place: the plan's own, or a replica's.
   const plan = repo ? (STATE.config.plans || []).find((p) => p.id === repo.plan) : null;
   const place = plan ? [plan, ...(plan.replicas || [])].find((p) => p.id === repo.id) : null;

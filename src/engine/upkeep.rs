@@ -7,8 +7,8 @@ use super::{
     Arc, BACKUP, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, DUMP, Duration, EXIT_OK,
     EXIT_WRONG_PASSWORD, Engine, FileErrors, FilesAlone, HOOK_LAST_WORDS, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError,
     OpResult, Operation, PRUNE, Plan, RESTORE, RETENTION_WAITS, Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK,
-    SOURCE_QUICKREST, SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Shared, Signal, SubmitError, Target, VERIFY, VERIFY_FILES,
-    VERIFY_MAX_SIZE, VERIFY_PART, Value, WAKE_FRESH, WARNING, config, config_mark, history, json, keys, lock,
+    SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Shared, Signal, SubmitError, Target, VERIFY,
+    VERIFY_FILES, VERIFY_MAX_SIZE, VERIFY_PART, Value, WAKE_FRESH, WARNING, config, config_mark, history, json, keys, lock,
     maintenance_target, new_session, notify, paths, pick, progress_of, prune_args, random, recovery, unchanged_source_hash,
 };
 use crate::history::{Filter, Record};
@@ -17,6 +17,9 @@ use crate::storage::PACKS_PREFIX;
 use std::io::Write as _;
 use tokio::io::AsyncRead;
 
+/// What restic says when the service behind rclone refuses something, whatever it was, and when rclone waits
+/// for one that does not answer until restic waits for it no more.
+const RELAYED: [&str; 2] = ["500 Internal Server Error", "error talking HTTP to rclone"];
 /// How often a restore in place looks at the backups of its plan that it waits for.
 const LOOK_EVERY: Duration = Duration::from_millis(500);
 
@@ -300,6 +303,53 @@ impl Engine {
         let _ = tokio::task::spawn_blocking(move || history.set_meta(&key, &Value::Object(stored).to_string())).await;
         self.measure_space(&repo.storage).await;
         Ok(())
+    }
+
+    /// A failure on a repository, with what its storage says for itself where restic does not know: for all
+    /// that goes wrong with a server of S3, rclone tells it "500 Internal Server Error", and restic tries again
+    /// for a quarter of an hour. So a key that is taken no more, or a server that is off, is told as it is.
+    pub(super) async fn explained(&self, op: &Operation, repo: &str, err: OpError) -> OpError {
+        let (text, retry) = match &err {
+            OpError::Failed { code, text, retry }
+                if code == "restic_failed" && RELAYED.iter().any(|said| text.contains(said)) =>
+            {
+                (text.clone(), *retry)
+            }
+            _ => return err,
+        };
+        let config = self.store.config();
+        let storage = config.repo(repo).and_then(|repo| config.storage(&repo.storage));
+        let (Some((rclone, _)), Some(storage)) = (self.sources.get(), storage) else {
+            return err;
+        };
+        let Some(remote) = config.remote(&storage.id) else {
+            return err;
+        };
+        let asked = tokio::select! {
+            asked = rclone.test(remote, "") => asked,
+            () = op.cancel.cancelled() => return err,
+        };
+        // Of a top that is not shown, or that cannot be read for a reason nobody knows, nothing is learned.
+        let Some(said) = asked
+            .err()
+            .filter(|said| ![crate::rclone::NOT_SHOWN, "storage_missing", "rclone_failed"].contains(&said.code))
+        else {
+            return err;
+        };
+        let secrets = self.store.vault().storage_secrets(&storage.id, &storage.secret_names);
+        let words = Redactor::new(secrets.into_values()).apply(&said.text);
+        self.log(op, &format!("{} says: {words}", storage.name), SOURCE_RCLONE);
+        // The address that does not answer is in the words: an operation keeps no values of its code.
+        let code = if said.params.is_null() {
+            said.code
+        } else {
+            "storage_unreachable"
+        };
+        OpError::Failed {
+            code: code.into(),
+            text: format!("{words}\n{text}"),
+            retry,
+        }
     }
 
     /// Ask an rclone storage how much room it has (rclone about), at most every SPACE_EVERY,

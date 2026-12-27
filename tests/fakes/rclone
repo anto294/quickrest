@@ -17,8 +17,10 @@ FAKE_RCLONE_FAIL=1 makes lsjson fail; so does a remote that is missing, or whose
 A host starting with "noanswer", "refused" or "nohost" fails to connect as Go words it: no answer
 (only with a --contimeout of less than a minute, as the test of a storage gives; without one the
 fake says it waited too long), the connection refused, the name not found. A user starting with "refused" is
-one that an SFTP server does not let in, and so is one with the password "wrong".
+one that an SFTP server, or one of shares, does not let in, and so is one with the password "wrong".
 With FAKE_RCLONE_ROOT, lsjson lists that folder joined with the path of the target; otherwise it lists nothing.
+A host, or the endpoint of an S3, called "tops-a-b.lan" has a and b at its top, buckets or shares, and no other
+first folder; one called "closed-a-b.lan" has them too, and does not show them to the login.
 
 "sync ... -- REMOTE:PATH DEST" makes DEST the same as FAKE_RCLONE_ROOT/PATH (copies what is
 new or changed, deletes what is gone), writing JSON log lines with "stats" on stderr as rclone
@@ -31,10 +33,29 @@ import filecmp
 import http.server
 import json
 import os
+import re
 import shutil
 import sys
 import time
 import urllib.parse
+
+
+def tops(address, path, share):
+    """What lsjson prints of a server that has only some first folders (see above): None for any other, the
+    names in path, or a failure in the words of an S3 or of a share."""
+    named = re.match(r"(?:https?://)?(tops|closed)-([a-z-]+)\.", address)
+    if not named:
+        return None
+    there, why, code = named[2].split("-"), None, 1
+    if not path and named[1] == "closed":
+        why = "operation error S3: ListBuckets, https response error StatusCode: 403, RequestID: 1, HostID: x, api error AccessDenied: Access Denied"
+    elif path and path.split("/")[0] not in there:
+        missing = "couldn't initialize SMB: response error: {Network Name Not Found} The specified share name cannot be found on the remote server."
+        why, code = (missing, 1) if share else ("directory not found", 3)
+    if why:
+        note(f"Failed to lsjson with 2 errors: last error was: error in ListJSON: {why}")
+        sys.exit(code)
+    return [] if path else there
 
 
 def log(level, msg, **extra):
@@ -223,9 +244,15 @@ def main():
         wrong = parser.get(remote, "pass", fallback="") == "obscured-" + "wrong"[::-1]
         if not failure and (wrong or parser.get(remote, "user", fallback="").startswith("refused")):
             failure = 'Failed to create file system for "x:": NewFs: couldn\'t connect SSH: ssh: handshake failed: ssh: unable to authenticate, attempted methods [none password], no supported methods remain'
+            if parser.get(remote, "type") == "smb":
+                failure = "Failed to lsjson with 2 errors: last error was: error in ListJSON: couldn't connect SMB: response error: The attempted logon is invalid. This is either due to a bad username or authentication information."
         if failure:
             print(f"2026/01/01 00:00:00 CRITICAL: {failure}", file=sys.stderr)
             sys.exit(1)
+        named = tops(host or parser.get(remote, "endpoint", fallback=""), path, parser.get(remote, "type") == "smb")
+        if named is not None:
+            print(json.dumps([{"Path": name, "Name": name, "Size": 0, "IsDir": True} for name in named]))
+            return
         root = os.environ.get("FAKE_RCLONE_ROOT")
         entries = []
         if root:

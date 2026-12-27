@@ -84,6 +84,9 @@ rclone), a server that cannot be reached is said so, with the address tried:
 - **refuses the connection**: nothing listens on that port, or a firewall refuses it;
 - **is not known**: the name is not found. Check how it is written, and the DNS.
 
+One that is reached may still **refuse the login**: the user, the password or the key is not right, or
+no longer is. Whatever else goes wrong is told in the words of the server, between brackets.
+
 Changing the settings makes the dot gray again until the next test. Operators may test a
 storage; only admins change it.
 
@@ -104,6 +107,34 @@ The plan's editor warns while the folder is written, unless a repository already
 there, and the plan's page says it when the repository could not be created. It is a warning,
 not a refusal: with a proxy before the server that takes some of the folders away, a longer
 address may work.
+
+## Buckets and shares: the first folder
+
+On some kinds of storage the first folder of a path is not one that a backup can make: it is one of
+the things that the service keeps its files in, and it has to be there already.
+
+| Kind | The first folder is |
+|---|---|
+| S3 and its compatibles, Backblaze B2, Google Cloud Storage, Oracle, QingCloud, Storj | the bucket |
+| Azure Blob Storage, OpenStack Swift | the container |
+| SMB / CIFS | the share |
+
+So a plan's **Folder in the storage** is `my-bucket/documents`, or `backup/documents` on a NAS with a
+share named `backup`. It is proposed like that: in the bucket or the share that the other plans use
+there, or in the only one there is. Where there are more, the page shows them, and a click puts the
+folder in one. A storage with plans in more than one bucket is fine.
+
+### A key for one bucket
+
+The login of a cloud is best kept to what the backups need: a key that works in one bucket, as an AWS
+policy, an application key of Backblaze or a token of Cloudflare R2 can be. It has to be allowed to
+list, read, write and delete what is in that bucket: restic removes its own locks, and what a prune
+frees.
+
+Such a key is often not allowed to list the buckets, which is what the test of a storage asks for. The
+first test then says that **the storage does not show this login what is at its top**. Go on: write
+the bucket first in the folder of the plan. Once the plan is made, the storage is tested in that
+bucket, and the dot is green.
 
 ## Concurrency and limits
 

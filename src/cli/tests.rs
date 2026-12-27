@@ -2537,6 +2537,80 @@ fn who_uses_a_storage_and_what_failed() {
         assert_eq!(more.is_empty(), here.is_empty(), "{told}");
         assert!(more.ends_with(here), "{told}");
     }
+    // With what it said, the log is not to be opened.
+    let said = json!({"state": "failed", "code": "rclone_failed", "params": {"text": "no such thing"}});
+    let words = format!("{} (no such thing)", text("error.rclone_failed", &[]));
+    assert_eq!(show::test_failure(&said).unwrap(), words);
+}
+
+/// On a storage where the first folder is a bucket or a share, a new plan goes in one: in that of the plans
+/// that are there, else in the only one, else the command has to say which. So does a copy.
+#[tokio::test]
+async fn a_new_plan_goes_in_a_bucket_or_a_share() {
+    let bench = Bench::new().await;
+    let docs = format!("paths={}", bench.path("data/docs"));
+    let s3 = |name: &str, tops: &str| {
+        let endpoint = format!("options.endpoint=https://{tops}.lan");
+        [
+            "add-storage".to_string(),
+            name.to_string(),
+            "kind=s3".into(),
+            "options.provider=Other".into(),
+            endpoint,
+        ]
+    };
+    for (name, tops) in [("One", "tops-backups"), ("Two", "tops-home-work"), ("Closed", "closed-mine")] {
+        let line = s3(name, tops);
+        bench.run(&line.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    }
+    let share = [
+        "add-storage",
+        "Share",
+        "kind=smb",
+        "options.host=tops-media.lan",
+        "options.user=u",
+    ];
+    bench.ok(&share).await;
+    let paths = async |line: &[&str]| -> Vec<String> {
+        let made = bench.json(&[line, &[docs.as_str(), "--json"]].concat()).await["plan"].clone();
+        let copies = made["replicas"].as_array().cloned().unwrap_or_default();
+        std::iter::once(&made)
+            .chain(&copies)
+            .map(|place| place["path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    // The only one there is; the copy in its own.
+    assert_eq!(
+        paths(&["add-plan", "My papers", "storage=One", "replicas=Share", "replicas=disk"]).await,
+        ["backups/My-papers", "media/My-papers", "My-papers"]
+    );
+    // Of two, somebody says which; from then on it is the one that the plans use.
+    for (storage, has) in [("Two", "\nIt has: home, work"), ("Closed", "")] {
+        let (code, _, err) = bench
+            .run(&["add-plan", "Letters", &docs, &format!("storage={storage}")])
+            .await;
+        let said = format!(
+            "on {storage} the first folder is the bucket, which has to be there already: path=my-bucket/Letters{has}\n"
+        );
+        assert_eq!((code, err), (1, format!("quickrest: {said}")));
+    }
+    let (_, _, err) = bench
+        .run(&["add-plan", "Letters", &docs, "storage=One", "replicas=Two"])
+        .await;
+    assert!(
+        err.contains("already: replicas=Two:my-bucket/Letters\nIt has: home, work"),
+        "{err}"
+    );
+    assert_eq!(
+        paths(&["add-plan", "Letters", "storage=Two", "path=work/letters", "replicas=One"]).await,
+        ["work/letters", "backups/letters"]
+    );
+    assert_eq!(paths(&["add-plan", "Bills", "storage=Two"]).await, ["work/Bills"]);
+    // What is written stays as it is.
+    assert_eq!(
+        paths(&["add-plan", "Else", "storage=One", "path=backups/a/b", "replicas=Two:home/c"]).await,
+        ["backups/a/b", "home/c"]
+    );
 }
 
 /// Where the backups have no key yet, making a plan says how to set one.

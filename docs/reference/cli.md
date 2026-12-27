@@ -108,7 +108,10 @@ sudo quickrest delete-plan Documents
 - **A new plan is as the page proposes it**, but for what is written: every night at three; 7
   daily, 4 weekly and 12 monthly snapshots kept; its repository pruned and a restore tested every
   week, and checked every month. It goes on the storage there is when there is only one, in a
-  folder named after the plan. The [global key](../getting-started/concepts.md#keys) must be set.
+  folder named after the plan; where that has to be in
+  [a bucket or a share](../guide/storages.md#buckets-and-shares-the-first-folder), in the one that the
+  other plans use, or the only one there is: else `path=my-bucket/documents` says which. The
+  [global key](../getting-started/concepts.md#keys) must be set.
 - **The fields** have the names of the page's documents, as in the
   [configuration as code](../admin/config-as-code.md#the-file): `quickrest plan PLAN --all` shows
   them. One badly written is refused, with the one it may be.

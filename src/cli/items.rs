@@ -13,13 +13,14 @@ use crate::config::within;
 use crate::declared::MAX_SECRET_FILE;
 
 /// What the API adds to a plan or a storage it gives: how it is, not what it is.
-const STATE: [&str; 10] = [
+const STATE: [&str; 11] = [
     "problems",
     "tested",
     "secret_set",
     "ca_certs",
     "host_key_list",
     "offsite",
+    "first_folder",
     "repositories",
     "plans",
     "healthcheck_set",
@@ -138,6 +139,9 @@ pub(super) async fn add(
     if let Some(missing) = missing {
         return Err(Halt::Failed(missing));
     }
+    if kind == Kind::Plan {
+        put_in_first(&mut document, &given, service, &names).await?;
+    }
     // Nothing but databases was chosen, or containers that keep nothing.
     if kind == Kind::Plan && !taken.is_empty() && document["paths"].as_array().is_none_or(Vec::is_empty) {
         return Err(Halt::Failed(taken.join("\n")));
@@ -153,6 +157,82 @@ pub(super) async fn add(
         }
         (_, data) => Err(Halt::Failed(show::not_saved(&data, &names))),
     }
+}
+
+// ---------------------------
+//   put_in_first
+// ---------------------------
+/// Put the folders that a new plan is given by its name in a bucket, a container or a share, on the
+/// storages where the first folder is one (first_folder): in that of the plan made last there, else in
+/// the only one there is. With more of them, or none to be seen, the command has to say which. A folder
+/// that was written stays as it is.
+async fn put_in_first(document: &mut Value, given: &[Given], service: &Service, names: &Names) -> Step<()> {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let (written, whole) = (fields::has(given, "path"), text(&document["path"]));
+    // The plan's own, without the bucket that was written before it.
+    let own = match whole.split_once('/') {
+        Some((_, own)) if written && !first_folder(names, &document["storage"]).is_empty() => own.to_string(),
+        _ => whole.clone(),
+    };
+    if !written && let Some(first) = first_there("path=", &document["storage"], &own, service, names).await? {
+        document["path"] = json!(format!("{first}/{own}"));
+    }
+    for copy in document["replicas"].as_array_mut().into_iter().flatten() {
+        // One written without a folder has the plan's.
+        if copy["path"] != whole.as_str() {
+            continue;
+        }
+        let field = format!("replicas={}:", names.name("storages", &text(&copy["storage"])));
+        if let Some(first) = first_there(&field, &copy["storage"], &own, service, names).await? {
+            copy["path"] = json!(format!("{first}/{own}"));
+        }
+    }
+    Ok(())
+}
+
+/// What the first folder of a path on a storage is, "" where any will do (config::Storage::first_folder).
+fn first_folder(names: &Names, storage: &Value) -> String {
+    let storages = names.config["storages"].as_array();
+    let one = storages.and_then(|all| all.iter().find(|one| one["id"] == *storage));
+    let what = one.and_then(|one| one["first_folder"].as_str());
+    what.unwrap_or_default().to_string()
+}
+
+/// The bucket, the container or the share of a storage that the folder own of a new plan goes in; None
+/// where any folder will do. field is how the command says which, before the folder.
+async fn first_there(field: &str, storage: &Value, own: &str, service: &Service, names: &Names) -> Step<Option<String>> {
+    let what = first_folder(names, storage);
+    if what.is_empty() {
+        return Ok(None);
+    }
+    let plans = names.config["plans"].as_array().map_or(&[][..], Vec::as_slice);
+    let copies = |plan: &'_ Value| plan["replicas"].as_array().cloned().unwrap_or_default();
+    let places = plans
+        .iter()
+        .flat_map(|plan| std::iter::once(plan.clone()).chain(copies(plan)));
+    let used = places
+        .filter(|place| place["storage"] == *storage)
+        .filter_map(|place| place["path"].as_str()?.split_once('/').map(|(first, _)| first.to_string()))
+        .next_back();
+    if used.is_some() {
+        return Ok(used);
+    }
+    let storage = storage.as_str().unwrap_or_default();
+    let listed = service
+        .ask("GET", &format!("/api/v1/storages/{storage}/folders?path="), None)
+        .await;
+    let there: Vec<String> = listed
+        .ok()
+        .and_then(|told| told["folders"].as_array().cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str().map(str::to_string))
+        .collect();
+    if let [only] = there.as_slice() {
+        return Ok(Some(only.clone()));
+    }
+    let storage = names.name("storages", storage);
+    Err(Halt::Failed(show::which_first(&what, &storage, field, own, &there)))
 }
 
 // ---------------------------

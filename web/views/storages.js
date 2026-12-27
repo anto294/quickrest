@@ -695,6 +695,17 @@ function kindGrid(onpick) {
   return el("div", { class: "stack" }, search, groups, grid);
 }
 
+// Whether a test says that the storage lets the login in and does not show it its top, as a key made for one
+// bucket: nothing is wrong with that.
+function notShown(tested) {
+  return tested.code === "storage_not_shown";
+}
+
+// What to say of the test of a storage that did not go well.
+function testFailed(tested) {
+  return notShown(tested) ? testError(tested) : t("storage.test_failed", { error: testError(tested) });
+}
+
 // After a save: the test's outcome, and the next steps.
 function savedStep(answer) {
   const storage = answer.storage;
@@ -706,7 +717,7 @@ function savedStep(answer) {
   const fstab = storage.disk_uuid && STATE.status && STATE.status.disks && STATE.status.disks[storage.id] && STATE.status.disks[storage.id].fstab;
   return el("div", { class: "stack" },
     el("div", { class: "kind-head" }, kindTile(kind, storage), el("div", {}, el("strong", { text: storage.name }), el("p", { class: "muted small mono", text: storageWhere(storage) }))),
-    away ? banner("info", t("disk.saved_away")) : ok ? banner("info", t("storage.test_ok")) : banner("error", t("storage.test_failed", { error: t(`error.${tested.code || "unknown"}`, tested.params || {}) })),
+    away ? banner("info", t("disk.saved_away")) : ok ? banner("info", t("storage.test_ok")) : banner(notShown(tested) ? "warning" : "error", testFailed(tested)),
     storage.disk_uuid && fstab !== true ? diskSetup(storage) : null,
     el("div", { class: "actions" },
       ok || away ? null : button(t("action.edit"), () => editStoragePanel({ ...storage, secret_set: storage.secret_names }), "secondary", "edit"),
@@ -760,7 +771,7 @@ async function testStorage(storage) {
     return;
   }
   const ok = answer.ok && answer.data.state === "ok";
-  toast(ok ? t("storage.test_ok") : t("storage.test_failed", { error: t(`error.${answer.data.code || answer.data.error || "unknown"}`, answer.data.params || {}) }), ok ? "ok" : "error");
+  toast(ok ? t("storage.test_ok") : testFailed(answer.data), ok ? "ok" : notShown(answer.data) ? "warning" : "error");
   await refresh();
 }
 

@@ -84,7 +84,7 @@ function factCard(plan, section, label, value, note) {
 function testedText(tested) {
   const state = (tested && tested.state) || "untested";
   if (state === "ok") return tested.at ? t("where.checked_at", { relative: relative(tested.at) }) : t("tested.ok");
-  if (state === "failed") return tested.code ? t(`error.${tested.code}`, tested.params || {}) : t("tested.failed");
+  if (state === "failed") return tested.code ? testError(tested) : t("tested.failed");
   return t("tested.untested");
 }
 
@@ -541,7 +541,8 @@ function repositoriesPane(pane, plan) {
       el("div", { class: "repo-actions" },
         !can("run") ? null : button(t("action.test"), async () => {
           const answer = await api("POST", `/api/v1/repos/${repo.id}/test`);
-          toast(answer.ok && answer.data.state === "ok" ? t("tested.ok") : t(`error.${answer.data.code || answer.data.error || "unknown"}`, answer.data.params || {}), answer.ok && answer.data.state === "ok" ? "ok" : "error");
+          const ok = answer.ok && answer.data.state === "ok";
+          toast(ok ? t("tested.ok") : testError(answer.data), ok ? "ok" : "error");
           await refresh();
         }, "secondary small", "check"),
         menu(t("action.more"), [
@@ -677,7 +678,7 @@ async function createRepo(repo) {
   if (!(await confirmDialog(t("repo.create_title"), t("repo.create_text", { url: repo.url }), t("action.create_repo")))) return;
   const answer = await api("POST", `/api/v1/repos/${repo.id}/test`, { create: true });
   const ok = answer.ok && answer.data.state === "ok";
-  toast(ok ? t("repo.created") : errorText(answer.ok ? { error: answer.data.code } : answer.data), ok ? "ok" : "error");
+  toast(ok ? t("repo.created") : answer.ok ? testError(answer.data) : errorText(answer.data), ok ? "ok" : "error");
   await refresh();
 }
 
@@ -720,16 +721,19 @@ async function planPage(view, id, tab) {
   }
   if (!plan.enabled) banners.append(banner("info", t("plan.paused_banner"), declaredPlan || !can("admin") ? null : button(t("action.resume"), () => setEnabled(plan, true), "secondary")));
   for (const problem of plan.problems || []) banners.append(banner("warning", problemText(problem)));
-  for (const repo of STATE.config.repos.filter((r) => r.plan === plan.id && r.tested && ["repo_missing", "repo_init_failed"].includes(r.tested.code))) {
+  for (const repo of STATE.config.repos.filter((r) => r.plan === plan.id && r.tested && NOT_MADE.includes(r.tested.code))) {
     const place = repo.id === plan.id ? plan : (plan.replicas || []).find((r) => r.id === repo.id) || {};
     const words = { name: repo.id === plan.id ? t("plan.main_repo") : t("plan.replica"), url: repo.url };
-    const why = restDepthText(place.storage, place.path);
+    const { code, params } = repo.tested;
+    const told = NO_FIRST.includes(code) ? testError(repo.tested) : params && params.text ? `(${params.text})` : "";
+    const why = restDepthText(place.storage, place.path) || told;
     // Its own, with a copy that has the snapshots: an empty one in its place is not what one wants.
     const copies = STATE.config.repos.filter((r) => r.plan === plan.id && r.id !== plan.id && r.tested && r.tested.state === "ok");
-    const copied = repo.id === plan.id && repo.tested.code === "repo_missing" && !why && copies.length > 0;
-    banners.append(banner("error", why ? `${t("repo.not_created", words)} ${why}` : t(copied ? "repo.missing_copied" : repo.tested.code === "repo_missing" ? "repo.missing" : "repo.not_created", words),
+    const copied = repo.id === plan.id && code === "repo_missing" && !why && copies.length > 0;
+    banners.append(banner("error", why ? `${t("repo.not_created", words)} ${why}` : t(copied ? "repo.missing_copied" : code === "repo_missing" ? "repo.missing" : "repo.not_created", words),
       copied && mayUseCopy(plan) ? button(t("action.use_copy"), () => useCopyDialog(plan, copies), "", "storage") : null,
-      can("admin") ? button(t("action.create_repo"), () => createRepo(repo), "secondary", "plus") : null));
+      can("admin") ? button(t("action.create_repo"), () => createRepo(repo), "secondary", "plus") : null,
+      NO_FIRST.includes(code) && !declaredPlan && can("admin") ? button(t("action.edit_plan"), () => editPlanPanel(plan, "where"), "secondary", "edit") : null));
   }
   const charts = el("div", { class: "grid two" }, card(null, null, loading(1, t("message.loading"), true)), card(null, null, loading(1, t("message.loading"), true)));
   // What the plan is doing now: its backups, and the work on its repositories.

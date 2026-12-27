@@ -149,7 +149,8 @@ static ASK_RESTIC: LazyLock<Regex> = LazyLock::new(|| {
 //   code_of
 // ---------------------------
 /// The page's code for a run of restic that failed: by its exit code, else by what it said (SAID, that
-/// there was no room left, or that a service lets it in no more); default for anything else.
+/// there was no room left, or that a service lets it in no more, or refuses the login); default for
+/// anything else.
 pub fn code_of(exit_code: i32, said: &str, default: &str) -> String {
     match exit_code {
         EXIT_NO_REPO => "repo_missing",
@@ -161,6 +162,8 @@ pub fn code_of(exit_code: i32, said: &str, default: &str) -> String {
             let lacks = || NO_FOLDER.is_match(said).then_some("restore_nothing");
             let codes = no_room(said).or_else(known).or_else(gone).or_else(lacks);
             let codes = codes.or_else(|| crate::rclone::access_code(said));
+            let refused = || crate::rclone::login_refused(crate::text::telling(said)).then_some("storage_auth");
+            let codes = codes.or_else(refused);
             codes.unwrap_or(default)
         }
     }
@@ -1539,6 +1542,17 @@ pub mod tests {
         }
         let ended = "rclone: couldn't fetch token: invalid_grant: maybe token expired?\nFatal: unable to open repository";
         assert_eq!(code_of(1, ended, "x"), "sign_in_again");
+        // A login that is refused, by a server of restic's or through rclone; not a file called so.
+        for said in [
+            "Fatal: unable to open config file: unexpected HTTP response (401): 401 Unauthorized\nIs there a repository there?",
+            "rclone: 2026/12/27 19:00:00 CRITICAL: Failed to create file system for \"x:a\": NewFs: couldn't connect SSH: ssh: \
+             handshake failed: ssh: unexpected message type 51 (expected 60)\nFatal: unable to open repository: exit status 1",
+            r#"{"message_type":"exit_error","code":1,"message":"Fatal: unexpected HTTP response (401): 401 Unauthorized"}"#,
+        ] {
+            assert_eq!(code_of(1, said, "x"), "storage_auth", "{said}");
+        }
+        let file = "open /srv/401 Unauthorized.txt: input/output error\nFatal: unable to save snapshot: broken pipe";
+        assert_eq!(code_of(1, file, "x"), "x");
         assert_eq!(snapshot_id(Some("latest")).as_deref(), Some("latest"));
         assert_eq!(snapshot_id(Some("abc")), None);
         assert_eq!(snapshot_id(Some("--x")), None);

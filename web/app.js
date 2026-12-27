@@ -256,6 +256,11 @@ function storageOf(id) {
   return (STATE.config.storages || []).find((s) => s.id === id);
 }
 
+// The codes of a repository whose bucket, container or share is not there; and of all those that are not
+// where they should be, or could not be made.
+const NO_FIRST = ["bucket_missing", "container_missing", "share_missing"];
+const NOT_MADE = ["repo_missing", "repo_init_failed", ...NO_FIRST];
+
 // How many folders restic's own REST server takes in an address: one more, and it answers
 // "404 Not Found" to whoever creates a repository there.
 const REST_FOLDERS = 2;

@@ -1326,6 +1326,10 @@ impl Engine {
                 _ = save.tick() => self.save_progress(&op).await,
             }
         };
+        let result = match result {
+            Err(err) => Err(self.explained(&op, &op.repo, err).await),
+            done => done,
+        };
         let stopped = result == Err(OpError::Cancelled) && self.closing.load(Ordering::SeqCst);
         // One stopped with the core is not told as a failure: it goes on at the next start. Nor is one that
         // gave way to another operation, or to the plan as it was changed. If nothing follows, its health

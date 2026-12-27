@@ -3600,6 +3600,14 @@ button.tag:hover {
   border-radius: var(--radius);
 }
 
+/* The name of a bucket goes up to 63 letters, with no place to break it. */
+.first-folder button {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
 .restore-box {
   border-top: 1px solid var(--border);
   padding-top: 0.6rem;

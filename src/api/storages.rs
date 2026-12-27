@@ -9,8 +9,10 @@ use super::{
     read_json, restic_error, store_error,
 };
 
+use crate::config::{Config, Remote, Repo, Storage};
 use crate::engine::ahead::made_at;
 use crate::proxy;
+use crate::rclone::{NOT_SHOWN, RcloneError};
 use crate::reach::{self, Server};
 use crate::signin::{Outcome, SignIn};
 
@@ -24,6 +26,15 @@ const UNREACHED: [&str; 6] = [
     proxy::LOGIN,
 ];
 
+/// The codes of a service that lets the login in nowhere, whatever is asked of it.
+const CLOSED: [&str; 5] = [
+    "storage_auth",
+    "sign_in_again",
+    "drive_api_off",
+    "host_key_unknown",
+    "host_key_changed",
+];
+
 // ---------------------------
 //   test_storage_now
 // ---------------------------
@@ -31,7 +42,8 @@ const UNREACHED: [&str; 6] = [
 ///
 /// local: the folder exists, inside REPO_ROOTS as a real path. rest: the server answers a
 /// TCP connection, and at an https address a TLS handshake (its certificate trusted, by the
-/// system or by the storage's own). rclone: rclone lists its top.
+/// system or by the storage's own). rclone: rclone lists its top, or where the login is not shown
+/// it a folder that a plan uses there (list_storage).
 pub(super) async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Value {
     let config = parts.store.config();
     let Some(storage) = config.storage(storage_id).cloned() else {
@@ -89,7 +101,8 @@ pub(super) async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Va
             result
         }
         _ => match config.remote(&storage.id) {
-            Some(remote) => list_top(parts, &storage, remote).await.map_err(|failure| {
+            Some(remote) => list_storage(parts, &config, &storage, remote).await.map_err(|failure| {
+                let failure = failure.told();
                 params = failure.params;
                 (failure.code, failure.text)
             }),
@@ -115,32 +128,114 @@ pub(super) async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Va
 }
 
 // ---------------------------
-//   list_top
+//   list_folder
 // ---------------------------
-/// List the top of an rclone storage (Rclone::test); what rclone said, without its secrets.
-async fn list_top(parts: &Parts, storage: &crate::config::Storage, remote: &crate::config::Remote) -> Result<(), Failure> {
-    parts.rclone.test(remote).await.map_err(|err| {
-        let secrets = parts.store.vault().storage_secrets(&storage.id, &storage.secret_names);
-        Failure {
-            code: err.code.into(),
-            params: err.params,
-            text: Redactor::new(secrets.into_values()).apply(&err.text),
+/// List a folder of an rclone storage, "" for its top (Rclone::test).
+async fn list_folder(parts: &Parts, storage: &Storage, remote: &Remote, folder: &str) -> Result<(), Failure> {
+    let listed = parts.rclone.test(remote, folder).await;
+    listed.map_err(|err| said_by_rclone(parts, storage, err))
+}
+
+// ---------------------------
+//   said_by_rclone
+// ---------------------------
+/// What rclone said of a storage, without its secrets.
+fn said_by_rclone(parts: &Parts, storage: &Storage, err: RcloneError) -> Failure {
+    let secrets = parts.store.vault().storage_secrets(&storage.id, &storage.secret_names);
+    Failure {
+        code: err.code.into(),
+        params: err.params,
+        text: Redactor::new(secrets.into_values()).apply(&err.text),
+    }
+}
+
+// ---------------------------
+//   list_storage
+// ---------------------------
+/// List the top of an rclone storage. A login may be let in and not be shown it: a key that is made for
+/// one bucket cannot list all of them, and works. Then a folder that a plan uses there tells.
+async fn list_storage(parts: &Parts, config: &Config, storage: &Storage, remote: &Remote) -> Result<(), Failure> {
+    let Err(failure) = list_folder(parts, storage, remote, "").await else {
+        return Ok(());
+    };
+    if [NOT_SHOWN, "rclone_failed"].contains(&failure.code.as_str()) {
+        for folder in used_folders(config, &storage.id).iter().take(FOLDERS_TRIED) {
+            if list_folder(parts, storage, remote, folder).await.is_ok() {
+                return Ok(());
+            }
         }
+    }
+    Err(failure)
+}
+
+/// How many of the folders in use on a storage are looked at, when its top is not shown.
+const FOLDERS_TRIED: usize = 3;
+
+// ---------------------------
+//   used_folders
+// ---------------------------
+/// The first folders, on an rclone storage, of what the plans have there: their repositories, the
+/// copies, the folders they back up from it; each once.
+fn used_folders(config: &Config, storage_id: &str) -> Vec<String> {
+    let repos = config.repos.iter().filter(|repo| repo.storage == storage_id);
+    let sources = config.plans.iter().filter(|plan| plan.source == storage_id);
+    let paths = repos
+        .filter_map(path_there)
+        .chain(sources.map(|plan| plan.source_path.as_str()));
+    let mut found: Vec<String> = Vec::new();
+    for first in paths.filter_map(|path| path.split('/').next()) {
+        if !first.is_empty() && !found.iter().any(|one| one == first) {
+            found.push(first.to_string());
+        }
+    }
+    found
+}
+
+/// Where in its rclone storage a repository is; None when it is on one of another kind.
+fn path_there(repo: &Repo) -> Option<&str> {
+    repo.url.strip_prefix("rclone:")?.split_once(':').map(|(_, path)| path)
+}
+
+// ---------------------------
+//   misplaced
+// ---------------------------
+/// Why nothing can be made where a repository should be: its first folder, that has to be a bucket or a
+/// share of the storage, is not there (bucket_missing, container_missing, share_missing). None when it
+/// is, on a storage where any folder will do, and when nobody can tell.
+pub(super) async fn misplaced(parts: &Parts, repo: &Repo) -> Option<Failure> {
+    let config = parts.store.config();
+    let storage = config.storage(&repo.storage)?;
+    let remote = config.remote(&repo.storage)?;
+    let what = storage.first_folder();
+    let first = path_there(repo)?.split('/').next()?;
+    if what.is_empty() {
+        return None;
+    }
+    let failure = list_folder(parts, storage, remote, first).await.err()?;
+    (failure.code == "storage_missing").then(|| Failure {
+        code: format!("{what}_missing"),
+        params: json!({"name": first}),
+        text: failure.text,
     })
 }
 
 // ---------------------------
 //   unreached
 // ---------------------------
-/// Why the server of a storage cannot be reached, within reach::CONNECT_TIMEOUT: its name is
-/// not found, it refuses the connection or it does not answer. None when it can, and for any
-/// other failure (a listing refused at the top says nothing of a folder below); None for a
-/// folder of this machine.
-pub(super) async fn unreached(parts: &Parts, storage_id: &str) -> Option<Failure> {
+/// Why the server of a repository cannot be reached, within reach::CONNECT_TIMEOUT: its name is
+/// not found, it refuses the connection or it does not answer; or why nothing can be done there: it
+/// refuses the login (CLOSED), the bucket or the share is not there (misplaced). None when it can, and for
+/// any other failure (a listing refused at the top says nothing of a folder below); None for a folder of
+/// this machine.
+pub(super) async fn unreached(parts: &Parts, repo: &Repo) -> Option<Failure> {
     let config = parts.store.config();
-    let storage = config.storage(storage_id)?;
-    let failure = match config.remote(storage_id) {
-        Some(remote) => list_top(parts, storage, remote).await.err()?,
+    let storage = config.storage(&repo.storage)?;
+    let failure = match config.remote(&repo.storage) {
+        Some(remote) => match list_folder(parts, storage, remote, "").await {
+            Err(failure) if CLOSED.contains(&failure.code.as_str()) => return Some(failure),
+            Err(failure) if UNREACHED.contains(&failure.code.as_str()) => failure,
+            _ => return misplaced(parts, repo).await,
+        },
         None if storage.kind == "rest" => {
             let server = Server::at(&storage.location)?;
             let (code, text) = server.connect().await.err()?;
@@ -160,7 +255,7 @@ pub(super) async fn unreached(parts: &Parts, storage_id: &str) -> Option<Failure
 /// (each retention would fail). A server that refuses the login fails the test whatever the
 /// mark (nothing else here asks it for one: no repository may exist yet), and so does a proxy
 /// that does not lead there; one that does not tell is the storage's failure only when marked.
-pub(super) async fn append_only_agrees(parts: &Arc<Parts>, storage: &crate::config::Storage) -> Result<(), (String, String)> {
+pub(super) async fn append_only_agrees(parts: &Arc<Parts>, storage: &Storage) -> Result<(), (String, String)> {
     let secrets = parts.store.vault().storage_secrets(&storage.id, &storage.secret_names);
     let login = crate::appendonly::Login {
         user: secrets.get(crate::config::REST_ENV[0]).cloned().unwrap_or_default(),
@@ -270,7 +365,7 @@ pub(super) async fn write_storage(app: &App, id: Option<&str>, body: &Bytes) -> 
 /// After a storage is saved (from the page or the file): its repositories' snapshots read
 /// again (they may be somewhere else now), and the storage tested: the test's result. When it answers, the
 /// backups there that wait for their next try are made again.
-pub async fn storage_saved(parts: &Arc<Parts>, storage: &crate::config::Storage) -> Value {
+pub async fn storage_saved(parts: &Arc<Parts>, storage: &Storage) -> Value {
     let config = parts.store.config();
     let here = config.repos.iter().filter(|repo| repo.storage == storage.id);
     parts
@@ -725,28 +820,22 @@ pub(super) async fn get_storage_folders(
         "local" => {
             let (location, roots, wanted) = (storage.location.clone(), app.parts.store.roots.repo.clone(), path.clone());
             match blocking(move || paths::list_folder(&location, &wanted, &roots, FOLDER_LIMIT)).await {
-                Ok(found) => found.map_err(|err| err.code.to_string()),
+                Ok(found) => found.map_err(|err| Failure::coded(err.code)),
                 Err(response) => return response,
             }
         }
         "rclone" => match config.remote(&storage.id) {
             Some(remote) => app.parts.rclone.list(remote, &path, FOLDER_LIMIT).await.map_err(|err| {
-                let secrets: Vec<String> = app
-                    .parts
-                    .store
-                    .vault()
-                    .storage_secrets(&storage.id, &storage.secret_names)
-                    .into_values()
-                    .collect();
-                let text = Redactor::new(secrets).apply(&err.text);
-                app.parts
-                    .logs
-                    .add(SOURCE_RCLONE, &format!("Listing {} of {} failed: {text}", path, storage.name));
-                err.code.to_string()
+                let failure = said_by_rclone(&app.parts, &storage, err);
+                app.parts.logs.add(
+                    SOURCE_RCLONE,
+                    &format!("Listing {} of {} failed: {}", path, storage.name, failure.text),
+                );
+                failure.told()
             }),
-            None => Err("not_found".to_string()),
+            None => Err(Failure::coded("not_found")),
         },
-        _ => Err("browse_unsupported".to_string()),
+        _ => Err(Failure::coded("browse_unsupported")),
     };
     match listed {
         Ok((entries, more)) => {
@@ -755,7 +844,8 @@ pub(super) async fn get_storage_folders(
             let folders: Vec<&String> = entries.iter().filter(|(_, dir)| *dir).map(|(n, _)| n).collect();
             Json(json!({"path": path, "folders": folders, "truncated": more, "repo": repo})).into_response()
         }
-        Err(code) => error(400, &code),
+        Err(failure) if failure.params.is_null() => error(400, &failure.code),
+        Err(Failure { code, params, .. }) => error_with(400, &code, &json!([{"field": "", "code": code, "params": params}])),
     }
 }
 

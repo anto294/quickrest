@@ -106,8 +106,10 @@ function duplicateDocument(plan, name = nextName(plan.name)) {
   draft.enabled = true;
   draft.replicas = plan.replicas.map(({ storage, path, own_key }) => ({ storage, path, own_key }));
   for (const place of [draft, ...draft.replicas]) {
-    Object.defineProperty(place, "within", { value: place.path.replace(/[^/]*$/, ""), enumerable: false });
-    place.path = folderByName(place, draft.name);
+    const within = place.path.replace(/[^/]*$/, "");
+    Object.defineProperty(place, "beside", { value: { storage: place.storage, within }, enumerable: false });
+    place.path = "";
+    givePath(place, folderByName(place, draft.name));
     if (place.own_key) place.password = randomKey();
   }
   Object.defineProperty(draft, "like", { value: plan, enumerable: false });
@@ -181,10 +183,13 @@ function pathOfName(name) {
   return name.normalize("NFKD").replace(/[^\p{L}\p{N} _.-]/gu, "").trim().replace(/\s+/g, "-").replace(/^[.-]+/, "").slice(0, 60);
 }
 
-// The folder of a plan's repository, or of a copy of it, by the plan's name: inside the one that
-// a duplicate keeps to.
-function folderByName(place, name) {
-  return `${place.within || ""}${pathOfName(name)}`;
+// The folder of a plan's repository, or of a copy of it, by the plan's name: beside that of the plan
+// it is a duplicate of, as long as it is on the same storage; else in first, the bucket or the share that
+// firstFolder proposes, if any.
+function folderByName(place, name, first = "") {
+  const { storage, within } = place.beside || {};
+  const own = pathOfName(name);
+  return own && `${storage === place.storage ? within : first && `${first}/`}${own}`;
 }
 
 // ---------------------------
@@ -232,7 +237,7 @@ function askRetentionPassword(wrong) {
 // REST server, when its address has too many folders; tested is the server's answer.
 function tooDeep(plan, tested) {
   return [plan, ...(plan.replicas || [])]
-    .filter((place) => ["repo_missing", "repo_init_failed"].includes((tested[place.id] || {}).code))
+    .filter((place) => NOT_MADE.includes((tested[place.id] || {}).code))
     .map((place) => restDepthText(place.storage, place.path))
     .find(Boolean) || "";
 }
@@ -257,7 +262,7 @@ async function savePlan(draft, id, root, say) {
     return answer;
   }
   const failed = Object.values(answer.data.tested || {}).filter((r) => r.state !== "ok");
-  if (failed.length) toast(t("plan.saved_untested", { error: [t(`error.${failed[0].code || "unknown"}`, failed[0].params || {}), tooDeep(answer.data.plan, answer.data.tested)].filter(Boolean).join(" ") }), "warning");
+  if (failed.length) toast(t("plan.saved_untested", { error: [testError(failed[0]), tooDeep(answer.data.plan, answer.data.tested)].filter(Boolean).join(" ") }), "warning");
   else if ((answer.data.links || []).length) toast(`${t("plan.saved", { name: answer.data.plan.name })} ${t("dry_run.link", answer.data.links[0])}`, "warning");
   else toast(t("plan.saved", { name: answer.data.plan.name }), "ok");
   return answer;
@@ -315,6 +320,8 @@ function planEditor(draft, was, { section = "", notice = null, done, leave = nul
     remake: (...keys) => keys.forEach(make),
     // When the snapshots of a saved plan were made (a promise), for what a retention does to them.
     times: isNew ? null : snapshotTimes(draft.id),
+    // What the storages with buckets or shares have at their top, once they answered (places.js).
+    tops: topFolders(),
     // Whether the backups are to come to the storage whole: those of a plan that starts, or
     // that goes to another one.
     arrives: () => (isNew ? !draft.imported : draft.storage !== was.storage),
@@ -330,13 +337,8 @@ function planEditor(draft, was, { section = "", notice = null, done, leave = nul
   // The name, over all the parts: until somebody writes one, it follows what is backed up; and
   // the folders in the storages follow it, until they are written too.
   const setName = (name) => {
-    const before = draft.name;
     draft.name = name;
-    if (!ctx.fresh) return;
-    for (const place of [draft, ...draft.replicas]) {
-      if (!place.path || place.path === folderByName(place, before)) place.path = folderByName(place, name);
-    }
-    nodes.where.placed();
+    if (ctx.fresh) nodes.where.placed();
   };
   const nameInput = textInput(draft.name, { required: true, maxlength: PLAN_NAME_MAX, autocomplete: "off", oninput: () => {
     draft.named = Boolean(nameInput.value.trim());

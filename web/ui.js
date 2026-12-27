@@ -949,12 +949,18 @@ function named(name, node) {
 //   Pieces
 // ---------------------------
 
+// Why something tested cannot be used: the words of its code, and what the server or the program said
+// where they do not tell. tested may be an error answer instead, which has the code under another name.
+function testError(tested) {
+  return problemText({ code: tested.code || tested.error || "unknown", params: tested.params || {} });
+}
+
 // The dot of something tested: green tested with this configuration, red failed, gray not tested.
 function dot(tested) {
   const state = (tested && tested.state) || "untested";
   let title = t(`tested.${state}`);
   if (tested && tested.at) title += ` · ${when(tested.at)}`;
-  if (tested && tested.code) title += ` · ${t(`error.${tested.code}`, tested.params || {})}`;
+  if (tested && tested.code) title += ` · ${testError(tested)}`;
   return el("span", { class: `dot ${state}${tested && justNow(tested.at) ? " fresh" : ""}`, title, role: "img", "aria-label": title });
 }
 

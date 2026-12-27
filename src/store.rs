@@ -514,6 +514,7 @@ impl Store {
                 let host_keys = storage.options.get(crate::hostkeys::OPTION).map_or("", String::as_str);
                 data["host_key_list"] = json!(crate::hostkeys::describe(host_keys));
                 data["plans"] = json!(config.repos.iter().filter(|r| r.storage == storage.id).count());
+                data["first_folder"] = json!(storage.first_folder());
                 data["rev"] = json!(revision(storage));
                 data
             })

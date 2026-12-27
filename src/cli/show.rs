@@ -1230,10 +1230,18 @@ pub fn test_failure(tested: &Value) -> Option<String> {
         return Some(text("disk.away_test", &[]));
     }
     let code = tested["code"].as_str().filter(|code| !code.is_empty()).unwrap_or("unknown");
-    let here = TEST_HINTS.iter().find(|(of, _)| *of == code);
+    // What it said is told with it, when the service knows it.
+    let told = |hint: &str| hint.starts_with(IN_THE_LOG) && tested["params"]["text"].is_string();
+    let here = TEST_HINTS.iter().find(|(of, hint)| *of == code && !told(hint));
     let here = here.map_or_else(String::new, |(_, hint)| format!("\n{hint}"));
-    (tested["state"] != "ok").then(|| format!("{}{here}", text_of(&format!("error.{code}"), &tested["params"])))
+    (tested["state"] != "ok").then(|| {
+        let why = problem_text(&serde_json::json!({"code": code, "params": tested["params"]}));
+        format!("{why}{here}")
+    })
 }
+
+/// How a hint begins that leads to the log.
+const IN_THE_LOG: &str = "What it said: ";
 
 /// What follows the page's words on a test that failed, by their code: how the command line does
 /// what the page says to do there, and where to read why, when the words do not tell it.
@@ -1750,6 +1758,20 @@ pub fn which_storage(names: &Names) -> String {
     let mut why = "which storage? storage=NAME, one of:".to_string();
     for (id, name) in all {
         let _ = write!(why, "\n  {id}  {}", clean(&name));
+    }
+    why
+}
+
+/// What is said to who makes a plan on a storage where the first folder is a bucket, a container or a
+/// share, and does not say which: how to (field), and those there are when the storage shows them.
+pub fn which_first(what: &str, storage: &str, field: &str, own: &str, there: &[String]) -> String {
+    let word = fields::quoted(&format!("{field}my-{what}/{own}"));
+    let mut why = format!(
+        "on {} the first folder is the {what}, which has to be there already: {word}",
+        clean(storage)
+    );
+    for (n, name) in there.iter().enumerate() {
+        let _ = write!(why, "{}{}", if n == 0 { "\nIt has: " } else { ", " }, clean(name));
     }
     why
 }

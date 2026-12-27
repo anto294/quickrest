@@ -1052,7 +1052,19 @@ impl Failure {
             text: String::new(),
         }
     }
+
+    /// With what was said among its values, in one line, when its code alone does not tell why.
+    fn told(mut self) -> Self {
+        let why = crate::text::reason(&self.text);
+        if UNTOLD.contains(&self.code.as_str()) && self.params.is_null() && !why.is_empty() {
+            self.params = json!({"text": why});
+        }
+        self
+    }
 }
+
+/// The codes of a failure that say that something went wrong, and not what.
+const UNTOLD: [&str; 4] = ["rclone_failed", "restic_failed", "repo_init_failed", "test_timeout"];
 
 // ---------------------------
 //   Failure From<ResticError>
@@ -1074,17 +1086,18 @@ const PATIENCE: Duration = Duration::from_secs(5);
 // ---------------------------
 //   run_test
 // ---------------------------
-/// Open a repository (restic cat config); with init, create it when there is none.
+/// Open a repository (restic cat config), within limit; with init, create it when there is none.
 ///
 /// restic tries a server that does not answer again and again, for longer than the test may
 /// take, and says nothing meanwhile: after PATIENCE the server is asked beside it, and one
-/// that cannot be reached ends the test with the reason and the address. Only while nothing
-/// was written: a creation is never cut short for it.
+/// that cannot be reached ends the test with the reason and the address; so does a share that is
+/// not there. Only while nothing was written: a creation is never cut short for it. What was said up
+/// to then tells why a test took too long.
 ///
 /// It takes a lock, as a backup would, so one where nothing can be written is told. Not while an operation of
 /// here has the repository alone, a check of some hours for example: restic would refuse it, and that is no
 /// problem of the repository, that somebody would unlock.
-async fn run_test(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Result<(), Failure> {
+async fn run_test(parts: &Arc<Parts>, repo_id: &str, init: bool, limit: Duration) -> Result<(), Failure> {
     let Some(repo) = parts.store.config().repo(repo_id).cloned() else {
         return Err(Failure::coded("not_found"));
     };
@@ -1113,9 +1126,11 @@ async fn run_test(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Result<(), F
             .map(|word| (*word).to_string())
             .collect::<Vec<_>>()
     };
+    let words = Mutex::new(Vec::new());
+    let hear = |line: &str| lock(&words).push(line.to_string());
     let unreached = async {
         tokio::time::sleep(PATIENCE).await;
-        match storages::unreached(parts, &repo.storage).await {
+        match storages::unreached(parts, repo).await {
             Some(failure) => failure,
             // It is there: what is wrong, if anything is, is for restic to say.
             None => std::future::pending().await,
@@ -1124,11 +1139,18 @@ async fn run_test(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Result<(), F
     let attempt = async {
         let opened = async {
             let alone = turns.holder().is_some();
-            let result = parts.restic.run(&target, &cat(alone), None, None, None, true, &cancel).await;
+            let (mut first, mut second) = (hear, hear);
+            let result = parts
+                .restic
+                .run(&target, &cat(alone), None, Some(&mut first), None, true, &cancel)
+                .await;
             // One took it in the meantime.
             let locked = result.as_ref().is_ok_and(|result| result.exit_code == EXIT_LOCKED);
             if locked && !alone && turns.holder().is_some() {
-                return parts.restic.run(&target, &cat(true), None, None, None, true, &cancel).await;
+                return parts
+                    .restic
+                    .run(&target, &cat(true), None, Some(&mut second), None, true, &cancel)
+                    .await;
             }
             result
         };
@@ -1142,10 +1164,15 @@ async fn run_test(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Result<(), F
                 .add(SOURCE_RESTIC, &format!("Creating the repository {}", repo.name));
             let created = parts
                 .restic
-                .run(&target, &["init".into()], None, None, None, false, &cancel)
+                .run(&target, &["init".into()], None, Some(&mut { hear }), None, false, &cancel)
                 .await?;
             if created.exit_code != EXIT_OK {
-                return Err(ResticError::exited(&created.error_text(), created.exit_code, "repo_init_failed").into());
+                let mut failure: Failure =
+                    ResticError::exited(&created.error_text(), created.exit_code, "repo_init_failed").into();
+                if let Some(misplaced) = storages::misplaced(parts, repo).await {
+                    (failure.code, failure.params) = (misplaced.code, misplaced.params);
+                }
+                return Err(failure);
             }
             // Only a creation that happened is in the audit log.
             parts
@@ -1167,16 +1194,22 @@ async fn run_test(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Result<(), F
         }
         Ok(())
     };
-    match tokio::time::timeout(TEST_TIMEOUT, attempt).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(failure)) => {
-            parts
-                .logs
-                .add(SOURCE_RESTIC, &format!("Test of {} failed: {}", repo.name, failure.text));
-            Err(failure)
-        }
-        Err(_) => Err(Failure::coded("test_timeout")),
-    }
+    let ended = tokio::time::timeout(limit, attempt).await;
+    let failure = match ended {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(failure)) => failure,
+        Err(_) => Failure {
+            text: lock(&words).join("\n"),
+            ..Failure::coded("test_timeout")
+        },
+    };
+    let why = if failure.text.is_empty() {
+        &failure.code
+    } else {
+        &failure.text
+    };
+    parts.logs.add(SOURCE_RESTIC, &format!("Test of {} failed: {why}", repo.name));
+    Err(failure.told())
 }
 
 /// The history.db meta key (with a repository's ID) of a repository to create when its disk
@@ -1189,6 +1222,9 @@ pub const CREATE_ON_PLUG: &str = "create_on_plug:";
 /// Test a repository, record the outcome with the fingerprint from before the test, and return
 /// its state. One on a disk that is not plugged in is not tested: its state stays, with
 /// "waiting": "disk_absent", and one to create is created when the disk is plugged in.
+///
+/// One that answers, on a storage whose own test had failed, has the storage tested again: the server
+/// was off then, or it did not show the login what is at its top.
 pub async fn test_and_record(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Value {
     if parts.engine.waits_for_disk(repo_id).is_some() {
         if init {
@@ -1205,16 +1241,23 @@ pub async fn test_and_record(parts: &Arc<Parts>, repo_id: &str, init: bool) -> V
     let result = if parts.engine.disk_not_mounted(repo_id).await.is_some() {
         Err(Failure::coded("disk_not_mounted"))
     } else {
-        run_test(parts, repo_id, init).await
+        run_test(parts, repo_id, init, TEST_TIMEOUT).await
     };
     let (code, params) = result.err().map_or_else(Default::default, |f| (f.code, f.params));
-    let (store, id) = (Arc::clone(&parts.store), repo_id.to_string());
-    blocking(move || {
-        store.record_test("repo", &id, code.is_empty(), &code, &params, Some(fingerprint));
-        store.tested("repo", &id)
+    let (store, id, answers) = (Arc::clone(&parts.store), repo_id.to_string(), code.is_empty());
+    let (state, doubted) = blocking(move || {
+        store.record_test("repo", &id, answers, &code, &params, Some(fingerprint));
+        let storage = store.config().repo(&id).map(|repo| repo.storage.clone());
+        let doubted =
+            storage.filter(|storage| answers && store.tested("storage", storage)["state"] == crate::store::TESTED_FAILED);
+        (store.tested("repo", &id), doubted)
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or_default();
+    if let Some(storage) = doubted {
+        storages::test_storage_now(parts, &storage).await;
+    }
+    state
 }
 
 // ---------------------------

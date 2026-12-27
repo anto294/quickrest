@@ -782,6 +782,12 @@ impl Storage {
         Some(crate::reach::Server::at(&address).map_or_else(String::new, |server| server.host))
     }
 
+    /// What the first folder of a path in it is, when it is none to make as one likes: "bucket",
+    /// "container", "share" (providers::Provider::first_folder); "" where any folder will do.
+    pub fn first_folder(&self) -> &'static str {
+        providers::find(&self.rclone_type).map_or("", |kind| kind.first_folder.as_str())
+    }
+
     /// What restic is given as the repository at path (clean) inside this storage.
     pub fn repo_url(&self, path: &str) -> String {
         match self.kind.as_str() {

@@ -354,7 +354,7 @@ test("a failed operation says which disk is full, once, and what to do", async (
   await expect(details.locator(".hint").getByRole("button", { name: "Open the storage" })).toBeVisible();
   expect(await overflows(page)).toEqual([]);
   // The disk of a restore, or this machine's own, is not the storage; an older one says it by its log alone.
-  for (const [now, words, hints] of [["restore_full", "The disk where the files go is full", 0], ["machine_full", "A disk of this machine is full", 0], ["restic_failed", "The storage is full: free some room, or prune the repository.", 1]]) {
+  for (const [now, words, hints] of [["restore_full", "The disk where the files go is full", 0], ["machine_full", "A disk of this machine is full", 0], ["storage_auth", "The server no longer takes the login that the storage has", 1], ["restic_failed", "The storage is full: free some room, or prune the repository.", 1]]) {
     code = now;
     await open();
     await expect(details.getByText(words)).toHaveCount(1);
@@ -3045,6 +3045,149 @@ test("a new plan asked for on a storage goes to that storage", async ({ page }) 
   await expect.poll(async () => (await outline(page)).Where).toContain("Local folder / ");
 });
 
+/** Storages where the first folder of a path is a bucket or a share, besides the disk of the test, and what
+ * each has at its top (null: it does not show it). The tops asked for are kept in the list returned. */
+async function storagesWithTops(page, tops, more = () => {}) {
+  const asked = [];
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.roots.backup = ["/srv"];
+    const [one] = config.storages;
+    for (const [name, [what]] of Object.entries(tops)) config.storages.push({ ...one, id: name.toLowerCase().padEnd(8, "0"), name, kind: "rclone", rclone_type: what === "share" ? "smb" : "s3", location: "", first_folder: what, tested: { state: "ok", at: 1, code: "" } });
+    more(config);
+  });
+  for (const [name, [, there]] of Object.entries(tops)) {
+    await page.route(`**/api/v1/storages/${name.toLowerCase().padEnd(8, "0")}/folders?path=`, (route) => {
+      asked.push(name);
+      return there ? route.fulfill({ json: { path: "", folders: there, truncated: false, repo: false } }) : route.fulfill({ status: 400, json: { error: "storage_not_shown", problems: [] } });
+    });
+  }
+  return asked;
+}
+
+test("the folder of a new plan is proposed in a bucket or a share, where the first one has to be that", async ({ page }) => {
+  const asked = await storagesWithTops(page, { Nas: ["share", ["backup"]], Cloud: ["bucket", ["photos", "work"]], Closed: ["bucket", null] });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  const row = (name) => view.locator(".storage-option", { has: page.getByRole("radio", { name, exact: true }) });
+  const path = view.getByLabel("Folder in the storage").first();
+  const note = view.locator(".first-folder").first();
+  const where = () => outline(page).then((now) => now.Where);
+  await page.getByLabel("What to back up").fill("/srv/docs");
+  await openPart(view, "Where");
+  // Any folder will do on a disk; on a NAS it goes in the only share there is.
+  await expect(path).toHaveValue("Docs");
+  await expect(note).toBeHidden();
+  expect(asked).toEqual([]);
+  await row("Nas").click();
+  await expect(path).toHaveValue("backup/Docs");
+  await expect(note).toBeHidden();
+  // Of two buckets a person chooses; the folder still follows the name, and the storage it is on. Before
+  // there is a name, and so a folder, the list of the parts says nothing of it.
+  await row("Cloud").click();
+  await expect(path).toHaveValue("Docs");
+  await expect(note).toHaveText("On this storage the first folder is the bucket: put the plan's in one, as in my-bucket/documents.photoswork");
+  await expect.poll(where).toBe("Cloud / Docs | The folder has to be in a bucket | No copy elsewhere");
+  expect(await overflows(page)).toEqual([]);
+  await note.getByRole("button", { name: "work" }).click();
+  await expect(path).toHaveValue("work/Docs");
+  await expect(note).toBeHidden();
+  await expect.poll(where).toBe("Cloud / work/Docs | No copy elsewhere");
+  await openList(view);
+  await page.locator('[data-field="name"] input').fill("Letters");
+  await openPart(view, "Where");
+  await expect(path).toHaveValue("work/Letters");
+  // A copy has the folder of the plan, in a bucket or a share of its own.
+  await view.getByRole("button", { name: "Add a copy" }).click();
+  const copy = view.locator(".replica");
+  await expect(copy.getByLabel("Folder in the storage")).toHaveValue("Letters");
+  await copy.getByLabel("Storage", { exact: true }).selectOption({ label: "Nas ✓" });
+  await expect(copy.getByLabel("Folder in the storage")).toHaveValue("backup/Letters");
+  await copy.getByLabel("Storage", { exact: true }).selectOption({ label: "Closed ✓" });
+  await expect(copy.getByLabel("Folder in the storage")).toHaveValue("Letters");
+  await expect.poll(where).toBe("Cloud / work/Letters | The folder has to be in a bucket | Copied to Closed");
+  await copy.getByLabel("Folder in the storage").fill("mine/letters");
+  await expect.poll(where).toBe("Cloud / work/Letters | Copied to Closed");
+  await copy.getByRole("button", { name: "Remove" }).click();
+  // Somebody writes the folder: in a bucket that is not there it is said, and what was written goes in the one chosen.
+  await path.fill("home/letters/old");
+  await expect(note).toHaveText("This storage has no bucket named home. Create it there, or put the plan's folder in one that it has.photoswork");
+  await note.getByRole("button", { name: "photos" }).click();
+  await expect(path).toHaveValue("photos/letters/old");
+  await expect(note).toBeHidden();
+  // One that does not show its top: what to write is said, and is taken for good.
+  await row("Closed").click();
+  await expect(note).toBeHidden();
+  await path.fill("letters");
+  await expect(note).toHaveText("On this storage the first folder is the bucket: put the plan's in one, as in my-bucket/documents.");
+  await path.fill("mine/letters");
+  await expect(note).toBeHidden();
+  // Each storage was asked once.
+  expect(asked).toEqual(["Nas", "Cloud", "Closed"]);
+  await leaveHalfWritten(page, "/#/plans");
+});
+
+test("a new plan goes in the bucket that the plans of the storage use, and a duplicate beside its own", async ({ page }) => {
+  await storagesWithTops(page, { Cloud: ["bucket", ["photos", "work"]], Nas: ["share", ["backup", "media"]] }, (config) => {
+    Object.assign(config.plans.find((plan) => plan.name === "Documents"), { storage: "cloud000", path: "work/home/Documents" });
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  const row = (name) => view.locator(".storage-option", { has: page.getByRole("radio", { name, exact: true }) });
+  const path = view.getByLabel("Folder in the storage").first();
+  await page.getByLabel("What to back up").fill("/srv/docs");
+  await openPart(view, "Where");
+  await row("Cloud").click();
+  await expect(path).toHaveValue("work/Docs");
+  await leaveHalfWritten(page, "/#/plans");
+  await page.getByText("Documents", { exact: true }).first().click();
+  await page.getByRole("button", { name: "More" }).first().click();
+  await page.getByRole("menuitem", { name: "Duplicate", exact: true }).click();
+  await openPart(view, "Where");
+  await expect(path).toHaveValue("work/home/Documents-2");
+  // On another storage it is not the folder of the first plan that it goes in.
+  await row("Nas").click();
+  await expect(path).toHaveValue("Documents-2");
+  await expect(view.locator(".first-folder").first()).toContainText("one of the shares of the server");
+  await row("Cloud").click();
+  await expect(path).toHaveValue("work/home/Documents-2");
+});
+
+test("what a server said stands beside the words of a test that failed", async ({ page }) => {
+  const why = "mkdir \"/documents\" failed: permission denied";
+  let tested = { state: "failed", at: 1, code: "repo_init_failed", params: { text: why } };
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.storages[0].tested = { state: "failed", at: 1, code: "rclone_failed", params: { text: "no such thing" } };
+    const plan = config.plans.find((one) => one.name === "Documents");
+    config.repos.find((repo) => repo.id === plan.id).tested = tested;
+  });
+  await page.route("**/api/v1/storages/*/test", (route) => route.fulfill({ json: { state: "failed", at: 1, code: "rclone_failed", params: { text: "still no such thing" } } }));
+  await logIn(page);
+  await page.goto("/#/storages");
+  await expect(page.locator(".tested-chip .dot").first()).toHaveAttribute("aria-label", /Rclone failed\. \(no such thing\)$/);
+  await page.getByRole("button", { name: "Test", exact: true }).first().click();
+  await expect(page.locator("#toasts").getByText("Cannot connect: Rclone failed. (still no such thing)")).toBeVisible();
+  // A key made for one bucket is no failure.
+  await page.unroute("**/api/v1/storages/*/test");
+  await page.route("**/api/v1/storages/*/test", (route) => route.fulfill({ json: { state: "failed", at: 1, code: "storage_not_shown" } }));
+  await page.getByRole("button", { name: "Test", exact: true }).first().click();
+  await expect(page.locator("#toasts .warning, #toasts .toast.warning").filter({ hasText: /^The storage does not show this login what is at its top/ })).toBeVisible();
+  // On the page of a plan whose repository could not be made.
+  await openPlan(page);
+  const notice = page.locator("#banners .banner").filter({ hasText: "the repository could not be created at" });
+  await expect(notice).toContainText(`(${why})`);
+  await expect(notice.getByRole("button", { name: "Edit the plan" })).toHaveCount(0);
+  // In no share of the server: it says so, and leads to where the folder is written.
+  tested = { state: "failed", at: 1, code: "share_missing", params: { name: "documents" } };
+  await page.reload();
+  await expect(notice).toContainText("The server has no share named documents. On this storage the first folder is one of the shares of the server");
+  await expect(notice.getByRole("button", { name: "Create the repository" })).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  await notice.getByRole("button", { name: "Edit the plan" }).click();
+  await expect(page.locator("#panel").getByRole("heading", { name: "Where", level: 2, exact: true })).toBeVisible();
+});
+
 /** Three storages to choose from, as the server would tell them: the disk of the test, a NAS, a
  * small disk that is plugged in when needed, and those that more(config) adds; and what each
  * shares with the files, as told(body) says by the name of the storage. What is asked is kept in
@@ -3937,10 +4080,12 @@ test("every part of the plan editor stays in the screen, in the page and in the 
     config.settings.ui_mode = "advanced";
     config.hooks = ["a-program-with-a-rather-long-name-to-run-before-the-backup.sh"];
     config.roots.backup = ["/home", "/etc", LONG_ROOT];
-    config.storages.push({ ...config.storages[0], id: "cloudsto", name: "A cloud with a long name of its own", kind: "rclone", rclone_type: "s3" });
+    config.storages.push({ ...config.storages[0], id: "cloudsto", name: "A cloud with a long name of its own", kind: "rclone", rclone_type: "s3", first_folder: "bucket" });
     const copy = { storage: "cloudsto", path: "a/folder/with/a/rather/long/path/in/the/storage" };
     Object.assign(config.plans[0], { paths: [LONG_ROOT, "/etc"], replicas: [{ id: "copyone1", ...copy }, { id: "copytwo2", ...copy }], tags: ["family"], hooks: { ...config.plans[0].hooks, before: config.hooks[0] } });
   });
+  // Buckets with long names, none of them that of the copies.
+  await page.route("**/api/v1/storages/cloudsto/folders?path=", (route) => route.fulfill({ json: { path: "", folders: Array.from({ length: 12 }, (_, n) => `${n}-a-bucket-whose-name-is-as-long-as-the-name-of-a-bucket-may-be`), truncated: false, repo: false } }));
   // Containers with long names, that keep something outside the roots.
   await page.route("**/api/v1/containers", (route) => {
     const long = "a-container-with-a-name-longer-than-the-screen-of-a-phone-is-wide";

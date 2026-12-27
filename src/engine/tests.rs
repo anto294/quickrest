@@ -2291,6 +2291,104 @@ async fn a_download_left_halfway_stops_no_backup() {
     );
 }
 
+/// Of what goes wrong on a cloud restic is told "500 Internal Server Error": the storage itself is asked why,
+/// for the repository of a plan and for its copy. What it does not know stays as restic said it.
+#[tokio::test]
+async fn a_storage_is_asked_why_where_restic_does_not_know() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    engine.set_sources(
+        Arc::new(crate::rclone::tests::fake_rclone(dir.path())),
+        dir.path().join("staging"),
+    );
+    let fails = |command: &str, words: &str| std::fs::write(dir.path().join(format!("says-{command}")), words).unwrap();
+    let relayed = "Fatal: unable to save snapshot: unexpected HTTP response (500): 500 Internal Server Error";
+    let silent =
+        "Fatal: unable to open repository: error talking HTTP to rclone: Get \"http://localhost/file-1\": deadline exceeded";
+    for (host, user, code, says, relayed) in [
+        (
+            "tops-media.lan",
+            "refused",
+            "storage_auth",
+            "The attempted logon is invalid.",
+            relayed,
+        ),
+        (
+            "noanswer.lan",
+            "u",
+            "storage_unreachable",
+            "noanswer.lan:22: i/o timeout",
+            silent,
+        ),
+        ("tops-media.lan", "u", "restic_failed", relayed, relayed),
+    ] {
+        fails("backup", relayed);
+        let document = json!({"name": user, "kind": "rclone", "rclone_type": "smb", "options": {"host": host, "user": user}});
+        let share = engine.store.save_storage(None, &document).await.unwrap().id;
+        let on_share = plan_on(
+            &engine.store,
+            dir.path(),
+            &share,
+            &format!("media/{code}"),
+            json!({"retries": 0}),
+        )
+        .await;
+        let backup = async || {
+            engine
+                .submit(BACKUP, &on_share.id, Some(&on_share.id), "manual", Value::Null)
+                .await
+                .unwrap()
+        };
+        let op = backup().await;
+        soon(&op).await;
+        let row = op.row();
+        assert_eq!(row.error_code.as_deref(), Some(code), "{row:?}");
+        let error = row.error.unwrap();
+        assert!(
+            error.lines().next().unwrap().contains(says) && error.ends_with(relayed),
+            "{error}"
+        );
+        // The words of any other failure are its own.
+        fails("backup", "Fatal: something else");
+        let other = backup().await;
+        let (_, told) = soon(&other).await;
+        assert_eq!(told["error_code"], "restic_failed");
+        fails("backup", relayed);
+    }
+    // One that is tried again says why between a try and the next.
+    let shares = engine.store.config();
+    let refused = shares.storages.iter().find(|one| one.name == "refused").unwrap();
+    let again = plan_on(&engine.store, dir.path(), &refused.id, "media/again", json!({"retries": 1})).await;
+    let op = engine
+        .submit(BACKUP, &again.id, Some(&again.id), "manual", Value::Null)
+        .await
+        .unwrap();
+    let waits = async {
+        while !op.with_log()["log"].to_string().contains("trying again in") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), waits).await.unwrap();
+    let log = op.with_log()["log"].to_string();
+    assert!(log.contains("The attempted logon is invalid."), "{log}");
+    op.cancel.cancel();
+    // A copy there.
+    std::fs::remove_file(dir.path().join("says-backup")).unwrap();
+    fails("copy", relayed);
+    let mut document = serde_json::to_value(shares.plan(&plan).unwrap()).unwrap();
+    document["replicas"] = json!([{"storage": refused.id, "path": "media/copy"}]);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let (status, told) = soon(
+        &engine
+            .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
+            .await
+            .unwrap(),
+    )
+    .await;
+    let code = &told["summary"]["replicas"][0]["code"];
+    assert_eq!((status.as_str(), code), (WARNING, &json!("storage_auth")), "{told}");
+}
+
 /// A plan backing up a folder of a storage: downloaded into its local copy, the copy backed
 /// up; an empty copy fails; a copy not kept is removed after the backup.
 #[tokio::test]

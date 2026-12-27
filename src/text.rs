@@ -1,4 +1,8 @@
-//! Checks of texts that reach a file, a command line or a log: printable, one line.
+//! Texts that reach a file, a command line, a log or a person: printable, one line, short.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 // ---------------------------
 //   printable
@@ -97,6 +101,52 @@ pub fn clip(text: &str, limit: usize) -> String {
 }
 
 // ---------------------------
+//   reason
+// ---------------------------
+/// The longest reason of a failure that is shown beside its words.
+const REASON_MAX: usize = 300;
+/// What rclone and restic write before what matters: who relays the line, the date, the level, the step
+/// that failed, the file of the repository that it was for.
+static BEFORE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"^(?:(?:rclone|Fatal|last error was|error in ListJSON|NewFs|Create repo failed to Mkdir): "#,
+        r#"|\d{4}/\d\d/\d\d \d\d:\d\d:\d\d |(?:ERROR|CRITICAL|NOTICE|INFO|DEBUG) ?: "#,
+        r#"|Failed to [a-z]+(?: with \d+ errors)?: |Failed to create file system for "[^"]*": "#,
+        r#"|(?:config|data|index|keys|locks|snapshots)(?:/[0-9a-f]*)*: |Post request (?:put|rcat) error: )+"#
+    ))
+    .expect("a valid pattern")
+});
+/// A line of rclone's log, that restic may have passed on.
+static LOGGED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:rclone: )?\d{4}/\d\d/\d\d ").expect("a valid pattern"));
+/// The numbers of an answer of S3, which say something to its own support alone.
+static ANSWER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"https response error StatusCode: (\d+), RequestID: [^,]*,(?: HostID: [^,]*,)? ").expect("a valid pattern")
+});
+
+/// The line that says why, of all that rclone or restic wrote as they failed: the last one of rclone's
+/// log (what follows it are the details of a service's answer, and restic knows only that it failed),
+/// else the error that restic ended with, else the last line.
+pub fn telling(said: &str) -> &str {
+    let lines: Vec<&str> = said.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let logged = lines.iter().rfind(|line| LOGGED.is_match(line));
+    let fatal = || lines.iter().find(|line| line.starts_with("Fatal: "));
+    logged.or_else(fatal).or(lines.last()).copied().unwrap_or_default()
+}
+
+/// Why something failed, as rclone or restic say it (telling), in one short line for a person.
+pub fn reason(said: &str) -> String {
+    let line = ANSWER
+        .replace_all(BEFORE.replace(telling(said), "").as_ref(), "$1, ")
+        .into_owned();
+    let line = one_line(line.trim());
+    let mut short = clip(&line, REASON_MAX);
+    if short.len() < line.len() {
+        short.push('…');
+    }
+    short
+}
+
+// ---------------------------
 //   size
 // ---------------------------
 /// So many bytes for a person to read, as the page writes them: "812 B", "1.4 GiB".
@@ -185,6 +235,52 @@ mod tests {
         for text in ["", "one line", "a\tb", "a\\nb", "é ✓ 名前"] {
             assert!(!multiline(text), "{text:?}");
         }
+    }
+
+    #[test]
+    fn a_reason_is_the_line_that_says_why() {
+        // As rclone and restic wrote them, asked for what cannot be, on servers of each kind.
+        for (said, why) in [
+            (
+                "2026/12/27 19:32:33 NOTICE: Failed to lsjson with 2 errors: last error was: error in ListJSON: operation error S3: \
+                 ListBuckets, https response error StatusCode: 403, RequestID: 8A88, HostID: OEE4==, api error AccessDenied: No.",
+                "operation error S3: ListBuckets, 403, api error AccessDenied: No.",
+            ),
+            (
+                "2026/12/27 19:17:21 CRITICAL: Failed to create file system for \"q2npifaz:\": NewFs: failed to make FTP \
+                 connection to \"nas:21\": 530 \"Login incorrect.\"",
+                "failed to make FTP connection to \"nas:21\": 530 \"Login incorrect.\"",
+            ),
+            (
+                "rclone: 2026/12/27 19:15:26 ERROR : Create repo failed to Mkdir: mkdir \"/documents\" failed: permission denied\n\
+                 Fatal: Fatal: create repository at rclone:s4j8l4bq:documents failed: unexpected HTTP response (500)",
+                "mkdir \"/documents\" failed: permission denied",
+            ),
+            (
+                "rclone: 2026/12/27 19:23:16 ERROR : keys: error listing: directory not found\n\
+                 rclone: 2026/12/27 19:23:20 ERROR : keys/18bc5921: Post request rcat error: update stor: 553 \"No.\"\n\
+                 Save(<key/18bc5921f1>) returned error, retrying after 748.049662ms: unexpected HTTP response (500)",
+                "update stor: 553 \"No.\"",
+            ),
+            // The details of Google's answer come after the line that says why.
+            (
+                "2026/12/27 12:00:00 CRITICAL: Failed to create file system for \"d:\": googleapi: Error 403: no access.\n\
+                 Details:\n[\n  {}\n]",
+                "googleapi: Error 403: no access.",
+            ),
+            (
+                "Fatal: unable to open config file: EOF\nIs there a repository at the following location?\nrest:http://nas/a/",
+                "unable to open config file: EOF",
+            ),
+            ("it broke\nand said so", "and said so"),
+            ("\n\n", ""),
+            ("", ""),
+        ] {
+            assert_eq!(reason(said), why);
+        }
+        let long = reason(&"é".repeat(400));
+        assert_eq!((long.chars().count(), long.ends_with("é…")), (REASON_MAX + 1, true));
+        assert_eq!(reason("a tab\there"), "a tab\\there");
     }
 
     #[test]

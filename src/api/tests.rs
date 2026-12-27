@@ -3536,6 +3536,165 @@ async fn a_storage_out_of_reach_says_why_and_where() {
     assert_eq!(body["problems"][0]["params"], body["params"]);
 }
 
+/// A key made for one bucket is not shown the others: the test of its storage says so, and so does the list of
+/// its folders, until a plan is there in the bucket; from then on that tells that it works.
+#[tokio::test]
+async fn a_key_of_one_bucket_works_and_is_told_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let socket = &core.socket;
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&data).unwrap();
+    let document = json!({"name": "Mine", "kind": "rclone", "rclone_type": "s3",
+        "options": {"provider": "Other", "endpoint": "https://closed-backups.lan"}});
+    let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+    let body = parsed(&body);
+    assert_eq!(status, 201, "{body}");
+    let id = body["storage"]["id"].as_str().unwrap().to_string();
+    let said = |tested: &Value| (tested["state"].clone(), tested["code"].clone(), tested["params"].clone());
+    let refused = (json!("failed"), json!("storage_not_shown"), Value::Null);
+    assert_eq!(said(&body["tested"]), refused);
+    let folders = async |path: &str| {
+        let (status, _, body) = call(socket, "GET", &format!("/api/v1/storages/{id}/folders?path={path}"), &[], "").await;
+        (status, parsed(&body))
+    };
+    assert_eq!(
+        folders("").await,
+        (400, json!({"error": "storage_not_shown", "problems": []}))
+    );
+    assert_eq!(folders("backups").await.0, 200);
+    assert_eq!(folders("photos").await.1, json!({"error": "storage_missing", "problems": []}));
+    // Of the plan the repository answers, so the storage is tested again, in its bucket.
+    let plan = json!({"name": "Docs", "storage": id, "path": "backups/docs", "paths": [data]});
+    let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &plan.to_string()).await;
+    let body = parsed(&body);
+    assert_eq!(status, 201, "{body}");
+    let of = async || {
+        let (_, _, config) = call(socket, "GET", "/api/v1/config", &[], "").await;
+        parsed(&config)["storages"][0].clone()
+    };
+    let shown = of().await;
+    assert_eq!(
+        (&shown["tested"]["state"], &shown["first_folder"]),
+        (&json!("ok"), &json!("bucket"))
+    );
+    let (_, _, again) = call(socket, "POST", &format!("/api/v1/storages/{id}/test"), &[], "").await;
+    assert_eq!(parsed(&again)["state"], "ok");
+    // With the key of a bucket that is gone, what is said is of the top again.
+    let changed = json!({"name": "Mine", "kind": "rclone", "rclone_type": "s3",
+        "options": {"provider": "Other", "endpoint": "https://closed-photos.lan"}});
+    let (_, _, body) = call(socket, "PUT", &format!("/api/v1/storages/{id}"), &[], &changed.to_string()).await;
+    assert_eq!(said(&parsed(&body)["tested"]), refused);
+    core.stop.cancel();
+}
+
+/// Where the first folder is a bucket or a share, a repository in one that is not there says so, whether its
+/// creation fails or restic goes on trying; one that could not be made for another reason says what was said.
+#[tokio::test]
+async fn a_repository_in_no_bucket_or_share_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let socket = &core.socket;
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&data).unwrap();
+    let mut ids = Vec::new();
+    for document in [
+        json!({"name": "S3", "kind": "rclone", "rclone_type": "s3", "options": {"provider": "Other", "endpoint": "https://tops-backups.lan"}}),
+        json!({"name": "Nas", "kind": "rclone", "rclone_type": "smb", "options": {"host": "tops-media.lan", "user": "u"}}),
+        json!({"name": "Ssh", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "tops-home.lan", "user": "u"}}),
+    ] {
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+        let body = parsed(&body);
+        assert_eq!((status, &body["tested"]["state"]), (201, &json!("ok")), "{body}");
+        ids.push(body["storage"]["id"].as_str().unwrap().to_string());
+    }
+    let made = async |name: &str, storage: &str, path: &str| {
+        let document = json!({"name": name, "storage": storage, "path": path, "paths": [data]});
+        let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document.to_string()).await;
+        let body = parsed(&body);
+        assert_eq!(status, 201, "{body}");
+        let tested = body["tested"][body["plan"]["id"].as_str().unwrap()].clone();
+        (tested["code"].clone(), tested["params"].clone())
+    };
+    let refuses = dir.path().join("says-init");
+    let said = "rclone: 2026/12/27 19:15:26 ERROR : Create repo failed to Mkdir: the key may not do that\nFatal: create repository failed";
+    std::fs::write(&refuses, said).unwrap();
+    assert_eq!(
+        made("One", &ids[0], "documents").await,
+        (json!("bucket_missing"), json!({"name": "documents"}))
+    );
+    assert_eq!(
+        made("Two", &ids[0], "backups/two").await,
+        (json!("repo_init_failed"), json!({"text": "the key may not do that"}))
+    );
+    // Where any folder will do, that the first one is not there says nothing.
+    assert_eq!(
+        made("Any", &ids[2], "documents").await,
+        (json!("repo_init_failed"), json!({"text": "the key may not do that"}))
+    );
+    std::fs::remove_file(&refuses).unwrap();
+    // A share that is not there is tried again and again by restic, which says nothing meanwhile.
+    std::fs::write(dir.path().join("cat-slow"), "40").unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(
+        made("Three", &ids[1], "documents/three").await,
+        (json!("share_missing"), json!({"name": "documents"}))
+    );
+    // Nor does it say anything of a login that is refused.
+    let changed = json!({"name": "Nas", "kind": "rclone", "rclone_type": "smb", "options": {"host": "tops-media.lan", "user": "refused"}});
+    let (_, _, body) = call(
+        socket,
+        "PUT",
+        &format!("/api/v1/storages/{}", ids[1]),
+        &[],
+        &changed.to_string(),
+    )
+    .await;
+    assert_eq!(parsed(&body)["tested"]["code"], "storage_auth");
+    assert_eq!(
+        made("Four", &ids[1], "media/four").await,
+        (json!("storage_auth"), Value::Null)
+    );
+    assert!(started.elapsed() < Duration::from_secs(40), "{:?}", started.elapsed());
+    core.stop.cancel();
+}
+
+/// A test that takes too long tells what was said until then.
+#[tokio::test]
+async fn a_test_that_takes_too_long_tells_what_was_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [dir.path().join("data")]});
+    let (status, _, body) = call(&core.socket, "POST", "/api/v1/plans", &[], &document.to_string()).await;
+    assert_eq!(status, 201);
+    let plan = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    let waits = dir.path().join("cat-waits");
+    std::fs::write(
+        &waits,
+        "rclone: 2026/12/27 19:23:20 ERROR : config: update stor: 553 \"No.\"\nSave(<config>) returned error",
+    )
+    .unwrap();
+    let ended = async || run_test(&core.parts, &plan, false, Duration::from_secs(3)).await;
+    let failure = ended().await.unwrap_err();
+    assert_eq!(
+        (failure.code.as_str(), failure.params),
+        ("test_timeout", json!({"text": "update stor: 553 \"No.\""}))
+    );
+    let logged = core
+        .parts
+        .logs
+        .since(0)
+        .into_iter()
+        .filter(|line| line.text.starts_with("Test of Docs failed: rclone: 2026"));
+    assert_eq!(logged.count(), 1);
+    // With nothing said, nothing is added.
+    std::fs::write(&waits, "").unwrap();
+    let failure = ended().await.unwrap_err();
+    assert_eq!((failure.code.as_str(), failure.params), ("test_timeout", Value::Null));
+    core.stop.cancel();
+}
+
 /// restic tries a server that does not answer again and again: the test of a repository says
 /// why it is not reached and where, without waiting for it, and all those of a plan at the
 /// same time. A server that is there is waited for, however slow restic is.
