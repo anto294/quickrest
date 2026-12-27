@@ -58,7 +58,8 @@ function operationRow(op) {
       el("span", { class: "spacer" }),
       button(t("action.details"), () => showOperation(op.id), "link"),
       !can("run") ? null : iconButton("close", t("action.cancel"), async () => {
-        if (!(await confirmDialog(t("operation.cancel_title"), t("operation.cancel_text", { kind: t(`kind.${op.kind}`), target }), t("action.cancel_operation"), true))) return;
+        const text = [t("operation.cancel_text", { kind: t(`kind.${op.kind}`), target }), ...(op.kind === "restore" ? [t("operation.cancel_restore")] : [])].join(" ");
+        if (!(await confirmDialog(t("operation.cancel_title"), text, t("action.cancel_operation"), true))) return;
         const answer = await api("POST", `/api/v1/operations/${op.id}/cancel`);
         if (!answer.ok) toast(errorText(answer.data), "error");
         await loadStatus();

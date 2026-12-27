@@ -572,6 +572,28 @@ test("the maintenance of an append-only storage asks for the login that may dele
   expect(sent.login).toEqual({ user: "admin", key_pem: "-----BEGIN KEY-----\nabc\n-----END KEY-----\n" });
 });
 
+test("a restore says what it waits for, and what becomes of the files when it is stopped", async ({ page }) => {
+  await answerWith(page, "/api/v1/status", (status) => {
+    const plan = status.plans[0]?.id || null;
+    status.operations = [
+      { id: 999998, kind: "check", plan: null, repo: plan, status: "running", queued: 1, started: 1, progress: {} },
+      { id: 999999, kind: "restore", plan: null, repo: plan, status: "queued", queued: 2, progress: { phase: "waits_repository" } },
+    ];
+  });
+  await logIn(page);
+  const row = (kind) => page.locator(".op").filter({ hasText: kind });
+  await expect(row("Restore")).toContainText("Waiting for an operation that has the repository alone");
+  for (const [kind, told] of [["Restore", true], ["Check", false]]) {
+    await row(kind).getByRole("button", { name: "Cancel" }).click();
+    const dialog = page.locator("dialog[open]");
+    await expect(dialog).toContainText("restic stops cleanly");
+    expect((await dialog.innerText()).includes("The files it has written so far stay")).toBe(told);
+    expect(await overflows(page)).toEqual([]);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+  }
+});
+
 test("the dot of a running operation keeps its beat when its row is drawn again", async ({ page }) => {
   // A backup that runs for as long as the test looks: the page draws it again on each status.
   await answerWith(page, "/api/v1/status", (status) => {

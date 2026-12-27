@@ -1149,6 +1149,7 @@
   "offline.back": "QuickRest answers again.",
   "offline.not_read": "The server did not give what this page shows. It is asked again every few seconds.",
   "offline.text": "QuickRest does not answer since {since}. Trying again in {seconds} s.",
+  "operation.cancel_restore": "The files it has written so far stay, and the others are as they were.",
   "operation.cancel_text": "{kind} of {target}: restic stops cleanly and removes its lock.",
   "operation.cancel_title": "Stop the operation",
   "operation.choose": "Choose operation #{id}",
