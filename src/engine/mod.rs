@@ -1241,6 +1241,11 @@ impl Engine {
                 Ok(op) => self
                     .logs
                     .add(SOURCE_RESTIC, &format!("#{} queued again as #{}", old.id, op.id)),
+                // Two of a plan, one beside the copies of the other.
+                Err(SubmitError::Duplicate(one)) => self.logs.add(
+                    SOURCE_RESTIC,
+                    &format!("#{} is not queued again: #{} does the same", old.id, one["id"]),
+                ),
                 Err(err) => self
                     .logs
                     .add(SOURCE_RESTIC, &format!("#{} cannot be queued again: {err:?}", old.id)),

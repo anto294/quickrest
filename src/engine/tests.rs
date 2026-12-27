@@ -4895,18 +4895,33 @@ while [ -e {} ]; do sleep 0.05; done
     // A second resume() finds nothing.
     engine.resume().await;
     assert_eq!(engine.active_count(), 0);
+    // Two of a plan were under way, one beside the copies of the other: one is enough.
+    let mut row = OpRow {
+        kind: BACKUP.into(),
+        plan: Some(plan.clone()),
+        repo: Some(repo.clone()),
+        status: RUNNING.into(),
+        queued: history::now(),
+        attempt: 1,
+        ..OpRow::default()
+    };
+    let two = [0, 1].map(|_| engine.history.add(&row).unwrap());
+    let engine = {
+        drop(engine);
+        restart(dir.path())
+    };
+    engine.resume().await;
+    let again = engine.status();
+    let told = format!("#{} is not queued again: #{} does the same", two[1], again[0]["id"]);
+    assert_eq!((again.len(), &again[0]["trigger"]), (1, &json!(RESUME)));
+    assert!(engine.logs.since(0).iter().any(|line| line.text == told), "{told}");
+    engine.active(again[0]["id"].as_i64().unwrap()).unwrap().finished().await;
+    row.trigger = RESUME.into();
     // Interrupted MAX_RESUMES times already, or of a plan with resume off: not queued again.
     let interrupted = |summary: Value| {
         let row = OpRow {
-            kind: BACKUP.into(),
-            plan: Some(plan.clone()),
-            repo: Some(repo.clone()),
-            trigger: RESUME.into(),
-            status: RUNNING.into(),
-            queued: history::now(),
-            attempt: 1,
             summary: Some(summary),
-            ..OpRow::default()
+            ..row.clone()
         };
         let id = engine.history.add(&row).unwrap();
         engine.history.update(id, &row, None).unwrap();
