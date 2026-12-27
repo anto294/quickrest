@@ -5960,7 +5960,8 @@ async fn files_are_prepared_for_download() {
     let made = zip["made"].as_f64().unwrap();
     core.parts.engine.expire_archives(made + 2.0 * 3600.0 - 1.0).await;
     assert_eq!(list().await.as_array().unwrap().len(), 1);
-    core.parts.engine.expire_archives(made + 2.0 * 3600.0).await;
+    // A moment after: a time that went through JSON may come back a hair earlier than it was.
+    core.parts.engine.expire_archives(made + 2.0 * 3600.0 + 1.0).await;
     assert_eq!(list().await, json!([]));
     let gone = |line: &crate::procs::LogLine| line.text.contains("is deleted: its time was over");
     assert!(core.parts.logs.since(0).iter().any(gone));
