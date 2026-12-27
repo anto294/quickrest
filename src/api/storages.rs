@@ -251,18 +251,23 @@ pub(super) async fn write_storage(app: &App, id: Option<&str>, body: &Bytes) -> 
 //   storage_saved
 // ---------------------------
 /// After a storage is saved (from the page or the file): its repositories' snapshots read
-/// again (they may be somewhere else now), and the storage tested: the test's result.
+/// again (they may be somewhere else now), and the storage tested: the test's result. When it answers, the
+/// backups there that wait for their next try are made again.
 pub async fn storage_saved(parts: &Arc<Parts>, storage: &crate::config::Storage) -> Value {
-    let repos: Vec<String> = parts
-        .store
-        .config()
-        .repos
-        .iter()
-        .filter(|r| r.storage == storage.id)
-        .map(|r| r.id.clone())
-        .collect();
-    parts.engine.drop_snapshot_lists(repos).await;
-    test_storage_now(parts, &storage.id).await
+    let config = parts.store.config();
+    let here = config.repos.iter().filter(|repo| repo.storage == storage.id);
+    parts
+        .engine
+        .drop_snapshot_lists(here.map(|repo| repo.id.clone()).collect())
+        .await;
+    let tested = test_storage_now(parts, &storage.id).await;
+    if tested["state"] == "ok" {
+        // Those that write to it, and those that read their files from it.
+        let uses = |plan: &&crate::config::Plan| plan.enabled && [&plan.storage, &plan.source].contains(&&storage.id);
+        let plans: Vec<String> = config.plans.iter().filter(uses).map(|plan| plan.id.clone()).collect();
+        parts.engine.try_again_now(&plans).await;
+    }
+    tested
 }
 
 // ---------------------------

@@ -3506,6 +3506,62 @@ async fn a_repository_out_of_reach_says_why_without_waiting_for_restic() {
     core.stop.cancel();
 }
 
+/// A backup that failed and waits for its next try is made again at once when its plan, or its storage, is
+/// saved, with what they are now: that is how one puts right what was wrong. Not that of a paused plan.
+#[tokio::test]
+async fn what_is_put_right_is_tried_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let (socket, engine) = (&core.socket, &core.parts.engine);
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let data = dir.path().join("data");
+    std::fs::write(data.join("a.txt"), "one").unwrap();
+    let ask = async |method: &str, path: String, body: Value| {
+        let (status, _, body) = call(socket, method, &path, &[], &body.to_string()).await;
+        assert!(status < 300, "{method} {path}: {}", String::from_utf8_lossy(&body));
+        parsed(&body)
+    };
+    let document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [data]});
+    let made = ask("POST", "/api/v1/plans".into(), document).await["plan"].clone();
+    let plan = made["id"].as_str().unwrap().to_string();
+    idle(&core).await;
+    let says = dir.path().join("says-backup");
+    let waiting = async || {
+        std::fs::write(&says, "Fatal: dial tcp 192.0.2.1:22: connect: connection refused").unwrap();
+        let op = engine
+            .submit(crate::engine::BACKUP, &plan, Some(&plan), "schedule", Value::Null)
+            .await;
+        let op = op.ok().unwrap();
+        while !op.public()["progress"]["retry_at"].is_number() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::fs::remove_file(&says).unwrap();
+        op
+    };
+    let storage = json!({"name": "Disk", "kind": "local", "location": dir.path().join("repos/disk")});
+    for (path, body) in [
+        (format!("/api/v1/storages/{disk}"), storage),
+        (format!("/api/v1/plans/{plan}"), {
+            let mut now = made.clone();
+            now["tags"] = json!(["put-right"]);
+            now
+        }),
+    ] {
+        let op = waiting().await;
+        ask("PUT", path.clone(), body).await;
+        assert_eq!(op.status(), "cancelled", "{path}");
+        idle(&core).await;
+        let last = core.parts.history.last(BACKUP, Some(&plan), None, DONE).unwrap().unwrap();
+        assert!(last.id > op.id && last.row.status == SUCCESS, "{path}: {last:?}");
+    }
+    let op = waiting().await;
+    let mut paused = core.parts.store.config().plan(&plan).map(|plan| json!(plan)).unwrap();
+    paused["enabled"] = json!(false);
+    ask("PUT", format!("/api/v1/plans/{plan}"), paused).await;
+    assert_eq!((op.status(), engine.active_count()), ("queued".to_string(), 1));
+    engine.cancel(op.id).await;
+}
+
 /// What runs for a plan ends with it: a first backup would go on for days for a plan that is no more. A
 /// restore, which somebody waits for, does not.
 #[tokio::test]

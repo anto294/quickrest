@@ -348,7 +348,11 @@ pub async fn plan_saved(parts: &Arc<Parts>, plan: &crate::config::Plan, before: 
         }
         (repo_id, tested)
     });
-    Value::Object(futures_util::future::join_all(tests).await.into_iter().collect())
+    let tested = Value::Object(futures_util::future::join_all(tests).await.into_iter().collect());
+    if plan.enabled {
+        parts.engine.try_again_now(std::slice::from_ref(&plan.id)).await;
+    }
+    tested
 }
 
 // ---------------------------

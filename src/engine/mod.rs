@@ -1026,6 +1026,22 @@ impl Engine {
         self.end_those(&|op| of_them(op) && op.waits_for_a_time(), why).await;
     }
 
+    /// Make again at once the backups of some plans that wait for their next try, when the plan or its storage
+    /// was changed: that may have put right what was wrong, and the try would go with what they were.
+    pub async fn try_again_now(self: &Arc<Self>, plans: &[String]) {
+        let waits = |plan: &String| {
+            let active = lock(&self.active);
+            let mut of_it = active
+                .values()
+                .filter(|op| op.kind == BACKUP && op.plan.as_ref() == Some(plan));
+            of_it.any(|op| lock(&op.state).progress.contains_key("retry_at"))
+        };
+        for plan in plans.iter().filter(|plan| waits(plan)) {
+            // One refused, by a stop for example, is told by what refuses it.
+            let _ = self.submit(BACKUP, plan, Some(plan), "manual", Value::Null).await;
+        }
+    }
+
     /// End the operations of a plan that is no more, with these repositories: a first backup would go on
     /// writing for days. Not a restore, which somebody waits for.
     pub async fn end_of_plan(&self, plan: &str, repos: &[String]) {
