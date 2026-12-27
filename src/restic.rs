@@ -33,6 +33,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::config::REST_ENV;
 use crate::paths::free_space;
 use crate::procs::{Line, Lines, Running, new_session, new_session_at};
 use crate::storage::read_small;
@@ -342,10 +343,13 @@ impl Target {
         (!self.ca_cert.is_empty() && self.url.starts_with("rclone:")).then_some(self.ca_cert.as_str())
     }
 
-    /// The values a log must never show.
+    /// The values a log must never show. Not the name of the user of a REST server: more often than not it is
+    /// an everyday word ("backup"), that the paths of the files hold too, and nobody would read there what
+    /// went wrong with which. Where it stands in an address it is hidden with its password (USERINFO).
     pub fn secrets(&self) -> Vec<String> {
+        let kept = self.env.iter().filter(|(name, _)| *name != REST_ENV[0]);
         std::iter::once(self.password.clone())
-            .chain(self.env.values().cloned())
+            .chain(kept.map(|(_, value)| value.clone()))
             .collect()
     }
 }
@@ -1482,6 +1486,19 @@ pub mod tests {
         }
     }
 
+    /// The user of a REST server may be called as a folder is: the names of the files stay as they are.
+    #[test]
+    fn the_name_of_a_user_is_not_hidden_in_the_paths() {
+        let mut rest = target("rest:http://nas/x");
+        rest.env = [(REST_ENV[0], "backup"), (REST_ENV[1], "hunter22")]
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .into_iter()
+            .collect();
+        let said = "cannot read /mnt/backup/a, nor hunter22 at rest:http://backup:hunter22@nas/x";
+        let shown = "cannot read /mnt/backup/a, nor *** at rest:http://***@nas/x";
+        assert_eq!(Redactor::new(rest.secrets()).apply(said), shown);
+    }
+
     #[test]
     fn redaction() {
         let redact = Redactor::new(["secret-password", "eu", "secret"]);
@@ -1925,14 +1942,14 @@ pub mod tests {
         assert_eq!(absent.version().await.unwrap_err().code, "restic_missing");
     }
 
-    /// The user of a REST server is called as a folder is: the folder and its files keep
+    /// The password of a REST server is written as a folder is called: the folder and its files keep
     /// their names, or they could not be opened, restored and tested; the log hides it.
     #[tokio::test]
     async fn names_of_files_keep_what_a_secret_says() {
         let dir = tempfile::tempdir().unwrap();
         let (restic, log) = fake_restic(dir.path());
         let mut repo = target(&dir.path().join("repo").to_string_lossy());
-        repo.env.insert("RESTIC_REST_USERNAME".into(), "photos".into());
+        repo.env.insert(REST_ENV[1].into(), "photos".into());
         let never = CancellationToken::new();
         let source = dir.path().join("photos");
         std::fs::create_dir(&source).unwrap();
