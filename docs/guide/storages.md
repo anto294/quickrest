@@ -287,10 +287,11 @@ the disk (a replica), or two disks are swapped each week, each a storage of its 
 Then, each time the disk is plugged in, the plans that write to it back up (with
 **Back up when it is plugged in**, on by default), and a notification says when it can be
 unplugged: after the backups, once the writes are flushed and the system unmounted it. While
-it is away, its scheduled runs are not queued, a copy to it waits for the next plug, and its
-plans are late only by their recovery point objective, which says when it is time to bring
-it back. The prunes, the checks and the restore tests that were due there meanwhile are made after
-the backups.
+it is away, the scheduled runs of a plan that has its repository there are not queued, and the plan is
+late only by its recovery point objective, which says when it is time to bring the disk back. A copy
+there waits for the next plug, and the backups of its plan go on without it: they are on time, and
+nothing says that the disk has been away for long. The prunes, the checks and the restore tests that
+were due there meanwhile are made after the backups.
 
 In a container, QuickRest cannot see the disks: type the filesystem's UUID (`lsblk -f`), and
 have the host mount the disk at the folder given to the container (in Docker, with
