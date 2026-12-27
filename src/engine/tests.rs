@@ -3180,7 +3180,7 @@ async fn a_restore_goes_before_a_check_that_waits() {
 }
 
 /// The plan's own command, which may stop what uses the files, runs once the turn of the backup has come, and
-/// the plan is backed up as it is then.
+/// the plan is backed up as it is then. The backup keeps its turn while the command runs.
 #[tokio::test]
 async fn the_command_before_a_backup_waits_for_its_turn() {
     let dir = tempfile::tempdir().unwrap();
@@ -3212,6 +3212,35 @@ async fn the_command_before_a_backup_waits_for_its_turn() {
     let (status, told) = soon(&op).await;
     assert_eq!((status.as_str(), ran.exists()), (SUCCESS, true), "{told}");
     assert_eq!(told["summary"]["total_files_processed"], 3, "{told}");
+    let (go, waits) = (dir.path().join("go"), dir.path().join("check-waits"));
+    let body = format!("#!/bin/sh\nwhile [ ! -e {} ]; do sleep 0.05; done\n", go.display());
+    program(&hooks.join("stop.sh"), &body);
+    std::fs::write(&waits, "").unwrap();
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan), "schedule", Value::Null)
+        .await
+        .unwrap();
+    while lock(&op.state).phase != "before_hook" {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let check = engine.submit(CHECK, &repo, None, "schedule", Value::Null).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    std::fs::write(&go, "").unwrap();
+    let made = async {
+        while !lock(&op.state).summary.contains_key("snapshot_id") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), made).await.is_ok(),
+        "{}",
+        op.with_log()
+    );
+    std::fs::remove_file(&waits).unwrap();
+    assert_eq!(
+        (soon(&op).await.0.as_str(), soon(&check).await.0.as_str()),
+        (SUCCESS, SUCCESS)
+    );
 }
 
 #[tokio::test]

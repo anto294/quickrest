@@ -3714,20 +3714,45 @@ async fn a_backup_follows_its_plan() {
     document["replicas"] = json!([]);
     let summary = changed(put.clone(), &document, copying).await;
     assert_eq!(summary.get("replicas"), None);
-    document["replicas"] = json!([{"storage": far, "path": "another"}]);
+    // What the plan has when their turn comes is what counts for the other ones: one taken away while the
+    // first is made, and one added while the files are read.
+    let copies = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| json!({"storage": far, "path": name}))
+            .collect::<Value>()
+    };
+    let ended = async |(op, waits): (Arc<crate::engine::Operation>, PathBuf)| {
+        std::fs::remove_file(waits).unwrap();
+        idle(&core).await;
+        let told = op.with_log();
+        assert_eq!(
+            (op.status().as_str(), told["log"].to_string().contains("Replica")),
+            (SUCCESS, false),
+            "{told}"
+        );
+    };
+    document["replicas"] = copies(&["one", "two"]);
+    let kept = ask("PUT", put.clone(), &document).await["plan"]["replicas"].clone();
+    idle(&core).await;
+    let copying = begun("copy", "replicas").await;
+    document["replicas"] = json!([kept[0]]);
     ask("PUT", put.clone(), &document).await;
-    idle(&core).await;
+    ended(copying).await;
+    assert!(at("far/one").exists() && !at("far/two").exists());
+    let reading = begun("backup", "backup").await;
+    document["replicas"] = json!([kept[0], {"storage": far, "path": "three"}]);
+    ask("PUT", put.clone(), &document).await;
+    ended(reading).await;
+    assert!(at("far/three").exists());
+    // One that is paused as it moves only ends.
     let (op, waits) = begun("backup", "backup").await;
-    document["replicas"] = json!([]);
+    document["path"] = json!("docs");
+    document["enabled"] = json!(false);
     ask("PUT", put, &document).await;
+    let backups = engine.status().iter().filter(|op| op["kind"] == "backup").count();
+    assert_eq!((op.status().as_str(), backups), ("cancelled", 0));
     std::fs::remove_file(waits).unwrap();
-    idle(&core).await;
-    assert_eq!(
-        (op.status().as_str(), op.with_log()["log"].to_string().contains("Replica")),
-        (SUCCESS, false),
-        "{}",
-        op.with_log()
-    );
 }
 
 /// A backup asked before a restore from a copy goes to the plan's own repository: with that one lost, as when
