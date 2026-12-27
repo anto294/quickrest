@@ -20,6 +20,7 @@
       "title": "Guide",
       "pages": [
         {"file": "docs/guide/storages.md", "page": "storages", "title": "Storages"},
+        {"file": "docs/guide/cloud-drives.md", "page": "cloud-drives", "title": "Google Drive and other cloud drives"},
         {"file": "docs/guide/plans.md", "page": "plans", "title": "Plans"},
         {"file": "docs/guide/schedules-and-retention.md", "page": "schedules", "title": "Schedules and retention"},
         {"file": "docs/guide/databases-snapshots-hooks.md", "page": "sources", "title": "Databases, snapshots, hooks"},

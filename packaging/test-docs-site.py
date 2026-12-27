@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Test how packaging/docs-site.py asks GitHub, without a network: a server here answers in its place.
+And that its list of pages has them all.
 
     packaging/test-docs-site.py
 
@@ -9,6 +10,7 @@ run that writes some hundreds of them.
 
 import http.server
 import importlib.util
+import json
 import threading
 from pathlib import Path
 
@@ -68,4 +70,12 @@ for answers, expected in [
     failed += not good
     print(f"{'ok    ' if good else 'FAILED'} GitHub answers {answers}: {told[0]}, {told[1]} waits")
 server.shutdown()
+
+# docs.drsprojects.app reads the same list: a page that is not in it is on no site.
+root = Path(__file__).resolve().parents[1]
+sections = json.loads((root / docs_site.MANIFEST).read_text(encoding="utf-8"))["sections"]
+listed = {page["file"] for section in sections for page in section["pages"]}
+left_out = sorted({path.relative_to(root).as_posix() for path in (root / "docs").rglob("*.md")} - listed)
+failed += bool(left_out)
+print(f"{'FAILED' if left_out else 'ok    '} every page of docs/ is in {docs_site.MANIFEST}: {', '.join(left_out) or 'none is left out'}")
 raise SystemExit(1 if failed else 0)
