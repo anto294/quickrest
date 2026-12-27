@@ -387,6 +387,8 @@ struct OpState {
     holds_old: bool,
     /// How far a backup is.
     stage: Stage,
+    /// The repository that a backup writes to, or waits to, by its ID and its address: a copy while it copies.
+    writes: Option<(String, String)>,
     /// The last status line of restic.
     progress: Map<String, Value>,
     /// What it is doing ("backup", "retention", "replicas", a hook...), empty before it starts.
@@ -999,6 +1001,7 @@ impl Engine {
                 warned: false,
                 holds_old: false,
                 stage: Stage::Reads,
+                writes: None,
                 progress: Map::new(),
                 phase: String::new(),
                 extra: Map::new(),
@@ -1108,6 +1111,25 @@ impl Engine {
             of_it.any(|op| lock(&op.state).progress.contains_key("retry_at"))
         };
         for plan in plans.iter().filter(|plan| waits(plan)) {
+            // One refused, by a stop for example, is told by what refuses it.
+            let _ = self.submit(BACKUP, plan, Some(plan), "manual", Value::Null).await;
+        }
+    }
+
+    /// End the backups that write where their plan does not back up any more, to a repository that is elsewhere
+    /// now or to a copy that was taken away, and make them again as the plan is now. They would go on for days
+    /// where nobody wants them, and end as a backup of the plan, that has none where it is.
+    pub async fn follow_places(self: &Arc<Self>) {
+        let config = self.store.config();
+        let left = |op: &Operation| {
+            let state = lock(&op.state);
+            let place = state.writes.as_ref();
+            place.is_some_and(|(id, url)| config.repo(id).is_none_or(|repo| repo.url != *url))
+        };
+        let of_them: Vec<Arc<Operation>> = lock(&self.active).values().filter(|op| left(op)).cloned().collect();
+        self.end_those(&left, "the plan does not back up there any more").await;
+        let plans = of_them.iter().filter_map(|op| op.plan.as_deref());
+        for plan in plans.filter(|id| config.plan(id).is_some_and(|plan| plan.enabled)) {
             // One refused, by a stop for example, is told by what refuses it.
             let _ = self.submit(BACKUP, plan, Some(plan), "manual", Value::Null).await;
         }

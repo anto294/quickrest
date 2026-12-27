@@ -62,10 +62,12 @@ and waits for **Save the changes**:
 
 - **another storage, or another folder in it**: the snapshots made so far stay where they are, and
   the plan no longer shows or cleans them. The next backup starts from zero in the new place,
-  unless you brought the repository there yourself: then the plan goes on with it;
+  unless you brought the repository there yourself: then the plan goes on with it. A backup that is
+  under way ends, and begins again there;
 - **folders no longer backed up**, or another source: the snapshots that hold them keep them, new
   ones will not have them;
-- **a copy** taken away, or moved to another folder;
+- **a copy** taken away, or moved to another folder: a backup that is copying to it ends, and begins
+  again without it;
 - **no more backups, checks or restore tests by themselves**: a schedule turned off.
 
 A retention that keeps fewer snapshots says how many go, and asks for the password.

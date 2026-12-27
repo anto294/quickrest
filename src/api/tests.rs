@@ -3632,6 +3632,104 @@ async fn a_plan_that_is_deleted_ends_what_runs_for_it() {
     assert!(dir.path().join("restore/back").is_dir());
 }
 
+/// A backup under way goes where its plan does: one that writes to the storage of before, or to a copy that was
+/// taken away, ends, and begins again. A copy taken away before its turn is not one that failed.
+#[tokio::test]
+async fn a_backup_follows_its_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let (socket, store, engine) = (&core.socket, &core.parts.store, &core.parts.engine);
+    let disk = crate::store::tests::local_storage(store, dir.path(), "disk").await;
+    let far = crate::store::tests::local_storage(store, dir.path(), "far").await;
+    let docs = dir.path().join("data/docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("a.txt"), "one").unwrap();
+    let ask = async |method: &str, path: String, body: &Value| {
+        let (status, _, body) = call(socket, method, &path, &[], &body.to_string()).await;
+        assert!(status < 300, "{path}: {status} {}", parsed(&body));
+        parsed(&body)
+    };
+    let mut document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [docs], "replicas": [{"storage": far, "path": "copy"}]});
+    let made = ask("POST", "/api/v1/plans".into(), &document).await["plan"].clone();
+    let plan = made["id"].as_str().unwrap().to_string();
+    document["replicas"] = made["replicas"].clone();
+    idle(&core).await;
+    // Under way, with the command of restic that waits, in the phase it is named by.
+    let begun = async |command: &str, phase: &str| {
+        let waits = dir.path().join(format!("{command}-waits"));
+        std::fs::write(&waits, "").unwrap();
+        let op = ask("POST", format!("/api/v1/plans/{plan}/run"), &Value::Null).await["id"]
+            .as_i64()
+            .unwrap();
+        while engine.active(op).unwrap().public()["progress"]["phase"] != phase {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (engine.active(op).unwrap(), waits)
+    };
+    // What is made in its place, once it is changed: how that one ended.
+    let changed = async |path: String, body: &Value, (op, waits): (Arc<crate::engine::Operation>, PathBuf)| {
+        ask("PUT", path, body).await;
+        assert_eq!(op.status(), "cancelled", "{}", op.with_log());
+        let log = op.with_log()["log"].to_string();
+        assert!(log.contains("Stopped: the plan does not back up there any more"), "{log}");
+        std::fs::remove_file(waits).unwrap();
+        idle(&core).await;
+        let last = core
+            .parts
+            .history
+            .last("backup", Some(&plan), None, crate::history::DONE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (last.id > op.id, last.row.status.as_str(), last.row.trigger.as_str()),
+            (true, SUCCESS, "manual"),
+            "{:?} {:?}",
+            last.row.error,
+            last.row.error_code
+        );
+        last.row.summary.unwrap()
+    };
+    let put = format!("/api/v1/plans/{plan}");
+    let at = |place: &str| dir.path().join("repos").join(place).join("data");
+    let (op, waits) = begun("backup", "backup").await;
+    document["path"] = json!("elsewhere");
+    changed(put.clone(), &document, (op, waits)).await;
+    assert!(!at("disk/docs").exists() && at("disk/elsewhere").exists());
+    // The storage itself is somewhere else, with what is in it.
+    let begun_there = begun("backup", "backup").await;
+    let other = dir.path().join("repos/other");
+    std::fs::rename(dir.path().join("repos/disk"), &other).unwrap();
+    let mut storage = ask("GET", "/api/v1/config".into(), &Value::Null).await["storages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|one| one["id"] == disk)
+        .unwrap()
+        .clone();
+    storage["location"] = json!(other);
+    changed(format!("/api/v1/storages/{disk}"), &storage, begun_there).await;
+    assert!(at("other/elsewhere").exists());
+    // The copy that it is making is taken away; and then one that it was to make.
+    let copying = begun("copy", "replicas").await;
+    document["replicas"] = json!([]);
+    let summary = changed(put.clone(), &document, copying).await;
+    assert_eq!(summary.get("replicas"), None);
+    document["replicas"] = json!([{"storage": far, "path": "another"}]);
+    ask("PUT", put.clone(), &document).await;
+    idle(&core).await;
+    let (op, waits) = begun("backup", "backup").await;
+    document["replicas"] = json!([]);
+    ask("PUT", put, &document).await;
+    std::fs::remove_file(waits).unwrap();
+    idle(&core).await;
+    assert_eq!(
+        (op.status().as_str(), op.with_log()["log"].to_string().contains("Replica")),
+        (SUCCESS, false),
+        "{}",
+        op.with_log()
+    );
+}
+
 /// A backup asked before a restore from a copy goes to the plan's own repository: with that one lost, as when
 /// one restores from a copy, the answer says so at once, and nothing is queued. Not when there is nothing to
 /// back up.

@@ -109,6 +109,7 @@ impl Engine {
         }
         let (repo, mut target) = self.repo(&plan.id)?;
         target.low_priority = plan.low_priority;
+        lock(&op.state).writes = Some((repo.id.clone(), repo.url.clone()));
         Ok((plan, repo, target))
     }
 
@@ -211,7 +212,9 @@ impl Engine {
     /// What comes after a backup, and once more when another one, made meanwhile, left its own to this (Stage).
     async fn rest(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<()> {
         loop {
-            self.after_backup(op, plan, repo, target).await?;
+            // As it is now: a copy may have been added or taken away while the files were read.
+            let now = self.store.config().plan(&plan.id).cloned();
+            self.after_backup(op, now.as_ref().unwrap_or(plan), repo, target).await?;
             {
                 let mut state = lock(&op.state);
                 match state.stage {
@@ -801,6 +804,10 @@ impl Engine {
         self.measure(op, repo, target).await?;
         let mut replicas = Vec::new();
         for replica_id in plan.replicas.iter().map(|r| &r.id) {
+            // Taken away from the plan in the meantime.
+            if self.store.config().repo(replica_id).is_none() {
+                continue;
+            }
             // A copy on a disk that is away waits for it to be plugged in: not a failure.
             if let Some(name) = self.waits_for_disk(replica_id) {
                 self.log(
@@ -816,6 +823,7 @@ impl Engine {
                     return Err(OpError::failed("disk_not_mounted", &name));
                 }
                 let (replica, mut replica_target) = self.repo(replica_id)?;
+                lock(&op.state).writes = Some((replica.id.clone(), replica.url.clone()));
                 replica_target.low_priority = plan.low_priority;
                 self.wake(op, &replica.storage).await;
                 {

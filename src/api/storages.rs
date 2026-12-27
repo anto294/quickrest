@@ -261,6 +261,7 @@ pub async fn storage_saved(parts: &Arc<Parts>, storage: &crate::config::Storage)
         .drop_snapshot_lists(here.map(|repo| repo.id.clone()).collect())
         .await;
     let tested = test_storage_now(parts, &storage.id).await;
+    parts.engine.follow_places().await;
     if tested["state"] == "ok" {
         // Those that write to it, and those that read their files from it.
         let uses = |plan: &&crate::config::Plan| plan.enabled && [&plan.storage, &plan.source].contains(&&storage.id);
