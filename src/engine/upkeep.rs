@@ -4,13 +4,14 @@
 
 use super::ahead::newest_first;
 use super::{
-    Arc, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, DUMP, Duration, EXIT_OK,
+    Arc, BACKUP, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, DUMP, Duration, EXIT_OK,
     EXIT_WRONG_PASSWORD, Engine, FileErrors, FilesAlone, HOOK_LAST_WORDS, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError,
     OpResult, Operation, PRUNE, Plan, RESTORE, RETENTION_WAITS, Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK,
     SOURCE_QUICKREST, SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Shared, Signal, SubmitError, Target, VERIFY, VERIFY_FILES,
     VERIFY_MAX_SIZE, VERIFY_PART, Value, WAKE_FRESH, WARNING, config, config_mark, history, json, keys, lock,
     maintenance_target, new_session, notify, paths, pick, progress_of, prune_args, random, recovery, unchanged_source_hash,
 };
+use crate::history::{Filter, Record};
 use crate::restoring::{self, Request};
 use crate::storage::PACKS_PREFIX;
 use std::io::Write as _;
@@ -18,6 +19,12 @@ use tokio::io::AsyncRead;
 
 /// How often a restore in place looks at the backups of its plan that it waits for.
 const LOOK_EVERY: Duration = Duration::from_millis(500);
+
+/// Whether a backup, by its summary, made its copy to a repository.
+fn copied_to(summary: &Value, repo: &str) -> bool {
+    let to_it = |copy: &Value| copy["repo"] == repo && copy["ok"] == true && copy["waiting"].is_null();
+    summary["replicas"].as_array().is_some_and(|copies| copies.iter().any(to_it))
+}
 
 impl Engine {
     /// Wake the machine of a repository's storage before the operation uses it (wake).
@@ -908,6 +915,11 @@ impl Engine {
         let found = self.restic.json(&target, &["snapshots", &tag], &op.cancel).await?;
         let newest = found.as_array().into_iter().flatten().min_by_key(|one| newest_first(one));
         let Some(snapshot) = newest.and_then(|one| one["id"].as_str()).map(str::to_string) else {
+            // Its time comes also while the first backup is made, or the first copy, for days perhaps.
+            if op.row().trigger != "manual" && self.never_written(&repo).await {
+                self.log(op, "Not made: there is no backup to test here yet", SOURCE_QUICKREST);
+                return Err(OpError::Cancelled);
+            }
             return Err(OpError::failed("no_snapshot", ""));
         };
         // Choose VERIFY_FILES files at random as restic lists them (reservoir sampling). Those with a
@@ -1076,14 +1088,31 @@ impl Engine {
         }
     }
 
+    /// Whether no backup was put in a repository yet, as far as the history knows: the first of its plan, or the
+    /// first copy to it, has not ended.
+    async fn never_written(&self, repo: &Repo) -> bool {
+        let (history, repo) = (Arc::clone(&self.history), repo.clone());
+        let look = move || {
+            let filter = Filter {
+                kind: Some(BACKUP.into()),
+                plan: Some(repo.plan.clone()),
+                ..Filter::default()
+            };
+            let backups = history.list(&filter, None, i64::MAX)?;
+            let of_it = |old: &Record| {
+                let went = [SUCCESS, WARNING].contains(&old.row.status.as_str());
+                went && (repo.id == repo.plan || old.row.summary.as_ref().is_some_and(|told| copied_to(told, &repo.id)))
+            };
+            Ok::<_, rusqlite::Error>(!backups.iter().any(of_it))
+        };
+        matches!(tokio::task::spawn_blocking(look).await, Ok(Ok(true)))
+    }
+
     /// After a backup, queue the recovery key of each repository that it wrote and that has none, as one that
     /// was imported, or whose kept one was never seen to open it (recovery::opens).
     pub(super) async fn try_recovery_keys(self: &Arc<Self>, op: &Operation) {
         let summary = op.row().summary.unwrap_or_default();
-        let written = |repo: &str| {
-            let to_it = |copy: &Value| copy["repo"] == repo && copy["ok"] == true && copy["waiting"].is_null();
-            repo == op.repo || summary["replicas"].as_array().is_some_and(|copies| copies.iter().any(to_it))
-        };
+        let written = |repo: &str| repo == op.repo || copied_to(&summary, repo);
         let (config, vault) = self.store.config_and_vault();
         for repo in config.repos.iter().filter(|repo| written(&repo.id)) {
             let key = vault.recovery_key(&repo.id);

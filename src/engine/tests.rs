@@ -5133,13 +5133,59 @@ async fn checks_rotate_over_slices() {
     assert!(op.row().summary.is_none());
 }
 
+/// The hour of a restore test comes while the first copy is made, for days perhaps: there is nothing to test in
+/// it yet, and that is no failure. Once a copy was made, an empty repository is one.
+#[tokio::test]
+async fn a_restore_test_waits_for_the_first_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, [repo, copy], _) = plan_with_a_copy(dir.path()).await;
+    let far = dir.path().join("repos/far/copy/repo.json");
+    let empty = || {
+        let mut kept: Value = serde_json::from_str(&std::fs::read_to_string(&far).unwrap()).unwrap();
+        kept["snapshots"] = json!([]);
+        std::fs::write(&far, kept.to_string()).unwrap();
+    };
+    let test = async |repo: &str| {
+        let op = engine.submit(VERIFY, repo, None, "schedule", Value::Null).await.unwrap();
+        (soon(&op).await.0, op.error_code().unwrap_or_default())
+    };
+    empty();
+    assert_eq!(test(&copy).await, (FAILED.into(), "no_snapshot".into()));
+    // As if none had been made.
+    let made = engine.history.list(&crate::history::Filter::default(), None, 100).unwrap();
+    let ids: Vec<i64> = made.iter().map(|old| old.id).collect();
+    engine.history.remove(&ids).unwrap();
+    let copying = dir.path().join("copy-waits");
+    std::fs::write(&copying, "").unwrap();
+    let first = engine
+        .submit(BACKUP, &repo, Some(&repo), "schedule", Value::Null)
+        .await
+        .unwrap();
+    while lock(&first.state).phase != "replicas" {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(test(&copy).await.0, CANCELLED);
+    assert_eq!(test(&repo).await.0, SUCCESS);
+    std::fs::remove_file(&copying).unwrap();
+    assert_eq!(soon(&first).await.0, SUCCESS);
+    assert_eq!(test(&copy).await.0, SUCCESS);
+    empty();
+    assert_eq!(test(&copy).await.0, FAILED);
+}
+
 #[tokio::test]
 async fn restore_tests_read_back_and_compare() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, repo, plan) = setup(dir.path()).await;
-    // Nothing to test before the first backup.
+    // Nothing to test before the first backup: said to who asks, and no failure when it is its hour.
     let op = run(&engine, VERIFY, &repo, None, Value::Null).await;
     assert_eq!(op.error_code().as_deref(), Some("no_snapshot"));
+    let op = engine.submit(VERIFY, &repo, None, "schedule", Value::Null).await.unwrap();
+    let (status, told) = soon(&op).await;
+    assert!(
+        status == CANCELLED && told["log"].to_string().contains("no backup to test here yet"),
+        "{told}"
+    );
     let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
     assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
     let op = run(&engine, VERIFY, &repo, None, Value::Null).await;
