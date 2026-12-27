@@ -382,11 +382,28 @@ impl Drop for Running {
         }
         let pipes = std::mem::take(&mut self.pipes);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let mut orphan = Orphan(child);
             handle.spawn(async move {
-                stop_reading(&mut child, Signal::SIGINT, pipes).await;
+                stop_reading(&mut orphan.0, Signal::SIGINT, pipes).await;
             });
         } else if let Some(pid) = child.id() {
             let _ = killpg(Pid::from_raw(i32::try_from(pid).unwrap_or(0)), Signal::SIGKILL);
+        }
+    }
+}
+
+// ---------------------------
+//   Orphan
+// ---------------------------
+/// A child that nobody watches any more, in the hands of its reaper task. The runtime may end before that task
+/// begins: it is asked to stop all the same, or it would go on for good.
+struct Orphan(Child);
+
+impl Drop for Orphan {
+    /// One that was waited for has no number any more.
+    fn drop(&mut self) {
+        if let Some(group) = self.0.id().and_then(|pid| i32::try_from(pid).ok()) {
+            let _ = killpg(Pid::from_raw(group), Signal::SIGINT);
         }
     }
 }
@@ -1065,6 +1082,43 @@ pub mod tests {
             kill(Pid::from_raw(i32::try_from(pid).unwrap()), None).is_err(),
             "a dropped child is stopped"
         );
+    }
+
+    /// The runtime may end before the task that stops a child begins, or with one still in the hands of a task: they
+    /// are asked to stop all the same.
+    #[test]
+    fn no_child_outlives_the_runtime() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let pids = runtime.block_on(async {
+            let [left, held] = ["30", "31"].map(|seconds| {
+                let mut command = Command::new("sleep");
+                Running::new(new_session(command.arg(seconds)).spawn().unwrap())
+            });
+            let pids = [&left, &held].map(|running| running.child.as_ref().unwrap().id().unwrap());
+            tokio::spawn(async move {
+                let _held = held;
+                std::future::pending::<()>().await;
+            });
+            tokio::task::yield_now().await;
+            drop(left);
+            pids
+        });
+        drop(runtime);
+        // One that ended and that nobody waited for is still in the list, as a zombie.
+        let goes_on = |pid: &u32| {
+            let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            state
+                .rsplit(") ")
+                .next()
+                .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('Z'))
+        };
+        for _ in 0..100 {
+            if !pids.iter().any(goes_on) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("one of {pids:?} goes on");
     }
 
     #[tokio::test]
