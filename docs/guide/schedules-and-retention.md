@@ -71,9 +71,10 @@ first time only.
   says which it waits for.
 - **Already queued:** a run due while the same run is queued, or is reading the files, is skipped.
 - **Long copies:** the first copy to a server far away may last for days. The backups of the plan go
-  on meanwhile, and what they made is copied right after it. A plan with a
-  [command after the backup](databases-snapshots-hooks.md#hooks), or after a failure, waits for that
-  command instead: its runs that are due before are skipped.
+  on meanwhile, when there is [room](storages.md#concurrency-and-limits) for both, and what they made
+  is copied right after it. A plan with a [command after the
+  backup](databases-snapshots-hooks.md#hooks), or after a failure, waits for that command instead: its
+  runs that are due before are skipped.
 - **Random start delay:** a plan can wait up to 120 minutes after its time, so plans set for
   the same minute do not all start at once.
 - **Missed runs:** a run missed while QuickRest was stopped, or the machine suspended, is made
