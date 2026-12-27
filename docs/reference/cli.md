@@ -127,7 +127,8 @@ sudo quickrest delete-plan Documents
 - **Yes or no** is written `yes` or `no`; a schedule is a cron expression, in quotes.
 - **A storage** is a folder of this machine (`location=/folder`), a REST server
   (`location=https://...`) or one of rclone's kinds (`kind=sftp`), whose options have rclone's
-  names: `options.host=nas.example.com`.
+  names: `options.host=nas.example.com`. A new one starts with the options that the page starts it with, so
+  that [what a prune deletes](../guide/storages.md#what-a-prune-deletes) is gone.
 - Each one saved is tested, as in the page: what cannot be used is said, and the exit code is 3; so
   it is for a plan with a folder that is a link, of which a backup would have the link alone.
 

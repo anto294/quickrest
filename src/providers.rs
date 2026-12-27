@@ -71,6 +71,8 @@ pub struct Provider {
     /// What the first folder of an address on it is, when it is none to make as one likes, but one of
     /// the things the service keeps its files in ("bucket", "container", "share"); else "".
     pub first_folder: String,
+    /// The values that a new storage starts with, where they are not rclone's own.
+    pub presets: BTreeMap<String, String>,
 }
 
 // ---------------------------
@@ -138,6 +140,8 @@ struct FileOption {
     /// Whether rclone wants it obscured.
     #[serde(default)]
     obscure: bool,
+    /// What a new storage starts with (Provider::presets).
+    preset: Option<String>,
 }
 
 /// The backends by type, read once.
@@ -152,6 +156,9 @@ static PROVIDERS: LazyLock<BTreeMap<String, Provider>> = LazyLock::new(|| {
             ..Provider::default()
         };
         for option in backend.options {
+            if let Some(preset) = option.preset {
+                provider.presets.insert(option.name.clone(), preset);
+            }
             let entry = provider.options.entry(option.name).or_default();
             entry.secret |= option.secret;
             entry.obscure |= option.obscure;
@@ -188,6 +195,28 @@ pub fn obscured(kind: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is deleted on a new storage is gone, wherever rclone can do so: in a trash it would go on taking
+    /// room. And a bucket as Google's page makes it takes what rclone writes in it.
+    #[test]
+    fn what_a_new_storage_starts_with() {
+        let mut gone = Vec::new();
+        for kind in kinds() {
+            let provider = find(kind).unwrap();
+            for (option, value) in [("hard_delete", "true"), ("use_trash", "false")] {
+                // On Backblaze B2 restic says it itself.
+                let wanted = provider.options.contains_key(option) && kind != "b2";
+                let preset = provider.presets.get(option).map(String::as_str);
+                assert_eq!(preset, wanted.then_some(value), "{kind}");
+                gone.extend(preset.map(|_| kind));
+            }
+        }
+        for kind in ["drive", "jottacloud", "mega", "onedrive", "pikpak", "yandex"] {
+            assert!(gone.contains(&kind), "{kind}: {gone:?}");
+        }
+        assert_eq!(find("gcs").unwrap().presets["bucket_policy_only"], "true");
+        assert!(find("s3").unwrap().presets.is_empty());
+    }
 
     #[test]
     fn backends_and_their_options() {

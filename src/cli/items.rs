@@ -11,6 +11,7 @@ use super::table::{Asked, EVERY, JSON, KEY, NO_COPY, PASSWORD, YES};
 use super::{Console, EXIT_OK, EXIT_WARNING, Halt, Service, Step, escaped, item, names, people, person, protected};
 use crate::config::within;
 use crate::declared::MAX_SECRET_FILE;
+use crate::providers;
 
 /// What the API adds to a plan or a storage it gives: how it is, not what it is.
 const STATE: [&str; 11] = [
@@ -139,8 +140,9 @@ pub(super) async fn add(
     if let Some(missing) = missing {
         return Err(Halt::Failed(missing));
     }
-    if kind == Kind::Plan {
-        put_in_first(&mut document, &given, service, &names).await?;
+    match kind {
+        Kind::Plan => put_in_first(&mut document, &given, service, &names).await?,
+        Kind::Storage | Kind::Settings => start_as_proposed(&mut document),
     }
     // Nothing but databases was chosen, or containers that keep nothing.
     if kind == Kind::Plan && !taken.is_empty() && document["paths"].as_array().is_none_or(Vec::is_empty) {
@@ -156,6 +158,21 @@ pub(super) async fn add(
             code
         }
         (_, data) => Err(Halt::Failed(show::not_saved(&data, &names))),
+    }
+}
+
+// ---------------------------
+//   start_as_proposed
+// ---------------------------
+/// Give a new storage the options that the page starts it with (Provider::presets), but for those written.
+fn start_as_proposed(document: &mut Value) {
+    let Some(provider) = document["rclone_type"].as_str().and_then(providers::find) else {
+        return;
+    };
+    for (name, value) in &provider.presets {
+        if document["options"][name].is_null() {
+            document["options"][name] = json!(value);
+        }
     }
 }
 

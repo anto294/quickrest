@@ -2436,6 +2436,25 @@ async fn the_keys_of_a_server_from_the_terminal() {
     assert_eq!(kept(), "");
 }
 
+/// A new storage starts as the page starts it: what is deleted there is gone, unless the command says otherwise.
+#[tokio::test]
+async fn a_new_storage_starts_as_in_the_page() {
+    let bench = Bench::new().await;
+    std::fs::write(bench.path("password"), "a-made-up-one").unwrap();
+    let password = format!("secrets.pass=@{}", bench.path("password"));
+    let made = async |name: &str, more: &[&str]| {
+        let words = [&["add-storage", name, "kind=mega", "options.user=me", &password], more].concat();
+        bench.run(&words).await;
+        let config = bench.core.parts.store.config();
+        let storage = config.storages.iter().find(|storage| storage.name == name);
+        storage.expect(name).options.get("hard_delete").cloned()
+    };
+    assert_eq!(made("Cloud", &[]).await.as_deref(), Some("true"));
+    assert_eq!(made("Kept", &["options.hard_delete=false"]).await.as_deref(), Some("false"));
+    let shown = bench.ok(&["storage", "Cloud"]).await;
+    assert!(shown.contains("options.hard_delete=true\n"), "{shown}");
+}
+
 /// What a command may not change, and what it says to who tries.
 #[tokio::test]
 async fn a_plan_a_command_may_not_change() {

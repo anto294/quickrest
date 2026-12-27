@@ -313,6 +313,20 @@ allow it that, and nothing else:
 A lifecycle rule that removes the older versions after some days leaves those days to notice that somebody
 deleted, or wrote over, the backups.
 
+## What a prune deletes
+
+A cloud often keeps what is deleted, in a trash or as an older version, and it goes on taking room there.
+Where rclone can delete for good, a new storage has it so: **use trash** is off for Google Drive and
+PikPak, **hard delete** is on for OneDrive, MEGA, Yandex Disk, Jottacloud, Quatrix, SugarSync and Drime. For
+a storage made before, change it in **Edit**, and empty the trash once; one of a
+[configuration as code](../admin/config-as-code.md) has what its file says. Two cases are left to you:
+
+- **A bucket that keeps versions** keeps what a prune deletes: give it a lifecycle rule that removes the
+  older versions after some days. The buckets of Backblaze all do so: reached as **S3**, they want the
+  lifecycle *Keep only the last version of the file*; reached as **Backblaze B2** they need nothing.
+- **Box, pCloud, kDrive, Proton Drive, Filen, iCloud Drive, Nextcloud** and some others have a trash that
+  rclone cannot go around: empty it now and then, unless the service does.
+
 ## Edit or delete
 
 Editing a storage changes it for every plan that uses it. **Delete** removes it from QuickRest

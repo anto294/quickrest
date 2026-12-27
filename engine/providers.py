@@ -191,12 +191,13 @@ CATEGORIES = {
 # Values a new storage starts with, different from rclone's default, shown among the main
 # options: {backend: {option: value}}. The storage saves them explicitly.
 PRESETS = {
-    # Jottacloud keeps deleted files in its trash, where they still count against the
-    # quota: restic's prune would free nothing.
-    "jottacloud": {"hard_delete": "true"},
-    # So does Google Drive, for 30 days.
-    "drive": {"use_trash": "false"},
+    # A bucket as Google's page makes it takes no permission on a single file, and rclone sends one with
+    # each, unless this is on. One that does take them works as well with it.
+    "gcs": {"bucket_policy_only": "true"},
 }
+# Those of every backend that has them. What is deleted goes to a trash there, and takes room for some
+# weeks more, unless rclone is told otherwise: restic's prune would free nothing.
+FOR_GOOD = {"hard_delete": "true", "use_trash": "false"}
 
 # The services that a person signs in to from the page (src/signin.rs): with the token, and what
 # rclone sets beside it, there is nothing else to ask. A client of one's own is seldom needed.
@@ -291,7 +292,7 @@ def unread(option):
 #   option_of
 # ---------------------------
 def option_of(option, presets, kind):
-    """The page's description of an option of a backend (kind); presets are its PRESETS."""
+    """The page's description of an option of a backend (kind); presets are the values a new storage starts with."""
     found = {
         "name": option["Name"],
         "help": OWN_HELP.get((kind, option["Name"])) or first_paragraph(option.get("Help")),
@@ -304,7 +305,7 @@ def option_of(option, presets, kind):
             found[key] = True
     if option.get("Hide") or (kind, option["Name"]) in SET_BY_QUICKREST:
         found["advanced"] = True
-    if option["Name"] in presets:
+    if option["Name"] in presets and (kind, option["Name"]) not in SET_BY_QUICKREST:
         found["preset"] = presets[option["Name"]]
         found.pop("advanced", None)
     if kind in SIGN_IN and option["Name"] in SIGN_IN_ADVANCED:
@@ -364,7 +365,7 @@ def main():
                 **({"sign_in": True} if kind in SIGN_IN else {}),
                 **({"authorize": True} if kind in AUTHORIZE else {}),
                 "options": EXTRA_OPTIONS.get(kind, [])
-                + [option_of(o, PRESETS.get(kind, {}), kind) for o in backend["Options"] if not denied(o)],
+                + [option_of(o, FOR_GOOD | PRESETS.get(kind, {}), kind) for o in backend["Options"] if not denied(o)],
             }
         )
     if new:

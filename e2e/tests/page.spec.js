@@ -5186,6 +5186,26 @@ test("what a cloud cannot do without is on the simple page", async ({ page }) =>
   }
 });
 
+test("what is deleted on a new cloud storage is gone, and a bucket of Google's is written in as it is made today", async ({ page }) => {
+  const sent = [];
+  await answerWith(page, "/api/v1/config", (config) => (config.settings.ui_mode = "basic"));
+  await page.route("**/api/v1/storages", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    sent.push(route.request().postDataJSON().options);
+    return route.fulfill({ status: 400, json: { error: "invalid_config", problems: [] } });
+  });
+  await logIn(page);
+  for (const [name, choice, on] of [[/^Microsoft OneDrive/, /^hard delete/, true], [/^Google Cloud Storage/, /^bucket policy only/, true], [/^PikPak/, /^use trash/, false]]) {
+    await page.goto("/#/storages/new");
+    const panel = page.getByRole("dialog", { name: "New storage" });
+    await panel.getByRole("button", { name }).first().click();
+    await expect(panel.getByRole("switch", { name: choice })).toBeChecked({ checked: on });
+    if (on) await panel.getByRole("button", { name: "Save and test" }).click();
+    await page.goto("/#/storages");
+  }
+  expect(sent).toEqual([{ hard_delete: "true" }, { bucket_policy_only: "true" }]);
+});
+
 /** The files that are ready to download, as the core would tell them: list() gives them, with "Documents" for
  * their plan unless they say another repository. changed(method, route) answers what is asked beside. */
 async function readyToDownload(page, list, changed = (method, route) => route.fallback()) {
