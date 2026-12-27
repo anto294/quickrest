@@ -86,13 +86,14 @@ Two kinds of default appear below:
 | What | Limit |
 |---|---|
 | Password | 8 to 256 characters |
+| People | up to 200, besides the main account |
 | Name of a person | letters, digits, `.`, `-`, `_`, `@`; up to 64; not `.` or `..` alone |
 | Session | ends after 12 hours without a request, 7 days after the login (12 hours for single sign-on); 1,000 sessions at most |
 | Wrong passwords | 10 within 15 minutes from one address refuse it for a while; slowed down globally too |
 | Password checks | one at a time, a few tenths of a second each; 5 more from the same address wait for their turn, for up to 10 seconds, and any other is told "Too many attempts" |
 | Wrong one-time codes | 5, then codes refused for 15 minutes, doubling up to a day |
 | Re-authentication by the provider (single sign-on) | counts for 5 minutes |
-| API token | 256 random bits; ends in 30 days, 90 days, a year, or never; kept to at most 100 plans |
+| API tokens | up to 100; 256 random bits; ends in 30 days, 90 days, a year, or never; kept to at most 100 plans |
 | Metrics token | at least 24 characters |
 | Approval (four eyes) | used once, within an hour |
 
@@ -116,6 +117,9 @@ Two kinds of default appear below:
 | Paths of one restore | 1–100 |
 | Preview of a restore | stopped after 90 seconds (it then says it is partial); one at a time; the first 5,000 changes, 200 shown in the page |
 | Folders a rollback keeps though the snapshot does not hold them | 500; with more, the rollback is refused |
+| A download straight from a backup that stands still, as one left paused | ends after an hour |
+| Files prepared for download | one at a time; refused when less than 512 MiB would be left on their disk; begun again after a restart, up to three times |
+| Signing in to a cloud from the page | one at a time, within 30 minutes; the storage saved within an hour after it |
 | Restic console output kept | the last 400 lines |
 | Lists of files, changes of a comparison | the first 5,000 entries |
 | Snapshots read again from outside | within 6 hours, or at once with Read again |

@@ -256,6 +256,11 @@ function storageOf(id) {
   return (STATE.config.storages || []).find((s) => s.id === id);
 }
 
+// The codes of a repository whose bucket, container or share is not there; and of all those that are not
+// where they should be, or could not be made.
+const NO_FIRST = ["bucket_missing", "container_missing", "share_missing"];
+const NOT_MADE = ["repo_missing", "repo_init_failed", ...NO_FIRST];
+
 // How many folders restic's own REST server takes in an address: one more, and it answers
 // "404 Not Found" to whoever creates a repository there.
 const REST_FOLDERS = 2;
@@ -552,10 +557,13 @@ async function tellEnded(before) {
   if (!answer.ok || !Array.isArray(answer.data)) return;
   // The history has the newest first: they are told in the order they were asked for.
   for (const op of answer.data.filter((one) => over.includes(one.id) && !waiting(one.status)).reverse()) {
-    // A file that somebody waits for: said where they are, with the way to it.
+    // A file that somebody waits for: said where they are, and there to take.
     if (op.kind === "archive" && op.status === "success" && can("restore")) {
-      const of = STATE.config.repos.find((repo) => repo.id === op.repo);
-      toast(t("archive.is_ready", { name: (op.summary.path || "").split("/").filter(Boolean).pop() || "/" }), "ok", of ? [t("action.open"), () => go(`plans/${of.plan}`)] : null);
+      toast(t("archive.is_ready", { name: archiveName(op) }), "ok", [t("action.download"), () => takeArchive(op.repo, op.summary.ready)]);
+      continue;
+    }
+    if (op.kind === "archive" && op.status === "failed" && can("restore")) {
+      toast(t("archive.not_ready", { name: archiveName(op), error: t(`error.${op.error_code || "unknown"}`) }), "error", [t("action.open"), () => showOperation(op.id)]);
       continue;
     }
     const text = `${t(`kind.${op.kind}`)} · ${op.plan ? planName(op.plan) : repoName(op.repo)}: ${t(`status.${op.status}`)}`;

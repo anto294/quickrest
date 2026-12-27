@@ -154,6 +154,105 @@ function ruleMarks(draft, ground) {
 }
 
 // ---------------------------
+//   The first folder
+// ---------------------------
+
+// On some storages the first folder of a path is none to make as one likes: it is a bucket, a container
+// or a share, which is there already (first_folder of the storage says what). A plan's folder goes in one.
+
+// The most of them offered under a path.
+const TOPS_OFFERED = 8;
+
+// What an editor knows of them, by the storage's ID: there, those that each storage has, once it answered
+// (none when it does not show them); chosen, the one that somebody chose.
+function topFolders() {
+  return { there: new Map(), chosen: new Map() };
+}
+
+// Ask a storage for them, once.
+async function readTops(storageId, { there }) {
+  const answer = await api("GET", `/api/v1/storages/${storageId}/folders?path=`);
+  there.set(storageId, answer.ok ? answer.data.folders : []);
+}
+
+// The one to propose a plan's folder in: that chosen, else that of the plan made last on the storage, else
+// the only one there is. "" where any folder will do, and when it is for a person to say.
+function firstFolder(storageId, tops) {
+  if (!(storageOf(storageId) || {}).first_folder) return "";
+  const places = (STATE.config.plans || []).flatMap((plan) => [plan, ...(plan.replicas || [])]);
+  const used = places.filter((place) => place.storage === storageId && place.path.includes("/")).map((place) => place.path.split("/")[0]);
+  const there = tops.there.get(storageId) || [];
+  return tops.chosen.get(storageId) || used.pop() || (there.length === 1 ? there[0] : "");
+}
+
+// A path without the one it starts with on its storage.
+function withoutFirst(storageId, path) {
+  return (storageOf(storageId) || {}).first_folder && path.includes("/") ? path.slice(path.indexOf("/") + 1) : path;
+}
+
+// What the path of a place, a plan or a copy, lacks on such a storage: what: "bucket", "container" or
+// "share"; first: the folder that is none of those there are, rest: those after it. null when it lacks nothing, or
+// when a repository answers there.
+function lacksFirst(place, tops) {
+  const what = (storageOf(place.storage) || {}).first_folder;
+  if (!what || repoAnswers(place)) return null;
+  const [first = "", ...rest] = place.path.split("/").map((part) => part.trim()).filter(Boolean);
+  const there = tops.there.get(place.storage) || [];
+  return there.includes(first) || (rest.length && !there.length) ? null : { what, first, rest };
+}
+
+// What to say of that, in words.
+function firstText({ what, first, rest }) {
+  return t(rest.length ? `where.no_${what}` : `where.first_${what}`, { name: first });
+}
+
+// Give a place a path of the page's own, unless somebody wrote another one there.
+function givePath(place, path) {
+  if (place.path && place.path !== place.given) return;
+  place.path = path;
+  Object.defineProperty(place, "given", { value: path, writable: true, configurable: true, enumerable: false });
+}
+
+// The line under the path of a place that lacks its bucket, container or share, with those there are to
+// put it in. propose(first) gives the place its path in one; written() shows it again. follow() proposes it
+// anew, moved() does after a choice of the storage, and asks what it has; draw() follows what is written.
+function firstFolderNote(place, ctx, propose, written) {
+  const words = el("p", { class: "warning small", role: "status" });
+  const choices = el("div", { class: "actions start" });
+  const node = el("div", { class: "stack first-folder", hidden: true }, words, choices);
+  const draw = () => {
+    const lacks = lacksFirst(place, ctx.tops);
+    node.hidden = !lacks;
+    if (!lacks) return;
+    words.textContent = firstText(lacks);
+    clear(choices).append(...(ctx.tops.there.get(place.storage) || []).slice(0, TOPS_OFFERED).map((name) => button(name, () => {
+      ctx.tops.chosen.set(place.storage, name);
+      follow();
+      // A path that somebody wrote is not proposed anew: what was written goes in the one chosen.
+      if (place.path && place.path !== place.given) place.path = [name, ...(lacks.rest.length ? lacks.rest : [lacks.first])].join("/");
+      written();
+      draw();
+    }, "secondary small", "folder")));
+    choices.hidden = !choices.childElementCount;
+  };
+  const follow = () => {
+    propose(firstFolder(place.storage, ctx.tops));
+    written();
+    draw();
+  };
+  const moved = async () => {
+    follow();
+    const chosen = place.storage;
+    if (!(storageOf(chosen) || {}).first_folder || ctx.tops.there.has(chosen) || repoAnswers(place)) return;
+    await readTops(chosen, ctx.tops);
+    if (place.storage !== chosen) return;
+    follow();
+    ctx.changed();
+  };
+  return { node, draw, follow, moved };
+}
+
+// ---------------------------
 //   Choosing a storage
 // ---------------------------
 

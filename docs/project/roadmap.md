@@ -8,15 +8,15 @@
 - **New data model:**
   - A **storage** is where backups go: a folder of this machine, a REST server or any rclone backend (SFTP, S3, B2, Azure, Google Cloud Storage, Swift…). Storages replace separate repositories and rclone remotes.
   - Each **plan has its own restic repository**: a storage plus a path inside it (for example `nas/Documents`).
-  - **Replicas** copy a plan's snapshots to a second storage (3-2-1).
-- **Concurrency limits:** a maximum of plans at once for each storage (for example 2 on one S3 bucket, 1 on another, 5 on a local disk), plus a global maximum. A plan waits in a queue until both have room. Operations on the same plan never overlap.
+  - **Replicas** copy a plan's snapshots to other storages (3-2-1).
+- **Concurrency limits:** a maximum of plans at once for each storage (for example 2 on one S3 bucket, 1 on another, 5 on a local disk), plus a global maximum. A plan waits in a queue until both have room. What removes from a repository, or rewrites it, has it alone.
 - **Versioned API:** every route moves under `/api/v1/`.
 
 ## 2. Reliability (done)
 
 - **Progress saved, backups resumed.** The progress of a running backup (phase, totals, bytes done) is saved every few seconds. After a restart, an interrupted backup is queued again first. Data restic already uploaded is not uploaded again. The previous scan's totals give an estimate until the new scan ends. Per-plan option, on by default.
-- **Recovery kit.** At first start, QuickRest creates the global key and has you download or print a recovery sheet (key, storages, plans), and confirm you saved it.
-- **Configuration backed up to every storage**, encrypted. After a lost node: reinstall, point QuickRest at a storage, enter the key, and every plan comes back.
+- **Recovery kit.** One sheet with the keys, the storages and the repositories, to download or print; the page asks for it until you say that it is saved, and again when it is out of date.
+- **Configuration backed up in every repository**, encrypted. After a lost machine: install again, and the file of the kit alone brings every plan back.
 - **Separate recovery key** for each repository (`restic key add`), shown only in the recovery kit.
 - **Rotating check:** each scheduled check reads a slice of the data (`--read-data-subset n/12`), so all of it is verified over a cycle.
 - **Automatic restore test:** now and then, a few random files are restored and their hashes compared. A plan then shows "restorable, verified on …".
@@ -26,7 +26,7 @@
 - **Sidebar** navigation: Dashboard, Plans, Storages, Activity, Settings.
 - **Dashboard:** success rate, backups of the month, storage use over time, latest events, late or never-run plans.
 - **Guided storage setup:** pick a provider from a grid with icons and search (every rclone backend). The form is built from rclone's own description of each provider. Test the connection to get a green dot, then browse its folders.
-- **Plan editor in steps:** What → Where → When → Retention → Checks → Advanced → Summary ("Run now"). Editing uses the same sections in a side panel.
+- **Plan editor:** the list of the plan's parts, each with what it is now, and one part open beside it: What, Where, When, Retention, Maintenance, Advanced. Editing uses the same in a side panel.
 - **Schedule picker** for backups, prune and checks:
   - **Off**.
   - **Every day:** one or more times.
@@ -36,7 +36,7 @@
   - **Cron:** a typed expression; the parser supports `L` for the last day.
   - It always shows the schedule in plain words and the **next 5 runs**.
   - **Random start delay**, so that plans do not all start in the same second.
-  - Prune and check never overlap the same plan's backup: they move after it.
+  - Prune and check never overlap a backup in the same repository: they move after it.
 - **Visual retention:** presets (for example 7 daily, 4 weekly, 12 monthly, 3 yearly) and a timeline of what is kept and what goes.
 - **Calendar** of every scheduled run, showing overlaps and queues.
 - **Plan page:** sources → storage, size over time, recent runs, snapshots with new, changed and removed files.
@@ -65,7 +65,7 @@
 - **Signed releases:** checksums, SBOMs and build provenance (Sigstore) for every file and for the image.
 - **Update notice** in the web UI, never an automatic install. An install from the package repository (apt, dnf or pacman) can be updated from the page, when `UPDATE_FROM_UI=true` is in the service's environment and the password is entered again.
 
-What was added beyond this plan (people and roles, single sign-on, API tokens, four-eyes approval, delayed deletions, backups of databases and from filesystem snapshots, removable disks, Wake-on-LAN, a configuration declared in a file, secrets sealed at rest) is in the [changelog](../../CHANGELOG.md).
+What was added beyond this plan (people and roles, single sign-on, API tokens, four-eyes approval, delayed deletions, backups of databases, of containers and from filesystem snapshots, removable disks, Wake-on-LAN, a configuration declared in a file, secrets sealed at rest, a command line, clouds signed in to from the page, downloads prepared in the background, a proxy to get out) is in the [changelog](../../CHANGELOG.md).
 
 ## After v1
 

@@ -84,6 +84,9 @@ rclone), a server that cannot be reached is said so, with the address tried:
 - **refuses the connection**: nothing listens on that port, or a firewall refuses it;
 - **is not known**: the name is not found. Check how it is written, and the DNS.
 
+One that is reached may still **refuse the login**: the user, the password or the key is not right, or
+no longer is. Whatever else goes wrong is told in the words of the server, between brackets.
+
 Changing the settings makes the dot gray again until the next test. Operators may test a
 storage; only admins change it.
 
@@ -105,13 +108,45 @@ there, and the plan's page says it when the repository could not be created. It 
 not a refusal: with a proxy before the server that takes some of the folders away, a longer
 address may work.
 
+## Buckets and shares: the first folder
+
+On some kinds of storage the first folder of a path is not one that a backup can make: it is one of
+the things that the service keeps its files in, and it has to be there already.
+
+| Kind | The first folder is |
+|---|---|
+| S3 and its compatibles, Backblaze B2, Google Cloud Storage, Oracle, QingCloud, Storj | the bucket |
+| Azure Blob Storage, OpenStack Swift | the container |
+| SMB / CIFS | the share |
+
+So a plan's **Folder in the storage** is `my-bucket/documents`, or `backup/documents` on a NAS with a
+share named `backup`. It is proposed like that: in the bucket or the share that the other plans use
+there, or in the only one there is. Where there are more, the page shows them, and a click puts the
+folder in one. A storage with plans in more than one bucket is fine.
+
+A cloud login that may make buckets makes one that is not there, with its first plan. It is better made
+in the service's own page, where its region and its settings are chosen.
+
+### A key for one bucket
+
+The login of a cloud is best kept to what the backups need: a key that works in one bucket, as an AWS
+policy, an application key of Backblaze or a token of Cloudflare R2 can be. It has to be allowed to
+list, read, write and delete what is in that bucket, and nothing else: restic removes its own locks, and
+what a prune frees. In a policy of AWS that is `s3:ListBucket` on the bucket, and `s3:GetObject`,
+`s3:PutObject` and `s3:DeleteObject` on what is in it; on Cloudflare R2, a token of *Object Read & Write*.
+
+Such a key is often not allowed to list the buckets, which is what the test of a storage asks for. The
+first test then says that **the storage does not show this login what is at its top**. Go on: write
+the bucket first in the folder of the plan. Once the plan is made, the storage is tested in that
+bucket, and the dot is green.
+
 ## Concurrency and limits
 
 These are in advanced mode, on the storage's form.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| Operations at once | 4 for a local folder, 2 for the others (1 to 32) | Heavy operations (backups, prunes, checks) running on this storage at once; the others wait in the queue |
+| Operations at once | 4 for a local folder, 2 for the others (1 to 32) | Heavy operations (backups, prunes, checks, restore tests) running on this storage at once; the others wait in the queue |
 | Upload limit (KiB/s) | 0, no limit | restic's and rclone's upload rate to this storage |
 | Download limit (KiB/s) | 0, no limit | the same for downloads |
 | Limits only from … to … | empty: always | the limits hold only within this window of the day (`HH:MM`); a window may cross midnight |
@@ -243,14 +278,16 @@ Whoever takes root on this machine has the repositories' passwords and the stora
 credentials: nothing on this machine can keep them from deleting the backups. A storage can:
 
 - a **REST server** started with `rest-server --append-only`;
-- a **bucket with Object Lock**, or an access key that cannot delete.
+- a **bucket with Object Lock**: what is deleted there is only hidden, and stays for the time of the lock;
+- an **access key that cannot delete**, but for [restic's own locks](#a-key-that-cannot-delete).
 
 Mark such a storage **Append-only**. QuickRest then:
 
 - never forgets nor prunes there (the plan's retention shows "Not applied here: the storage
   is append-only");
-- checks, at each test, that the server really refuses deletions: it sends the DELETE of a key
-  no repository holds, so nothing is ever deleted to find out;
+- checks, at each test of a REST server, that it really refuses deletions: it sends the DELETE of a key
+  no repository holds, so nothing is ever deleted to find out. A bucket cannot be asked: it is as you
+  mark it;
 - runs the retention and the prune as a **maintenance**, with a login that may delete (a user
   and password, or other keys of the bucket or the server), typed on the plan's page for that
   one maintenance and kept only in that operation's memory (never in the history, the log or
@@ -258,6 +295,37 @@ Mark such a storage **Append-only**. QuickRest then:
 
 For a REST server, **Address for the maintenance** names a second server on the same
 repositories, started without `--append-only` and reachable only by those who maintain them.
+
+### A key that cannot delete
+
+restic writes a lock in the repository at each run, and removes it at the end. With a key that may not
+do even that each run waits a minute more, and the locks pile up; the log of the operation says so. So
+allow it that, and nothing else:
+
+- **On AWS and what is like it**, `s3:ListBucket` on the bucket, `s3:GetObject` and `s3:PutObject` on
+  what is in it, and `s3:DeleteObject` on `my-bucket/*/locks/*` alone. Turn on the **versioning** of the
+  bucket too: who may write a file may write over it, and only a bucket that keeps versions has the one
+  of before.
+- **On Backblaze B2** a key without *deleteFiles* is enough: once the storage is marked **Append-only**
+  the locks are hidden, which such a key may do. Leave the lifecycle of the bucket at *Keep all
+  versions*.
+
+A lifecycle rule that removes the older versions after some days leaves those days to notice that somebody
+deleted, or wrote over, the backups.
+
+## What a prune deletes
+
+A cloud often keeps what is deleted, in a trash or as an older version, and it goes on taking room there.
+Where rclone can delete for good, a new storage has it so: **use trash** is off for Google Drive and
+PikPak, **hard delete** is on for OneDrive, MEGA, Yandex Disk, Jottacloud, Quatrix, SugarSync and Drime. For
+a storage made before, change it in **Edit**, and empty the trash once; one of a
+[configuration as code](../admin/config-as-code.md) has what its file says. Two cases are left to you:
+
+- **A bucket that keeps versions** keeps what a prune deletes: give it a lifecycle rule that removes the
+  older versions after some days. The buckets of Backblaze all do so: reached as **S3**, they want the
+  lifecycle *Keep only the last version of the file*; reached as **Backblaze B2** they need nothing.
+- **Box, pCloud, kDrive, Proton Drive, Filen, iCloud Drive, Nextcloud** and some others have a trash that
+  rclone cannot go around: empty it now and then, unless the service does.
 
 ## Edit or delete
 
@@ -311,23 +379,41 @@ A storage's **grade** is a judgement of the backend for restic repositories (con
 
 ### Tested end to end
 
-| Kind | When | What |
-|---|---|---|
-| Local folder (`local`) | 2026-12-11 | backup, restore, check, prune, find, diff |
-| Google Drive (`drive`) | 2026-12-27 | sign-in from the page with an access of one's own, backup, restore, check, restore test, prune |
-| Jottacloud (`jottacloud`) | 2026-12-11 | backup |
+| Kind | When | With | What |
+|---|---|---|---|
+| Local folder (`local`) | 2026-12-27 | ext4 | in full |
+| restic REST server (`rest`) | 2026-12-27 | rest-server 0.15, with a login; over https, with an authority of its own; append-only | in full; append-only, what deletes is refused, the rest goes well |
+| SSH/SFTP (`sftp`) | 2026-12-27 | OpenSSH | in full |
+| SMB / CIFS (`smb`) | 2026-12-27 | Samba 4.22 | in full |
+| S3 (`s3`) | 2026-12-27 | Garage 2.6, RustFS 1.1, and the server of rclone | in full; in a bucket with Object Lock, marked append-only: backups, a check, a restore |
+| WebDAV (`webdav`) | 2026-12-27 | Nextcloud 35, and the server of rclone | in full |
+| FTP (`ftp`) | 2026-12-27 | vsftpd 3.0, and the server of rclone | in full |
+| Azure Blob Storage (`azureblob`) | 2026-12-27 | Azurite 3.38, Microsoft's emulator | in full |
+| Google Cloud Storage (`gcs`) | 2026-12-27 | fake-gcs-server, an emulator | in full |
+| Google Drive (`drive`) | 2026-12-27 | the service | sign-in from the page with an access of one's own, backup, restore, check, restore test, prune |
+| Jottacloud (`jottacloud`) | 2026-12-11 | the service | backup |
 
-Every other kind has not been tried with QuickRest yet. A report of a kind that works (or does not) is welcome.
+**In full** is: the test of the storage and the list of its folders (a REST server has none); a backup
+with its copy on another storage, two more after some changes; files and a folder downloaded, one
+prepared in the background; a file found, two snapshots compared; a restore, compared with the files; a
+check, once with all the data read, and a restore test; a snapshot deleted, the retention, a prune, and a
+check after it; a plan that makes its copy there; and, where rclone reaches it, a backup of a folder of
+the storage itself. All of it on servers of a test machine, with some hundred files and tens of MiB: how
+fast a kind is, or what a service does with a terabyte, is not in it.
+
+Every other kind has not been tried with QuickRest yet, and an emulator is not the service: Amazon's own
+S3, Azure and Google Cloud Storage themselves and the other clouds are still to try. A report of a kind that
+works (or does not) is welcome.
 
 ## Every kind
 
 | Kind | Grade | Notes |
 |---|---|---|
-| Amazon S3 Compliant Storage Providers including AWS (`s3`) | A | S3 and its compatibles (AWS, Wasabi, MinIO, Cloudflare R2, Backblaze…): the most used for restic. |
+| Amazon S3 Compliant Storage Providers including AWS (`s3`) | A | S3 and its compatibles (AWS, Wasabi, MinIO, Cloudflare R2, Backblaze…): the most used for restic. Not in a class that takes hours to give a file back (Glacier Flexible Retrieval, Deep Archive): restic reads its repository at each backup. |
 | Backblaze B2 (`b2`) | A |  |
 | Google Cloud Storage (`gcs`) | A |  |
 | Local folder (`local`) | A | A disk of this server: fast, but not a copy elsewhere; add a replica off the machine. |
-| Microsoft Azure Blob Storage (`azureblob`) | A |  |
+| Microsoft Azure Blob Storage (`azureblob`) | A | Not in the archive tier, that takes hours to give a file back: restic reads its repository at each backup. |
 | OpenStack Swift (`swift`) | A |  |
 | Oracle Cloud Infrastructure Object Storage (`oos`) | A |  |
 | restic REST server (`rest`) | A | restic's own REST server: the reference backend, append-only mode possible. |

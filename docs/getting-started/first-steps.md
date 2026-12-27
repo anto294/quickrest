@@ -107,7 +107,7 @@ when the saved kit gets out of date (a key, repository or storage changed).
 A backup never restored is a hope. On the plan's page:
 
 - **Test a restore now** restores a few random files of the newest snapshot aside and compares
-  them with the source; the plan then shows "Restorable · tested on …". It also runs weekly by
+  them with the source; the plan then shows "Restorable · tested …" with the day. It also runs weekly by
   default.
 - Or restore something yourself: **Snapshots → Browse**, pick a file, **Restore** into a new
   folder under `RESTORE_ROOTS`: a name is proposed, and nothing in place is overwritten.

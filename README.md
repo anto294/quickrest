@@ -30,7 +30,7 @@ Meant to be safe for everyone, from a single server to a company: guided when yo
 every option when you need it.
 
 <p align="center">
-  <img src="img/screenshots/dashboard.png" alt="The QuickRest dashboard: every plan protected and on time, the steps that make the backups safe, the backups of the last 14 days and what runs in the next 24 hours">
+  <img src="img/screenshots/dashboard.png" alt="The QuickRest dashboard: every plan protected and on time, the steps that make the backups safe, the backups of the last two weeks and what runs in the next 24 hours">
 </p>
 
 📖 **Documentation:** [docs.drsprojects.app/quickrest](https://docs.drsprojects.app/quickrest/),
@@ -53,9 +53,10 @@ or in [docs/](docs/README.md). The copy of each release is kept at
   (here or in a container), files read from ZFS or btrfs snapshots, and hooks.
   → [Plans](docs/guide/plans.md#what-the-sources), [Databases, snapshots, hooks](docs/guide/databases-snapshots-hooks.md)
 - **Restore with confidence**: browse, find a lost file across every snapshot, compare two
-  snapshots, download a folder as zip or tar, restore into a new folder, or (where root allows
-  it) into a folder you choose or back where the files were, with a preview first and a
-  rollback like a filesystem snapshot's; automatic restore tests, pinned snapshots. → [Snapshots and restore](docs/guide/restore.md)
+  snapshots, download a file or a folder, at once or prepared in the background, restore into a
+  new folder, or (where root allows it) into a folder you choose or back where the files were,
+  with a preview first and a rollback like a filesystem snapshot's; automatic restore tests,
+  pinned snapshots. → [Snapshots and restore](docs/guide/restore.md)
 - **Know it works**: a dashboard, the history of every operation, a compliance report of
   recovery point objectives, notifications (ntfy, Gotify, Discord, Slack, Telegram, email,
   webhooks), health check pings, Prometheus metrics, an audit log that can go to a SIEM.
@@ -144,7 +145,7 @@ experimental repository for apt, dnf and pacman, or from source. All of them, an
 | | |
 |---|---|
 | **Getting started** | [Quick start](docs/getting-started/quick-start.md) · [Concepts](docs/getting-started/concepts.md) · [Install](docs/getting-started/install.md) · [First steps](docs/getting-started/first-steps.md) |
-| **Guide** | [Storages](docs/guide/storages.md) · [Plans](docs/guide/plans.md) · [Schedules and retention](docs/guide/schedules-and-retention.md) · [Databases, snapshots, hooks](docs/guide/databases-snapshots-hooks.md) · [Snapshots and restore](docs/guide/restore.md) · [Monitoring](docs/guide/monitoring.md) |
+| **Guide** | [Storages](docs/guide/storages.md) · [Cloud drives](docs/guide/cloud-drives.md) · [Plans](docs/guide/plans.md) · [Schedules and retention](docs/guide/schedules-and-retention.md) · [Databases, snapshots, hooks](docs/guide/databases-snapshots-hooks.md) · [Snapshots and restore](docs/guide/restore.md) · [Monitoring](docs/guide/monitoring.md) |
 | **Administration** | [People, sign-in, tokens](docs/admin/people-and-sign-in.md) · [Safeguards](docs/admin/safeguards.md) · [Keys and recovery](docs/admin/keys-and-recovery.md) · [Network and HTTPS](docs/admin/network-and-https.md) · [Configuration as code](docs/admin/config-as-code.md) · [Updates](docs/admin/updates.md) · [Troubleshooting](docs/admin/troubleshooting.md) |
 | **Reference** | [Environment variables](docs/reference/environment.md) · [Command line](docs/reference/cli.md) · [HTTP API](docs/reference/api.md) · [Metrics, webhooks, hooks](docs/reference/integrations.md) · [Files and paths](docs/reference/files.md) · [Limits and defaults](docs/reference/limits.md) |
 | **Internals** | [Architecture](docs/internals/architecture.md) · [Security model](SECURITY.md) · [Decisions](docs/internals/decisions.md) |

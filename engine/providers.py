@@ -191,12 +191,13 @@ CATEGORIES = {
 # Values a new storage starts with, different from rclone's default, shown among the main
 # options: {backend: {option: value}}. The storage saves them explicitly.
 PRESETS = {
-    # Jottacloud keeps deleted files in its trash, where they still count against the
-    # quota: restic's prune would free nothing.
-    "jottacloud": {"hard_delete": "true"},
-    # So does Google Drive, for 30 days.
-    "drive": {"use_trash": "false"},
+    # A bucket as Google's page makes it takes no permission on a single file, and rclone sends one with
+    # each, unless this is on. One that does take them works as well with it.
+    "gcs": {"bucket_policy_only": "true"},
 }
+# Those of every backend that has them. What is deleted goes to a trash there, and takes room for some
+# weeks more, unless rclone is told otherwise: restic's prune would free nothing.
+FOR_GOOD = {"hard_delete": "true", "use_trash": "false"}
 
 # The services that a person signs in to from the page (src/signin.rs): with the token, and what
 # rclone sets beside it, there is nothing else to ask. A client of one's own is seldom needed.
@@ -232,8 +233,13 @@ EXTRA_OPTIONS = {
     ],
 }
 
-# Options the page shows among the advanced ones, since quickrest sets them itself.
-SET_BY_QUICKREST = {("jottacloud", "client_id"), ("jottacloud", "client_secret")}
+# Options the page shows among the advanced ones, since quickrest sets them itself, or restic does.
+SET_BY_QUICKREST = {("b2", "hard_delete"), ("jottacloud", "client_id"), ("jottacloud", "client_secret")}
+
+# What is said of an option in the place of rclone's words, where they are not so here.
+OWN_HELP = {
+    ("b2", "hard_delete"): "Without effect here: restic deletes for good on Backblaze B2, and on an append-only storage its locks are hidden.",
+}
 
 # Defaults rclone takes from the machine that runs this script (the current user): left
 # out, so the file is the same wherever it is built. At run time rclone runs as root.
@@ -286,10 +292,10 @@ def unread(option):
 #   option_of
 # ---------------------------
 def option_of(option, presets, kind):
-    """The page's description of an option of a backend (kind); presets are its PRESETS."""
+    """The page's description of an option of a backend (kind); presets are the values a new storage starts with."""
     found = {
         "name": option["Name"],
-        "help": first_paragraph(option.get("Help")),
+        "help": OWN_HELP.get((kind, option["Name"])) or first_paragraph(option.get("Help")),
         "type": option.get("Type") or "string",
     }
     if option.get("DefaultStr") and (kind, option["Name"]) not in MACHINE_DEFAULTS:
@@ -299,7 +305,7 @@ def option_of(option, presets, kind):
             found[key] = True
     if option.get("Hide") or (kind, option["Name"]) in SET_BY_QUICKREST:
         found["advanced"] = True
-    if option["Name"] in presets:
+    if option["Name"] in presets and (kind, option["Name"]) not in SET_BY_QUICKREST:
         found["preset"] = presets[option["Name"]]
         found.pop("advanced", None)
     if kind in SIGN_IN and option["Name"] in SIGN_IN_ADVANCED:
@@ -322,6 +328,16 @@ def option_of(option, presets, kind):
     return found
 
 
+# The kinds whose first folder is none that a backup may make as it likes: it is one of the things
+# that the service keeps its files in, and that is there already. The page proposes a plan's folder
+# inside one, and a test that fails says when it is not there.
+FIRST_FOLDER = {
+    "bucket": {"b2", "gcs", "oos", "qingstor", "s3", "storj"},
+    "container": {"azureblob", "swift"},
+    "share": {"smb"},
+}
+
+
 # ---------------------------
 #   main
 # ---------------------------
@@ -338,16 +354,18 @@ def main():
         kind = backend["Prefix"]
         new += [f"{kind}.{o['Name']}" for o in backend["Options"] if not denied(o) and unread(o)]
         category = next((c for c, kinds in CATEGORIES.items() if kind in kinds), "cloud")
+        first = next((what for what, kinds in FIRST_FOLDER.items() if kind in kinds), None)
         providers.append(
             {
                 "type": kind,
                 "name": backend["Description"].split(" (")[0].split(",")[0].strip(),
                 "description": first_paragraph(backend["Description"]),
                 "category": category,
+                **({"first_folder": first} if first else {}),
                 **({"sign_in": True} if kind in SIGN_IN else {}),
                 **({"authorize": True} if kind in AUTHORIZE else {}),
                 "options": EXTRA_OPTIONS.get(kind, [])
-                + [option_of(o, PRESETS.get(kind, {}), kind) for o in backend["Options"] if not denied(o)],
+                + [option_of(o, FOR_GOOD | PRESETS.get(kind, {}), kind) for o in backend["Options"] if not denied(o)],
             }
         )
     if new:

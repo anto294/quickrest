@@ -163,6 +163,16 @@ test("a folder prepared in the background is downloaded, goes on from where it b
   const rest = await page.request.get(address, { headers: { Range: `bytes=${whole.length - 100}-` } });
   expect([rest.status(), rest.headers()["content-range"]]).toEqual([206, `bytes ${whole.length - 100}-${whole.length - 1}/${whole.length}`]);
   expect((await rest.body()).equals(whole.subarray(whole.length - 100))).toBe(true);
+  // On the dashboard too, for who comes back later. Asked for again, it is not made again.
+  await page.goto("/#/");
+  await expect(ready).toContainText(`${top}.zip`);
+  const [repo, id] = [address.split("/")[4], address.split("/").pop()];
+  const { path: at, snapshot } = (await (await page.request.get("/api/v1/archives")).json()).archives[0];
+  const again = await page.request.post(`/api/v1/repos/${repo}/archives`, { headers: { "X-Requested-With": "fetch" }, data: { snapshot, path: at, archive: "zip" } });
+  const { id: number } = await again.json();
+  const ended = async () => (await (await page.request.get(`/api/v1/operations/${number}`)).json());
+  await expect.poll(async () => (await ended()).status, { timeout: 60_000 }).toBe("success");
+  expect((await ended()).summary.ready).toBe(id);
   // On the disk it is root's alone (here, of who runs the test).
   const folder = path.join(root, "config", "downloads");
   const file = fs.readdirSync(folder).find((name) => name.endsWith(".data"));

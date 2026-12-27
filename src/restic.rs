@@ -33,6 +33,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::config::REST_ENV;
 use crate::paths::free_space;
 use crate::procs::{Line, Lines, Running, new_session, new_session_at};
 use crate::storage::read_small;
@@ -148,7 +149,8 @@ static ASK_RESTIC: LazyLock<Regex> = LazyLock::new(|| {
 //   code_of
 // ---------------------------
 /// The page's code for a run of restic that failed: by its exit code, else by what it said (SAID, that
-/// there was no room left, or that a service lets it in no more); default for anything else.
+/// there was no room left, or that a service lets it in no more, or refuses the login); default for
+/// anything else.
 pub fn code_of(exit_code: i32, said: &str, default: &str) -> String {
     match exit_code {
         EXIT_NO_REPO => "repo_missing",
@@ -160,6 +162,8 @@ pub fn code_of(exit_code: i32, said: &str, default: &str) -> String {
             let lacks = || NO_FOLDER.is_match(said).then_some("restore_nothing");
             let codes = no_room(said).or_else(known).or_else(gone).or_else(lacks);
             let codes = codes.or_else(|| crate::rclone::access_code(said));
+            let refused = || crate::rclone::login_refused(crate::text::telling(said)).then_some("storage_auth");
+            let codes = codes.or_else(refused);
             codes.unwrap_or(default)
         }
     }
@@ -307,8 +311,10 @@ pub struct Target {
     pub url: String,
     /// RESTIC_PASSWORD.
     pub password: String,
-    /// The backend variables.
+    /// The backend variables that hold its secrets: a log hides their values.
     pub env: BTreeMap<String, String>,
+    /// Those that hold none.
+    pub plain: BTreeMap<String, String>,
     /// Extra "-o" options (sftp's ssh arguments), made by config::backend_options.
     pub options: Vec<String>,
     /// KiB/s, 0 for none.
@@ -326,6 +332,8 @@ pub struct Target {
     /// Somebody waits for the answer, a request of the page: a lock is waited for
     /// RETRY_LOCK_ASKED only, and one left by a run that is no more is told, not removed.
     pub asked: bool,
+    /// What is deleted there is hidden instead (config::Storage::hides).
+    pub hides: bool,
 }
 
 // ---------------------------
@@ -342,10 +350,13 @@ impl Target {
         (!self.ca_cert.is_empty() && self.url.starts_with("rclone:")).then_some(self.ca_cert.as_str())
     }
 
-    /// The values a log must never show.
+    /// The values a log must never show. Not the name of the user of a REST server: more often than not it is
+    /// an everyday word ("backup"), that the paths of the files hold too, and nobody would read there what
+    /// went wrong with which. Where it stands in an address it is hidden with its password (USERINFO).
     pub fn secrets(&self) -> Vec<String> {
+        let kept = self.env.iter().filter(|(name, _)| *name != REST_ENV[0]);
         std::iter::once(self.password.clone())
-            .chain(self.env.values().cloned())
+            .chain(kept.map(|(_, value)| value.clone()))
             .collect()
     }
 }
@@ -619,6 +630,7 @@ impl Restic {
     pub fn environment(&self, target: &Target, source: Option<&Target>) -> BTreeMap<String, String> {
         let mut env = self.base_env.clone();
         env.extend(target.env.clone());
+        env.extend(target.plain.clone());
         env.insert("RESTIC_REPOSITORY".into(), target.url.clone());
         env.insert("RESTIC_PASSWORD".into(), target.password.clone());
         // rclone, started by restic, reads its timetable from the environment it inherits.
@@ -632,6 +644,7 @@ impl Restic {
         }
         if let Some(source) = source {
             env.extend(source.env.clone());
+            env.extend(source.plain.clone());
             env.insert("RESTIC_FROM_REPOSITORY".into(), source.url.clone());
             env.insert("RESTIC_FROM_PASSWORD".into(), source.password.clone());
         }
@@ -646,6 +659,10 @@ impl Restic {
         let rclone = std::iter::once(target).chain(source).any(|t| t.url.starts_with("rclone:"));
         if rclone && !self.rclone_program.is_empty() {
             args.push(format!("--option=rclone.program={}", self.rclone_program));
+        }
+        // restic starts rclone with these words and --b2-hard-delete, which no option of the storage undoes.
+        if std::iter::once(target).chain(source).any(|t| t.hides) {
+            args.push("--option=rclone.args=serve restic --stdio".into());
         }
         if target.limit_upload > 0 {
             args.push(format!("--limit-upload={}", target.limit_upload));
@@ -1482,6 +1499,19 @@ pub mod tests {
         }
     }
 
+    /// The user of a REST server may be called as a folder is: the names of the files stay as they are.
+    #[test]
+    fn the_name_of_a_user_is_not_hidden_in_the_paths() {
+        let mut rest = target("rest:http://nas/x");
+        rest.env = [(REST_ENV[0], "backup"), (REST_ENV[1], "hunter22")]
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .into_iter()
+            .collect();
+        let said = "cannot read /mnt/backup/a, nor hunter22 at rest:http://backup:hunter22@nas/x";
+        let shown = "cannot read /mnt/backup/a, nor *** at rest:http://***@nas/x";
+        assert_eq!(Redactor::new(rest.secrets()).apply(said), shown);
+    }
+
     #[test]
     fn redaction() {
         let redact = Redactor::new(["secret-password", "eu", "secret"]);
@@ -1522,6 +1552,17 @@ pub mod tests {
         }
         let ended = "rclone: couldn't fetch token: invalid_grant: maybe token expired?\nFatal: unable to open repository";
         assert_eq!(code_of(1, ended, "x"), "sign_in_again");
+        // A login that is refused, by a server of restic's or through rclone; not a file called so.
+        for said in [
+            "Fatal: unable to open config file: unexpected HTTP response (401): 401 Unauthorized\nIs there a repository there?",
+            "rclone: 2026/12/27 19:00:00 CRITICAL: Failed to create file system for \"x:a\": NewFs: couldn't connect SSH: ssh: \
+             handshake failed: ssh: unexpected message type 51 (expected 60)\nFatal: unable to open repository: exit status 1",
+            r#"{"message_type":"exit_error","code":1,"message":"Fatal: unexpected HTTP response (401): 401 Unauthorized"}"#,
+        ] {
+            assert_eq!(code_of(1, said, "x"), "storage_auth", "{said}");
+        }
+        let file = "open /srv/401 Unauthorized.txt: input/output error\nFatal: unable to save snapshot: broken pipe";
+        assert_eq!(code_of(1, file, "x"), "x");
         assert_eq!(snapshot_id(Some("latest")).as_deref(), Some("latest"));
         assert_eq!(snapshot_id(Some("abc")), None);
         assert_eq!(snapshot_id(Some("--x")), None);
@@ -1568,12 +1609,15 @@ pub mod tests {
             url: "/s".into(),
             password: "p2".into(),
             env: [("A".to_string(), "1".to_string())].into_iter().collect(),
+            plain: [("B".to_string(), "from-here".to_string())].into_iter().collect(),
             ..Target::default()
         };
         let env = restic.environment(&to, Some(&from));
         assert_eq!(env["RESTIC_REPOSITORY"], "/r");
         assert_eq!(env["RESTIC_FROM_PASSWORD"], "p2");
-        assert_eq!(env["A"], "1");
+        assert_eq!((env["A"].as_str(), env["B"].as_str()), ("1", "from-here"));
+        assert_eq!(restic.environment(&from, None)["B"], "from-here");
+        assert_eq!(from.secrets(), ["p2", "1"]);
         assert_eq!(env["PATH"], "/bin");
         assert!(!env.contains_key("RCLONE_BWLIMIT"));
         // rclone's timetable goes in its environment, and is not hidden as a secret.
@@ -1584,6 +1628,16 @@ pub mod tests {
             "08:00,512K:off 23:00,off"
         );
         assert!(!slowed.secrets().contains(&slowed.bwlimit));
+        // Where what is deleted is hidden, rclone is not told to delete it for good; so it is for a copy to there.
+        let mut hides = target("rclone:b2:bucket/repo");
+        hides.hides = true;
+        let started = "--option=rclone.args=serve restic --stdio".to_string();
+        assert_eq!(
+            restic.global_args(&hides, None),
+            ["--retry-lock=5m".to_string(), started.clone()]
+        );
+        assert!(restic.global_args(&hides, Some(&to)).contains(&started));
+        assert!(!restic.global_args(&cloud, None).contains(&started));
         // A storage's certificates: to restic for a REST server, to rclone for an rclone
         // storage, each once, the system's bundle with them; nothing for the others.
         let bundle: Vec<String> = crate::certs::system_bundle().into_iter().collect();
@@ -1925,14 +1979,14 @@ pub mod tests {
         assert_eq!(absent.version().await.unwrap_err().code, "restic_missing");
     }
 
-    /// The user of a REST server is called as a folder is: the folder and its files keep
+    /// The password of a REST server is written as a folder is called: the folder and its files keep
     /// their names, or they could not be opened, restored and tested; the log hides it.
     #[tokio::test]
     async fn names_of_files_keep_what_a_secret_says() {
         let dir = tempfile::tempdir().unwrap();
         let (restic, log) = fake_restic(dir.path());
         let mut repo = target(&dir.path().join("repo").to_string_lossy());
-        repo.env.insert("RESTIC_REST_USERNAME".into(), "photos".into());
+        repo.env.insert(REST_ENV[1].into(), "photos".into());
         let never = CancellationToken::new();
         let source = dir.path().join("photos");
         std::fs::create_dir(&source).unwrap();

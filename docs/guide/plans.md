@@ -226,8 +226,10 @@ another one is counted once. It runs at the lowest priority, stops after a minut
   **Find a storage** finds one by its name or its kind.
 - **Folder in the storage**: the folder that holds the plan's own repository, for example
   `documents`. If a repository is already there, it is used when the key opens it (see
-  [Import](#import-an-existing-repository)). On a REST server the page warns when the
-  address would be [more than two folders deep](storages.md#rest-server-two-folders-at-most).
+  [Import](#import-an-existing-repository)). On S3 and on SMB it has to be in
+  [a bucket or a share](storages.md#buckets-and-shares-the-first-folder), and is proposed in one. On a
+  REST server the page warns when the address would be
+  [more than two folders deep](storages.md#rest-server-two-folders-at-most).
 - **Key**: the global key, or **Key of its own** (advanced): generated for you, shown once,
   and added to the recovery kit. It keeps this repository apart from the others.
 
@@ -429,6 +431,7 @@ compression), whether it is restorable and when that was tested, and the actions
 | Edit, Delete | admin | deleting the plan stops what runs for it, and leaves its backups in the storage, where they can be brought back |
 | Restic console | admin | restic commands on the plan's repositories ([below](#restic-console)) |
 | Change the key | admin | a new key for a repository |
+| Make it the main repository | admin | the copy [takes the place](../admin/troubleshooting.md#a-storage-that-is-lost) of the plan's repository, for a storage that is lost |
 | Maintenance with a login… | admin | retention and prune of an append-only storage, with a login that may delete |
 
 Tabs:
@@ -440,7 +443,7 @@ Tabs:
 - **Repositories**: the main repository and each copy: storage, format, key, size, packs,
   connections; their own actions.
 
-A chart shows the data added by each backup and the repository's size over time.
+Two charts show the repository's size over time and the data added by each backup.
 
 ### Restic console
 

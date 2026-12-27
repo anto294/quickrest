@@ -10,7 +10,8 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use std::path::{Path as FsPath, PathBuf};
 
-/// Send one request over the Unix socket at path: (status, headers, body).
+/// Send one request over the Unix socket at path: (status, headers, body). The body is "<broken>" when the connection
+/// broke before its end, and the status 0 when it did before the answer.
 pub async fn call(
     socket: &FsPath,
     method: &str,
@@ -25,10 +26,10 @@ pub async fn call(
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
-    let response = sender
-        .send_request(request.body(Full::new(Bytes::from(body.to_string()))).unwrap())
-        .await
-        .unwrap();
+    let request = request.body(Full::new(Bytes::from(body.to_string()))).unwrap();
+    let Ok(response) = sender.send_request(request).await else {
+        return (0, HeaderMap::new(), b"<broken>".to_vec());
+    };
     let status = response.status().as_u16();
     let headers = response.headers().clone();
     let body = response
@@ -879,7 +880,7 @@ async fn repositories_plans_and_operations() {
             .unwrap()
             .contains("filename=\"f.txt\"")
     );
-    // One that breaks off is never taken for whole, and the log says why.
+    // One that breaks off before anything of it was given is an error like any other, and the log has it too.
     std::fs::write(dir.path().join("dump-breaks"), "").unwrap();
     let (status, _, body) = call(
         socket,
@@ -890,11 +891,20 @@ async fn repositories_plans_and_operations() {
     )
     .await;
     std::fs::remove_file(dir.path().join("dump-breaks")).unwrap();
-    assert_eq!((status, body.as_slice()), (200, b"<broken>".as_slice()));
-    let told = |l: crate::procs::LogLine| l.text.contains("f.txt") && l.text.ends_with("the storage went away");
-    assert!(core.parts.logs.since(0).into_iter().any(told));
+    let why = parsed(&body)["problems"][0]["params"]["text"].clone();
+    assert_eq!((status, why), (502, json!("Fatal: the storage went away")));
+    let logged = |name: &str, how: &str| {
+        let is_it = |line: &crate::procs::LogLine| {
+            line.text.contains(&format!("/{name}\" from "))
+                && line.text.contains(how)
+                && line.text.ends_with("the storage went away")
+        };
+        core.parts.logs.since(0).iter().filter(|line| is_it(line)).count()
+    };
+    assert_eq!(logged("f.txt", " did not begin (exit 1): "), 1);
     // An empty file is a file: restic writes nothing and ends well.
     std::fs::write(format!("{data}/nothing"), "").unwrap();
+    std::fs::write(format!("{data}/large"), "x".repeat(3 * DOWNLOAD_CHUNK)).unwrap();
     assert_eq!(
         call(socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await.0,
         202
@@ -915,7 +925,75 @@ async fn repositories_plans_and_operations() {
             .unwrap()
             .contains("filename=\"nothing\"")
     );
-    std::fs::remove_file(format!("{data}/nothing")).unwrap();
+    // Its size is told with it: the true one when it is small, that of the list of its folder when it is large. This
+    // is believed as far as it is true: one that is shorter, or longer, is never taken for whole, not even where a
+    // piece of it ends.
+    let large = 3 * DOWNLOAD_CHUNK;
+    for (name, size, whole) in [
+        ("f.txt", 7, true),
+        ("f.txt", 6, true),
+        ("f.txt", 8, true),
+        ("nothing", 3, true),
+        ("large", large, true),
+        ("large", large - 1, false),
+        ("large", large + 1, false),
+        ("large", DOWNLOAD_CHUNK, false),
+        ("large", 2 * DOWNLOAD_CHUNK, false),
+        ("large", 1, true),
+    ] {
+        let asked = format!("/api/v1/repos/{id}/download?snapshot=latest&path={data}/{name}&size={size}");
+        let (status, headers, body) = call(socket, "GET", &asked, &[], "").await;
+        let there = std::fs::read(format!("{data}/{name}")).unwrap();
+        let told = headers
+            .get(header::CONTENT_LENGTH)
+            .map(|value| value.to_str().unwrap().to_string());
+        if body == b"<broken>" {
+            assert!(!whole, "{name} {size}");
+            continue;
+        }
+        // As it is: never something else that looks whole. A size less than what came before the answer is not told.
+        assert!(
+            status == 200 && body == there,
+            "{name} {size}: {status}, {} bytes",
+            body.len()
+        );
+        let length = there.len();
+        assert!(
+            told.as_ref().is_none_or(|told| *told == length.to_string()),
+            "{name} {size}: {told:?}"
+        );
+        assert!(told.is_some() || size != length, "{name} {size}");
+    }
+    let asked = format!("/api/v1/repos/{id}/download?snapshot=latest&path={data}&archive=zip&size=3");
+    let (_, headers, body) = call(socket, "GET", &asked, &[], "").await;
+    assert_eq!(
+        (&headers[header::CONTENT_LENGTH], body.as_slice()),
+        (&HeaderValue::from(11), b"ARCHIVE:zip".as_slice())
+    );
+    let lines: Vec<String> = core.parts.logs.since(0).into_iter().map(|line| line.text).collect();
+    for why in [
+        "it is larger than its size in the snapshot",
+        "it has 1 bytes less than its size in the snapshot",
+    ] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("/large\" from ") && line.ends_with(why)),
+            "{lines:#?}"
+        );
+    }
+    // One that breaks off halfway is never taken for whole, and only the log can say why.
+    std::fs::write(dir.path().join("dump-breaks"), "").unwrap();
+    for size in [String::new(), format!("&size={large}")] {
+        let asked = format!("/api/v1/repos/{id}/download?snapshot=latest&path={data}/large{size}");
+        let (status, _, body) = call(socket, "GET", &asked, &[], "").await;
+        assert_eq!((status, body.as_slice()), (200, b"<broken>".as_slice()));
+    }
+    std::fs::remove_file(dir.path().join("dump-breaks")).unwrap();
+    assert_eq!(logged("large", " broke off (exit 1): "), 2);
+    for name in ["nothing", "large"] {
+        std::fs::remove_file(format!("{data}/{name}")).unwrap();
+    }
     assert_eq!(
         call(
             socket,
@@ -2475,6 +2553,16 @@ async fn a_broken_state_is_neither_copied_nor_exported() {
     assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("config_broken")));
     let (status, _, body) = call(socket, "POST", "/api/v1/state/copies", &[], "").await;
     assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("config_broken")));
+    // Nor is a file of configuration as code put in its place, which would take what was there for nothing.
+    let (file, declared) = ("/root/quickrest.yaml", &core.parts.declared);
+    let document = json!({"version": 1, "settings": {"ui_mode": "basic"}});
+    let checked = declared.check(&core.parts, file, &document, None);
+    let applied = declared.once(&core.parts, file, &document, None).await;
+    for told in [checked, applied] {
+        assert_eq!(told["state"], "refused", "{told}");
+        assert!(told["problems"][0].as_str().unwrap().contains("cannot be read"), "{told}");
+    }
+    assert_eq!(std::fs::read_to_string(dir.path().join("config.json")).unwrap(), "{nope");
     core.stop.cancel();
 }
 
@@ -3448,6 +3536,198 @@ async fn a_storage_out_of_reach_says_why_and_where() {
     assert_eq!(body["problems"][0]["params"], body["params"]);
 }
 
+/// A key made for one bucket is not shown the others: the test of its storage says so, and so does the list of
+/// its folders, until a plan is there in the bucket; from then on that tells that it works. Nor may it make
+/// one: the repository is made in the bucket as it is.
+#[tokio::test]
+async fn a_key_of_one_bucket_works_and_is_told_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let socket = &core.socket;
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&data).unwrap();
+    let document = json!({"name": "Mine", "kind": "rclone", "rclone_type": "s3",
+        "options": {"provider": "Other", "endpoint": "https://closed-backups.lan"}});
+    let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+    let body = parsed(&body);
+    assert_eq!(status, 201, "{body}");
+    let id = body["storage"]["id"].as_str().unwrap().to_string();
+    let said = |tested: &Value| (tested["state"].clone(), tested["code"].clone(), tested["params"].clone());
+    let refused = (json!("failed"), json!("storage_not_shown"), Value::Null);
+    assert_eq!(said(&body["tested"]), refused);
+    let folders = async |path: &str| {
+        let (status, _, body) = call(socket, "GET", &format!("/api/v1/storages/{id}/folders?path={path}"), &[], "").await;
+        (status, parsed(&body))
+    };
+    assert_eq!(
+        folders("").await,
+        (400, json!({"error": "storage_not_shown", "problems": []}))
+    );
+    assert_eq!(folders("backups").await.0, 200);
+    assert_eq!(folders("photos").await.1, json!({"error": "storage_missing", "problems": []}));
+    // Of the plan the repository answers, so the storage is tested again, in its bucket.
+    let makes_none = dir.path().join("makes-no-bucket");
+    std::fs::write(&makes_none, "").unwrap();
+    let plan = async |name: &str, bucket: &str| {
+        let document = json!({"name": name, "storage": id, "path": format!("{bucket}/{name}"), "paths": [data]});
+        let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document.to_string()).await;
+        let body = parsed(&body);
+        assert_eq!(status, 201, "{body}");
+        body["tested"][body["plan"]["id"].as_str().unwrap()].clone()
+    };
+    let as_it_is = || {
+        core.parts
+            .logs
+            .since(0)
+            .iter()
+            .filter(|line| line.text == BUCKET_AS_IT_IS)
+            .count()
+    };
+    assert_eq!((plan("Docs", "backups").await["state"].clone(), as_it_is()), (json!("ok"), 1));
+    // What goes wrong then is what is told; and what is no matter of the bucket is not tried a second time.
+    let failed = |tested: Value, why: &str| {
+        assert_eq!(
+            (&tested["code"], &tested["params"]["text"]),
+            (&json!("repo_init_failed"), &json!(why))
+        );
+    };
+    std::fs::write(&makes_none, "Fatal: the key may write nothing").unwrap();
+    failed(plan("Read", "backups").await, "the key may write nothing");
+    assert_eq!(as_it_is(), 2);
+    let says = dir.path().join("says-init");
+    std::fs::write(&says, "Fatal: repository already contains keys").unwrap();
+    failed(plan("Half", "backups").await, "repository already contains keys");
+    assert_eq!(as_it_is(), 2);
+    std::fs::remove_file(&says).unwrap();
+    let of = async || {
+        let (_, _, config) = call(socket, "GET", "/api/v1/config", &[], "").await;
+        parsed(&config)["storages"][0].clone()
+    };
+    let shown = of().await;
+    assert_eq!(
+        (&shown["tested"]["state"], &shown["first_folder"]),
+        (&json!("ok"), &json!("bucket"))
+    );
+    let (_, _, again) = call(socket, "POST", &format!("/api/v1/storages/{id}/test"), &[], "").await;
+    assert_eq!(parsed(&again)["state"], "ok");
+    // With the key of a bucket that is gone, what is said is of the top again.
+    let changed = json!({"name": "Mine", "kind": "rclone", "rclone_type": "s3",
+        "options": {"provider": "Other", "endpoint": "https://closed-photos.lan"}});
+    let (_, _, body) = call(socket, "PUT", &format!("/api/v1/storages/{id}"), &[], &changed.to_string()).await;
+    assert_eq!(said(&parsed(&body)["tested"]), refused);
+    // In a bucket that is not there nothing is tried a second time.
+    let nowhere = plan("Letters", "backups").await;
+    assert_eq!((nowhere["code"].clone(), as_it_is()), (json!("bucket_missing"), 2));
+    core.stop.cancel();
+}
+
+/// Where the first folder is a bucket or a share, a repository in one that is not there says so, whether its
+/// creation fails or restic goes on trying; one that could not be made for another reason says what was said.
+#[tokio::test]
+async fn a_repository_in_no_bucket_or_share_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let socket = &core.socket;
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&data).unwrap();
+    let mut ids = Vec::new();
+    for document in [
+        json!({"name": "S3", "kind": "rclone", "rclone_type": "s3", "options": {"provider": "Other", "endpoint": "https://tops-backups.lan"}}),
+        json!({"name": "Nas", "kind": "rclone", "rclone_type": "smb", "options": {"host": "tops-media.lan", "user": "u"}}),
+        json!({"name": "Ssh", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "tops-home.lan", "user": "u"}}),
+    ] {
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+        let body = parsed(&body);
+        assert_eq!((status, &body["tested"]["state"]), (201, &json!("ok")), "{body}");
+        ids.push(body["storage"]["id"].as_str().unwrap().to_string());
+    }
+    let made = async |name: &str, storage: &str, path: &str| {
+        let document = json!({"name": name, "storage": storage, "path": path, "paths": [data]});
+        let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document.to_string()).await;
+        let body = parsed(&body);
+        assert_eq!(status, 201, "{body}");
+        let tested = body["tested"][body["plan"]["id"].as_str().unwrap()].clone();
+        (tested["code"].clone(), tested["params"].clone())
+    };
+    let refuses = dir.path().join("says-init");
+    let said = "rclone: 2026/12/27 19:15:26 ERROR : Create repo failed to Mkdir: the key may not do that\nFatal: create repository failed";
+    std::fs::write(&refuses, said).unwrap();
+    assert_eq!(
+        made("One", &ids[0], "documents").await,
+        (json!("bucket_missing"), json!({"name": "documents"}))
+    );
+    assert_eq!(
+        made("Two", &ids[0], "backups/two").await,
+        (json!("repo_init_failed"), json!({"text": "the key may not do that"}))
+    );
+    // Where any folder will do, that the first one is not there says nothing.
+    assert_eq!(
+        made("Any", &ids[2], "documents").await,
+        (json!("repo_init_failed"), json!({"text": "the key may not do that"}))
+    );
+    std::fs::remove_file(&refuses).unwrap();
+    // A share that is not there is tried again and again by restic, which says nothing meanwhile.
+    std::fs::write(dir.path().join("cat-slow"), "40").unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(
+        made("Three", &ids[1], "documents/three").await,
+        (json!("share_missing"), json!({"name": "documents"}))
+    );
+    // Nor does it say anything of a login that is refused.
+    let changed = json!({"name": "Nas", "kind": "rclone", "rclone_type": "smb", "options": {"host": "tops-media.lan", "user": "refused"}});
+    let (_, _, body) = call(
+        socket,
+        "PUT",
+        &format!("/api/v1/storages/{}", ids[1]),
+        &[],
+        &changed.to_string(),
+    )
+    .await;
+    assert_eq!(parsed(&body)["tested"]["code"], "storage_auth");
+    assert_eq!(
+        made("Four", &ids[1], "media/four").await,
+        (json!("storage_auth"), Value::Null)
+    );
+    assert!(started.elapsed() < Duration::from_secs(40), "{:?}", started.elapsed());
+    core.stop.cancel();
+}
+
+/// A test that takes too long tells what was said until then.
+#[tokio::test]
+async fn a_test_that_takes_too_long_tells_what_was_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [dir.path().join("data")]});
+    let (status, _, body) = call(&core.socket, "POST", "/api/v1/plans", &[], &document.to_string()).await;
+    assert_eq!(status, 201);
+    let plan = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    let waits = dir.path().join("cat-waits");
+    std::fs::write(
+        &waits,
+        "rclone: 2026/12/27 19:23:20 ERROR : config: update stor: 553 \"No.\"\nSave(<config>) returned error",
+    )
+    .unwrap();
+    let ended = async || run_test(&core.parts, &plan, false, Duration::from_secs(3)).await;
+    let failure = ended().await.unwrap_err();
+    assert_eq!(
+        (failure.code.as_str(), failure.params),
+        ("test_timeout", json!({"text": "update stor: 553 \"No.\""}))
+    );
+    let logged = core
+        .parts
+        .logs
+        .since(0)
+        .into_iter()
+        .filter(|line| line.text.starts_with("Test of Docs failed: rclone: 2026"));
+    assert_eq!(logged.count(), 1);
+    // With nothing said, nothing is added.
+    std::fs::write(&waits, "").unwrap();
+    let failure = ended().await.unwrap_err();
+    assert_eq!((failure.code.as_str(), failure.params), ("test_timeout", Value::Null));
+    core.stop.cancel();
+}
+
 /// restic tries a server that does not answer again and again: the test of a repository says
 /// why it is not reached and where, without waiting for it, and all those of a plan at the
 /// same time. A server that is there is waited for, however slow restic is.
@@ -4107,6 +4387,9 @@ async fn a_long_download_keeps_nobody_from_looking() {
     let mut begun = [0; 12];
     download.read_exact(&mut begun).await.unwrap();
     assert_eq!(&begun, b"HTTP/1.1 200");
+    // What removes snapshots knows of it, and does not wait for its end (is_taken_from).
+    let downloaded = || core.parts.engine.turns(&id).is_downloaded();
+    assert!(downloaded());
     let (_, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/check"), &[], "").await;
     let check = core.parts.engine.active(parsed(&body)["id"].as_i64().unwrap()).unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -4115,6 +4398,50 @@ async fn a_long_download_keeps_nobody_from_looking() {
     drop(download);
     idle(&core).await;
     assert_eq!(check.status(), SUCCESS, "{}", check.with_log());
+    assert!(!downloaded());
+}
+
+/// A download that is left paused in the browser, which keeps its connection, ends after a while: restic is stopped
+/// and the repository is free, for a prune that waits for it.
+#[tokio::test]
+async fn a_download_left_paused_ends() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let data = dir.path().join("data");
+    // More than what the connection holds by itself.
+    let whole = 32 << 20;
+    std::fs::File::create(data.join("film")).unwrap().set_len(whole).unwrap();
+    let document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [data]}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    idle(&core).await;
+    call(socket, "POST", &format!("/api/v1/plans/{id}/run"), &[], "").await;
+    idle(&core).await;
+    let mut download = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let path = format!("/api/v1/repos/{id}/download?snapshot=latest&path={}/film", data.display());
+    let request = format!("GET {path} HTTP/1.1\r\nhost: core\r\nconnection: close\r\n\r\n");
+    download.write_all(request.as_bytes()).await.unwrap();
+    let mut begun = [0; 12];
+    download.read_exact(&mut begun).await.unwrap();
+    assert_eq!(&begun, b"HTTP/1.1 200");
+    let downloaded = || core.parts.engine.turns(&id).is_downloaded();
+    assert!(downloaded());
+    for _ in 0..200 {
+        if !downloaded() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!downloaded(), "nobody took it");
+    let said = |line: &crate::procs::LogLine| line.text.contains("stood still for an hour");
+    assert!(core.parts.logs.since(0).iter().any(said));
+    // Who goes on later does not take what there is for the whole.
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), download.read_to_end(&mut rest)).await;
+    assert!((rest.len() as u64) < whole && !rest.ends_with(b"0\r\n\r\n"), "{}", rest.len());
 }
 
 /// A change is finished, and has its line in the audit log, though who asked went away; what
@@ -4173,7 +4500,7 @@ async fn changes_do_not_need_who_asked() {
         assert_eq!(parsed(&body)["state"], "ok", "{}", String::from_utf8_lossy(&body));
     }
     // A change that takes longer than an answer may: it is said to go on, and it does.
-    std::fs::write(dir.path().join("key-slow"), "6").unwrap();
+    std::fs::write(dir.path().join("key-slow"), "11").unwrap();
     let own = format!("/api/v1/repos/{}/key", plans[0]);
     let (status, _, body) = call(socket, "POST", &own, &headers, "{}").await;
     assert_eq!((status, parsed(&body)), (202, json!({"running": true})));
@@ -5478,6 +5805,7 @@ async fn a_download_is_in_the_audit_log() {
     std::fs::create_dir_all(&docs).unwrap();
     // A name that would show as another one: its end turned round.
     std::fs::write(docs.join("a \"b\"\u{202e}txt.exe"), "hello").unwrap();
+    std::fs::write(docs.join("film"), vec![7; 4 * DOWNLOAD_CHUNK]).unwrap();
     std::fs::write(docs.join("empty"), "").unwrap();
     let docs = docs.display();
     let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
@@ -5524,7 +5852,7 @@ async fn a_download_is_in_the_audit_log() {
         "Download from snapshot {} of Data {by}: \"{docs}/a \\\"b\\\"\\u{{202e}}txt.exe\"",
         &snapshot[..8]
     );
-    expected.push(first.clone());
+    expected.push(first);
     assert_eq!(audited(), expected);
     let folder = format!("download?snapshot=latest&path={docs}&archive=zip");
     assert_eq!(ask("GET", &folder, "admin").await.0, 200);
@@ -5532,10 +5860,12 @@ async fn a_download_is_in_the_audit_log() {
     let empty = format!("download?snapshot=latest&path={docs}/empty");
     assert_eq!(ask("GET", &empty, "restorer").await.0, 200);
     expected.push(format!("Download from the newest snapshot of Data {by}: \"{docs}/empty\""));
-    // One stopped halfway: what had gone by then was taken.
+    // One stopped halfway: what had gone by then was taken. Of one that fails before it begins nothing was.
     std::fs::write(dir.path().join("dump-breaks"), "").unwrap();
-    assert_eq!(ask("GET", &file, "restorer").await.2, b"<broken>");
-    expected.push(first);
+    assert_eq!(ask("GET", &file, "restorer").await.0, 502);
+    let film = format!("download?snapshot=latest&path={docs}/film");
+    assert_eq!(ask("GET", &film, "restorer").await.2, b"<broken>");
+    expected.push(format!("Download from the newest snapshot of Data {by}: \"{docs}/film\""));
     assert_eq!(audited(), expected);
 }
 
@@ -5841,7 +6171,8 @@ async fn files_are_prepared_for_download() {
     };
     let list = async || parsed(&call(socket, "GET", &place, &anna, "").await.2)["archives"].clone();
     let revision = async || parsed(&call(socket, "GET", "/api/v1/status", &[], "").await.2)["archives"].clone();
-    assert_eq!((list().await, revision().await), (json!([]), json!(0)));
+    let none = revision().await;
+    assert_eq!((list().await, none.is_u64()), (json!([]), true));
 
     let done = prepare(&format!("{data}/a.txt"), "").await;
     assert_eq!(
@@ -5851,6 +6182,16 @@ async fn files_are_prepared_for_download() {
     );
     let ready = list().await[0].clone();
     assert_eq!(done["summary"]["ready"], ready["id"]);
+    // Where they are is told with the space of its disk, as the other folders of QuickRest are.
+    let system = parsed(&call(socket, "GET", "/api/v1/system", &[], "").await.2);
+    let folder = core.parts.engine.archives().unwrap().folder().to_string_lossy().into_owned();
+    let folders = system["disks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|disk| disk["folders"].as_array().unwrap());
+    let told: Vec<&Value> = folders.filter(|one| one["use"] == "downloads").collect();
+    assert_eq!(told, [&json!({"use": "downloads", "path": folder})], "{system}");
     // The newest one when it was asked for: another may be the newest by the time that it is downloaded.
     let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
     let newest = parsed(&body)[0]["id"].clone();
@@ -5864,7 +6205,7 @@ async fn files_are_prepared_for_download() {
         ready["ends"].as_f64().unwrap() - ready["made"].as_f64().unwrap(),
         24.0 * 3600.0
     );
-    assert_eq!(revision().await, json!(1));
+    assert_eq!(revision().await.as_u64(), none.as_u64().map(|before| before + 1));
     let file = format!("{place}/{}", ready["id"].as_str().unwrap());
     let get = async |more: &[(&str, &str)]| {
         let headers = [&anna[..], more].concat();
@@ -5931,6 +6272,19 @@ async fn files_are_prepared_for_download() {
         assert_eq!(call(socket, method, &elsewhere, &anna, "").await.0, 404);
     }
 
+    // All of them together, for the dashboard: for who may restore, and not for a token kept to some plans.
+    let every = async |headers: &[(&str, &str)]| call(socket, "GET", "/api/v1/archives", headers, "").await;
+    let (status, _, body) = every(&anna).await;
+    let all = parsed(&body);
+    assert_eq!(
+        (status, all["hours"].clone(), all["archives"].clone()),
+        (200, json!(24), list().await)
+    );
+    assert_eq!(all["archives"].as_array().unwrap().len(), 2);
+    assert_eq!(every(&[("x-quickrest-roles", "viewer,operator")]).await.0, 403);
+    let kept = [("x-quickrest-roles", "restorer"), ("x-quickrest-plans", id.as_str())];
+    assert_eq!(every(&kept).await.0, 403);
+
     // Each is in the audit: asked for, taken (once, however many times it went on), deleted.
     assert_eq!(call(socket, "DELETE", &file, &anna, "").await.0, 200);
     let (status, _, body) = get(&[]).await;
@@ -5960,7 +6314,8 @@ async fn files_are_prepared_for_download() {
     let made = zip["made"].as_f64().unwrap();
     core.parts.engine.expire_archives(made + 2.0 * 3600.0 - 1.0).await;
     assert_eq!(list().await.as_array().unwrap().len(), 1);
-    core.parts.engine.expire_archives(made + 2.0 * 3600.0).await;
+    // A moment after: a time that went through JSON may come back a hair earlier than it was.
+    core.parts.engine.expire_archives(made + 2.0 * 3600.0 + 1.0).await;
     assert_eq!(list().await, json!([]));
     let gone = |line: &crate::procs::LogLine| line.text.contains("is deleted: its time was over");
     assert!(core.parts.logs.since(0).iter().any(gone));

@@ -491,8 +491,14 @@ function wherePart(draft, ctx) {
   const pathInput = textInput(draft.path, { class: "mono", placeholder: "documents", oninput: (e) => {
     draft.path = e.target.value;
     depth.draw();
+    first.draw();
   } });
-  const choice = STATE.config.storages.length ? storageChoice(draft, ctx.ground, depth.draw) : null;
+  // The folder of a new plan follows its name, until somebody writes it.
+  const first = firstFolderNote(draft, ctx, (top) => ctx.fresh && givePath(draft, folderByName(draft, draft.name, top)), () => {
+    pathInput.value = draft.path;
+    depth.draw();
+  });
+  const choice = STATE.config.storages.length ? storageChoice(draft, ctx.ground, first.moved) : null;
   // What to warn of, under the storages: a backup lost together with the files, one that may
   // not fit. Neither holds up a save: it may be what one wants, or all there is.
   const together = banner("warning", "");
@@ -547,11 +553,21 @@ function wherePart(draft, ctx) {
       const replicaPath = textInput(replica.path, { class: "mono", oninput: (e) => {
         replica.path = e.target.value;
         replicaDepth.draw();
+        replicaFirst.draw();
       } });
+      // That of a new copy is called as the plan's own, until somebody writes it.
+      const replicaFirst = firstFolderNote(replica, ctx, (top) => {
+        if (replica.id) return;
+        const own = withoutFirst(draft.storage, draft.path);
+        givePath(replica, replica.beside ? folderByName(replica, draft.name, top) : own && [top, own].filter(Boolean).join("/"));
+      }, () => {
+        replicaPath.value = replica.path;
+        replicaDepth.draw();
+      });
       replicasBox.append(el("div", { class: "replica" },
         named(`replicas.${index}.storage`, field(t("plan.storage"), select(storages, replica.storage, { onchange: (e) => {
           replica.storage = e.target.value;
-          replicaDepth.draw();
+          replicaFirst.moved();
         }, disabled: Boolean(replica.id) }))),
         named(`replicas.${index}.path`, field(t("plan.path"), replicaPath)),
         replica.id ? null : named(`replicas.${index}.own_key`, el("div", {}, toggle(t("plan.own_key"), replica.own_key, "", (e) => {
@@ -563,17 +579,15 @@ function wherePart(draft, ctx) {
         iconButton("trash", t("action.remove"), () => {
           draft.replicas.splice(index, 1);
           drawReplicas();
-        }, "ghost")), replicaDepth.node);
+        }, "ghost")), replicaDepth.node, replicaFirst.node);
       const note = el("p", { class: "warning small", role: "status" });
-      replicaLines.push({ replica, note, place: () => {
-        replicaPath.value = replica.path;
-        replicaDepth.draw();
-      } });
+      replicaLines.push({ replica, note, place: replicaFirst.follow });
       replicasBox.append(note);
+      replicaFirst.moved();
     });
     replicasBox.append(el("div", { class: "actions start" }, button(t("action.add_replica"), () => {
       const other = STATE.config.storages.find((s) => s.id !== draft.storage) || STATE.config.storages[0];
-      draft.replicas.push({ storage: other ? other.id : "", path: draft.path, own_key: false });
+      draft.replicas.push({ storage: other ? other.id : "", path: "", own_key: false });
       drawReplicas();
     }, "secondary small", "plus")));
     drawNotes();
@@ -594,12 +608,19 @@ function wherePart(draft, ctx) {
     tight,
     named("path", field(t("plan.path"), pathInput, t("plan.path_help"))),
     depth.node,
-    el("div", { class: "actions start" }, button(t("action.browse_storage"), () => pickStoragePath(draft.storage, "", (path) => {
-      draft.path = path;
-      pathInput.value = path;
-      depth.draw();
-      ctx.changed();
-    }), "secondary small", "folder")),
+    first.node,
+    el("div", { class: "actions start" }, button(t("action.browse_storage"), () => {
+      // One that does not show its top is looked into from the bucket or the share that is known.
+      const shown = ctx.tops.there.get(draft.storage);
+      const start = shown && !shown.length ? firstFolder(draft.storage, ctx.tops) : "";
+      pickStoragePath(draft.storage, start, (path) => {
+        draft.path = path;
+        pathInput.value = path;
+        depth.draw();
+        first.draw();
+        ctx.changed();
+      });
+    }, "secondary small", "folder")),
     shownOption(draft.compression === "auto") && named("compression", field(t("plan.compression"), select([["auto", t("plan.compression_auto")], ["max", t("plan.compression_max")], ["off", t("plan.compression_off")]], draft.compression, { onchange: (e) => (draft.compression = e.target.value) }))),
     keyBox,
     el("h3", { text: t("plan.replicas") }),
@@ -608,8 +629,7 @@ function wherePart(draft, ctx) {
     replicasBox);
   // The folders follow the name of a new plan, until they are written.
   node.placed = () => {
-    pathInput.value = draft.path;
-    depth.draw();
+    first.follow();
     for (const line of replicaLines) line.place();
   };
   // What is known of the files, their size and the storages chosen: each time the draft or an
@@ -621,6 +641,7 @@ function wherePart(draft, ctx) {
     marks.redraw();
   };
   node.redraw();
+  first.moved();
   return node;
 }
 
@@ -800,15 +821,18 @@ function whatNow(draft, { count }) {
 
 // Where a draft's backups go, and their copies; warn: they would be lost together with the
 // files, or may not fit.
-function whereNow(draft, { ground, count, arrives }) {
+function whereNow(draft, { ground, count, arrives, tops }) {
   const storage = storageOf(draft.storage);
   if (!storage) return { text: t("plan.choose_storage"), note: "" };
   const copies = draft.replicas.map((r) => (storageOf(r.storage) || {}).name).filter(Boolean);
   const noKey = partProblems("where", draft).some((problem) => problem.field === "own_key");
+  // Of a plan with no name yet, which has no folder either, nothing is said.
+  const lacks = [draft, ...draft.replicas].filter((place) => place.path.trim()).map((place) => lacksFirst(place, tops)).find(Boolean);
+  const mayNotFit = arrives() && tightText(count.bytes(), draft.storage) ? t("where.may_not_fit") : "";
   return {
     text: `${storage.name} / ${draft.path || "…"}`,
     note: noKey ? t("plan.key_missing") : copies.length ? t("plan.copied_to", { where: copies.join(", ") }) : t("plan.no_copy"),
-    warn: lostTogether(draft, ground) ? sharedText(draft, ground, draft.storage) : arrives() && tightText(count.bytes(), draft.storage) ? t("where.may_not_fit") : "",
+    warn: lacks ? t(`where.lacks_${lacks.what}`) : lostTogether(draft, ground) ? sharedText(draft, ground, draft.storage) : mayNotFit,
   };
 }
 

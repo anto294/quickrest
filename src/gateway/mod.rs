@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
@@ -183,6 +183,8 @@ pub const GATEWAY_API: &[&str] = &[
 ];
 /// The core must start answering, and keep sending, within this.
 pub const CORE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long an answer that broke off is left with no end, for who speaks HTTP/1.0: a proxy gives up long before.
+const HELD: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 2 * 3600 });
 /// The largest request body.
 pub const CLIENT_MAX_SIZE: usize = 64 * 1024;
 /// A request body must come whole within this.
@@ -212,6 +214,9 @@ pub const RETURN_HEADERS: &[HeaderName] = &[
     header::ACCEPT_RANGES,
     header::ETAG,
 ];
+/// Asks a reverse proxy before QuickRest (nginx reads it) to pass an answer on as it comes. By itself it puts what a
+/// slow browser has not taken yet, up to a gigabyte of it, in a file on its own disk.
+pub const HEADER_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
 /// The content security policy of every answer: no inline script or style, nothing from elsewhere,
 /// and no form sent by the browser itself (the page's scripts send what is typed).
 pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; \
@@ -1499,7 +1504,9 @@ fn who_of(request: &Request) -> Option<Identity> {
 /// No limit on the whole answer (a download of a large file takes as long as it takes), but
 /// the core must start answering, and keep sending, within CORE_TIMEOUT. An answer that
 /// breaks halfway breaks the connection: the browser must see a broken download, never a
-/// complete-looking one.
+/// complete-looking one. In HTTP/1.0, which nginx speaks up to 1.29.6 unless it is told
+/// otherwise, the end of the connection is the end of an answer whose length is not told: such
+/// a one is given no end, until the proxy takes it for broken by itself.
 async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
     let path = request.uri().path().to_string();
     if !is_program(&path) {
@@ -1522,6 +1529,7 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
     let Some(who) = who_of(&request) else {
         return error(401, "unauthorized");
     };
+    let old = request.version() == Version::HTTP_10;
     let (head, body) = request.into_parts();
     let mut outgoing = hyper::Request::builder()
         .method(head.method.clone())
@@ -1593,19 +1601,26 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
         }
     };
     let (parts, incoming) = answer.into_parts();
-    let stream = futures_util::stream::unfold(Some(incoming), |state| async move {
+    let by_the_end = old && !parts.headers.contains_key(header::CONTENT_LENGTH);
+    let stream = futures_util::stream::unfold(Some(incoming), move |state| async move {
         let mut incoming = state?;
-        loop {
-            return match tokio::time::timeout(CORE_TIMEOUT, incoming.frame()).await {
-                Ok(Some(Ok(frame))) => match frame.into_data() {
-                    Ok(data) => Some((Ok::<Bytes, std::io::Error>(data), Some(incoming))),
-                    Err(_) => continue,
-                },
-                Ok(None) => None,
-                Ok(Some(Err(err))) => Some((Err(std::io::Error::other(err)), None)),
-                Err(_) => Some((Err(std::io::Error::other("the core stopped sending")), None)),
-            };
+        let why = loop {
+            match tokio::time::timeout(CORE_TIMEOUT, incoming.frame()).await {
+                Ok(Some(Ok(frame))) => {
+                    if let Ok(data) = frame.into_data() {
+                        return Some((Ok::<Bytes, std::io::Error>(data), Some(incoming)));
+                    }
+                }
+                Ok(None) => return None,
+                Ok(Some(Err(err))) => break std::io::Error::other(err),
+                Err(_) => break std::io::Error::other("the core stopped sending"),
+            }
+        };
+        drop(incoming);
+        if by_the_end {
+            tokio::time::sleep(HELD).await;
         }
+        Some((Err(why), None))
     });
     let mut response = Response::new(Body::from_stream(stream));
     *response.status_mut() = parts.status;
@@ -1614,6 +1629,10 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
             response.headers_mut().insert(name, value.clone());
         }
     }
+    // It may be a file that the backups keep sealed, or a key: not for a disk on the way.
+    response
+        .headers_mut()
+        .insert(HEADER_BUFFERING, HeaderValue::from_static("no"));
     response
 }
 

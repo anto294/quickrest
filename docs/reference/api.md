@@ -96,8 +96,8 @@ their repositories' snapshots and operations, and nothing else.
 |---|---|---|
 | `GET /healthz` | none | `ok` |
 | `GET /metrics` | V, or the metrics token | Prometheus metrics ([list](integrations.md#prometheus-metrics)) |
-| `GET /api/v1/status` | V | version, operations running and queued, problems to look at; of each plan its last backup, its last good one, its next run, its last good restore test, and `doubts`: the last check and the last restore test of each of its repositories, when they failed (`damaged`: something wrong was found), and `lacks`: its last backup has less than the older ones ([what](../guide/plans.md#when-a-disk-is-not-mounted)); `undelivered` (`{"since", "text"}`, else `null`): since when no notification gets through, and why |
-| `GET /api/v1/system` | V | programs, roots, disk space, time zone, uptime, and `proxy`: the one [servers are reached through](../admin/network-and-https.md#getting-out-through-a-proxy), `{"https", "http", "straight"}` without the logins, `null` for none |
+| `GET /api/v1/status` | V | version, operations running and queued, problems to look at; of each plan its last backup, its last good one, its next run, its last good restore test, and `doubts`: the last check and the last restore test of each of its repositories, when they failed (`damaged`: something wrong was found), and `lacks`: its last backup has less than the older ones ([what](../guide/plans.md#when-a-disk-is-not-mounted)); `undelivered` (`{"since", "text"}`, else `null`): since when no notification gets through, and why; `archives`, another number as soon as the [files prepared for download](#repositories-and-snapshots) are others |
+| `GET /api/v1/system` | V | programs, roots, time zone, uptime; `disks`, the space of each and the folders on it, whose `use` is `config`, `staging`, `downloads`, `repo` or `restore`; and `proxy`: the one [servers are reached through](../admin/network-and-https.md#getting-out-through-a-proxy), `{"https", "http", "straight"}` without the logins, `null` for none |
 | `GET /api/v1/dashboard` | V | the dashboard's figures |
 | `GET /api/v1/calendar?from=&to=` | V | the scheduled runs between two times (Unix seconds, at most 62 days apart) |
 | `GET /api/v1/calendar/past?from=&to=` | V | the backups, prunes, checks and restore tests that ran between two times: `{"runs": [{"id", "at", "kind", "plan", "repo", "status"}], "truncated"}`, newest first, 5,000 at most (past that, `truncated`, and the failed ones stay) |
@@ -128,7 +128,7 @@ their repositories' snapshots and operations, and nothing else.
 
 | Method and path | Role | Does |
 |---|---|---|
-| `GET /api/v1/config` | V | settings, storages, plans, repositories, roots (never a secret); with a `rev` for each and for the whole ([below](#changing-what-was-read)). Of a storage, `offsite` says whether it is off this machine: a cloud, a server that is not this machine itself, a folder that is a share of one. Of a plan, `repositories` (`[{"path", "plan", "left_out"}]`) are those of this machine among its folders: its backups leave out its own, and that of a plan that backs up its own |
+| `GET /api/v1/config` | V | settings, storages, plans, repositories, roots (never a secret); with a `rev` for each and for the whole ([below](#changing-what-was-read)). Of a storage, `offsite` says whether it is off this machine: a cloud, a server that is not this machine itself, a folder that is a share of one; `first_folder` what the first folder of a path in it has to be, `bucket`, `container` or `share`, and nothing where any will do. Of a plan, `repositories` (`[{"path", "plan", "left_out"}]`) are those of this machine among its folders: its backups leave out its own, and that of a plan that backs up its own |
 | `PUT /api/v1/settings` | A | change settings |
 | `GET /api/v1/declared/export` | A | the configuration as a YAML file of configuration as code |
 | `POST /api/v1/notify/test` | A | send a test notification |
@@ -173,7 +173,7 @@ back up nothing by themselves: each backup looks at them as it begins, and ends 
 | `PUT /api/v1/storages/{storage}`, `DELETE` | A | change, delete it (not while plans use it); in `secrets`, `null` keeps the one saved and `""` removes it; with another server, `null` answers `secret_server_changed` |
 | `POST /api/v1/storages/sign-in` | A | begin to [sign in](#signing-in-to-a-service) to the service of a storage |
 | `GET /api/v1/storages/sign-in/{id}`, `POST`, `DELETE` | A | how it goes; bring the address that the browser came back to (`{"address": …}`); give it up |
-| `POST /api/v1/storages/{storage}/test` | O | test the connection |
+| `POST /api/v1/storages/{storage}/test` | O | test the connection: `{"state", "at", "code", "params"}`, as each storage and repository has it in the configuration (`tested`). `state` is `ok`, `failed` or `untested`; where `code` alone does not tell why, `params.text` is what the server said |
 | `GET /api/v1/storages/{storage}/folders?path=` | A | list its folders |
 | `POST /api/v1/storages/{storage}/repository` | A | look at a repository in it (for an import) |
 | `POST /api/v1/certificates` | A | fetch or read a certificate, to trust it ([when it cannot be fetched](#what-a-server-shows)) |
@@ -240,9 +240,10 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `GET /api/v1/repos/{repo}/ls?snapshot=&path=` | R | list a folder of a snapshot (404 `path_missing` when the snapshot does not hold the path, 400 `path_not_folder` when it is a file) |
 | `GET /api/v1/repos/{repo}/find?pattern=` | R | find files across snapshots |
 | `GET /api/v1/repos/{repo}/diff?from=&to=` | R | compare two snapshots |
-| `GET /api/v1/repos/{repo}/download?snapshot=&path=&archive=` | R | a file, or a folder as `zip` or `tar`; each one is in the audit log |
+| `GET /api/v1/repos/{repo}/download?snapshot=&path=&archive=&size=` | R | a file, or a folder as `zip` or `tar`; each one is in the audit log. `size`, of a file, is the one that `ls` has: the answer tells it (`Content-Length`), and a file that turns out shorter or longer ends as broken |
+| `GET /api/v1/archives` | R | the files that are ready, of every plan: `id`, `repo`, `snapshot`, `path`, `archive`, `name`, `size`, `made`, `ends`, `by` |
 | `POST /api/v1/repos/{repo}/archives` | R | prepare a file for download: `{"snapshot": …, "path": …, "archive": "zip"}` (`tar`, or none for a file); the operation (202), whose summary has the ID in `ready` once it is over |
-| `GET /api/v1/repos/{repo}/archives` | R | the files that are ready: `id`, `name`, `size`, `made`, `ends`, `by` |
+| `GET /api/v1/repos/{repo}/archives` | R | those of a repository |
 | `GET /api/v1/repos/{repo}/archives/{archive}` | R | the file, with its size; a part of it with `Range` (and `If-Range` with its `ETag`); each download is in the audit log |
 | `DELETE /api/v1/repos/{repo}/archives/{archive}` | R | delete it now; with the number of the operation, stop preparing it |
 | `POST /api/v1/repos/{repo}/restore` | R, P when it writes over files | restore `paths` (1–100) of `snapshot`. `into`: `"new"` (the default; with `root`, `name`), `"folder"` (with `folder`, inside `RESTORE_INPLACE_ROOTS`) or `"in_place"`. `existing`: `keep` (the default), `newer`, `replace`, or `rollback` (in place only). `full_paths` (default `true`): `false` restores entries of one folder by name. In place: `backup_first`, and `keep_current` for one file. 409 `restore_unmounted` where [the disk is not mounted](../guide/restore.md#when-the-disk-is-not-mounted), here and in the preview, unless `without_disk` is `true`. 409 `restore_no_backup_first` from a copy, when the plan's own repository, where that backup would go, cannot be used now |

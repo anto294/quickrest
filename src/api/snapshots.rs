@@ -2,14 +2,15 @@
 //! restores, deletions, pins, the delayed deletions, maintenance with a login typed for it,
 //! and finding a file by its name.
 
+use super::dump::Dump;
+use super::idle::{IDLE, while_taken};
 use super::{
-    ADOPT, App, Arc, AsyncReadExt, Body, Bytes, CONFIG_TAG, CancellationToken, DOWNLOAD_CHUNK, DUMP, EXIT_OK, FIND_BATCH,
-    FIND_PATTERN_MAX, FIND_TIME, FORGET, FORGET_MAX, HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, HashMap, HeaderMap,
-    HeaderValue, IntoResponse, Json, LS_LIMIT, MAINTAIN, MAX_LOGIN_VALUE, Method, NON_ALPHANUMERIC, PIN, PIN_TAG,
-    PLAN_TAG_PREFIX, Parts, Path, Query, RESTORE, Response, ResticError, SNAPSHOT_LIST_MAX_AGE, SOURCE_AUDIT,
-    SOURCE_QUICKREST, State, Value, append_only, blocking, clean_path, error, error_with, header, header_name, header_text,
-    history, json, latest_filter, paths, query, read_json, read_repo, repo_plan, repo_target, restic_error, run_error,
-    snapshot_id, submit, test_and_record, utf8_percent_encode,
+    ADOPT, App, Arc, Body, Bytes, CONFIG_TAG, CancellationToken, DUMP, EXIT_OK, FIND_BATCH, FIND_PATTERN_MAX, FIND_TIME,
+    FORGET, FORGET_MAX, HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, HashMap, HeaderMap, HeaderValue, IntoResponse, Json,
+    LS_LIMIT, MAINTAIN, MAX_LOGIN_VALUE, Method, NON_ALPHANUMERIC, PIN, PIN_TAG, PLAN_TAG_PREFIX, Parts, Path, Query, RESTORE,
+    Response, ResticError, SNAPSHOT_LIST_MAX_AGE, SOURCE_AUDIT, SOURCE_QUICKREST, State, Value, append_only, blocking,
+    clean_path, error, error_with, header, header_name, header_text, history, json, latest_filter, paths, query, read_json,
+    read_repo, repo_plan, repo_target, restic_error, run_error, snapshot_id, submit, test_and_record, utf8_percent_encode,
 };
 use crate::clock::younger;
 use crate::deletions::SHORT_ID;
@@ -356,6 +357,10 @@ fn download_line(repo: &str, snapshot: &str, path: &str, archive: &str, headers:
 /// It goes in the audit log with its first bytes, so one stopped halfway is there too. A dump
 /// that fails once started ends the answer with an error: the browser sees a broken download,
 /// never a complete-looking one, and the log says why. A client that goes away stops restic.
+///
+/// "size" is that of a file, as the list of its folder has it: whoever takes it then sees how much is
+/// left, and one that is cut off is seen as such in HTTP/1.0 too, where with no size it ends when the
+/// connection does. It is believed only as far as it is true (Dump).
 pub(super) async fn get_download(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -383,37 +388,28 @@ pub(super) async fn get_download(
     args.extend(latest_filter(&snapshot, &repo_plan(parts, &id)));
     args.extend(["--".to_string(), snapshot.clone(), path.clone()]);
     let shared = match read_repo(parts, &id, &mut target).await {
-        Ok(shared) => shared.that_lasts(),
+        Ok(shared) => shared.of_a_download(),
         Err(busy) => return busy,
     };
-    let Ok((mut running, redact)) = parts.restic.spawn(&target, &args, None) else {
+    let Ok((running, redact)) = parts.restic.spawn(&target, &args, None) else {
         return error(502, "restic_missing");
     };
-    let (Some(mut stdout), Some(mut stderr)) = (running.child().stdout.take(), running.child().stderr.take()) else {
+    let Some(mut dump) = Dump::new(running, redact, shared) else {
         return error(500, "internal_error");
     };
-    // stderr is read to its end so restic never blocks on it; its end is kept.
-    let errors = tokio::spawn(async move {
-        let mut kept = Vec::new();
-        let mut buffer = [0u8; 8192];
-        while let Ok(read) = stderr.read(&mut buffer).await {
-            if read == 0 {
-                break;
-            }
-            kept.extend_from_slice(&buffer[..read]);
-            let excess = kept.len().saturating_sub(64 * 1024);
-            kept.drain(..excess);
+    let repo = parts.store.config().repo(&id).map(|r| r.name.clone()).unwrap_or_default();
+    let (logs, asked) = (Arc::clone(&parts.logs), format!("{path:?} from {repo}"));
+    let size = match dump.begins().await {
+        // It is all here: a small file, a small archive.
+        Ok(Some(size)) => Some(size),
+        Ok(None) => {
+            let told = self::query(&query, "size").parse().ok().filter(|_| archive.is_empty());
+            told.and_then(|size| dump.expect(size))
         }
-        kept
-    });
-    let mut first = vec![0u8; DOWNLOAD_CHUNK];
-    let read = stdout.read(&mut first).await.unwrap_or(0);
-    first.truncate(read);
-    let empty = first.is_empty();
-    if empty {
-        let code = running.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
-        if code != EXIT_OK {
-            let text = redact.apply(&String::from_utf8_lossy(&errors.await.unwrap_or_default()));
+        Err((code, text)) => {
+            // For who has only the browser's word that it failed.
+            let said = format!("WARNING: the download of {asked} did not begin (exit {code}): {text}");
+            logs.add(SOURCE_QUICKREST, &said);
             let err = ResticError::exited(&text, code, "restic_failed");
             // It is there, and a restore takes it.
             if restoring::untold(&path) && err.text.contains(crate::restic::NOT_IN_SNAPSHOT) {
@@ -421,54 +417,11 @@ pub(super) async fn get_download(
             }
             return restic_error(&err.code, &err.text);
         }
-    }
-    let repo = parts.store.config().repo(&id).map(|r| r.name.clone()).unwrap_or_default();
+    };
     // HEAD only asks whether it is there: nothing is taken.
     if method == Method::GET {
         app.audit.write(&download_line(&repo, &snapshot, &path, &archive, &asked_by));
     }
-    // The answer has begun when it fails: only the log can still say why.
-    let logs = Arc::clone(&parts.logs);
-    let asked = format!("{path:?} from {repo}");
-    let broke_off = async move |code: i32| {
-        let text = redact.apply(&String::from_utf8_lossy(&errors.await.unwrap_or_default()));
-        logs.add(
-            SOURCE_QUICKREST,
-            &format!("WARNING: the download of {asked} broke off (exit {code}): {}", text.trim()),
-        );
-    };
-    let stream = futures_util::stream::unfold(
-        (Some(Bytes::from(first)), stdout, running, Some(shared), Some(broke_off)),
-        |(first, mut stdout, mut running, shared, broke_off)| async move {
-            if let Some(first) = first.filter(|f| !f.is_empty()) {
-                return Some((Ok(first), (None, stdout, running, shared, broke_off)));
-            }
-            let mut chunk = vec![0u8; DOWNLOAD_CHUNK];
-            match stdout.read(&mut chunk).await {
-                Ok(0) => {
-                    let code = running.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
-                    drop(shared);
-                    if code == EXIT_OK {
-                        None
-                    } else {
-                        if let Some(broke_off) = broke_off {
-                            broke_off(code).await;
-                        }
-                        // Never a complete-looking file: the connection breaks.
-                        Some((
-                            Err(std::io::Error::other("restic dump failed")),
-                            (None, stdout, running, None, None),
-                        ))
-                    }
-                }
-                Ok(read) => {
-                    chunk.truncate(read);
-                    Some((Ok(Bytes::from(chunk)), (None, stdout, running, shared, broke_off)))
-                }
-                Err(err) => Some((Err(err), (None, stdout, running, shared, broke_off))),
-            }
-        },
-    );
     let (plain, name) = download_name(&path, &archive);
     let disposition = format!(
         "attachment; filename=\"{plain}\"; filename*=UTF-8''{}",
@@ -479,9 +432,37 @@ pub(super) async fn get_download(
     if let Ok(value) = HeaderValue::from_str(&disposition) {
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
-    // An empty file: restic has ended, and there is nothing more to read or to wait for.
-    let body = if empty { Body::empty() } else { Body::from_stream(stream) };
-    (headers, body).into_response()
+    if let Some(size) = size {
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+    }
+    if size == Some(0) {
+        return (headers, Body::empty()).into_response();
+    }
+    let stood_still = {
+        let (logs, asked) = (Arc::clone(&logs), asked.clone());
+        move || {
+            logs.add(
+                SOURCE_QUICKREST,
+                &format!("The download of {asked} stood still for an hour, as one that is paused does: it is over"),
+            );
+        }
+    };
+    // The answer has begun when it fails: only the log can still say why.
+    let broke_off = move |why: &str| {
+        logs.add(SOURCE_QUICKREST, &format!("WARNING: the download of {asked} broke off{why}"));
+    };
+    let stream = futures_util::stream::unfold(Some((dump, broke_off)), |state| async move {
+        let (mut dump, broke_off) = state?;
+        match dump.next().await {
+            Ok(piece) => piece.map(|piece| (Ok(piece), Some((dump, broke_off)))),
+            // Never a complete-looking file: the connection breaks.
+            Err(why) => {
+                broke_off(&why);
+                Some((Err(std::io::Error::other("it broke off")), None))
+            }
+        }
+    });
+    (headers, Body::from_stream(while_taken(stream, IDLE, stood_still))).into_response()
 }
 
 // ---------------------------

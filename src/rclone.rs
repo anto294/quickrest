@@ -69,6 +69,11 @@ pub(crate) const TEST_CONNECT_TIMEOUT: &str = "--contimeout=20s";
 /// The password of an anonymous FTP login left without one: what FTP programs send there
 /// (an address, by tradition), since some servers refuse an empty one.
 const ANONYMOUS_PASSWORD: &str = "anonymous@";
+/// What rclone says when it could not make the folder of a new repository, or the bucket it is in: nothing
+/// was written there yet.
+pub const NOT_MADE: &str = "Create repo failed to Mkdir";
+/// The code of a folder that a login may not see (not_shown), the top of the storage more often than not.
+pub const NOT_SHOWN: &str = "storage_not_shown";
 /// The name of the OAuth token option.
 pub const TOKEN: &str = "token";
 /// The output of rclone kept at most.
@@ -295,6 +300,95 @@ pub fn access_code(text: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+// ---------------------------
+//   login_refused
+// ---------------------------
+/// Whether a service refused the login, whatever the kind of storage: each says so in words of its own. rclone
+/// says them where it lists a folder, and restic when it opens a repository there.
+pub fn login_refused(text: &str) -> bool {
+    static FTP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"FTP connection to "[^"]*": 530 "#).expect("valid"));
+    let refused = [
+        // S3, and what speaks as it does; Garage tells these two as it tells any other refusal.
+        "api error InvalidAccessKeyId",
+        "api error SignatureDoesNotMatch",
+        "api error Unauthorized",
+        "AccessDenied: Forbidden: Invalid signature",
+        "AccessDenied: Forbidden: No such key",
+        // WebDAV and all that answers over HTTP; Nextcloud says more, and that first.
+        "401 Unauthorized",
+        "Username or password was incorrect",
+        // Backblaze B2, Azure, Swift, and a share of Windows or of Samba.
+        "(401 unauthorized)",
+        "(401 bad_auth_token)",
+        "AuthenticationFailed",
+        "Authorization Failed",
+        "The attempted logon is invalid",
+        // SFTP (sftp_code).
+        "ssh: unable to authenticate",
+        "ssh: unexpected message type 51",
+    ];
+    refused.iter().any(|part| text.contains(part)) || FTP.is_match(text)
+}
+
+// ---------------------------
+//   not_there
+// ---------------------------
+/// Whether what was asked for is not there: a folder, a bucket, a share.
+fn not_there(text: &str) -> bool {
+    ["directory not found", "{Network Name Not Found}"]
+        .iter()
+        .any(|part| text.contains(part))
+}
+
+// ---------------------------
+//   not_shown
+// ---------------------------
+/// Whether a service lets the login in and does not show it what was asked for: so does a key that
+/// is made for one bucket with the list of all of them.
+fn not_shown(text: &str) -> bool {
+    [
+        "api error AccessDenied",
+        "api error Forbidden",
+        "storage.buckets.list",
+        "without project number",
+        "AuthorizationFailure",
+        "AuthorizationPermissionMismatch",
+        "403 Forbidden",
+        "permission denied",
+        "Permission denied",
+    ]
+    .iter()
+    .any(|part| text.contains(part))
+}
+
+// ---------------------------
+//   unlisted
+// ---------------------------
+/// The error of a folder of a remote that rclone could not list: exit is how it ended, said all that
+/// it wrote. Its text is the line that says why; Google's and Azure's answers go on for some more.
+fn unlisted(remote: &Remote, exit: i32, said: &str) -> RcloneError {
+    let line = crate::text::telling(said);
+    let known = if remote.kind == "sftp" {
+        sftp_code(line)
+    } else {
+        access_code(said)
+    };
+    let (code, params) = match (known, connection_code(line)) {
+        (Some(code), _) => (code, Value::Null),
+        (None, Some((code, address))) => (code, json!({"address": address})),
+        (None, None) if login_refused(said) => ("storage_auth", Value::Null),
+        (None, None) if not_there(line) => ("storage_missing", Value::Null),
+        (None, None) if not_shown(said) => (NOT_SHOWN, Value::Null),
+        (None, None) => ("rclone_failed", Value::Null),
+    };
+    let text = if line.is_empty() {
+        format!("rclone exited with code {exit}")
+    } else {
+        line.to_string()
+    };
+    RcloneError { text, code, params }
 }
 
 // ---------------------------
@@ -560,11 +654,12 @@ impl Rclone {
         tokens
     }
 
-    /// List the top of a remote: an error when rclone cannot reach it. A server that does not
+    /// List a folder of a remote, "" for its top: an error when rclone cannot. A server that does not
     /// take the connection is given up after TEST_CONNECT_TIMEOUT; the error says why the
-    /// connection failed, and to which address (connection_code).
-    pub async fn test(&self, remote: &Remote) -> Result<(), RcloneError> {
-        let target = format!("{}:", remote.name);
+    /// connection failed, and to which address (connection_code), or that the login was refused, that
+    /// the folder is not there, that the login may not see it (NOT_SHOWN).
+    pub async fn test(&self, remote: &Remote, folder: &str) -> Result<(), RcloneError> {
+        let target = format!("{}:{folder}", remote.name);
         let (code, _, err) = self
             .run_on(
                 remote,
@@ -579,30 +674,11 @@ impl Rclone {
                 ],
             )
             .await?;
-        if code != 0 {
-            let last = err
-                .trim()
-                .lines()
-                .last()
-                .map_or_else(|| format!("rclone exited with code {code}"), str::to_string);
-            // Google's answer goes on for some lines.
-            let known = if remote.kind == "sftp" {
-                sftp_code(&last)
-            } else {
-                access_code(&err)
-            };
-            let (code, params) = match (known, connection_code(&last)) {
-                (Some(code), _) => (code, Value::Null),
-                (None, Some((code, address))) => (code, json!({"address": address})),
-                (None, None) => ("rclone_failed", Value::Null),
-            };
-            return Err(RcloneError {
-                text: last,
-                code,
-                params,
-            });
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(unlisted(remote, code, &err))
         }
-        Ok(())
     }
 
     /// The space of a remote as its backend tells it: total, used and free bytes, each only
@@ -613,8 +689,7 @@ impl Rclone {
             .run_on(remote, &["about", "--json", "--low-level-retries=1", "--retries=1", &target])
             .await?;
         if code != 0 {
-            let last = err.trim().lines().last().unwrap_or_default().to_string();
-            return Err(RcloneError::new(last, "rclone_failed"));
+            return Err(RcloneError::new(crate::text::telling(&err), "rclone_failed"));
         }
         let data: serde_json::Value =
             serde_json::from_str(&out).map_err(|_| RcloneError::new("rclone about gave no JSON", "rclone_failed"))?;
@@ -643,8 +718,7 @@ impl Rclone {
             )
             .await?;
         if code != 0 {
-            let last = err.trim().lines().last().unwrap_or_default().to_string();
-            return Err(RcloneError::new(last, "rclone_failed"));
+            return Err(unlisted(remote, code, &err));
         }
         let entries: Vec<serde_json::Value> =
             serde_json::from_str(&out).map_err(|_| RcloneError::new("too many entries to list", "browse_too_large"))?;
@@ -979,6 +1053,104 @@ pub mod tests {
         }
     }
 
+    /// What a server says when a folder cannot be listed, in the words of each kind of storage (all but the
+    /// clouds' as real servers gave them), has a code that tells the person what to do.
+    #[test]
+    fn a_folder_that_cannot_be_listed_has_a_code() {
+        let listing = |why: &str| {
+            format!("2026/12/27 12:00:00 NOTICE: Failed to lsjson with 2 errors: last error was: error in ListJSON: {why}")
+        };
+        let s3 = |why: &str| {
+            listing(&format!(
+                "operation error S3: ListBuckets, https response error StatusCode: 403, RequestID: , HostID: , api error {why}"
+            ))
+        };
+        let opening = |why: &str| format!("2026/12/27 12:00:00 CRITICAL: Failed to create file system for \"x:\": {why}");
+        for (kind, said, code) in [
+            ("s3", s3("InvalidAccessKeyId: The key is not valid"), "storage_auth"),
+            ("s3", s3("SignatureDoesNotMatch: Check your key"), "storage_auth"),
+            ("s3", s3("AccessDenied: Forbidden: Invalid signature"), "storage_auth"),
+            ("s3", s3("AccessDenied: Forbidden: No such key: GK1"), "storage_auth"),
+            ("s3", s3("AccessDenied: Access Denied"), NOT_SHOWN),
+            ("s3", listing("directory not found"), "storage_missing"),
+            (
+                "webdav",
+                listing("couldn't list files: 401 Unauthorized: 401 Unauthorized"),
+                "storage_auth",
+            ),
+            (
+                "webdav",
+                listing("couldn't list files: No public access to this resource., Username or password was incorrect, No"),
+                "storage_auth",
+            ),
+            ("webdav", listing("couldn't list files: Forbidden: 403 Forbidden"), NOT_SHOWN),
+            (
+                "ftp",
+                opening("NewFs: failed to make FTP connection to \"nas.lan:21\": 530 \"Incorrect password, not logged in\""),
+                "storage_auth",
+            ),
+            (
+                "ftp",
+                opening("NewFs: failed to make FTP connection to \"nas.lan:21\": 421 \"Too many connections\""),
+                "rclone_failed",
+            ),
+            (
+                "smb",
+                listing(
+                    "couldn't connect SMB: response error: The attempted logon is invalid. This is either due to a bad username",
+                ),
+                "storage_auth",
+            ),
+            (
+                "smb",
+                listing(
+                    "couldn't initialize SMB: response error: {Network Name Not Found} The specified share name cannot be found",
+                ),
+                "storage_missing",
+            ),
+            (
+                "b2",
+                opening("failed to authorize account: failed to authenticate:  (401 unauthorized)"),
+                "storage_auth",
+            ),
+            (
+                "azureblob",
+                format!(
+                    "{}\nERROR CODE: AuthenticationFailed\n----\n<?xml?>",
+                    listing("RESPONSE 403: 403 Server failed")
+                ),
+                "storage_auth",
+            ),
+            (
+                "gcs",
+                listing("googleapi: Error 403: me does not have storage.buckets.list access to the project., forbidden"),
+                NOT_SHOWN,
+            ),
+            (
+                "sftp",
+                listing("error listing \"\": List failed: permission denied"),
+                NOT_SHOWN,
+            ),
+            // What had a code of its own keeps it.
+            (
+                "drive",
+                opening("couldn't fetch token: invalid_grant: maybe token expired?"),
+                "sign_in_again",
+            ),
+            (
+                "webdav",
+                listing("Propfind \"http://nas/\": dial tcp 10.0.0.9:80: connect: connection refused"),
+                "storage_refused",
+            ),
+            ("webdav", listing("something else went wrong"), "rclone_failed"),
+        ] {
+            let failure = unlisted(&remote("x", "x", kind), 1, &said);
+            assert_eq!(failure.code, code, "{kind}: {said}");
+            assert_eq!(failure.text, said.lines().next().unwrap());
+        }
+        assert_eq!(unlisted(&remote("x", "x", "s3"), 7, "").text, "rclone exited with code 7");
+    }
+
     /// The test of a remote gives up a server that does not answer in TEST_CONNECT_TIMEOUT,
     /// and says why it could not connect, and where.
     #[tokio::test]
@@ -1003,7 +1175,7 @@ pub mod tests {
         rclone.write(&remotes, &BTreeMap::new(), &BTreeSet::new()).await.unwrap();
         let mut said = Vec::new();
         for remote in &remotes {
-            let err = rclone.test(remote).await.unwrap_err();
+            let err = rclone.test(remote, "").await.unwrap_err();
             said.push((err.code, err.params));
         }
         assert_eq!(
@@ -1020,7 +1192,7 @@ pub mod tests {
             .write(std::slice::from_ref(&bad), &BTreeMap::new(), &BTreeSet::new())
             .await
             .unwrap();
-        let err = rclone.test(&bad).await.unwrap_err();
+        let err = rclone.test(&bad, "").await.unwrap_err();
         assert_eq!((err.code, err.params), ("rclone_failed", Value::Null));
         assert_eq!(TEST_CONNECT_TIMEOUT, "--contimeout=20s");
     }
@@ -1187,7 +1359,7 @@ pub mod tests {
             .await
             .unwrap();
         assert!(std::fs::read_to_string(&rclone.conf).unwrap().contains("{\"a\":1}"));
-        rclone.test(&drive).await.unwrap();
+        rclone.test(&drive, "").await.unwrap();
         let root = dir.path().join("remote");
         std::fs::create_dir_all(root.join("a/repo/keys")).unwrap();
         std::fs::write(root.join("a/repo/config"), "x").unwrap();
@@ -1210,7 +1382,7 @@ pub mod tests {
             serde_json::json!({"total": 1000, "used": 400, "free": 600})
         );
         assert_eq!(rclone.about(&box_).await.unwrap_err().code, "rclone_failed");
-        let err = rclone.test(&box_).await.unwrap_err();
+        let err = rclone.test(&box_, "").await.unwrap_err();
         assert!(err.text.contains("access denied"), "{}", err.text);
         let absent = Rclone::new(
             "/nonexistent/rclone",

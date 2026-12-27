@@ -7,6 +7,10 @@
 //! that reads or a restore, goes first: the operations that wait to have the repository alone step aside.
 //! Not when all that they wait for is such reads, which end in some seconds: a script that reads again and
 //! again, each time before the last one has ended, would keep a prune from ever being made.
+//!
+//! While somebody takes files out of it (a restore, a download) the operations that share it go before those
+//! too: a download may be left halfway in a browser for days, and the backups would stand behind a prune that
+//! waits for its end.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
@@ -26,18 +30,33 @@ pub struct Turns {
     pub(super) lock: Arc<RwLock<()>>,
     /// How many wait that go first.
     first: watch::Sender<usize>,
-    /// How many of those that share it last.
-    lasting: Arc<AtomicUsize>,
+    /// Who shares it.
+    counts: Arc<Counts>,
     /// The operation that has it alone, 0 when none has.
     holder: Arc<AtomicI64>,
 }
 
+/// How many share a repository, but for the pages that read for some seconds.
+#[derive(Default)]
+struct Counts {
+    /// Those that last: an operation, a download.
+    lasting: AtomicUsize,
+    /// Of these, those that somebody waits for: a restore, a file that is prepared, a download.
+    taking: AtomicUsize,
+    /// Of these, the downloads straight from the page.
+    downloads: AtomicUsize,
+}
+
 /// A share of a repository, until it is dropped.
 pub struct Shared {
-    /// How many last, this one among them when it does.
-    lasting: Arc<AtomicUsize>,
-    /// Whether it lasts: an operation, a download. A page reads for some seconds.
+    /// Who shares it, this one among them when it lasts.
+    counts: Arc<Counts>,
+    /// Whether it went first: somebody waits for it.
+    first: bool,
+    /// Whether it lasts.
     lasts: bool,
+    /// Whether it is a download straight from the page.
+    is_download: bool,
     /// Let go after it.
     _lock: OwnedRwLockReadGuard<()>,
 }
@@ -48,9 +67,21 @@ impl Shared {
     pub fn that_lasts(mut self) -> Self {
         if !self.lasts {
             self.lasts = true;
-            self.lasting.fetch_add(1, Ordering::SeqCst);
+            self.counts.lasting.fetch_add(1, Ordering::SeqCst);
+            self.counts.taking.fetch_add(usize::from(self.first), Ordering::SeqCst);
         }
         self
+    }
+
+    /// It is a download straight from the page: it lasts as long as whoever takes it does.
+    #[must_use]
+    pub fn of_a_download(self) -> Self {
+        let mut shared = self.that_lasts();
+        if !shared.is_download {
+            shared.is_download = true;
+            shared.counts.downloads.fetch_add(1, Ordering::SeqCst);
+        }
+        shared
     }
 }
 
@@ -58,7 +89,11 @@ impl Drop for Shared {
     /// One less.
     fn drop(&mut self) {
         if self.lasts {
-            self.lasting.fetch_sub(1, Ordering::SeqCst);
+            self.counts.lasting.fetch_sub(1, Ordering::SeqCst);
+            self.counts.taking.fetch_sub(usize::from(self.first), Ordering::SeqCst);
+        }
+        if self.is_download {
+            self.counts.downloads.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -97,37 +132,55 @@ impl Default for Turns {
         Self {
             lock: Arc::default(),
             first: watch::channel(0).0,
-            lasting: Arc::default(),
+            counts: Arc::default(),
             holder: Arc::default(),
         }
     }
 }
 
 impl Turns {
-    /// A share, with its lock.
-    fn shared(&self, lock: OwnedRwLockReadGuard<()>) -> Shared {
+    /// A share, with its lock; first when somebody waits for it.
+    fn shared(&self, lock: OwnedRwLockReadGuard<()>, first: bool) -> Shared {
         Shared {
-            lasting: Arc::clone(&self.lasting),
+            counts: Arc::clone(&self.counts),
+            first,
             lasts: false,
+            is_download: false,
             _lock: lock,
         }
     }
 
-    /// Share it, in turn, for an operation.
+    /// Whether somebody downloads from it now, straight from the page.
+    pub fn is_downloaded(&self) -> bool {
+        self.counts.downloads.load(Ordering::SeqCst) > 0
+    }
+
+    /// Share it, for an operation: in turn, or before those that wait to have it alone while somebody takes files
+    /// out of it, which is what they wait for.
     pub async fn share(&self) -> Shared {
-        self.shared(Arc::clone(&self.lock).read_owned().await).that_lasts()
+        let lock = if self.counts.taking.load(Ordering::SeqCst) > 0 {
+            self.lock_first().await
+        } else {
+            Arc::clone(&self.lock).read_owned().await
+        };
+        self.shared(lock, false).that_lasts()
     }
 
     /// Share it before those that wait to have it alone, for what somebody waits for; one that has it alone
     /// already is waited for.
     pub async fn share_first(&self) -> Shared {
+        self.shared(self.lock_first().await, true)
+    }
+
+    /// The lock shared, before those that wait to have it alone.
+    async fn lock_first(&self) -> OwnedRwLockReadGuard<()> {
         let turn = || Arc::clone(&self.lock).read_owned();
         if let Ok(lock) = tokio::time::timeout(IN_TURN, turn()).await {
-            return self.shared(lock);
+            return lock;
         }
         self.first.send_modify(|count| *count += 1);
         let _first = First(&self.first);
-        self.shared(turn().await)
+        turn().await
     }
 
     /// Have it alone, for an operation, once nobody shares it; whoever goes first goes first, when what
@@ -139,7 +192,7 @@ impl Turns {
             let someone = async {
                 loop {
                     let _ = first.wait_for(|count| *count > 0).await;
-                    if self.lasting.load(Ordering::SeqCst) > 0 {
+                    if self.counts.lasting.load(Ordering::SeqCst) > 0 {
                         return;
                     }
                     let _ = first.changed().await;
@@ -155,7 +208,7 @@ impl Turns {
     /// Share it, for an operation, if it can be now, never before one that waits to have it alone.
     pub fn try_share(&self) -> Option<Shared> {
         let lock = Arc::clone(&self.lock).try_read_owned().ok()?;
-        Some(self.shared(lock).that_lasts())
+        Some(self.shared(lock, false).that_lasts())
     }
 
     /// Have it alone, for an operation, if nobody uses it now.
@@ -219,6 +272,31 @@ mod tests {
         assert!(soon(turns.share_first()).await.is_none());
         drop(one);
         assert!(soon(turns.share_first()).await.is_some());
+    }
+
+    /// While somebody takes files out of it, for as long as they like, the operations that share it go on, and do
+    /// not wait behind one that waits to have it alone. Once that is over they wait their turn again.
+    #[tokio::test]
+    async fn a_download_left_halfway_stops_no_backup() {
+        let turns = Arc::new(Turns::default());
+        let download = turns.share_first().await.of_a_download();
+        let prune = {
+            let turns = Arc::clone(&turns);
+            tokio::spawn(async move { turns.alone(5).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(turns.try_share().is_none(), "it is behind the prune");
+        let backup = soon(turns.share()).await.expect("it goes before the prune");
+        assert!(soon(turns.share()).await.is_some() && !prune.is_finished());
+        drop(download);
+        // Not for what that backup shares, or a prune would never be made where there is always one.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(soon(turns.share()).await.is_none());
+        drop(backup);
+        let alone = soon(prune).await.expect("its turn has come").unwrap();
+        assert_eq!(turns.holder(), Some(5));
+        drop(alone);
+        assert!(soon(turns.share()).await.is_some());
     }
 
     /// Reads that follow each other, each begun before the one before it ends, do not keep the turn from who

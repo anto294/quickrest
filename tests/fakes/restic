@@ -355,6 +355,22 @@ def main():
                 print("Fatal: unexpected HTTP response (403): 403 Forbidden", file=sys.stderr)
                 sys.exit(1)
         url = str(state / "rest" / urlparse(url[5:]).path.strip("/"))
+    if url.startswith("rclone:"):
+        # An rclone storage: a folder of FAKE_RESTIC_STATE named by the path alone. With a file makes-no-bucket
+        # there, its login may make no bucket, which rclone does for a new repository unless it is told not to;
+        # then the repository is made, or with words in the file it fails with them.
+        _, remote, path = url.split(":", 2)
+        state = Path(os.environ.get("FAKE_RESTIC_STATE", "."))
+        as_it_is = os.environ.get(f"RCLONE_CONFIG_{remote.upper()}_NO_CHECK_BUCKET") == "true"
+        refuses = state / "makes-no-bucket"
+        if command == "init" and refuses.exists() and as_it_is and refuses.read_text():
+            sys.exit(refuses.read_text())
+        if command == "init" and refuses.exists() and not as_it_is:
+            refused = "operation error S3: CreateBucket, https response error StatusCode: 403, RequestID: 1, HostID: x, api error AccessDenied: Access Denied"
+            print(f"rclone: 2026/01/01 00:00:00 ERROR : Create repo failed to Mkdir: {refused}", file=sys.stderr)
+            print(f"Fatal: create repository at {url} failed: unexpected HTTP response (500): 500 Internal Server Error", file=sys.stderr)
+            sys.exit(1)
+        url = str(state / "rclone" / path)
     rest = args[1:]
     opts, pos = options(rest)
     if command == "init":
@@ -367,6 +383,10 @@ def main():
         save(folder, {"keys": [new_key(password, {})], "snapshots": []})
         print(f"created restic repository 1234abcd at {url}")
         return
+    # With a file locks-stay in FAKE_RESTIC_STATE, no command can remove its own lock at its end.
+    if (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "locks-stay").exists():
+        print("Remove(<lock/1234abcd>) returned error, retrying after 43s: unexpected HTTP response (500): 500 Internal Server Error", file=sys.stderr)
+        print("error while unlocking: context canceled", file=sys.stderr)
     if command == "key":
         folder, data = load(url, password)
         key_command(folder, data, password, pos[0], opts, pos[1:])
@@ -376,9 +396,12 @@ def main():
     slow = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "cat-slow"
     if command == "cat" and slow.exists():
         time.sleep(float(slow.read_text()))
-    # With a file COMMAND-waits in FAKE_RESTIC_STATE, that command goes on once it is not there any more.
+    # With a file COMMAND-waits in FAKE_RESTIC_STATE, that command goes on once it is not there any more, and
+    # says what is in it first.
     waits = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / f"{command}-waits"
     until = time.monotonic() + 120
+    if waits.exists() and waits.read_text():
+        print(waits.read_text(), file=sys.stderr, flush=True)
     while waits.exists() and time.monotonic() < until:
         time.sleep(0.02)
     folder, data = load(url, password)
@@ -439,12 +462,18 @@ def main():
             snap["paths"] = ["/" + name]
             files, size = 1, len(content)
         closed = []
+        # With a file leaves-out in FAKE_RESTIC_STATE it takes nothing of the folders of --exclude; without it,
+        # all of them, as a version of before that asked for none.
+        leaves = (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "leaves-out").exists()
+        apart = tuple(f"{folder}/" for folder in opts.get("exclude", []) if leaves and folder.startswith("/"))
         for source in pos:
             # All of it before anything is copied: the repository may be among the files, and what a
             # copy writes there would be found and copied again, with no end where it is listed last.
             for root, _dirs, names in list(os.walk(source, onerror=closed.append)):
                 for name in names:
                     path = Path(root) / name
+                    if str(path).startswith(apart):
+                        continue
                     try:
                         content = path.read_bytes()
                     except OSError as err:

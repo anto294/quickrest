@@ -53,6 +53,9 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+    # Where SELinux is on (Fedora, RHEL and the like), without this the container can neither write
+    # ./config, and does not start, nor read your folders. Do not relabel those for it (:z, :Z).
+    # security_opt: [label=disable]
 # secrets:
 #   quickrest-secrets:
 #     file: ./quickrest-secrets.key

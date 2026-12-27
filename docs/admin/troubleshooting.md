@@ -49,6 +49,7 @@ the service, not the page. When they do not answer either, the service is down.
 |---|---|---|
 | `BACKUP_ROOTS` (or another root) is not set | nothing may be backed up (restored, stored locally) | set it in `/etc/quickrest/env` and restart |
 | *path* can be changed by others than root | QuickRest writes there as root, so that user could have it write anywhere | `chown root` and `chmod 755` the folder (and those above it) |
+| *path* cannot be written by the service | a restore over the files there fails: the disk is read-only, or it is `/etc`, `/usr` or `/boot`, which the packaged service keeps closed to itself | restore them [into a folder](../guide/restore.md#what-stays-closed) and move them by hand |
 | QuickRest does not run as root | it may not read everything it backs up | run the service as root (the packages do) |
 | The configuration could not be read | `config.json` is broken: nothing can be changed until it is fixed | restore a copy of the state (Settings → Configuration) or fix the file |
 | N parts of the configuration were dropped | parts that do not pass the checks were set aside | the log lists them; fix and save them again |
@@ -80,8 +81,12 @@ Other common cases:
 
 | Message | Fix |
 |---|---|
-| The repository is not where it should be | a disk not mounted? mount it and test again; an emptied folder? **Create the repository again** (the old snapshots are not brought back) |
+| The repository is not where it should be | a disk not mounted? mount it and test again; an emptied folder? **Create the repository again** (the old snapshots are not brought back). When the storage is lost and there is a copy, [let it take its place](#a-storage-that-is-lost) |
 | Testing a storage: the server does not answer, refuses the connection, or its name is not known | the message names the address tried: is the server on, does it listen on that port, is the name right? [The three cases](../guide/storages.md#test-it-the-green-dot) |
+| The server refused the login | the password or the key that the storage has is wrong, or was changed on the server: **Edit** the storage, write the new one and test it. A backup that waits for its next try is then made at once |
+| There is no share (or no bucket) with this name | the first folder of the plan's **Folder in the storage** has to be [a share of the server, or a bucket](../guide/storages.md#buckets-and-shares-the-first-folder) that is there |
+| The storage does not show this login what is at its top | so it is with [a key for one bucket](../guide/storages.md#a-key-for-one-bucket), and with a login kept to one folder: go on, and make the plan there |
+| The test took too long | the server is there and what was asked of it goes wrong again and again: between brackets is what it said last |
 | The disk or the share its folders are on is not mounted | mount it, and back up again; the older backups are all there ([what happens](../guide/plans.md#when-a-disk-is-not-mounted)) |
 | The service takes this sign-in no more (Google Drive, Dropbox…) | the access was withdrawn, or it ended: **Edit** the storage, **Sign in again** ([more](../guide/cloud-drives.md#when-it-does-not-work)) |
 | The Google Drive API is off in the project of your access | [turn it on](../guide/cloud-drives.md#3-turn-on-the-google-drive-api), and test again in some minutes |
@@ -94,6 +99,7 @@ Other common cases:
 | QuickRest cannot write its history | the disk that holds its configuration (`/var/lib/quickrest`) is full or read-only: no operation starts, and a notification says so once. Free some room: the scheduled backups missed meanwhile start by themselves within a minute (with **Make up a missed run** on, as it is unless changed) |
 | The history of the operations was damaged | `history.db` could not be read, as after a power cut or on a disk that is failing. QuickRest keeps it as `history.db.broken` and goes on with a new one: what is lost is the list of what ran, never a backup. Look at the health of that disk (`smartctl -a /dev/sda`), and at the plans once each has run |
 | Already queued or running | the same run is waiting or running: see Activity |
+| Waiting for a download from it to end | somebody downloads from that repository in the page, or left a download paused in the browser: a prune, a check or a deletion comes after it. The backups go on meanwhile, and a download that stands still for an hour ends by itself |
 | The repository is busy with an operation that needs it alone | a prune, a check or a console command is running on it: wait for its end, or stop it in Activity (a prune and a check are made again at their next time) |
 | The hook must be root's and not writable by others | `chown root:root` and `chmod 755` the hook and its folder ([rules](../guide/databases-snapshots-hooks.md#where-hooks-come-from)) |
 | This install cannot run a dump inside a Podman container | open Podman's socket: `sudo systemctl enable --now podman.socket` ([why](../guide/databases-snapshots-hooks.md#in-a-container)) |
@@ -107,6 +113,7 @@ Other common cases:
 | The backup is not complete | files that vanished or could not be read during the backup, or folders of the plan that are not there: the reason names the first ones, the log the others. While an older backup has such a folder, the retention removes nothing ([why](../guide/plans.md#when-a-disk-is-not-mounted)) |
 | The last backup lacks something that older ones may have, so nothing is removed | the retention was asked for while the last backup has no disk, folder or files that were there: put it right and back up again, or [say that it is so](../guide/plans.md#when-a-disk-is-not-mounted) |
 | The newest snapshot is dated later than now, so none was removed | the clock of the machine is wrong (`timedatectl`), or it was when that snapshot was made: the reason names both times. With the clock right, delete the snapshots dated so, on the plan's page or with `quickrest delete-snapshots`: until then each new backup would be older than they are, and the first to go |
+| `/config cannot be written by uid 0`, and the container does not start | where SELinux is on (Fedora, RHEL), add `label=disable` to its options ([why](../getting-started/install.md#container-docker-podman)). With another number, `user:` is in its options: give the folder to that user |
 | The system does not let QuickRest stop its own programs | a Podman container where AppArmor is on: take `no-new-privileges` out of its options and make it again; if it says so all the same, add `apparmor=unconfined` ([why](../getting-started/install.md#container-docker-podman)) |
 | A plan is late | its last scheduled run did not happen: QuickRest was stopped (a missed run is made when it starts again, with **Make up a missed run** on), the plan waited behind limits, or its disk was away |
 

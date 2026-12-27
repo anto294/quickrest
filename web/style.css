@@ -865,7 +865,11 @@ body.app.nav-collapsed {
   flex: 1;
 }
 
+/* The way back and a state, side by side: not a line of text with a link that its color alone tells. */
 .crumb {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
   font-size: 0.82rem;
 }
 
@@ -1285,7 +1289,12 @@ button.menu {
   flex-wrap: wrap;
 }
 
-.archives .break {
+.archives > li:last-child {
+  border-block-end: 0;
+}
+
+/* A path or a name on as many lines as it takes. */
+.break {
   overflow-wrap: anywhere;
 }
 
@@ -2021,16 +2030,16 @@ kbd {
   white-space: nowrap;
 }
 
-.changes {
+.file-counts {
   display: inline-flex;
   gap: 0.5rem;
 }
 
-.changes .ok {
+.file-counts .ok {
   color: var(--ok-text);
 }
 
-.changes .warn {
+.file-counts .warn {
   color: var(--warn-text);
 }
 
@@ -2379,7 +2388,6 @@ details > summary {
 
 .axis-labels {
   display: flex;
-  justify-content: space-between;
   color: var(--muted);
   font-size: 0.75rem;
   margin-top: 0.2rem;
@@ -2392,7 +2400,10 @@ details > summary {
   max-width: calc(50% - 0.4rem);
 }
 
+/* The last one keeps to the end by itself: the room before the first bar would have a share of a space
+   that is spread, and the first date would stand in the middle. */
 .axis-labels span:last-child {
+  margin-inline-start: auto;
   text-align: end;
 }
 
@@ -3591,6 +3602,14 @@ button.tag:hover {
   padding: 0.6rem;
   border: 1px solid var(--border);
   border-radius: var(--radius);
+}
+
+/* The name of a bucket goes up to 63 letters, with no place to break it. */
+.first-folder button {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
 }
 
 .restore-box {

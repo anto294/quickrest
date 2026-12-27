@@ -68,6 +68,11 @@ pub struct Provider {
     pub options: BTreeMap<String, Setting>,
     /// Whether a person signs in to it from the page (signin.rs).
     pub sign_in: bool,
+    /// What the first folder of an address on it is, when it is none to make as one likes, but one of
+    /// the things the service keeps its files in ("bucket", "container", "share"); else "".
+    pub first_folder: String,
+    /// The values that a new storage starts with, where they are not rclone's own.
+    pub presets: BTreeMap<String, String>,
 }
 
 // ---------------------------
@@ -82,6 +87,13 @@ impl Provider {
             .filter(|(n, o)| !o.secret || MADE_SECRET.contains(&n.as_str()))
             .map(|(n, _)| n.as_str())
             .collect()
+    }
+
+    /// Its option for a bucket or a container that is there: with it rclone takes that as it is, and does not
+    /// make it first. None for a kind without one.
+    pub fn there_already(&self) -> Option<&str> {
+        let named = ["no_check_bucket", "no_check_container"];
+        named.into_iter().find(|name| self.options.contains_key(*name))
     }
 
     /// The names of its secret options, and of those that may hold a secret (PROXIES).
@@ -112,6 +124,9 @@ struct FileProvider {
     /// Whether a person signs in to it from the page.
     #[serde(default)]
     sign_in: bool,
+    /// What its first folder is (Provider::first_folder).
+    #[serde(default)]
+    first_folder: String,
 }
 
 /// An option in the file.
@@ -125,6 +140,8 @@ struct FileOption {
     /// Whether rclone wants it obscured.
     #[serde(default)]
     obscure: bool,
+    /// What a new storage starts with (Provider::presets).
+    preset: Option<String>,
 }
 
 /// The backends by type, read once.
@@ -135,9 +152,13 @@ static PROVIDERS: LazyLock<BTreeMap<String, Provider>> = LazyLock::new(|| {
     for backend in file.providers {
         let mut provider = Provider {
             sign_in: backend.sign_in,
+            first_folder: backend.first_folder,
             ..Provider::default()
         };
         for option in backend.options {
+            if let Some(preset) = option.preset {
+                provider.presets.insert(option.name.clone(), preset);
+            }
             let entry = provider.options.entry(option.name).or_default();
             entry.secret |= option.secret;
             entry.obscure |= option.obscure;
@@ -175,6 +196,28 @@ pub fn obscured(kind: &str, name: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// What is deleted on a new storage is gone, wherever rclone can do so: in a trash it would go on taking
+    /// room. And a bucket as Google's page makes it takes what rclone writes in it.
+    #[test]
+    fn what_a_new_storage_starts_with() {
+        let mut gone = Vec::new();
+        for kind in kinds() {
+            let provider = find(kind).unwrap();
+            for (option, value) in [("hard_delete", "true"), ("use_trash", "false")] {
+                // On Backblaze B2 restic says it itself.
+                let wanted = provider.options.contains_key(option) && kind != "b2";
+                let preset = provider.presets.get(option).map(String::as_str);
+                assert_eq!(preset, wanted.then_some(value), "{kind}");
+                gone.extend(preset.map(|_| kind));
+            }
+        }
+        for kind in ["drive", "jottacloud", "mega", "onedrive", "pikpak", "yandex"] {
+            assert!(gone.contains(&kind), "{kind}: {gone:?}");
+        }
+        assert_eq!(find("gcs").unwrap().presets["bucket_policy_only"], "true");
+        assert!(find("s3").unwrap().presets.is_empty());
+    }
+
     #[test]
     fn backends_and_their_options() {
         let kinds = kinds();
@@ -197,6 +240,23 @@ mod tests {
         assert!(s3.secrets().contains(&"secret_access_key") && s3.secrets().contains(&"access_key_id"));
         assert!(obscured("sftp", "pass") && obscured("sftp", "key_file_pass") && !obscured("sftp", "key_pem"));
         assert!(!obscured("s3", "secret_access_key") && !obscured("nothing", "pass"));
+        // Where the first folder is one of the things the service keeps its files in.
+        let first = |kind: &str| find(kind).unwrap().first_folder.as_str();
+        assert_eq!(
+            ["s3", "b2", "azureblob", "smb"].map(first),
+            ["bucket", "bucket", "container", "share"]
+        );
+        assert_eq!(["sftp", "webdav", "drive", "azurefiles", "netstorage"].map(first), [""; 5]);
+        assert_eq!(
+            ["s3", "gcs", "azureblob", "b2", "smb"].map(|kind| find(kind).unwrap().there_already()),
+            [
+                Some("no_check_bucket"),
+                Some("no_check_bucket"),
+                Some("no_check_container"),
+                None,
+                None
+            ]
+        );
         // A proxy may be given in clear, or kept with its login.
         for kind in ["sftp", "ftp"] {
             let backend = find(kind).unwrap();

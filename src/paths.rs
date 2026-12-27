@@ -329,15 +329,16 @@ pub enum ProgramFault {
 ///
 /// The program and its folder must be root's and writable by root only, the program a
 /// regular executable file (not a link), so no other user of the host can put code there.
-/// When the core does not run as root (tests), the owner must be the current user.
+/// When the core does not run as root (tests, a container started as another user), they may be
+/// the current user's too.
 pub fn trusted_program(path: &Path) -> Result<(), ProgramFault> {
-    let owner = nix::unistd::geteuid().as_raw();
+    let trusted = [0, nix::unistd::geteuid().as_raw()];
     let folder = path.parent().unwrap_or(Path::new("/"));
     let (Ok(folder_info), Ok(info)) = (fs::symlink_metadata(folder), fs::symlink_metadata(path)) else {
         return Err(ProgramFault::Missing);
     };
     for item in [&folder_info, &info] {
-        if item.uid() != owner || item.permissions().mode() & 0o022 != 0 {
+        if !trusted.contains(&item.uid()) || item.permissions().mode() & 0o022 != 0 {
             return Err(ProgramFault::Unsafe);
         }
     }
@@ -897,6 +898,21 @@ mod tests {
         symlink("/", dir.path().join("up")).unwrap();
         let through = dir.path().join("up/tmp").to_string_lossy().into_owned();
         assert_eq!(check_local_repo(&through, &roots).unwrap_err().code, "repo_outside_roots");
+    }
+
+    /// A program of root's that root alone can change is as good for whoever the core runs as: in a container started
+    /// as another user the engine of the image is root's.
+    #[test]
+    fn the_programs_of_root_are_trusted() {
+        let roots = ["/usr/bin/bash", "/usr/bin/env", "/usr/bin/dash", "/usr/bin/busybox"];
+        let is_one = |path: &&str| fs::symlink_metadata(path).is_ok_and(|info| info.is_file() && info.uid() == 0);
+        let program = roots.into_iter().find(is_one).expect("a program of the system");
+        assert_eq!(trusted_program(Path::new(program)), Ok(()));
+        // One in a folder that others can write is nobody's.
+        let dir = tempfile::tempdir().unwrap();
+        fs::copy(program, dir.path().join("mine")).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(trusted_program(&dir.path().join("mine")), Err(ProgramFault::Unsafe));
     }
 
     #[test]

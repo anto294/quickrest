@@ -130,6 +130,7 @@ pub fn need(method: &Method, template: &str, path: &str) -> Need {
             | "/api/v1/repos/{repo}/diff"
             | "/api/v1/repos/{repo}/find"
             | "/api/v1/repos/{repo}/download"
+            | "/api/v1/archives"
             | "/api/v1/repos/{repo}/archives"
             | "/api/v1/repos/{repo}/archives/{archive}"
             | "/api/v1/restore/folders",

@@ -13,7 +13,7 @@
 //! that says what it is, written last: one without it was left halfway, by a power cut say, and goes
 //! at the next start. The folder is marked when it is first used, empty: one that holds other things,
 //! by a mistake in the environment, is refused, and nothing in it is touched. One on a share that is
-//! mounted after the start is read when it comes.
+//! mounted after the start, or that goes away for a while, is read when it comes.
 
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -107,9 +107,9 @@ pub struct Archives {
     folder: PathBuf,
     /// Each by its ID.
     ready: Mutex<BTreeMap<String, Archive>>,
-    /// Counts the times that they changed.
+    /// Counts the times that they changed, from the time of the start in milliseconds.
     revision: AtomicU64,
-    /// Whether the folder was not there when it was read.
+    /// Whether the folder was not there when it was last looked at.
     late: AtomicBool,
     /// One is written at a time: the room for the next is looked at once this one took its own.
     pub turn: tokio::sync::Mutex<()>,
@@ -122,17 +122,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Archives {
     /// Those of a folder, which is made when the first one is.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn new(folder: PathBuf) -> Self {
         Self {
             folder,
             ready: Mutex::default(),
-            revision: AtomicU64::default(),
+            revision: AtomicU64::new((crate::history::now() * 1000.0) as u64),
             late: AtomicBool::default(),
             turn: tokio::sync::Mutex::default(),
         }
     }
 
-    /// Another number whenever one was made or deleted.
+    /// Another number whenever one was made or deleted, and after a restart too: a page that was open meanwhile
+    /// would take the same number for the same files.
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::SeqCst)
     }
@@ -145,7 +147,7 @@ impl Archives {
     /// Read what is there, at the start, and take away what a stop left halfway: how many. Only the files of
     /// ours, by their names, and only in a folder that is marked.
     pub fn load(&self) -> usize {
-        let there = fs::symlink_metadata(self.folder.join(MARK)).is_ok();
+        let there = self.is_there();
         self.late.store(!there, Ordering::SeqCst);
         if !there {
             return 0;
@@ -231,6 +233,10 @@ impl Archives {
             self.load();
         }
         fs::set_permissions(&self.folder, fs::Permissions::from_mode(0o700)).map_err(invalid)?;
+        // Asked again: a disk that keeps no permissions takes them without a word.
+        if !is_closed(fs::metadata(&self.folder).map_err(invalid)?.permissions().mode()) {
+            return Err(PathError::new("downloads_open", &self.folder.to_string_lossy()));
+        }
         let id = crate::random::choice(ID_CHARS, ID_LENGTH);
         let path = self.at(&id, "part");
         let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path);
@@ -256,18 +262,57 @@ impl Archives {
         Ok(())
     }
 
-    /// Those of a repository, the last one made first.
-    pub fn of(&self, repo: &str) -> Vec<Archive> {
-        let mut found: Vec<Archive> = lock(&self.ready).values().filter(|one| one.repo == repo).cloned().collect();
+    /// All of them, the last one made first.
+    pub fn all(&self) -> Vec<Archive> {
+        let mut found: Vec<Archive> = lock(&self.ready).values().cloned().collect();
         found.sort_by(|a, b| b.made.total_cmp(&a.made));
         found
     }
 
-    /// One of a repository, and its file; one that is deleted meanwhile is read to its end all the same.
+    /// Those of a repository, the last one made first.
+    pub fn of(&self, repo: &str) -> Vec<Archive> {
+        let mut found = self.all();
+        found.retain(|one| one.repo == repo);
+        found
+    }
+
+    /// The one that is ready already of what is wanted: the same path of the same snapshot, in the same form. Its
+    /// time begins anew, for who asks now. None when there is none, or its file is not there.
+    pub fn again(&self, wanted: &Archive) -> Option<Archive> {
+        let what = |one: &Archive| (one.repo.clone(), one.snapshot.clone(), one.path.clone(), one.archive.clone());
+        let mut ready = lock(&self.ready);
+        let one = ready.values_mut().find(|one| what(one) == what(wanted))?;
+        self.read(&one.id)?;
+        let renewed = Archive {
+            made: wanted.made,
+            by: wanted.by.clone(),
+            ..one.clone()
+        };
+        let told = serde_json::to_vec(&renewed).ok()?;
+        write_atomic(&self.at(&one.id, "json"), &told).ok()?;
+        one.clone_from(&renewed);
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        Some(renewed)
+    }
+
+    /// One of a repository, and its file; one that is deleted meanwhile is read to its end all the same. One
+    /// whose file somebody took away by hand is not offered any more.
     pub fn open(&self, repo: &str, id: &str) -> Option<(Archive, File)> {
         let archive = lock(&self.ready).get(id).filter(|one| one.repo == repo).cloned()?;
-        let file = File::open(self.at(id, "data")).ok()?;
-        Some((archive, file))
+        match File::open(self.at(id, "data")) {
+            Ok(file) => Some((archive, file)),
+            Err(err) => {
+                if err.kind() == io::ErrorKind::NotFound && self.is_there() {
+                    let _ = self.delete(repo, id);
+                }
+                None
+            }
+        }
+    }
+
+    /// Whether the folder is there, and ours: a share may be away, with what is in it.
+    fn is_there(&self) -> bool {
+        fs::symlink_metadata(self.folder.join(MARK)).is_ok()
     }
 
     /// Delete one of a repository: what it was, None when there is none. Its file goes first: while it is
@@ -288,8 +333,15 @@ impl Archives {
     }
 
     /// Delete those whose time is over at now, kept for so many hours, and those of a repository that is not
-    /// there any more: what each was, or why it could not go.
+    /// there any more: what each was, or why it could not go. While their folder is away none is offered, nor
+    /// taken for deleted: they are read again when it comes back.
     pub fn expire(&self, now: f64, hours: i64, there: impl Fn(&str) -> bool) -> Vec<(Archive, io::Result<()>)> {
+        let any = !lock(&self.ready).is_empty();
+        if any && !self.is_there() {
+            lock(&self.ready).clear();
+            self.late.store(true, Ordering::SeqCst);
+            self.revision.fetch_add(1, Ordering::SeqCst);
+        }
         // In its turn: one that is being written is no half.
         if self.late.load(Ordering::SeqCst)
             && let Ok(_turn) = self.turn.try_lock()
@@ -308,6 +360,15 @@ impl Archives {
 }
 
 // ---------------------------
+//   is_closed
+// ---------------------------
+/// Whether a folder of this mode keeps everybody out but its owner. One on a FAT or exFAT disk, or on some shares,
+/// has the mode of the mount, whatever it is given.
+fn is_closed(mode: u32) -> bool {
+    mode.trailing_zeros() >= 6
+}
+
+// ---------------------------
 //   is_id
 // ---------------------------
 /// Whether a text may be the ID of one: it is part of a file's name.
@@ -316,12 +377,14 @@ pub fn is_id(text: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
+    //! Tests, and a file made ready for the tests of other modules.
+
     use super::*;
     use std::io::{Read as _, Write as _};
 
     /// One made ready at a time, with these bytes.
-    fn made(all: &Archives, repo: &str, bytes: &[u8], at: f64) -> Archive {
+    pub fn made(all: &Archives, repo: &str, bytes: &[u8], at: f64) -> Archive {
         let mut part = all.begin().unwrap();
         part.file.take().unwrap().write_all(bytes).unwrap();
         let archive = Archive {
@@ -368,9 +431,13 @@ mod tests {
         for name in files(&folder) {
             assert_eq!(mode(&folder.join(&name)), 0o600, "{name}");
         }
+        assert!(is_closed(mode(&folder)) && ![0o777, 0o701, 0o750, 0o704].into_iter().any(is_closed));
         assert!(all.open("r2", &first.id).is_none() && all.open("r1", "../../etc/passwd").is_none());
+        std::thread::sleep(std::time::Duration::from_millis(50));
         let again = Archives::new(folder);
         assert_eq!(again.load(), 0);
+        // No number of before comes back, or a page that is open would not read them again.
+        assert!(again.revision() > all.revision());
         let (told, mut file) = again.open("r1", &last.id).unwrap();
         let mut read = String::new();
         // Deleted while somebody takes it: they have it whole.
@@ -473,6 +540,86 @@ mod tests {
         let all = Archives::new(place);
         all.load();
         assert_eq!(all.expire(24.0 * 3600.0, 24, |_| true).len(), 1);
+    }
+
+    /// Asked for again, one that is ready is not made again: its time begins anew, for who asks now, and so it is
+    /// at the next start. Another snapshot, path or form is another file.
+    #[test]
+    fn the_same_is_not_made_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let all = Archives::new(dir.path().join("downloads"));
+        let one = made(&all, "r1", b"one", 100.0);
+        let told = all.revision();
+        let wanted = Archive {
+            id: String::new(),
+            size: 0,
+            made: 5000.0,
+            by: "bob".into(),
+            ..one.clone()
+        };
+        for other in [
+            Archive {
+                repo: "r2".into(),
+                ..wanted.clone()
+            },
+            Archive {
+                snapshot: "ffff0000".into(),
+                ..wanted.clone()
+            },
+            Archive {
+                path: "/srv".into(),
+                ..wanted.clone()
+            },
+            Archive {
+                archive: "tar".into(),
+                ..wanted.clone()
+            },
+        ] {
+            assert_eq!(all.again(&other), None);
+        }
+        assert_eq!(all.revision(), told);
+        let renewed = Archive {
+            made: 5000.0,
+            by: "bob".into(),
+            ..one.clone()
+        };
+        assert_eq!(all.again(&wanted), Some(renewed.clone()));
+        assert_ne!(all.revision(), told);
+        let again = Archives::new(all.folder().to_path_buf());
+        again.load();
+        assert_eq!(again.of("r1"), [renewed]);
+        // Its file was taken away by hand: it is made anew.
+        fs::remove_file(all.folder().join(format!("{}.data", one.id))).unwrap();
+        assert_eq!(all.again(&wanted), None);
+    }
+
+    /// What somebody takes away by hand is not offered any more. A folder that goes away, with its share, takes
+    /// them all off the list and brings them back: none is taken for deleted while nobody can delete it.
+    #[test]
+    fn what_goes_away_is_not_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (place, away) = (dir.path().join("downloads"), dir.path().join("away"));
+        let all = Archives::new(place.clone());
+        let (first, second) = (made(&all, "r1", b"one", 0.0), made(&all, "r1", b"two", 1.0));
+        fs::remove_file(place.join(format!("{}.data", first.id))).unwrap();
+        assert!(all.open("r1", &first.id).is_none());
+        assert_eq!(all.of("r1"), std::slice::from_ref(&second));
+        assert_eq!(files(&place).len(), 2, "nothing of it is left");
+        fs::rename(&place, &away).unwrap();
+        assert!(all.open("r1", &second.id).is_none());
+        // Its time is over meanwhile.
+        let late = 24.0 * 3600.0 + 60.0;
+        assert_eq!(all.expire(late, 24, |_| true).len(), 0);
+        assert!(all.of("r1").is_empty());
+        fs::rename(&away, &place).unwrap();
+        assert_eq!(all.expire(60.0, 24, |_| true).len(), 0);
+        assert_eq!(all.all(), std::slice::from_ref(&second));
+        assert_eq!(all.expire(late, 24, |_| true).len(), 1);
+        assert!(files(&place).is_empty());
+        // Taken away for good, another folder is made for the next one.
+        fs::remove_dir_all(&place).unwrap();
+        drop(all.begin().unwrap());
+        assert!(place.is_dir());
     }
 
     /// Once they are kept elsewhere, what is still in the folder of before goes, and the folder with it: not when

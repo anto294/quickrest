@@ -22,7 +22,7 @@ which when they do. A sample file with comments: [packaging/env.example](../../p
 | `CONFIG_DIR` | `/config` (packages: `/var/lib/quickrest`) | configuration, secrets, history, cache, copies of the state |
 | `HOOKS_DIR` | `hooks/` in `CONFIG_DIR` | programs a plan may run before or after a backup, or a restore in place (root's, not writable by others) |
 | `STAGING_DIR` | `staging/` in `CONFIG_DIR` | local copies of the storage folders that plans back up (as large as those folders; give it a folder of its own) |
-| `DOWNLOADS_DIR` | `downloads/` in `CONFIG_DIR` | files [prepared for download](../guide/restore.md#download-at-once-or-prepared-first), in clear until they are deleted (as large as what is downloaded; a folder of its own, on a disk with room). When you set it, what was ready in `CONFIG_DIR` is deleted at the next start; when you change it later, delete what is in the folder of before |
+| `DOWNLOADS_DIR` | `downloads/` in `CONFIG_DIR` | files [prepared for download](../guide/restore.md#download-at-once-or-prepared-first), in clear until they are deleted (as large as what is downloaded; a folder of its own, on a disk with room; one that others can read, as on a FAT or exFAT disk mounted for everybody, is refused). When you set it, what was ready in `CONFIG_DIR` is deleted at the next start; when you change it later, delete what is in the folder of before |
 | `CACHE_DIR` | `cache/` in `CONFIG_DIR` | restic's cache |
 | `RESTIC_HOME` | `home/` in `CONFIG_DIR` | the home of restic, rclone and ssh (`known_hosts` for the SFTP storages without a host key of their own) |
 | `ENGINE_BIN` | `quickrest-engine` next to `quickrest` (packages: `/usr/libexec/quickrest/quickrest-engine`) | the engine: an absolute path, root's |

@@ -108,7 +108,10 @@ sudo quickrest delete-plan Documents
 - **A new plan is as the page proposes it**, but for what is written: every night at three; 7
   daily, 4 weekly and 12 monthly snapshots kept; its repository pruned and a restore tested every
   week, and checked every month. It goes on the storage there is when there is only one, in a
-  folder named after the plan. The [global key](../getting-started/concepts.md#keys) must be set.
+  folder named after the plan; where that has to be in
+  [a bucket or a share](../guide/storages.md#buckets-and-shares-the-first-folder), in the one that the
+  other plans use, or the only one there is: else `path=my-bucket/documents` says which. The
+  [global key](../getting-started/concepts.md#keys) must be set.
 - **The fields** have the names of the page's documents, as in the
   [configuration as code](../admin/config-as-code.md#the-file): `quickrest plan PLAN --all` shows
   them. One badly written is refused, with the one it may be.
@@ -124,7 +127,8 @@ sudo quickrest delete-plan Documents
 - **Yes or no** is written `yes` or `no`; a schedule is a cron expression, in quotes.
 - **A storage** is a folder of this machine (`location=/folder`), a REST server
   (`location=https://...`) or one of rclone's kinds (`kind=sftp`), whose options have rclone's
-  names: `options.host=nas.example.com`.
+  names: `options.host=nas.example.com`. A new one starts with the options that the page starts it with, so
+  that [what a prune deletes](../guide/storages.md#what-a-prune-deletes) is gone.
 - Each one saved is tested, as in the page: what cannot be used is said, and the exit code is 3; so
   it is for a plan with a folder that is a link, of which a backup would have the link alone.
 
@@ -194,15 +198,15 @@ What the page asks the password again for, a command asks too, on the terminal:
 | `quickrest restore PLAN PATH... --in-place` | puts files back where they were, inside [`RESTORE_INPLACE_ROOTS`](../guide/restore.md); `--existing` says what to do with a file that is there (`keep` unless set, `newer`, `replace`, `rollback`), `--backup-first` backs the plan up before, `--without-disk` writes also where [the disk is not mounted](../guide/restore.md#when-the-disk-is-not-mounted). `--preview` asks nothing |
 | `quickrest restic PLAN COMMAND...` | a command of restic, as the console of the page takes it; one that only reads asks nothing |
 | `quickrest adopt PLAN` | makes the snapshots of an imported repository [the plan's](../guide/restore.md#make-imported-snapshots-the-plans) |
-| `quickrest maintain PLAN login.NAME=VALUE...` | the retention and a prune on an [append-only storage](../guide/storages.md#append-only-storages-ransomware-protection), with a login that may delete |
+| `quickrest maintain PLAN login.NAME=VALUE...` | the retention and a prune on an [append-only storage](../guide/storages.md#append-only-storages-ransomware-protection), with a login that may delete. `--address URL` names another address of the server for it; `--no-retention` and `--no-prune` leave one of the two out |
 | `quickrest key [PLAN]` | shows the global key, or that of a plan's repository |
 | `quickrest change-key [PLAN]` | makes the first global key, or with `--yes` changes the one there is; for a plan, gives its repository a key of its own, or with `--global` the global one. A key made here is shown once. For a repository [brought back without its key](../admin/keys-and-recovery.md#bring-a-configuration-back), `--new @FILE` enters it |
 | `quickrest recovery-kit FILE` | writes the [recovery kit](../admin/keys-and-recovery.md) in a new file. Once it is away from this machine, `--saved FILE` says so |
 | `quickrest config restore NAME` | goes back to a copy of the state (`--history`: with its history) |
 | `quickrest config delete-copy NAME` | deletes a copy |
-| `quickrest config seal FILE` | writes the whole state in a new file, sealed with a passphrase, for another install |
-| `quickrest config import FILE` | brings in the state of such a file |
-| `quickrest config recover KIT` | after a machine is lost, on a new install: every plan, storage and key again, with the file of the recovery kit; or with a storage that is here and the global key, `quickrest config recover STORAGE FOLDER`. `--paused` leaves the schedules off. See [Bring a configuration back](../admin/keys-and-recovery.md#bring-a-configuration-back) |
+| `quickrest config seal FILE` | writes the whole state in a new file, sealed with a passphrase, for another install; with `--copy NAME`, that of a copy. The passphrase is asked, or taken from `--passphrase @FILE` |
+| `quickrest config import FILE` | brings in the state of such a file, with its passphrase as above |
+| `quickrest config recover KIT` | after a machine is lost, on a new install: every plan, storage and key again, with the file of the recovery kit; or with a storage that is here and the global key, `quickrest config recover STORAGE FOLDER` (the key is asked, or taken from `--key @FILE`). `--paused` leaves the schedules off. See [Bring a configuration back](../admin/keys-and-recovery.md#bring-a-configuration-back) |
 | `quickrest install-update` | installs the newest release, as **Update now** does |
 
 - **Who**: the main account, or the person of `--as NAME`. It counts as theirs: their roles, their
@@ -232,7 +236,7 @@ What the page asks the password again for, a command asks too, on the terminal:
 | `quickrest add-token NAME roles=ROLE,...` | makes one, shown once; it ends in 90 days unless `days=N` or `days=never`, and `plans=PLAN` keeps it to a plan |
 | `quickrest delete-token TOKEN` | revokes one, by its ID or its name |
 | `quickrest approvals` | with four eyes on, the requests that wait |
-| `quickrest approve REQUEST`, `quickrest deny REQUEST` | decides one, as another admin than who asked: `--as NAME` |
+| `quickrest approve REQUEST`, `quickrest deny REQUEST` | decides one, as another admin than who asked: `--as NAME`; `--note TEXT` says why it is denied |
 
 Looking asks nothing, since root has the files of the accounts anyway. Every change asks for
 [the password of an admin](#with-the-password-of-an-admin). With four eyes on, a person's password

@@ -217,6 +217,10 @@ async fn a_copy_takes_the_place_of_the_repository() {
     refused("disk", "this plan has no copy on \"disk\". Its copies:").await;
     refused("far", "This copy has no snapshot of the plan yet: back the plan up first.").await;
     bench.ok(&["backup", "Data"]).await;
+    // After a first backup the recovery keys are given, by operations of their own: until then the plan is in use.
+    while bench.core.parts.engine.active_count() > 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(
         bench.ok(&["use-copy", "data", "FAR"]).await,
         "From now on Data backs up on far, in copy, with every snapshot that was copied there.\n\
@@ -1390,6 +1394,10 @@ fn answers_in_words() {
     assert!(line.chars().count() <= 78 && line.ends_with("..."), "{line}");
     let line = show::progress(&op, &Names { config: Value::Null });
     assert_eq!(line, "Backup #7 of p: Backing up, 46%, 1.5 KiB of 3 GiB, 1h 1m left");
+    let zip = json!({"id": 8, "kind": "archive", "repo": "p", "status": "running", "progress": {
+        "phase": "archive", "bytes_done": 1536, "from_bytes": 3_221_225_472_u64}});
+    let line = show::progress(&zip, &Names { config: Value::Null });
+    assert!(line.ends_with(": Writing the file, 1.5 KiB, from 3 GiB of files"), "{line}");
     let name = show::restore_name("Été à la mer / 2026 with a name that goes on");
     assert!(
         name.starts_with("restore-t-la-mer-2026-with-a-n") && crate::paths::restore_name(&name),
@@ -1604,6 +1612,12 @@ async fn calendar_report_and_system() {
         let line = told.lines().find_map(|line| line.trim().strip_prefix("Proxy:")).unwrap();
         assert_eq!(line.trim(), said, "{told}");
     }
+    // What each folder is for, in words.
+    let uses = ["config", "staging", "downloads", "repo", "restore"];
+    let folders: Vec<Value> = uses.map(|one| json!({"use": one, "path": format!("/srv/{one}")})).to_vec();
+    let told = show::system(&json!({"disks": [{"free": 1, "total": 2, "folders": folders}]}));
+    assert!(!told.contains("system.use"), "{told}");
+    assert!(told.contains("Files prepared for download  /srv/downloads\n"), "{told}");
     for (wrong, says) in [
         (&["calendar", "--days", "63"][..], "from 1 to 62"),
         (&["report", "--days", "366"], "from 1 to 365"),
@@ -2422,6 +2436,25 @@ async fn the_keys_of_a_server_from_the_terminal() {
     assert_eq!(kept(), "");
 }
 
+/// A new storage starts as the page starts it: what is deleted there is gone, unless the command says otherwise.
+#[tokio::test]
+async fn a_new_storage_starts_as_in_the_page() {
+    let bench = Bench::new().await;
+    std::fs::write(bench.path("password"), "a-made-up-one").unwrap();
+    let password = format!("secrets.pass=@{}", bench.path("password"));
+    let made = async |name: &str, more: &[&str]| {
+        let words = [&["add-storage", name, "kind=mega", "options.user=me", &password], more].concat();
+        bench.run(&words).await;
+        let config = bench.core.parts.store.config();
+        let storage = config.storages.iter().find(|storage| storage.name == name);
+        storage.expect(name).options.get("hard_delete").cloned()
+    };
+    assert_eq!(made("Cloud", &[]).await.as_deref(), Some("true"));
+    assert_eq!(made("Kept", &["options.hard_delete=false"]).await.as_deref(), Some("false"));
+    let shown = bench.ok(&["storage", "Cloud"]).await;
+    assert!(shown.contains("options.hard_delete=true\n"), "{shown}");
+}
+
 /// What a command may not change, and what it says to who tries.
 #[tokio::test]
 async fn a_plan_a_command_may_not_change() {
@@ -2523,6 +2556,80 @@ fn who_uses_a_storage_and_what_failed() {
         assert_eq!(more.is_empty(), here.is_empty(), "{told}");
         assert!(more.ends_with(here), "{told}");
     }
+    // With what it said, the log is not to be opened.
+    let said = json!({"state": "failed", "code": "rclone_failed", "params": {"text": "no such thing"}});
+    let words = format!("{} (no such thing)", text("error.rclone_failed", &[]));
+    assert_eq!(show::test_failure(&said).unwrap(), words);
+}
+
+/// On a storage where the first folder is a bucket or a share, a new plan goes in one: in that of the plans
+/// that are there, else in the only one, else the command has to say which. So does a copy.
+#[tokio::test]
+async fn a_new_plan_goes_in_a_bucket_or_a_share() {
+    let bench = Bench::new().await;
+    let docs = format!("paths={}", bench.path("data/docs"));
+    let s3 = |name: &str, tops: &str| {
+        let endpoint = format!("options.endpoint=https://{tops}.lan");
+        [
+            "add-storage".to_string(),
+            name.to_string(),
+            "kind=s3".into(),
+            "options.provider=Other".into(),
+            endpoint,
+        ]
+    };
+    for (name, tops) in [("One", "tops-backups"), ("Two", "tops-home-work"), ("Closed", "closed-mine")] {
+        let line = s3(name, tops);
+        bench.run(&line.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    }
+    let share = [
+        "add-storage",
+        "Share",
+        "kind=smb",
+        "options.host=tops-media.lan",
+        "options.user=u",
+    ];
+    bench.ok(&share).await;
+    let paths = async |line: &[&str]| -> Vec<String> {
+        let made = bench.json(&[line, &[docs.as_str(), "--json"]].concat()).await["plan"].clone();
+        let copies = made["replicas"].as_array().cloned().unwrap_or_default();
+        std::iter::once(&made)
+            .chain(&copies)
+            .map(|place| place["path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    // The only one there is; the copy in its own.
+    assert_eq!(
+        paths(&["add-plan", "My papers", "storage=One", "replicas=Share", "replicas=disk"]).await,
+        ["backups/My-papers", "media/My-papers", "My-papers"]
+    );
+    // Of two, somebody says which; from then on it is the one that the plans use.
+    for (storage, has) in [("Two", "\nIt has: home, work"), ("Closed", "")] {
+        let (code, _, err) = bench
+            .run(&["add-plan", "Letters", &docs, &format!("storage={storage}")])
+            .await;
+        let said = format!(
+            "on {storage} the first folder is the bucket, which has to be there already: path=my-bucket/Letters{has}\n"
+        );
+        assert_eq!((code, err), (1, format!("quickrest: {said}")));
+    }
+    let (_, _, err) = bench
+        .run(&["add-plan", "Letters", &docs, "storage=One", "replicas=Two"])
+        .await;
+    assert!(
+        err.contains("already: replicas=Two:my-bucket/Letters\nIt has: home, work"),
+        "{err}"
+    );
+    assert_eq!(
+        paths(&["add-plan", "Letters", "storage=Two", "path=work/letters", "replicas=One"]).await,
+        ["work/letters", "backups/letters"]
+    );
+    assert_eq!(paths(&["add-plan", "Bills", "storage=Two"]).await, ["work/Bills"]);
+    // What is written stays as it is.
+    assert_eq!(
+        paths(&["add-plan", "Else", "storage=One", "path=backups/a/b", "replicas=Two:home/c"]).await,
+        ["backups/a/b", "home/c"]
+    );
 }
 
 /// Where the backups have no key yet, making a plan says how to set one.

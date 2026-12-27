@@ -170,6 +170,10 @@ safest for a backup, they can only be restored into `/restore`.
 - **Allowed networks:** with rootless Docker or Docker Desktop every client has the address
   of Docker's own gateway, a private one: limit who reaches the port by publishing it on one
   address (`"192.168.1.10:28470:28470"`) or with a firewall.
+- **Where SELinux is on** (Fedora, RHEL, Rocky, Alma), Podman needs one option more, `security_opt:
+  [label=disable]`. Without it the container can neither write its own folders, and does not start, nor
+  read yours. Do not relabel them for it (`:z`, `:Z`): `/home` and `/etc` are the system's too, and it would
+  no longer find its way in them. Docker needs it only when its daemon has SELinux on.
 - **No `no-new-privileges`:** do not add it. QuickRest gives up new privileges by itself, for
   all that it starts. As an option of the container it does harm with Podman where AppArmor is on
   (Debian, Ubuntu): the system refuses QuickRest the signals to its own programs, so **Cancel** has no
@@ -359,13 +363,12 @@ The packaged unit runs the core as root inside a systemd sandbox: no new privile
 capabilities to read and restore files (`CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE`,
 `CAP_CHOWN`, `CAP_FOWNER`, `CAP_FSETID`, `CAP_SETUID`, `CAP_SETGID`, `CAP_KILL`),
 `ProtectSystem=full`, `PrivateTmp`, `PrivateDevices`, no namespaces, only Unix and IP
-sockets. `systemd-analyze security quickrest` rates it about 4.3, "OK". Two features need
-more and are off until you add a drop-in:
+sockets. `systemd-analyze security quickrest` rates it about 4.3, "OK".
 
-- backups from ZFS or btrfs snapshots: see
-  [Databases, snapshots, hooks](../guide/databases-snapshots-hooks.md#filesystem-snapshots-zfs-btrfs);
-- `podman exec` for database dumps is not allowed at all: reach the database by its port or
-  socket instead.
+- Backups from ZFS or btrfs snapshots need more, and are off until you
+  [add a drop-in](../guide/databases-snapshots-hooks.md#allow-it).
+- `podman exec` is not allowed at all: the dump of a database in a Podman container goes
+  [through Podman's socket](../guide/databases-snapshots-hooks.md#in-a-container).
 
 ## Next
 

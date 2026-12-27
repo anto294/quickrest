@@ -3,8 +3,8 @@
 //! settings.notify_on: "failure" sends the operations that failed or ended with a warning,
 //! "always" those that succeeded too, "never" nothing. The operations are those that run with
 //! nobody watching, or that people wait for (NOTIFIED_KINDS): backups, retention (the delayed
-//! deletions run by themselves), prunes, checks, restore tests, restores, maintenance. The
-//! texts are the notify.* keys of web/i18n/<lang>.json, the same files the page uses,
+//! deletions run by themselves), prunes, checks, restore tests, restores, the files prepared for
+//! download, maintenance. The texts are the notify.* keys of web/i18n/<lang>.json, the same files the page uses,
 //! embedded in the binary. Messages go through a queue of at most QUEUE_SIZE to one sender
 //! task, so an operation never waits for the server; a message that cannot be sent is
 //! logged, never raised, and tried again for a day (deliver).
@@ -21,7 +21,7 @@ use crate::assets;
 use crate::config::LANGUAGES;
 use crate::consts::SOURCE_ALERTS;
 use crate::email::{self, Email};
-use crate::engine::{BACKUP, CHECK, CUTS, FORGET, MAINTAIN, Operation, PRUNE, RESTORE, VERIFY};
+use crate::engine::{ARCHIVE, BACKUP, CHECK, CUTS, FORGET, MAINTAIN, Operation, PRUNE, RESTORE, VERIFY};
 use crate::history::{FAILED, History, Record, SUCCESS, WARNING};
 use crate::notify::{self, NOTIFY_UNANSWERED, NotifyError};
 use crate::procs::{LogBuffer, lock};
@@ -33,7 +33,7 @@ const SUMMARY_DAYS: i64 = 7;
 pub const QUEUE_SIZE: usize = 100;
 /// The kinds of operations notified: those a schedule runs with nobody watching (a restore
 /// test that fails is the news it exists for) and those people wait for.
-pub const NOTIFIED_KINDS: &[&str] = &[BACKUP, FORGET, PRUNE, CHECK, VERIFY, RESTORE, MAINTAIN];
+pub const NOTIFIED_KINDS: &[&str] = &[BACKUP, FORGET, PRUNE, CHECK, VERIFY, RESTORE, ARCHIVE, MAINTAIN];
 /// How long stop waits for the message being sent.
 const STOP_WAIT: Duration = Duration::from_secs(15);
 /// When a message that could not be sent is tried again: after each of these, then every last one.
@@ -102,13 +102,14 @@ fn counted(table: &HashMap<String, String>, key: &str, count: u64) -> String {
 // ---------------------------
 //   message
 // ---------------------------
-/// The text of the notification of an operation that ended.
+/// The text of the notification of an operation that ended: that of its kind, when it has one of its own.
 pub fn message(kind: &str, status: &str, error_code: Option<&str>, error: Option<&str>, name: &str, language: &str) -> String {
     let table = texts(language);
-    let kind = table.get(&format!("kind.{kind}")).map_or(kind, String::as_str);
     let template = table
-        .get(&format!("notify.{status}"))
+        .get(&format!("notify.{status}_{kind}"))
+        .or_else(|| table.get(&format!("notify.{status}")))
         .map_or("{kind} {name}: {status} {error}", String::as_str);
+    let kind = table.get(&format!("kind.{kind}")).map_or(kind, String::as_str);
     let error = error_code.map_or(String::new(), |code| {
         table
             .get(&format!("error.{code}"))
@@ -407,15 +408,20 @@ impl Notifier {
         })
     }
 
-    /// The name shown for an operation: its plan's, else its repository's.
+    /// The name shown for an operation: its plan's, else its repository's; before it, for a file prepared for
+    /// download, which one.
     fn name_of(&self, op: &Operation) -> String {
         let config = self.store.config();
-        op.plan
+        let name = op
+            .plan
             .as_deref()
             .and_then(|id| config.plan(id))
             .map(|p| p.name.clone())
             .or_else(|| config.repo(&op.repo).map(|r| r.name.clone()))
-            .unwrap_or_else(|| op.repo.clone())
+            .unwrap_or_else(|| op.repo.clone());
+        let summary = op.row().summary.filter(|_| op.kind == ARCHIVE);
+        let path = summary.as_ref().and_then(|summary| summary["path"].as_str());
+        path.map_or_else(|| name.clone(), |path| format!("{path} ({name})"))
     }
 
     /// An operation ended: queue its message when the settings ask for it. Never fails, never waits.
@@ -532,7 +538,7 @@ impl Notifier {
     }
 
     /// An operation that a restart stopped and that does not go on (Engine::resume): a restore, that looks
-    /// as if it had ended, or a backup stopped too many times in a row.
+    /// as if it had ended, or a backup or a file prepared for download that was stopped too many times.
     pub fn left(&self, old: &Record) {
         let config = self.store.config();
         let plan = old.row.plan.as_deref().and_then(|id| config.plan(id)).map(|plan| &plan.name);
@@ -543,6 +549,9 @@ impl Notifier {
             let place = told("target").and_then(Value::as_str);
             let name = place.map_or_else(|| name.clone(), |place| format!("{name} ({place})"));
             self.alarm("notify.restore_interrupted", &[("{name}", &name)]);
+        } else if old.row.kind == ARCHIVE {
+            let path = told("path").and_then(Value::as_str).unwrap_or_default();
+            self.alarm("notify.archive_given_up", &[("{path}", path), ("{name}", &name)]);
         } else {
             let times = told(CUTS).and_then(Value::as_u64).unwrap_or(0) + 1;
             let values = [("{name}", name.as_str()), ("{count}", &times.to_string())];
@@ -731,6 +740,15 @@ mod tests {
             "QuickRest: Prune Main failed: locked"
         );
         assert_eq!(message("odd", "odd", None, None, "N", "it"), "odd N: odd");
+        assert_eq!(
+            message(ARCHIVE, SUCCESS, None, None, "/srv/photos (Docs)", "en"),
+            "QuickRest: /srv/photos (Docs) is ready to download."
+        );
+        let failed = message(ARCHIVE, FAILED, Some("path_missing"), None, "/srv/photos (Docs)", "en");
+        assert!(
+            failed.starts_with("QuickRest: /srv/photos (Docs) was not made ready to download: This path"),
+            "{failed}"
+        );
         assert_eq!(named("", "text".into()), "text");
         assert_eq!(named("Office", "text".into()), "[Office] text");
         assert_eq!(
@@ -985,6 +1003,8 @@ mod tests {
             urgent && text.contains("stopped the restore of Main (/srv/restore/x): what it had"),
             "{text}"
         );
+        let (text, urgent) = old(ARCHIVE, json!({"path": "/srv/photos", "resumes": 3})).unwrap();
+        assert!(urgent && text.contains("/srv/photos") && !text.contains('{'), "{text}");
         let (text, _) = old(RESTORE, json!({})).unwrap();
         assert!(text.contains("stopped the restore of Main: what it had"), "{text}");
         let (text, _) = old(BACKUP, json!({"resumes": 9, "cuts": 3})).unwrap();
@@ -1051,10 +1071,18 @@ mod tests {
         test.finished().await;
         assert_eq!(test.status(), FAILED);
         notifier.done(&test);
+        // So is a file that could not be prepared for download: who waits for it may have closed the page.
+        engine.set_archives(Arc::new(crate::archives::Archives::new(dir.path().join("downloads"))));
+        let wanted = json!({"snapshot": "latest", "path": "/srv", "archive": "zip"});
+        let file = engine.submit(ARCHIVE, &repo.id, None, "manual", wanted).await.unwrap();
+        file.finished().await;
+        assert_eq!(file.status(), FAILED);
+        notifier.done(&file);
         notifier.summary(Arc::clone(&engine.history)).await;
         notifier.objective("Main", 24, &breach);
         notifier.deletions("Main", 2, 0);
         assert_eq!(notifier.name_of(&failed), "Main");
+        assert_eq!(notifier.name_of(&file), "/srv (Main)");
         assert!(notifier.test().await.is_err());
         notifier.stop().await;
         let mut lines: Vec<String> = logs
@@ -1063,8 +1091,8 @@ mod tests {
             .filter(|l| l.source == SOURCE_ALERTS)
             .map(|l| l.text)
             .collect();
-        assert_eq!(lines.len(), 7, "{lines:?}");
-        assert!(lines.pop().is_some_and(|l| l.contains("lost with this stop: 5")), "{lines:?}");
+        assert_eq!(lines.len(), 8, "{lines:?}");
+        assert!(lines.pop().is_some_and(|l| l.contains("lost with this stop: 6")), "{lines:?}");
         assert_eq!(lines.iter().filter(|l| l.starts_with("Summary")).count(), 1, "{lines:?}");
         assert!(
             lines

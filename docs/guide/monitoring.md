@@ -11,24 +11,26 @@ The first page. From top to bottom:
 - **The headline**: "Everything is protected", or what is wrong first (errors found in the backups, a
   backup failing, a plan late, one with no backup yet, a check or a restore test that could not be
   made, a last backup that ended with a warning, a plan paused), with "N of M plans on time" and how
-  many were restored in a test lately.
+  many were restored in a test lately; beside it the bytes protected, the success rate over 90 days and
+  the next run.
 - **Needs attention**: problems to act on (a storage full soon, a plan out of its objective,
   snapshots waiting to be deleted, approvals waiting, a newer release, a configuration as code
   refused).
 - **Make the backups safe**: the checklist of the [first steps](../getting-started/first-steps.md#the-checklist),
   until done.
-- Figures: plans protected, success rate over 90 days, the next run.
-- **Running now** and **Next 24 hours**.
-- **Plans**: each plan's state, last backup, size, when a restore was last tested, and its last
-  days as a row of squares (one a day, colored by its worst backup). A plan is **Late** when a
-  run was due more than three hours ago and was not made; a schedule just changed counts from
-  its change on. It is **Errors found** when the last check, or the last restore test, of its
+- **Running now**, and **Ready to download** when there are files
+  [prepared from the backups](restore.md#download-at-once-or-prepared-first).
+- **Last 14 days** (more, when the window is wide): the backups of each plan as a row of squares, one a day,
+  colored by its worst; and **Next 24 hours**.
+- **Plans**: each plan's state, last runs, last good backup, size, and when a restore was last tested. A
+  plan is **Late** when a run was due more than three hours ago and was not made; a schedule just changed
+  counts from its change on. It is **Errors found** when the last check, or the last restore test, of its
   repository or of a copy found something wrong, and **Not proven** when it could not be made: until
   the same goes well ([what to do](../admin/troubleshooting.md#a-damaged-repository)).
 - **Space used**: what the repositories take at the end of each day, per storage, with the
   pace ("grows about 3 GiB a month") and a forecast ("full in about 40 days at this pace")
   once a week has been measured.
-- **Latest events**.
+- **Storages**, each with how fast it grows and the room it has, and **Latest events**.
 
 The dashboard shows the server's time zone ("Server time · Europe/Rome").
 
@@ -119,9 +121,9 @@ What is notified:
 
 | Event | Urgent |
 |---|---|
-| A backup, a restore test, a check, a prune, a retention run, a restore or a maintenance failed, or completed with warnings | yes |
+| A backup, a restore test, a check, a prune, a retention run, a restore, a [file prepared for download](restore.md#download-at-once-or-prepared-first) or a maintenance failed, or completed with warnings | yes |
 | One of them completed (with "Every operation") | no |
-| A restart stopped a restore, or the machine went down so many times during a backup that it is not tried again | yes |
+| A restart stopped a restore; the machine went down so many times during a backup, or QuickRest was stopped so many times while it prepared a download, that it is not tried again | yes |
 | A plan went out of its recovery point objective, and when it is back | yes / no |
 | Snapshots will be deleted after a delay (delayed deletions) | yes |
 | A request waits for an admin's approval (four eyes) | yes |

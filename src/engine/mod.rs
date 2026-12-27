@@ -9,10 +9,10 @@
 //! - a lock per repository: operations that only add or read (backup, copy into it, restore,
 //!   stats) share it; those that remove or rewrite (forget, prune, check, unlock, key change)
 //!   take it alone, and once one waits, new sharers wait behind it, but for a restore and
-//!   whatever else somebody waits for (turns.rs). restic has locks of its
-//!   own; this keeps quickrest from starting what restic would make wait or refuse. Two
-//!   locks are always taken in the order of the repositories' IDs, so a copy between two
-//!   repositories can never wait on another going the other way;
+//!   whatever else somebody waits for, and for all of them while that lasts (turns.rs).
+//!   restic has locks of its own; this keeps quickrest from starting what restic would make
+//!   wait or refuse. Two locks are always taken in the order of the repositories' IDs, so a
+//!   copy between two repositories can never wait on another going the other way;
 //! - places for the heavy ones (backup, prune, check): one of the storage's max_concurrent
 //!   (of each storage, for a copy between two), then one of settings.max_concurrent, so
 //!   neither a storage nor the host is swamped; a restore or a listing never waits behind
@@ -69,7 +69,8 @@
 //! has resume on (trigger "resume"). restic does not upload again what the interrupted run
 //! already indexed in the repository. One that was under way more than MAX_RESUMES times in a row
 //! when the host went down is left: a backup that brings it down must not do it at every start.
-//! The times that QuickRest was stopped do not count.
+//! The times that QuickRest was stopped do not count. A file that was being prepared for download is
+//! prepared again too, from its beginning (archive.rs).
 //!
 //! This file holds the queue, the slots and locks, and what every operation shares; the
 //! operations themselves are in backup.rs, snapshots.rs and upkeep.rs, each an `impl Engine`.
@@ -201,6 +202,11 @@ const FILE_ERRORS_LOGGED: u64 = 50;
 const REASON_LIMIT: usize = 300;
 /// The folders of a plan that are not there, named in the reason of a warning; the rest are counted.
 const MISSING_NAMED: usize = 5;
+/// How restic ends when it could not remove its own lock, after a minute of tries.
+const LOCK_LEFT: &str = "error while unlocking: ";
+/// What the log says after it.
+const WHY_LOCK_LEFT: &str = "restic could not remove its own lock, which stays in the repository, and tried for a minute. If each run \
+                             says so, the login of the storage may not delete it: it has to be allowed to, in the folder locks of a repository";
 /// What the log says when the retention waits (stands.rs).
 const RETENTION_WAITS: &str = "Retention not applied: the older backups may have what the last one lacks";
 /// How often the progress of a running operation is saved in history.db.
@@ -219,7 +225,8 @@ const KEY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 const SAME_KEYS: usize = 5;
 /// How long an operation that somebody waits for waits for another one before it says which.
 const TOLD_AFTER: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2000 });
-/// How many times in a row a backup that was under way when the machine went down is queued again.
+/// How many times in a row a backup that was under way when the machine went down is queued again; and how many
+/// times in all a file that is prepared for download.
 const MAX_RESUMES: u64 = 3;
 /// In the summary of a backup: that QuickRest was stopped while it ran, as when the machine is turned off.
 const STOPPED: &str = "stopped";
@@ -228,7 +235,7 @@ const STOPPED: &str = "stopped";
 pub const CUTS: &str = "cuts";
 /// The trigger of a backup that a restore in place waits for.
 const FOR_RESTORE: &str = "restore";
-/// The trigger of a backup queued again after a stop.
+/// The trigger of a backup, or of a file prepared for download, that is queued again after a stop.
 pub const RESUME: &str = "resume";
 /// The fields of a status line of restic the page shows.
 const PROGRESS_KEYS: &[&str] = &[
@@ -1212,10 +1219,11 @@ impl Engine {
         self.logs.add(source, &format!("#{} {text}", op.id));
     }
 
-    /// Queue again each backup a stop interrupted, for plans with resume on; call once, at the start.
+    /// Queue again each backup a stop interrupted, for plans with resume on, and each file that was being prepared
+    /// for download; call once, at the start.
     ///
     /// What does not go on is given back, for who waits for it to be told: the restores, whose files are half
-    /// there, and the backups stopped too many times in a row.
+    /// there, and what was stopped too many times.
     pub async fn resume(self: &Arc<Self>) -> Vec<Record> {
         let history = Arc::clone(&self.history);
         let interrupted = tokio::task::spawn_blocking(move || history.take_interrupted())
@@ -1229,6 +1237,7 @@ impl Engine {
                 &format!("#{} was a restore, stopped by a restart: it does not go on", old.id),
             );
         }
+        let (files, stopped): (Vec<Record>, Vec<Record>) = stopped.into_iter().partition(|old| old.row.kind == ARCHIVE);
         for old in stopped.into_iter().filter(|old| old.row.kind == BACKUP) {
             let Some(plan) = old.row.plan.as_deref().and_then(|id| config.plan(id)) else {
                 continue;
@@ -1266,6 +1275,11 @@ impl Engine {
                 Err(err) => self
                     .logs
                     .add(SOURCE_RESTIC, &format!("#{} cannot be queued again: {err:?}", old.id)),
+            }
+        }
+        for old in files {
+            if self.prepare_again(&old).await {
+                left.push(old);
             }
         }
         left
@@ -1316,6 +1330,10 @@ impl Engine {
                 result = &mut work => break result,
                 _ = save.tick() => self.save_progress(&op).await,
             }
+        };
+        let result = match result {
+            Err(err) => Err(self.explained(&op, &op.repo, err).await),
+            done => done,
         };
         let stopped = result == Err(OpError::Cancelled) && self.closing.load(Ordering::SeqCst);
         // One stopped with the core is not told as a failure: it goes on at the next start. Nor is one that
@@ -1608,9 +1626,14 @@ impl Engine {
     /// not there any more.
     pub async fn expire_archives(&self, now: f64) {
         let Some(archives) = self.archives().cloned() else { return };
-        let config = self.store.config();
-        let hours = config.settings.archive_hours;
-        let expire = move || archives.expire(now, hours, |repo| config.repo(repo).is_some());
+        // Of a configuration that cannot be read nobody knows the plans, nor how long they are kept.
+        let (config, unread) = (self.store.config(), self.store.broken().is_some());
+        let hours = if unread {
+            crate::archives::HOURS_MAX
+        } else {
+            config.settings.archive_hours
+        };
+        let expire = move || archives.expire(now, hours, |repo| unread || config.repo(repo).is_some());
         for (one, deleted) in tokio::task::spawn_blocking(expire).await.unwrap_or_default() {
             let path = crate::text::one_line(&one.path);
             let said = match deleted {
@@ -1685,12 +1708,28 @@ impl Engine {
         }
     }
 
-    /// Have a repository alone.
+    /// Have a repository alone. While a download straight from the page keeps it from that the operation says so:
+    /// a download is not among the operations, where one would look for what this one waits for.
     async fn exclusive(&self, op: &Operation, repo: &str) -> OpResult<Exclusive> {
         let turns = self.turns(repo);
-        tokio::select! {
-            guard = turns.alone(op.id) => Ok(guard),
-            () = op.cancel.cancelled() => Err(OpError::Cancelled),
+        let mut turn = std::pin::pin!(turns.alone(op.id));
+        let phase = lock(&op.state).phase.clone();
+        let mut told = false;
+        loop {
+            tokio::select! {
+                guard = &mut turn => {
+                    op.phase(&phase);
+                    return Ok(guard);
+                }
+                () = op.cancel.cancelled() => return Err(OpError::Cancelled),
+                () = tokio::time::sleep(TOLD_AFTER) => {}
+            }
+            let downloaded = turns.is_downloaded();
+            op.phase(if downloaded { "waits_download" } else { &phase });
+            if downloaded && !told {
+                told = true;
+                self.log(op, "Waiting for a download from this repository to end", SOURCE_QUICKREST);
+            }
         }
     }
 
@@ -1747,6 +1786,16 @@ impl Engine {
         target
     }
 
+    /// What takes the lines of restic to the log of an operation, with the reason where its own lock stays.
+    fn heard<'a>(&'a self, op: &'a Operation) -> impl FnMut(&str) + 'a {
+        |text| {
+            self.log(op, text, SOURCE_RESTIC);
+            if text.starts_with(LOCK_LEFT) {
+                self.log(op, WHY_LOCK_LEFT, SOURCE_QUICKREST);
+            }
+        }
+    }
+
     /// Run restic for an operation, its text into the log; the exit code (0 or 3).
     async fn restic(
         &self,
@@ -1769,7 +1818,7 @@ impl Engine {
         on_json: Option<crate::restic::OnJson<'_>>,
         source: Option<&Target>,
     ) -> OpResult<i32> {
-        let mut on_text = |text: &str| self.log(op, text, SOURCE_RESTIC);
+        let mut on_text = self.heard(op);
         let outcome = match dir {
             Some(dir) => {
                 self.restic
@@ -1802,7 +1851,7 @@ impl Engine {
         on_json: crate::restic::OnJson<'_>,
         binds: &crate::fssnap::Binds,
     ) -> OpResult<i32> {
-        let mut on_text = |text: &str| self.log(op, text, SOURCE_RESTIC);
+        let mut on_text = self.heard(op);
         let outcome = self
             .restic
             .run_bound(target, args, Some(on_json), Some(&mut on_text), binds, &op.cancel)
@@ -2116,20 +2165,18 @@ fn maintenance_target(
         }
         "rclone" => {
             let provider = crate::providers::find(&storage.rclone_type).ok_or_else(|| invalid("storage_unknown"))?;
-            let allowed: Vec<&str> = provider.plain().into_iter().chain(provider.secrets()).collect();
+            let (plain, secrets) = (provider.plain(), provider.secrets());
             for (name, value) in login {
-                if !allowed.contains(&name.as_str()) {
-                    return Err(invalid("option_not_allowed"));
-                }
-                target.env.insert(
-                    format!(
-                        "RCLONE_CONFIG_{}_{}",
-                        storage.id.to_ascii_uppercase(),
-                        name.to_ascii_uppercase()
-                    ),
-                    value.clone(),
-                );
+                // Only a secret is hidden in the log: the name of a user is in the paths of the files too.
+                let kept = match name.as_str() {
+                    secret if secrets.contains(&secret) => &mut target.env,
+                    shown if plain.contains(&shown) => &mut target.plain,
+                    _ => return Err(invalid("option_not_allowed")),
+                };
+                kept.insert(storage.rclone_variable(name), value.clone());
             }
+            // This login may delete: what goes now is not hidden.
+            target.hides = false;
         }
         _ => return Err(invalid("append_only_not_here")),
     }

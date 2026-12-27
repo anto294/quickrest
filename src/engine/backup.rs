@@ -346,7 +346,10 @@ impl Engine {
                     self.tested(repo, true, "").await;
                     return Ok(());
                 }
-                Err(OpError::Failed { code, text, retry }) => {
+                Err(err @ OpError::Failed { .. }) => {
+                    let OpError::Failed { code, text, retry } = self.explained(op, &repo.id, err).await else {
+                        return Err(OpError::Cancelled);
+                    };
                     if code == "repo_missing" || code == "repo_wrong_password" {
                         self.tested(repo, false, &code).await;
                     }
@@ -753,7 +756,7 @@ impl Engine {
             Some("summary") => op.summary(|summary| summary.extend(pick(data, SUMMARY_KEYS))),
             _ => {}
         };
-        let mut on_text = |text: &str| self.log(op, text, SOURCE_RESTIC);
+        let mut on_text = self.heard(op);
         let outcome = self
             .restic
             .run_fed(target, &args, Some(&mut on_json), Some(&mut on_text), &dump, &op.cancel)
@@ -894,6 +897,7 @@ impl Engine {
                 Ok(()) => replicas.push(json!({"repo": replica_id, "ok": true})),
                 Err(OpError::Cancelled) => return Err(OpError::Cancelled),
                 Err(err) => {
+                    let err = self.explained(op, replica_id, err).await;
                     self.log(op, &format!("Replica {replica_id} failed: {}", err.text()), SOURCE_RESTIC);
                     replicas.push(json!({"repo": replica_id, "ok": false, "code": err.code()}));
                     op.warn("replica_failed", err.text());

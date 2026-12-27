@@ -380,22 +380,22 @@ impl Store {
     /// target, opened with this key: one not known here yet.
     pub fn target_opened(&self, repo: &Repo, vault: &Vault, password: &str) -> Target {
         let limits = config::limits_now(repo, minute_of_day());
+        let config = self.config();
+        let storage = config.storage(&repo.storage);
         Target {
             url: repo.url.clone(),
             password: password.to_string(),
             env: vault.storage_secrets(&repo.storage, &repo.env_names),
+            plain: BTreeMap::new(),
             options: config::connections_option(&repo.url, repo.connections).into_iter().collect(),
             limit_upload: limits.upload,
             limit_download: limits.download,
             pack_size: repo.pack_size,
             bwlimit: limits.rclone,
-            ca_cert: self
-                .config()
-                .storage(&repo.storage)
-                .map(|s| self.ca_file(s))
-                .unwrap_or_default(),
+            ca_cert: storage.map(|s| self.ca_file(s)).unwrap_or_default(),
             low_priority: false,
             asked: false,
+            hides: storage.is_some_and(config::Storage::hides),
         }
     }
 
@@ -514,6 +514,7 @@ impl Store {
                 let host_keys = storage.options.get(crate::hostkeys::OPTION).map_or("", String::as_str);
                 data["host_key_list"] = json!(crate::hostkeys::describe(host_keys));
                 data["plans"] = json!(config.repos.iter().filter(|r| r.storage == storage.id).count());
+                data["first_folder"] = json!(storage.first_folder());
                 data["rev"] = json!(revision(storage));
                 data
             })

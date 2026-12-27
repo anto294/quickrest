@@ -2222,6 +2222,25 @@ async fn what_removes_snapshots_does_not_wait_for_a_restore() {
     assert_eq!(soon(&restore).await.0, SUCCESS);
     let (status, told) = soon(&chosen).await;
     assert_eq!((status.as_str(), &told["summary"]["forgot"]), (SUCCESS, &json!(1)), "{told}");
+    // Nor for a download straight from the page, which lasts as long as whoever takes it does.
+    let download = engine.turns(&repo).share_first().await.of_a_download();
+    let by_hand = engine
+        .submit(FORGET, &repo, Some(&plan), "manual", Value::Null)
+        .await
+        .unwrap();
+    left(&by_hand, "Retention left to the next backup").await;
+    let deletion = engine.submit(FORGET, &repo, None, "delayed", due.clone()).await.unwrap();
+    left(&deletion, "Not deleted yet: a restore of this plan, or a download from it").await;
+    drop(download);
+    assert!(!engine.turns(&repo).is_downloaded());
+    // One from another plan is no reason to leave it.
+    let disk = local_storage(&engine.store, dir.path(), "other").await;
+    let other = plan_on(&engine.store, dir.path(), &disk, "other", json!({})).await;
+    let elsewhere = engine.turns(&other.id).share_first().await.of_a_download();
+    let by_hand = run(&engine, FORGET, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(by_hand.status(), SUCCESS, "{}", by_hand.with_log());
+    assert!(!by_hand.with_log()["log"].to_string().contains("left to the next backup"));
+    drop(elsewhere);
     // The deletion waits for its turn when the restore is asked, and that one waits for the files.
     let files = engine.files_shared(&plan, &CancellationToken::new()).await.unwrap();
     let turn = engine.turns(&repo).share().await;
@@ -2234,6 +2253,157 @@ async fn what_removes_snapshots_does_not_wait_for_a_restore() {
     left(&deletion, "Not deleted yet: a restore of this plan").await;
     drop(files);
     assert_eq!(soon(&restore).await.0, SUCCESS);
+}
+
+/// A download from the page may be left halfway in a browser for days: a prune that becomes due waits for its end,
+/// and says so, while the backups of the plan go on.
+#[tokio::test]
+async fn a_download_left_halfway_stops_no_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let download = engine.turns(&repo).share_first().await.of_a_download();
+    let prune = engine.submit(PRUNE, &repo, None, "schedule", Value::Null).await.unwrap();
+    while lock(&prune.state).phase != "waits_download" {
+        assert_eq!(prune.status(), QUEUED, "{}", prune.with_log());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for _ in 0..2 {
+        let backup = engine.submit(BACKUP, &repo, Some(&plan), "schedule", Value::Null).await;
+        let (status, told) = soon(&backup.unwrap()).await;
+        assert_eq!((status.as_str(), prune.status().as_str()), (SUCCESS, QUEUED), "{told}");
+    }
+    // Once it is over, what the prune waits for is an operation again, that one can see.
+    let other = engine.turns(&repo).share().await;
+    drop(download);
+    while lock(&prune.state).phase == "waits_download" {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!((prune.status().as_str(), lock(&prune.state).phase.as_str()), (QUEUED, ""));
+    drop(other);
+    let (status, told) = soon(&prune).await;
+    assert_eq!(status, SUCCESS, "{told}");
+    let said = told["log"].to_string();
+    assert_eq!(
+        said.matches("Waiting for a download from this repository to end").count(),
+        1,
+        "{said}"
+    );
+}
+
+/// Of what goes wrong on a cloud restic is told "500 Internal Server Error": the storage itself is asked why,
+/// for the repository of a plan and for its copy. What it does not know stays as restic said it.
+#[tokio::test]
+async fn a_storage_is_asked_why_where_restic_does_not_know() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    engine.set_sources(
+        Arc::new(crate::rclone::tests::fake_rclone(dir.path())),
+        dir.path().join("staging"),
+    );
+    let fails = |command: &str, words: &str| std::fs::write(dir.path().join(format!("says-{command}")), words).unwrap();
+    let relayed = "Fatal: unable to save snapshot: unexpected HTTP response (500): 500 Internal Server Error";
+    let silent =
+        "Fatal: unable to open repository: error talking HTTP to rclone: Get \"http://localhost/file-1\": deadline exceeded";
+    for (host, user, code, says, relayed) in [
+        (
+            "tops-media.lan",
+            "refused",
+            "storage_auth",
+            "The attempted logon is invalid.",
+            relayed,
+        ),
+        (
+            "noanswer.lan",
+            "u",
+            "storage_unreachable",
+            "noanswer.lan:22: i/o timeout",
+            silent,
+        ),
+        ("tops-media.lan", "u", "restic_failed", relayed, relayed),
+    ] {
+        fails("backup", relayed);
+        let document = json!({"name": user, "kind": "rclone", "rclone_type": "smb", "options": {"host": host, "user": user}});
+        let share = engine.store.save_storage(None, &document).await.unwrap().id;
+        let on_share = plan_on(
+            &engine.store,
+            dir.path(),
+            &share,
+            &format!("media/{code}"),
+            json!({"retries": 0}),
+        )
+        .await;
+        let backup = async || {
+            engine
+                .submit(BACKUP, &on_share.id, Some(&on_share.id), "manual", Value::Null)
+                .await
+                .unwrap()
+        };
+        let op = backup().await;
+        soon(&op).await;
+        let row = op.row();
+        assert_eq!(row.error_code.as_deref(), Some(code), "{row:?}");
+        let error = row.error.unwrap();
+        assert!(
+            error.lines().next().unwrap().contains(says) && error.ends_with(relayed),
+            "{error}"
+        );
+        // The words of any other failure are its own.
+        fails("backup", "Fatal: something else");
+        let other = backup().await;
+        let (_, told) = soon(&other).await;
+        assert_eq!(told["error_code"], "restic_failed");
+        fails("backup", relayed);
+    }
+    // One that is tried again says why between a try and the next.
+    let shares = engine.store.config();
+    let refused = shares.storages.iter().find(|one| one.name == "refused").unwrap();
+    let again = plan_on(&engine.store, dir.path(), &refused.id, "media/again", json!({"retries": 1})).await;
+    let op = engine
+        .submit(BACKUP, &again.id, Some(&again.id), "manual", Value::Null)
+        .await
+        .unwrap();
+    let waits = async {
+        while !op.with_log()["log"].to_string().contains("trying again in") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), waits).await.unwrap();
+    let log = op.with_log()["log"].to_string();
+    assert!(log.contains("The attempted logon is invalid."), "{log}");
+    op.cancel.cancel();
+    // A copy there.
+    std::fs::remove_file(dir.path().join("says-backup")).unwrap();
+    fails("copy", relayed);
+    let mut document = serde_json::to_value(shares.plan(&plan).unwrap()).unwrap();
+    document["replicas"] = json!([{"storage": refused.id, "path": "media/copy"}]);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let (status, told) = soon(
+        &engine
+            .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
+            .await
+            .unwrap(),
+    )
+    .await;
+    let code = &told["summary"]["replicas"][0]["code"];
+    assert_eq!((status.as_str(), code), (WARNING, &json!("storage_auth")), "{told}");
+}
+
+/// Where restic cannot remove its own lock, the log of the operation says what the login has to be allowed.
+#[tokio::test]
+async fn a_lock_that_stays_is_explained() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let explained = async || {
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{}", op.with_log());
+        let log = op.with_log()["log"].to_string();
+        ["error while unlocking", "in the folder locks of a repository"].map(|words| log.matches(words).count())
+    };
+    assert_eq!(explained().await, [0, 0]);
+    std::fs::write(dir.path().join("locks-stay"), "").unwrap();
+    let [left, why] = explained().await;
+    assert!(left > 0 && why == left, "{left} {why}");
 }
 
 /// A plan backing up a folder of a storage: downloaded into its local copy, the copy backed
@@ -2865,9 +3035,9 @@ async fn plan_with_a_copy(dir: &std::path::Path) -> (Arc<Engine>, [String; 2], V
     (engine, repos, back)
 }
 
-/// Wait for an operation that has to end soon.
+/// Wait for an operation that has to end soon: in some tenths of a second, and more on a machine that is busy.
 async fn soon(op: &Operation) -> (String, Value) {
-    let ended = tokio::time::timeout(Duration::from_secs(20), op.finished()).await;
+    let ended = tokio::time::timeout(Duration::from_secs(60), op.finished()).await;
     assert!(ended.is_ok(), "still under way: {}", op.with_log());
     (op.status(), op.with_log())
 }
@@ -4468,37 +4638,88 @@ async fn protected_snapshots_are_never_forgotten() {
     assert_eq!(op.status(), SUCCESS);
 }
 
+/// An engine with a plan of a folder, srv in dir, that holds its own repository in backups/own; and the commands
+/// that restic was given.
+async fn plan_over_its_repository(dir: &std::path::Path) -> (Arc<Engine>, String, Arc<Mutex<Vec<String>>>) {
+    let srv = dir.join("srv");
+    std::fs::create_dir_all(srv.join("docs")).unwrap();
+    std::fs::create_dir_all(srv.join("backups")).unwrap();
+    std::fs::write(srv.join("docs/a.txt"), "first").unwrap();
+    let whole = vec![srv.to_string_lossy().into_owned()];
+    let roots = crate::config::Roots {
+        backup: whole.clone(),
+        restore: vec![dir.to_string_lossy().into_owned()],
+        inplace: whole.clone(),
+        repo: whole.clone(),
+    };
+    let store = Arc::new(crate::store::tests::store_with(dir, roots));
+    store.set_global_key("global-key-123").await.unwrap();
+    let disk = json!({"name": "disk", "kind": "local", "location": srv.join("backups").to_string_lossy()});
+    let disk = store.save_storage(None, &disk).await.unwrap().id;
+    let extra = json!({"paths": whole, "forget": false, "retries": 0});
+    let plan = plan_on(&store, dir, &disk, "own", extra).await.id;
+    let (restic, commands) = fake_restic(dir);
+    let logs = LogBuffer::new(1000, false);
+    let engine = Engine::new(Arc::clone(&store), Arc::new(restic), logs, "h", dir.join("tmp"), false);
+    let (made, never) = (["init".to_string()], CancellationToken::new());
+    let target = store.target(store.config().repo(&plan).unwrap(), None).unwrap();
+    let ran = engine.restic.run(&target, &made, None, None, None, false, &never).await;
+    assert_eq!(ran.unwrap().exit_code, 0);
+    (engine, plan, commands)
+}
+
+/// The first backup of a version that leaves out the plan's own repository, after one of a version that took it:
+/// there are far fewer files, and none is missing. Those that are missing are told all the same.
+#[tokio::test]
+async fn a_backup_without_its_own_repository_lacks_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, plan, _) = plan_over_its_repository(dir.path()).await;
+    engine.set_disks(Arc::new(crate::disks::Watch::new(crate::disks::tests::paths_in(dir.path()))));
+    let (docs, packs) = (dir.path().join("srv/docs"), dir.path().join("srv/backups/own/packs"));
+    std::fs::create_dir(&packs).unwrap();
+    let fill = |folder: &std::path::Path, files: std::ops::Range<usize>| {
+        for n in files {
+            std::fs::write(folder.join(format!("f{n}")), "x").unwrap();
+        }
+    };
+    fill(&packs, 0..40);
+    fill(&docs, 0..11);
+    let backup = async || run(&engine, BACKUP, &plan, Some(&plan), Value::Null).await.with_log();
+    let told = backup().await;
+    assert_eq!(told["status"], SUCCESS, "{told}");
+    assert!(told["summary"]["total_files_processed"].as_u64().unwrap() > 50, "{told}");
+    // From here on it is left out, by a version that remembers what it finds: nothing is, as yet.
+    std::fs::write(dir.path().join("leaves-out"), "").unwrap();
+    let updated = || engine.history.delete_meta(&format!("stood:{plan}")).unwrap();
+    updated();
+    for n in 0..9 {
+        std::fs::remove_file(docs.join(format!("f{n}"))).unwrap();
+    }
+    let told = backup().await;
+    let words = "there are 3 files where there were 12 in the last backup that the repository has";
+    assert_eq!((&told["status"], &told["error"]), (&json!(WARNING), &json!(words)), "{told}");
+    // The snapshot of this one goes, and it is the first again.
+    let repo = dir.path().join("srv/backups/own/repo.json");
+    let mut kept: Value = serde_json::from_str(&std::fs::read_to_string(&repo).unwrap()).unwrap();
+    kept["snapshots"].as_array_mut().unwrap().truncate(1);
+    std::fs::write(&repo, kept.to_string()).unwrap();
+    updated();
+    fill(&docs, 0..11);
+    let told = backup().await;
+    assert_eq!((&told["status"], &told["error"]), (&json!(SUCCESS), &Value::Null), "{told}");
+    assert_eq!(told["summary"]["total_files_processed"], 12, "{told}");
+}
+
 /// A plan of a folder that holds its own repository leaves it out, and no restore goes over it: not even
 /// from the snapshots of before, which have it (the fake engine takes all, as every version did), and
 /// not when the folder is rolled back, which deleted the snapshots made since.
 #[tokio::test]
 async fn the_repository_among_the_files_is_left_alone() {
     let dir = tempfile::tempdir().unwrap();
+    let (engine, plan, commands) = plan_over_its_repository(dir.path()).await;
     let srv = dir.path().join("srv");
-    let at = |name: &str| srv.join(name).to_string_lossy().into_owned();
-    std::fs::create_dir_all(at("docs")).unwrap();
-    std::fs::create_dir_all(at("backups")).unwrap();
-    std::fs::write(at("docs/a.txt"), "first").unwrap();
     let whole = vec![srv.to_string_lossy().into_owned()];
-    let roots = crate::config::Roots {
-        backup: whole.clone(),
-        restore: vec![dir.path().to_string_lossy().into_owned()],
-        inplace: whole.clone(),
-        repo: whole.clone(),
-    };
-    let store = Arc::new(crate::store::tests::store_with(dir.path(), roots));
-    store.set_global_key("global-key-123").await.unwrap();
-    let disk = json!({"name": "disk", "kind": "local", "location": at("backups")});
-    let disk = store.save_storage(None, &disk).await.unwrap().id;
-    let extra = json!({"paths": whole, "forget": false, "retries": 0});
-    let plan = plan_on(&store, dir.path(), &disk, "own", extra).await.id;
-    let (restic, commands) = fake_restic(dir.path());
-    let logs = LogBuffer::new(1000, false);
-    let engine = Engine::new(Arc::clone(&store), Arc::new(restic), logs, "h", dir.path().join("tmp"), false);
-    let (made, never) = (["init".to_string()], CancellationToken::new());
-    let target = store.target(store.config().repo(&plan).unwrap(), None).unwrap();
-    let ran = engine.restic.run(&target, &made, None, None, None, false, &never).await;
-    assert_eq!(ran.unwrap().exit_code, 0);
+    let at = |name: &str| srv.join(name).to_string_lossy().into_owned();
     let own = at("backups/own");
     let snapshots = || {
         let text = std::fs::read_to_string(format!("{own}/repo.json")).unwrap();
@@ -4953,6 +5174,15 @@ async fn maintains_append_only_storages() {
     assert_eq!(target.env["RCLONE_CONFIG_BKT00000_ACCESS_KEY_ID"], "a");
     let refused = maintenance_target(&storage, &repo, &mut target, None, &login(&[("type", "local")]));
     assert_eq!(refused.unwrap_err().code(), "option_not_allowed");
+    // On Backblaze B2 what a maintenance deletes is gone; for all the rest restic's locks are hidden.
+    let b2 = json!({"name": "B2", "kind": "rclone", "rclone_type": "b2", "options": {"account": "a"}, "append_only": true});
+    let b2 = engine.store.save_storage(None, &b2).await.unwrap();
+    let on_b2 = plan_on(&engine.store, dir.path(), &b2.id, "bucket/b2", json!({})).await;
+    let on_b2 = engine.store.config().repo(&on_b2.id).unwrap().clone();
+    let mut target = engine.store.target(&on_b2, None).unwrap();
+    assert!(target.hides && !engine.store.target(&repo, None).unwrap().hides);
+    maintenance_target(&b2, &on_b2, &mut target, None, &login(&[("key", "k")])).unwrap();
+    assert!(!target.hides);
     // A password of rclone is given obscured, as rclone reads it; a key as it is.
     engine.set_sources(
         Arc::new(crate::rclone::tests::fake_rclone(dir.path())),
@@ -4972,6 +5202,11 @@ async fn maintains_append_only_storages() {
         (typed["user"].as_str(), typed["pass"].as_str()),
         ("admin", "obscured-2retnuh")
     );
+    // The name of who logs in may be that of a folder: the log hides the password alone.
+    let mut target = Target::default();
+    maintenance_target(&sftp, &repo, &mut target, None, &typed).unwrap();
+    assert_eq!(target.plain["RCLONE_CONFIG_SFTP0000_USER"], "admin");
+    assert_eq!(target.secrets(), ["", "obscured-2retnuh"]);
     let typed = engine
         .maintenance_login(&storage, login(&[("secret_access_key", "s")]))
         .await
@@ -5180,6 +5415,101 @@ while [ -e {} ]; do sleep 0.05; done
     };
     engine.resume().await;
     assert_eq!(engine.active_count(), 0);
+}
+
+/// A file that was being prepared for download when QuickRest stopped is prepared again at the next start, as it was
+/// asked and for whom: from its beginning, so not more than some times, and not when it was asked for longer ago
+/// than a file is kept.
+#[tokio::test]
+async fn a_file_being_prepared_is_prepared_again_after_a_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let ready = Arc::new(crate::archives::Archives::new(dir.path().join("downloads")));
+    engine.set_archives(Arc::clone(&ready));
+    let made = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    let snapshot = made.row().summary.unwrap()["snapshot_id"].clone();
+    let docs = dir.path().join("data/docs");
+    std::fs::write(dir.path().join("dump-hangs"), "").unwrap();
+    let asked = json!({"snapshot": "latest", "path": docs, "archive": "tar", "by": "ann"});
+    let op = engine.submit(ARCHIVE, &repo, None, "manual", asked.clone()).await.unwrap();
+    while op.public()["progress"]["phase"] != "archive" {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // One that waits behind it is written down with what it is of, should the power go away now.
+    let queued = engine.submit(ARCHIVE, &repo, None, "manual", asked).await.unwrap();
+    let written = |id: i64| engine.history.get(id).unwrap().unwrap().row;
+    while written(queued.id).summary.is_none() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(written(queued.id).status, QUEUED);
+    assert_eq!(written(queued.id).summary.unwrap()["path"], json!(docs));
+    assert!(engine.cancel(queued.id).await);
+    engine.stop().await;
+    let left = engine.history.get(op.id).unwrap().unwrap().row;
+    assert_eq!(left.status, RUNNING);
+    let what = json!({"path": docs, "archive": "tar", "snapshot_id": snapshot, "by": "ann", STOPPED: true});
+    assert_eq!(left.summary, Some(what.clone()));
+    std::fs::remove_file(dir.path().join("dump-hangs")).unwrap();
+    let restart = |engine: Arc<Engine>| {
+        drop(engine);
+        let store = Arc::new(store_in(dir.path()));
+        let (restic, _) = fake_restic(dir.path());
+        let logs = LogBuffer::new(1000, false);
+        let engine = Engine::new(store, Arc::new(restic), logs, "testhost", dir.path().join("tmp"), false);
+        engine.set_archives(Arc::clone(&ready));
+        engine
+    };
+    let mut engine = restart(engine);
+    assert!(engine.resume().await.is_empty());
+    let under = engine.status();
+    assert_eq!(
+        (under.len(), &under[0]["kind"], &under[0]["trigger"]),
+        (1, &json!(ARCHIVE), &json!(RESUME))
+    );
+    let again = engine.active(under[0]["id"].as_i64().unwrap()).unwrap();
+    let (status, told) = soon(&again).await;
+    assert_eq!(status, SUCCESS, "{told}");
+    assert_eq!(
+        (&told["summary"]["resumes"], &told["summary"]["resumed_from"]),
+        (&json!(1), &json!(op.id))
+    );
+    let one = &ready.of(&repo)[0];
+    assert_eq!(
+        (told["summary"]["ready"].as_str(), one.by.as_str()),
+        (Some(one.id.as_str()), "ann")
+    );
+    // The last that is taken up; one more; one that was asked for too long ago; one of a repository that is gone.
+    for (resumes, hours, of, taken) in [
+        (MAX_RESUMES - 1, 0.0, repo.as_str(), true),
+        (MAX_RESUMES, 0.0, repo.as_str(), false),
+        (0, 25.0, repo.as_str(), false),
+        (0, 0.0, "gone0000", false),
+    ] {
+        let mut summary = what.clone();
+        summary["resumes"] = json!(resumes);
+        let row = OpRow {
+            kind: ARCHIVE.into(),
+            repo: Some(of.into()),
+            status: RUNNING.into(),
+            queued: history::now() - hours * 3600.0,
+            summary: Some(summary),
+            attempt: 1,
+            ..OpRow::default()
+        };
+        let id = engine.history.add(&row).unwrap();
+        engine.history.update(id, &row, None).unwrap();
+        engine = restart(engine);
+        let left = engine.resume().await;
+        // The one that was interrupted too many times is told to who waits for it.
+        assert_eq!(left.len(), usize::from(resumes == MAX_RESUMES), "{resumes} {hours}");
+        assert_eq!(engine.active_count(), usize::from(taken), "{resumes} {hours}");
+        for op in engine.status() {
+            let op = engine.active(op["id"].as_i64().unwrap()).unwrap();
+            op.finished().await;
+            // Counted on, or there would be no last time.
+            assert_eq!(op.row().summary.unwrap()["resumes"], json!(resumes + 1));
+        }
+    }
 }
 
 #[tokio::test]
@@ -5487,6 +5817,7 @@ async fn what_is_prepared_for_download() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!((next.status().as_str(), left()), (QUEUED, 1));
+    assert_eq!(next.public()["progress"]["phase"], "waits_archive");
     // What removes snapshots does not wait for its end, with the backups of the plan behind: it is left for later.
     let asked_for = std::slice::from_ref(&snapshot);
     engine.deletions.ask(&repo, asked_for, "ann", 0, 0).await.unwrap();
@@ -5507,6 +5838,19 @@ async fn what_is_prepared_for_download() {
     assert_eq!(soon(&op).await.0, CANCELLED);
     let (status, told) = soon(&next).await;
     assert_eq!((status.as_str(), left()), (SUCCESS, 2), "{told}");
+    // Asked for again, it is not written again: it is the one that is ready.
+    let dumps = || commands.lock().unwrap().iter().filter(|line| line.contains(" dump ")).count();
+    let written = dumps();
+    let same = run(&engine, ARCHIVE, &repo, None, asked(&docs.join("a.txt"), "")).await;
+    let ready = |op: &Operation| op.row().summary.unwrap()["ready"].clone();
+    assert_eq!(
+        (same.status().as_str(), dumps(), left()),
+        (SUCCESS, written, 2),
+        "{}",
+        same.with_log()
+    );
+    assert_eq!(ready(&same), ready(&next));
+    assert_eq!(same.row().summary.unwrap()["size"], next.row().summary.unwrap()["size"]);
     // Broken off halfway.
     std::fs::write(dir.path().join("dump-breaks"), "").unwrap();
     let op = run(&engine, ARCHIVE, &repo, None, asked(&docs, "zip")).await;
@@ -5518,7 +5862,7 @@ async fn what_is_prepared_for_download() {
     let huge = kept.join(docs.join("a.txt").strip_prefix("/").unwrap());
     let free = paths::free_space(dir.path()).unwrap();
     std::fs::File::create(&huge).unwrap().set_len(free + (1 << 40)).unwrap();
-    let op = run(&engine, ARCHIVE, &repo, None, asked(&docs.join("a.txt"), "")).await;
+    let op = run(&engine, ARCHIVE, &repo, None, asked(&docs, "tar")).await;
     assert_eq!(
         (op.error_code().as_deref(), left()),
         (Some("archive_no_room"), 2),
@@ -5526,6 +5870,30 @@ async fn what_is_prepared_for_download() {
         op.with_log()
     );
     std::fs::File::create(&huge).unwrap();
+    // How much there is to write is told from the first moment; of a zip, whose size nobody knows, what goes in it.
+    std::fs::write(&huge, "some words").unwrap();
+    let hangs = [("dump-hangs", ""), ("dump-short", "0")].map(|(name, says)| (dir.path().join(name), says));
+    for (file, says) in &hangs {
+        std::fs::write(file, says).unwrap();
+    }
+    for (archive, key, other) in [("tar", "total_bytes", "from_bytes"), ("zip", "from_bytes", "total_bytes")] {
+        let asked = asked(&docs, archive);
+        let op = engine.submit(ARCHIVE, &repo, None, "manual", asked).await.unwrap();
+        for _ in 0..1000 {
+            if op.public()["progress"]["bytes_done"].is_number() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let told = op.public()["progress"].clone();
+        assert!(told[key].as_u64().is_some_and(|bytes| bytes >= 10), "{archive}: {told}");
+        assert!(told[other].is_null() && told["bytes_done"] == 0, "{archive}: {told}");
+        assert!(engine.cancel(op.id).await);
+        assert_eq!(soon(&op).await.0, CANCELLED);
+    }
+    for (file, _) in &hangs {
+        std::fs::remove_file(file).unwrap();
+    }
     // A backup of the folder above leaves them out.
     run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
     let excluded = format!("--exclude={}", folder.display());

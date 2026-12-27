@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::ahead::newest_first;
-use super::{Arc, Engine, Operation, Plan, SOURCE_QUICKREST, Target, Value, json};
+use super::{Arc, EXIT_OK, Engine, Operation, Plan, SOURCE_QUICKREST, Target, Value, json};
 use crate::config::within;
 use crate::containers::left_out;
 use crate::disks::Watch;
@@ -337,7 +337,7 @@ impl Engine {
             let of: Option<BTreeSet<&str>> = snapshot["paths"].as_array()?.iter().map(Value::as_str).collect();
             Some(of? == plan.paths.iter().map(String::as_str).collect())
         };
-        let mut files = None;
+        let mut last: Option<(u64, String)> = None;
         for own in [true, false] {
             // A lock is not waited for, nor taken away: that is the backup's, which says so; and it tells
             // why when nothing can be read.
@@ -347,15 +347,48 @@ impl Engine {
             let all = listed.as_array().into_iter().flatten();
             let of_it = all.filter(|one| own || folders(one) == Some(true));
             let newest = of_it.min_by_key(|one| newest_first(one));
-            files = newest.and_then(|snapshot| snapshot["summary"]["total_files_processed"].as_u64());
+            last = newest.and_then(|snapshot| {
+                let files = snapshot["summary"]["total_files_processed"].as_u64()?;
+                Some((files, snapshot["id"].as_str().unwrap_or_default().to_string()))
+            });
             if newest.is_some() {
                 break;
             }
         }
+        let files = match &last {
+            Some((files, id)) => files.saturating_sub(self.of_repositories(op, plan, target, id).await),
+            None => 0,
+        };
         Stood {
-            files: files.unwrap_or(0),
-            there: files.is_some(),
+            files,
+            there: last.is_some(),
             ..Stood::default()
+        }
+    }
+
+    /// How many files of a snapshot of a plan are of the repositories that its backups leave out (held.rs). Until
+    /// 0.3.12 they were in it, when they were among its folders: without them there are far fewer files,
+    /// and nothing is missing.
+    async fn of_repositories(&self, op: &Operation, plan: &Plan, target: &Target, snapshot: &str) -> u64 {
+        let held = self.repositories_in(plan.into()).await;
+        let held: Vec<String> = held.into_iter().filter(|held| held.left_out).map(|held| held.path).collect();
+        if held.is_empty() {
+            return 0;
+        }
+        let mut args: Vec<String> = ["ls", "--json", "--no-lock", "--recursive", "--"].map(String::from).to_vec();
+        args.push(snapshot.to_string());
+        args.extend(held);
+        let mut files = 0;
+        let mut count = |item: &Value| files += u64::from(item["type"] == "file");
+        let listed = self
+            .restic
+            .run(target, &args, Some(&mut count), None, None, false, &op.cancel)
+            .await;
+        // What cannot be listed is taken for files of the plan, as they were counted.
+        if listed.is_ok_and(|listed| listed.exit_code == EXIT_OK) {
+            files
+        } else {
+            0
         }
     }
 

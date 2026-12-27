@@ -54,11 +54,13 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `sealing.rs` | Secrets at rest: secrets.json and the copies of the state sealed with a data key, wrapped by the key of SECRETS_KEY (systemd credential, file, Vault); settled at the start |
 | `disks.rs` | Disks plugged in when needed: the disks read from sysfs and udev's database, the line of /etc/fstab, whether a storage's disk is there, and the watch that backs up on a plug and says when to unplug |
 | `ground.rs` | What a folder or a storage stands on (the disks under its filesystem, a server, a cloud), read from the mounts, sysfs and udev's database: what would be lost together with the files, and what is off this machine |
+| `held.rs` | The repositories of this machine among the files that plans back up, or that a restore would go over: what is left out of a backup, and what no restore touches |
 | `declared.rs` | Configuration as code: the YAML file of CONFIG_AS_CODE read, reviewed whole against the configuration in force, applied through the page's saves at start and on SIGHUP; the export and `quickrest config check` |
 | `transit.rs` | HashiCorp Vault's (OpenBao's) transit engine: wrap, unwrap and rewrap the data key, with a token file or an AppRole |
 | `certs.rs` | The certificates a storage trusts besides the system's: checked, written for restic and rclone, taken from a server |
 | `hostkeys.rs` | The host keys an SFTP storage's server proves itself with: read from the server, checked, kept in the storage |
 | `reach.rs` | A connection to a storage's server within 20 seconds, as rclone is given, and why there is none (name not found, refused, no answer) with the address tried |
+| `proxy.rs` | The proxy to go through to the servers outside (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`), by the rules that restic and rclone have |
 | `updates.rs` | The latest release: the daily check, and the update from the page (a request for `quickrest-update.path`, then `quickrest update` with apt, dnf or pacman; installs from the package repository, `UPDATE_FROM_UI`) |
 | `paths.rs` | Paths checked against the roots, as real paths |
 | `assets.rs` | The web UI, embedded at build time by `build.rs` |
@@ -91,7 +93,7 @@ Plain JavaScript files loaded in order, no build step, no `innerHTML` for server
 | `containers.js` | The containers of this machine to choose for a plan, project by project, and what of a plan's no plan backs up |
 | `places.js` | The storages to choose one from for a plan, what each shares with the files, the marks of the 3-2-1 rule, and what to warn of |
 | `changes.js` | What changes in a plan before it is saved, in words, with what comes of it |
-| `archives.js` | Downloading a file or a folder, at once or prepared first; those that are ready, in the plan's page |
+| `archives.js` | Downloading a file or a folder, at once or prepared first; those that are ready, on the dashboard and in the plan's page |
 | `signin.js` | Signing in to the service of a storage: the access of Google Drive, the page to open, the address to bring back |
 | `restore.js`, `find.js` | Restoring files of a snapshot; finding a lost file by its name in every backup |
 | `console.js` | The restic console of a plan |

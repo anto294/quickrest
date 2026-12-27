@@ -55,24 +55,34 @@ A file goes at once. For a folder, or a file larger than 1 GiB, QuickRest asks h
 
 | | Good for | How it goes |
 |---|---|---|
-| **Download now** | what is small, or on a storage nearby | it begins at once and nothing is written on QuickRest's machine. It lasts as long as the storage takes to give it, with the browser open and no size to show. If the connection breaks, it begins again |
+| **Download now** | what is small, or on a storage nearby | it begins at once and nothing is written on QuickRest's machine. It lasts as long as the storage takes to give it, with the browser open; of a folder there is no size to show. If the connection breaks, or it is left paused for an hour, it begins again |
 | **Prepare it** | what is large, or on a storage far away | QuickRest makes the file on its own machine, while you do something else, and tells you when it is ready. The download then has its size and the time left, and goes on from where it broke off |
 
 A **ZIP** opens everywhere. A **TAR** keeps owners and permissions, and is made sooner: 2.3 GB of small files
 took 18 seconds as a tar and 41 as a zip on a test machine, and the zip was less than half as large.
 
-What is ready is on the plan's page, under **Ready to download**, for anyone who may restore from that plan:
-its size, who asked for it, when it is deleted, **Download** and **Delete now**. It can be downloaded as many
-times as you like.
+What is ready is on the dashboard and on the plan's page, under **Ready to download**, for anyone who may
+restore from that plan: its size, who asked for it, when it is deleted, **Download** and **Delete now**. It can
+be downloaded as many times as you like. The same one asked for again is there at once, and its time begins
+anew.
+
+When the connection breaks, Chrome goes on by itself from where it was. Other browsers do when you try again
+from their list of downloads.
+
+You need not wait with the page open. One that cannot be made is [notified](monitoring.md#notifications), and one
+that is ready is too, with **Every operation**. One that a restart stops begins again by itself, from its start,
+up to three times. One that failed, or whose time was over, is asked for again from its operation in
+**Activity**, with **Prepare it again**.
 
 **It is deleted by itself** after 24 hours: **Settings → General → Files prepared for download** has it
-from an hour to a week. It goes with its plan too.
+from an hour to a week. It goes with its plan too. While QuickRest is stopped, or once it is removed, nothing
+deletes it: what is past its time goes at the next start.
 
 What was prepared is on QuickRest's machine as it is, **not encrypted**, unlike the backups. Only root can read
 it there, and no backup takes it along; still, press **Delete now** once you have it. It is kept in
 [`DOWNLOADS_DIR`](../reference/environment.md#folders-and-roots), on the disk of QuickRest's configuration unless
 you say otherwise. One that would leave that disk with less than 512 MiB is refused. They are prepared one at
-a time; one that a restart stops is to be asked for again.
+a time.
 
 ## Find a lost file
 
@@ -309,8 +319,8 @@ not only written. With no file in the snapshot there is nothing to prove, and th
 
 - Each plan runs one weekly by default (the page's new plans on Sundays at 06:00); set or turn
   it off in the **Maintenance** part of the plan's editor.
-- **Test a restore now** on the plan's page, or on the dashboard **Test the ones not tested
-  now**.
+- **Test a restore now** on the plan's page, or on the dashboard the button that tests all those not
+  tested yet.
 - The plan then shows **Restorable · tested …** and the dashboard counts the plans restored in
   a test lately. The [report](monitoring.md#compliance-report) lists them for an audit.
 - One that fails turns the plan red until another goes well: see

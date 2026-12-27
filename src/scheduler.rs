@@ -494,7 +494,10 @@ impl Scheduler {
         if minute % OBJECTIVES_PERIOD == 0 {
             self.watch_objectives(minute).await;
         }
-        self.queue_deletions(minute).await;
+        // One whose configuration cannot be read has no plan at all: what waits for them is not thrown away.
+        if self.engine.store.broken().is_none() {
+            self.queue_deletions(minute).await;
+        }
         #[allow(clippy::cast_precision_loss)]
         self.engine.expire_archives(minute as f64).await;
         if minute - self.last_purge.load(Ordering::SeqCst) >= HOUSEKEEPING_PERIOD {
@@ -1065,20 +1068,59 @@ mod tests {
         engine.stop().await;
     }
 
-    #[tokio::test]
-    async fn no_copy_of_a_state_that_cannot_be_read() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("config.json"), "{nope").unwrap();
-        let (restic, _) = fake_restic(dir.path());
+    /// An engine in a folder whose configuration cannot be read.
+    fn broken_engine(dir: &std::path::Path) -> Arc<Engine> {
+        std::fs::write(dir.join("config.json"), "{nope").unwrap();
+        let (restic, _) = fake_restic(dir);
         let engine = Engine::new(
-            Arc::new(store_in(dir.path())),
+            Arc::new(store_in(dir)),
             Arc::new(restic),
             LogBuffer::new(1000, false),
             "h",
-            dir.path().join("tmp"),
+            dir.join("tmp"),
             false,
         );
         assert!(engine.store.broken().is_some());
+        engine
+    }
+
+    /// With a configuration that cannot be read no plan is there, as far as QuickRest can tell: the deletions
+    /// that wait, with those that somebody said to keep, and the files that are ready stay for when it is. A
+    /// file goes when its time is over in any case.
+    #[tokio::test]
+    async fn nothing_is_thrown_away_while_the_configuration_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = broken_engine(dir.path());
+        let archives = Arc::new(crate::archives::Archives::new(dir.path().join("downloads")));
+        engine.set_archives(Arc::clone(&archives));
+        #[allow(clippy::cast_precision_loss)]
+        let midnight = at(0, 0) as f64;
+        crate::archives::tests::made(&archives, "rrrr0000", b"a file", midnight);
+        let snapshots = ["aaaaaaaa11111111".to_string(), "bbbbbbbb22222222".to_string()];
+        let deletions = &engine.deletions;
+        deletions
+            .retention("rrrr0000", "pppp0000", &snapshots, at(0, 0), 1)
+            .await
+            .unwrap();
+        let first = deletions.list()[0].id.clone();
+        assert_eq!(deletions.keep(&[first], "ann").await.unwrap().len(), 1);
+        let (clock, _) = clock(at(2, 0));
+        let scheduler = Scheduler::new(Arc::clone(&engine), Some(clock));
+        let kept = || deletions.list().iter().filter(|one| one.kept_by == "ann").count();
+        for minute in [at(2, 0), at(2, 0) + 6 * 86400] {
+            scheduler.tick(minute).await;
+            assert_eq!((deletions.list().len(), kept(), archives.all().len()), (2, 1, 1));
+            assert_eq!(engine.active_count(), 0);
+        }
+        scheduler.tick(at(2, 0) + 7 * 86400).await;
+        assert_eq!((deletions.list().len(), archives.all().len()), (2, 0));
+        engine.stop().await;
+    }
+
+    #[tokio::test]
+    async fn no_copy_of_a_state_that_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = broken_engine(dir.path());
         let (clock, _) = clock(at(0, 15));
         let scheduler = Scheduler::new(Arc::clone(&engine), Some(clock));
         scheduler.tick(at(0, 15)).await;

@@ -58,13 +58,16 @@ function operationRow(op) {
       // Together, also where they go on a line of their own.
       el("span", { class: "op-actions" },
         button(t("action.details"), () => showOperation(op.id), "link"),
-        !can("run") ? null : iconButton("close", t("action.cancel"), async () => {
+        // Who may have a file prepared may give it up, without being an operator.
+        !can("run") && !(op.kind === "archive" && can("restore")) ? null : iconButton("close", t("action.cancel"), async () => {
           const text = [t("operation.cancel_text", { kind: t(`kind.${op.kind}`), target }), ...(op.kind === "restore" ? [t("operation.cancel_restore")] : [])].join(" ");
           if (!(await confirmDialog(t("operation.cancel_title"), text, t("action.cancel_operation"), true))) return;
-          const answer = await api("POST", `/api/v1/operations/${op.id}/cancel`);
+          const answer = can("run") ? await api("POST", `/api/v1/operations/${op.id}/cancel`) : await api("DELETE", archiveAddress(op.repo, String(op.id)));
           if (!answer.ok) toast(errorText(answer.data), "error");
           await loadStatus();
         }, "ghost"))));
+  // Which one, of several that are prepared.
+  if (op.kind === "archive" && (op.summary || {}).path) row.append(el("p", { class: "muted small mono break", text: op.summary.path }));
   const fraction = typeof progress.percent_done === "number" ? progress.percent_done : null;
   if (fraction !== null) {
     row.append(el("div", { class: "progress" }, el("i", { style: null })));
@@ -79,6 +82,8 @@ function operationRow(op) {
     const total = progress.total_bytes || progress.estimate_bytes;
     details.push(total ? `${bytes(progress.bytes_done)} / ${bytes(total)}${progress.total_bytes ? "" : " ≈"}` : bytes(progress.bytes_done));
   }
+  // How large a zip will be is not known: what goes in it is.
+  if (progress.from_bytes) details.push(t("operation.from_bytes", { size: bytes(progress.from_bytes) }));
   // Files done of the total: the scan's count, or the last backup's while the scan goes on.
   const filesDone = progress.files_done ?? progress.files_restored;
   if (typeof filesDone === "number") {
@@ -153,6 +158,7 @@ function errorHint(op) {
   const full = { storage_full: "hint.storage_full", restore_full: "", machine_full: "" }[op.error_code];
   if (op.error_code === "repo_damaged") return el("div", { class: "hint" }, icon("info"), el("p", { class: "grow", text: t("hint.repo_damaged") }));
   if (full !== undefined) return full ? el("div", { class: "hint" }, icon("info"), el("p", { class: "grow", text: t(full) }), openStorage) : null;
+  if (op.error_code === "storage_auth") return el("div", { class: "hint" }, icon("info"), el("p", { class: "grow", text: t("hint.login") }), openStorage);
   // The repository's place: the plan's own, or a replica's.
   const plan = repo ? (STATE.config.plans || []).find((p) => p.id === repo.plan) : null;
   const place = plan ? [plan, ...(plan.replicas || [])].find((p) => p.id === repo.id) : null;
@@ -205,6 +211,8 @@ async function showOperation(id) {
     return;
   }
   const op = answer.data;
+  const offer = await archiveOffer(op);
+  if (!still(answer)) return;
   const pairs = [
     [t("operation.target"), op.plan ? planName(op.plan) : repoName(op.repo)],
     [t("operation.trigger"), t(`trigger.${op.trigger}`)],
@@ -232,7 +240,7 @@ async function showOperation(id) {
     errorHint(op),
     facts(pairs),
     el("details", { open: op.status === "failed" }, el("summary", { text: t("operation.log") }), el("div", { class: "log-tools" }, copy), logLines(lines)),
-    el("div", { class: "actions" }, remove, el("span", { class: "spacer" }), againButton(op))));
+    el("div", { class: "actions" }, remove, el("span", { class: "spacer" }), againButton(op), offer)));
 }
 
 // ---------------------------
@@ -767,7 +775,7 @@ VIEWS.dashboard = async (view) => {
   if (plans.length) view.append(statusHero(board));
   const checklist = plans.length && can("admin") ? setupChecklist() : null;
   if (checklist) view.append(checklist);
-  view.append(runningCard((op) => Boolean(op)));
+  view.append(runningCard((op) => Boolean(op)), archivesCard());
   view.append(el("div", { class: "grid two" }, daysCard(board), nextCard()));
   if (plans.length) view.append(plansCard(board));
   if (STATE.config.storages.length) view.append(spaceCard(board));
