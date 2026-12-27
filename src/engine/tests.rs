@@ -3121,6 +3121,54 @@ async fn the_backup_before_a_restore_is_of_now() {
     }
 }
 
+/// A backup made beside a long copy lacks a folder that the older ones have: they stay, though it is the
+/// earlier one, that lacked nothing, that sees to the retention for it.
+#[tokio::test]
+async fn what_a_backup_made_beside_another_lacks_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, [repo, _], _) = plan_with_a_copy(dir.path()).await;
+    let more = dir.path().join("data/more");
+    std::fs::create_dir_all(&more).unwrap();
+    std::fs::write(more.join("b.txt"), "more").unwrap();
+    let mut document = serde_json::to_value(engine.store.config().plan(&repo).unwrap()).unwrap();
+    document["paths"].as_array_mut().unwrap().push(json!(more));
+    document["retention"] = json!({"keep_last": 1});
+    engine.store.save_plan(Some(&repo), &document).await.unwrap();
+    let night = async || {
+        engine
+            .submit(BACKUP, &repo, Some(&repo), "schedule", Value::Null)
+            .await
+            .unwrap()
+    };
+    let copying = dir.path().join("copy-waits");
+    std::fs::write(&copying, "").unwrap();
+    let long = night().await;
+    while lock(&long.state).phase != "replicas" {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::remove_dir_all(&more).unwrap();
+    let (status, told) = soon(&*night().await).await;
+    assert!(
+        status == WARNING && told["log"].to_string().contains("left to operation"),
+        "{told}"
+    );
+    std::fs::remove_file(&copying).unwrap();
+    let (status, told) = soon(&long).await;
+    let log = told["log"].to_string();
+    assert!(
+        status == SUCCESS && log.contains("Once more") && log.contains(RETENTION_WAITS),
+        "{told}"
+    );
+    let target = engine.store.target(engine.store.config().repo(&repo).unwrap(), None).unwrap();
+    let there = engine
+        .restic
+        .json(&target, &["snapshots"], &CancellationToken::new())
+        .await
+        .unwrap();
+    let whole = &told["summary"]["snapshot_id"];
+    assert!(there.as_array().unwrap().iter().any(|one| one["id"] == *whole), "{there}");
+}
+
 /// Nor does a backup wait for a long restore, with what its own command stopped standing still: the retention
 /// and the configurations of before are left to another one.
 #[tokio::test]

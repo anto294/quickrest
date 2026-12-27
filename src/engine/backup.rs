@@ -234,8 +234,9 @@ impl Engine {
     /// Whom a backup leaves its retention and its copies to: to an earlier one that is still at its own, and
     /// makes them once more, for two copies at once would send the same data twice; or to the next one, when
     /// that one does so already, or somebody waits for this. Each copies all that a copy lacks. None when it
-    /// makes them itself.
+    /// makes them itself. The older backups stay for that one too when this one lacks something of theirs.
     fn rest_left(&self, op: &Operation, plan: &Plan) -> Option<String> {
+        let holds_old = lock(&op.state).holds_old;
         let takes = |one: &Arc<Operation>| {
             // Under its lock, or it could end in between.
             let mut state = lock(&one.state);
@@ -243,6 +244,7 @@ impl Engine {
             match state.stage {
                 Stage::Rest | Stage::More if of_it => {
                     state.stage = Stage::More;
+                    state.holds_old |= holds_old;
                     Some(format!("operation {}, which is at its own", one.id))
                 }
                 Stage::Last if of_it => Some(format!("the next backup: operation {} is still at its own", one.id)),
