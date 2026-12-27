@@ -407,11 +407,11 @@ clouds are among them. A report of a kind that works (or does not) is welcome.
 
 | Kind | Grade | Notes |
 |---|---|---|
-| Amazon S3 Compliant Storage Providers including AWS (`s3`) | A | S3 and its compatibles (AWS, Wasabi, MinIO, Cloudflare R2, Backblaze…): the most used for restic. |
+| Amazon S3 Compliant Storage Providers including AWS (`s3`) | A | S3 and its compatibles (AWS, Wasabi, MinIO, Cloudflare R2, Backblaze…): the most used for restic. Not in a class that takes hours to give a file back (Glacier Flexible Retrieval, Deep Archive): restic reads its repository at each backup. |
 | Backblaze B2 (`b2`) | A |  |
 | Google Cloud Storage (`gcs`) | A |  |
 | Local folder (`local`) | A | A disk of this server: fast, but not a copy elsewhere; add a replica off the machine. |
-| Microsoft Azure Blob Storage (`azureblob`) | A |  |
+| Microsoft Azure Blob Storage (`azureblob`) | A | Not in the archive tier, that takes hours to give a file back: restic reads its repository at each backup. |
 | OpenStack Swift (`swift`) | A |  |
 | Oracle Cloud Infrastructure Object Storage (`oos`) | A |  |
 | restic REST server (`rest`) | A | restic's own REST server: the reference backend, append-only mode possible. |
