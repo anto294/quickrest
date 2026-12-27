@@ -138,6 +138,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - With the keyboard, giving up a question asked by a notice under the bell led back to the top of the page. It leads to the bell.
 - An operation during which the clock was set back had lasted "-1d 23h", in the page.
 - In the drawing of a retention, the dots of the snapshots kept ran under its line, over the dates.
+- Under the chart of what each backup added, the first date stood in the middle from the tenth backup on, and not under the first bar.
 - In Chrome, the words of a side panel showed for a line under its buttons, at the foot of the screen.
 - The documentation, read whole and held against this version: the states **Errors found** and **Not proven**, the operations added since, what the dashboard shows and in which order, fields and files that the reference left out, and Podman's dumps, which no longer need the port of the database.
 

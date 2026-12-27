@@ -374,7 +374,7 @@ async function snapshotsPane(pane, plan) {
         } });
         box.checked = chosen.has(snap.id);
         const changes = s.files_new !== undefined
-          ? el("span", { class: "changes" }, el("b", { class: "ok", title: t("snapshot.new"), text: `+${number(s.files_new)}` }), el("b", { class: "warn", title: t("snapshot.changed"), text: `~${number(s.files_changed)}` }))
+          ? el("span", { class: "file-counts" }, el("b", { class: "ok", title: t("snapshot.new"), text: `+${number(s.files_new)}` }), el("b", { class: "warn", title: t("snapshot.changed"), text: `~${number(s.files_changed)}` }))
           : "—";
         const deletion = deletionOf(snap);
         return el("tr", {},

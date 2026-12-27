@@ -284,6 +284,36 @@ test("the dates under a chart do not run into each other", async ({ page }) => {
   expect(await overflows(page)).toEqual([]);
 });
 
+test("the files new and changed in a snapshot are counted on one line", async ({ page }) => {
+  await logIn(page);
+  await openPlan(page);
+  const counts = page.locator(".file-counts").first();
+  await expect(counts).toHaveText(/^\+\d+~\d+$/);
+  const [added, changed] = await counts.evaluate((node) => [...node.children].map((one) => one.getBoundingClientRect().top));
+  expect(added).toBe(changed);
+});
+
+test("the first date of a chart is under its first bar, and the last one under the last", async ({ page }) => {
+  await logIn(page);
+  // Few of them leave room on their left; from ten on they fill the chart.
+  for (const count of [3, 8, 10, 14, 30]) {
+    const under = await page.evaluate((n) => {
+      const chart = stackedBars(Array.from({ length: n }, (_, i) => ({ label: `Dec ${i + 1}`, parts: { added: 5 } })), [["added", "Data added", "fill-accent"]], "Data added");
+      document.getElementById("view").replaceChildren(chart);
+      const edges = (node) => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        return range.getBoundingClientRect();
+      };
+      const [first, last] = [...chart.querySelectorAll(".axis-labels span")].map(edges);
+      const bars = [...chart.querySelectorAll(".bar .hit")].map((bar) => bar.getBoundingClientRect());
+      const within = (x, bar) => x >= bar.left - 1 && x <= bar.right + 1;
+      return [within(first.left, bars[0]), within(last.right, bars.at(-1))];
+    }, count);
+    expect(under, `of ${count}`).toEqual([true, true]);
+  }
+});
+
 test("a notice keeps a long setting inside its box", async ({ page }) => {
   // A server where a restore over files is closed, but for a folder with a long name.
   await answerWith(page, "/api/v1/config", (config) => {
