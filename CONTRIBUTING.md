@@ -98,7 +98,7 @@ documentation site), on every pull request.
 The documentation is Markdown in the repository: `README.md`, `docs/` by category
 (`getting-started`, `guide`, `admin`, `reference`, `internals`, `project`), `SECURITY.md`,
 this file and `CHANGELOG.md`. `docs/site.json` lists the pages of the site and their sections:
-a new page goes there too. `packaging/docs-site.py OUT` writes the site, one copy per release
+a new page goes there too (`packaging/test-docs-site.py` finds one that does not). `packaging/docs-site.py OUT` writes the site, one copy per release
 tag plus `dev/` for the working tree. It renders through GitHub's Markdown API: set `GH_TOKEN`
 to avoid its anonymous rate limit, and `DOCS_SITE_CACHE` to a folder to keep what it got
 between runs.

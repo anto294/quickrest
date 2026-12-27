@@ -62,7 +62,7 @@ first time only.
 
 ### How runs share the machine
 
-- **Queue and limits:** a heavy operation (backup, prune, check) starts when both its storage
+- **Queue and limits:** a heavy operation (backup, prune, check, restore test) starts when both its storage
   and the node have room ([limits](storages.md#concurrency-and-limits)); otherwise it waits,
   queued, in order.
 - **Who waits for whom:** a backup, a copy and a restore use a repository together. A prune, a

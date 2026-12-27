@@ -93,7 +93,7 @@ Plain JavaScript files loaded in order, no build step, no `innerHTML` for server
 | `containers.js` | The containers of this machine to choose for a plan, project by project, and what of a plan's no plan backs up |
 | `places.js` | The storages to choose one from for a plan, what each shares with the files, the marks of the 3-2-1 rule, and what to warn of |
 | `changes.js` | What changes in a plan before it is saved, in words, with what comes of it |
-| `archives.js` | Downloading a file or a folder, at once or prepared first; those that are ready, in the plan's page |
+| `archives.js` | Downloading a file or a folder, at once or prepared first; those that are ready, on the dashboard and in the plan's page |
 | `signin.js` | Signing in to the service of a storage: the access of Google Drive, the page to open, the address to bring back |
 | `restore.js`, `find.js` | Restoring files of a snapshot; finding a lost file by its name in every backup |
 | `console.js` | The restic console of a plan |

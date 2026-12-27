@@ -43,6 +43,7 @@ Everything is written with mode 0600 and folders 0700 (the core runs with umask 
 | `deletions.json` | root | snapshots waiting to be deleted (delayed deletions) |
 | `backups/` | root | copies of the state (`state-<UTC time>.json`), with a copy of `history.db` next to those made by hand or before a change |
 | `rclone/rclone.conf` | root | written from the rclone storages: one remote per storage, named by its ID (encrypted by rclone when sealed) |
+| `certs/` | root | the certificates that storages trust besides the public ones, one file for each storage: written for restic and rclone |
 | `cache/` | root | restic's cache (`CACHE_DIR`): made again when it is deleted. That of a repository not used for 30 days goes by itself; with less than 128 MiB free there the runs go without it, slower |
 | `home/` | root | the home of restic, rclone and ssh (`RESTIC_HOME`); `home/.ssh/known_hosts` for the SFTP storages that keep no host key of their own |
 | `hooks/` | root | hook programs (`HOOKS_DIR`) |
@@ -52,6 +53,7 @@ Everything is written with mode 0600 and folders 0700 (the core runs with umask 
 | `update-request`, `update-result.json` | root | an update asked from the page, and how it went |
 | `cli.sock` | root | the core's Unix socket for the [command line](cli.md), there while QuickRest runs |
 | `web/` | quickrest | the gateway's own folder: root never writes in it |
+| `web/cli.sock` | quickrest | the gateway's Unix socket for the commands that need [a password](cli.md#with-the-password-of-an-admin): only root is answered there |
 | `web/auth.json` | quickrest | the main account (scrypt hash) |
 | `web/users.json` | quickrest | the other people (scrypt hashes, roles, second factors) |
 | `web/totp.json` | quickrest | the main account's second factor |

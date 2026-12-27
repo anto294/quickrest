@@ -363,13 +363,12 @@ The packaged unit runs the core as root inside a systemd sandbox: no new privile
 capabilities to read and restore files (`CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE`,
 `CAP_CHOWN`, `CAP_FOWNER`, `CAP_FSETID`, `CAP_SETUID`, `CAP_SETGID`, `CAP_KILL`),
 `ProtectSystem=full`, `PrivateTmp`, `PrivateDevices`, no namespaces, only Unix and IP
-sockets. `systemd-analyze security quickrest` rates it about 4.3, "OK". Two features need
-more and are off until you add a drop-in:
+sockets. `systemd-analyze security quickrest` rates it about 4.3, "OK".
 
-- backups from ZFS or btrfs snapshots: see
-  [Databases, snapshots, hooks](../guide/databases-snapshots-hooks.md#filesystem-snapshots-zfs-btrfs);
-- `podman exec` for database dumps is not allowed at all: reach the database by its port or
-  socket instead.
+- Backups from ZFS or btrfs snapshots need more, and are off until you
+  [add a drop-in](../guide/databases-snapshots-hooks.md#allow-it).
+- `podman exec` is not allowed at all: the dump of a database in a Podman container goes
+  [through Podman's socket](../guide/databases-snapshots-hooks.md#in-a-container).
 
 ## Next
 

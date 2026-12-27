@@ -40,8 +40,8 @@ storage that was never tested, or failed, stands out.
 
 A plan is the unit you work with. It says:
 
-- **What**: folders and files of this machine, a folder of a storage (downloaded into a local
-  copy first), or a database dump;
+- **What**: folders and files of this machine, the data of its containers, chosen by name, a folder
+  of a storage (downloaded into a local copy first), or a database dump;
 - **Where**: a storage and a folder inside it, which holds the plan's repository;
 - **When**: a schedule (or manual only);
 - **How long**: the retention, which says which snapshots stay;
@@ -102,15 +102,19 @@ in the history (Activity):
 | Check | Proves the repository is sound; may read a slice of the data each time |
 | Restore test | Reads a few random files of the newest snapshot back and compares them with the source |
 | Restore | Writes files of a snapshot into a new folder or, where root allows it, into a folder chosen or back where they were |
+| File to download | Prepares a folder, or a large file, of a snapshot on this machine, to be [downloaded](../guide/restore.md#download-at-once-or-prepared-first) when it is ready |
+| Snapshot pinned or unpinned | Keeps a snapshot from every retention, or no more |
+| Snapshots made the plan's | Takes those of another program, in the same repository, into the plan |
 | Size | Measures the repository |
 | Unlock | Removes the locks of runs that did not end, without waiting for the 30 minutes after which they go by themselves |
 | Key change, recovery key | Changes a repository's keys |
 | Maintenance | Retention and prune of an append-only storage, with a login typed for it |
 | Restic command | A command of the restic console |
 
-**Heavy** operations (backup, prune, check) obey the concurrency limits: a limit per storage
-and one for the whole node. Operations on the same repository never overlap; a prune or a
-check scheduled at the same time as the plan's backup moves after it.
+**Heavy** operations (backup, prune, check, restore test) obey the concurrency limits: a limit per
+storage and one for the whole node. Backups, copies and restores use a repository together. What
+removes or rewrites (a prune, a check, a retention) has it alone: one that is due while others use it
+moves after them ([who waits for whom](../guide/schedules-and-retention.md#how-runs-share-the-machine)).
 
 ## Plan states
 
@@ -120,6 +124,8 @@ check scheduled at the same time as the plan's backup moves after it.
 | Warning | The last backup ended with a warning: a copy that failed, a file that could not be read, a disk that is not mounted. The plan's page says which |
 | Late | No backup since its last scheduled run |
 | Failing | The last backup failed |
+| Errors found | The last check found errors in the repository, or a restore test could not read the files back: [what to do](../admin/troubleshooting.md#a-damaged-repository) |
+| Not proven | The last check, or the last restore test, could not be made: whether the backups can be read is not known |
 | Never run | No backup yet |
 | Manual | No schedule: runs only when started |
 | Paused | The schedule is off; the plan keeps everything |

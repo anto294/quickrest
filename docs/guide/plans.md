@@ -429,6 +429,7 @@ compression), whether it is restorable and when that was tested, and the actions
 | Edit, Delete | admin | deleting the plan stops what runs for it, and leaves its backups in the storage, where they can be brought back |
 | Restic console | admin | restic commands on the plan's repositories ([below](#restic-console)) |
 | Change the key | admin | a new key for a repository |
+| Make it the main repository | admin | the copy [takes the place](../admin/troubleshooting.md#a-storage-that-is-lost) of the plan's repository, for a storage that is lost |
 | Maintenance with a login… | admin | retention and prune of an append-only storage, with a login that may delete |
 
 Tabs:

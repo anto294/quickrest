@@ -111,7 +111,7 @@ These are in advanced mode, on the storage's form.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| Operations at once | 4 for a local folder, 2 for the others (1 to 32) | Heavy operations (backups, prunes, checks) running on this storage at once; the others wait in the queue |
+| Operations at once | 4 for a local folder, 2 for the others (1 to 32) | Heavy operations (backups, prunes, checks, restore tests) running on this storage at once; the others wait in the queue |
 | Upload limit (KiB/s) | 0, no limit | restic's and rclone's upload rate to this storage |
 | Download limit (KiB/s) | 0, no limit | the same for downloads |
 | Limits only from … to … | empty: always | the limits hold only within this window of the day (`HH:MM`); a window may cross midnight |

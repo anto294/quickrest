@@ -137,6 +137,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - An operation during which the clock was set back had lasted "-1d 23h", in the page.
 - In the drawing of a retention, the dots of the snapshots kept ran under its line, over the dates.
 - In Chrome, the words of a side panel showed for a line under its buttons, at the foot of the screen.
+- The documentation, read whole and held against this version: the states **Errors found** and **Not proven**, the operations added since, what the dashboard shows and in which order, fields and files that the reference left out, and Podman's dumps, which no longer need the port of the database.
 
 ## [0.3.12] - 2026-12-24
 

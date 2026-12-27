@@ -319,8 +319,8 @@ not only written. With no file in the snapshot there is nothing to prove, and th
 
 - Each plan runs one weekly by default (the page's new plans on Sundays at 06:00); set or turn
   it off in the **Maintenance** part of the plan's editor.
-- **Test a restore now** on the plan's page, or on the dashboard **Test the ones not tested
-  now**.
+- **Test a restore now** on the plan's page, or on the dashboard the button that tests all those not
+  tested yet.
 - The plan then shows **Restorable · tested …** and the dashboard counts the plans restored in
   a test lately. The [report](monitoring.md#compliance-report) lists them for an audit.
 - One that fails turns the plan red until another goes well: see
