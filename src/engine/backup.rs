@@ -10,10 +10,10 @@ use super::ahead::older;
 use super::stands::{INCOMPLETE, Looked, Stood};
 use super::{
     Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CancellationToken, Duration, EXIT_INCOMPLETE, EXIT_NO_REPO,
-    EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, FileErrors, HOOK_TIMEOUT, MISSING_NAMED, OpError, OpResult,
-    Operation, PathBuf, Plan, QUEUED, RETENTION_WAITS, Redactor, Repo, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC,
-    SUCCESS, SUMMARY_KEYS, Target, Value, WARNING, config, config_mark, download_progress, estimate_of_summary, history, json,
-    lock, paths, pick, progress_of, recovery,
+    EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, FOR_RESTORE, FileErrors, HOOK_TIMEOUT, MISSING_NAMED, OpError,
+    OpResult, Operation, PathBuf, Plan, QUEUED, RETENTION_WAITS, Redactor, Repo, SOURCE_QUICKREST, SOURCE_RCLONE,
+    SOURCE_RESTIC, SUCCESS, SUMMARY_KEYS, Target, Value, WARNING, config, config_mark, download_progress, estimate_of_summary,
+    history, json, lock, paths, pick, progress_of, recovery,
 };
 use crate::ground::Stand;
 use crate::history::LACKS;
@@ -107,7 +107,7 @@ impl Engine {
         let (repo, mut target) = self.repo(&plan.id)?;
         target.low_priority = plan.low_priority;
         // Waits while a restore puts the plan's files back in place.
-        let _files = self.files_shared(&plan.id, &op.cancel).await?;
+        let mut files = Some(self.files_shared(&plan.id, &op.cancel).await?);
         self.prepare_backup(op, &plan).await;
         self.ping_start(op).await;
         let result = async {
@@ -127,6 +127,11 @@ impl Engine {
                 self.tidy_copies(Some(&plan.id)).await;
             }
             backed?;
+            // They are read: the copies may go on for days, and a restore waits for them no more, unless a
+            // command of the plan is to come, which may start what uses them.
+            if plan.hooks.after.is_empty() && plan.hooks.failure.is_empty() {
+                files = None;
+            }
             for gap in &gaps {
                 self.log(op, gap, SOURCE_QUICKREST);
             }
@@ -221,9 +226,9 @@ impl Engine {
         }
     }
 
-    /// restic backup, tried again after retry_delay minutes while it fails in a way that may pass; not when
-    /// a restore in place of the plan waits, and somebody for it. stands is what the plan's folders stood
-    /// on before its own command.
+    /// restic backup, tried again after retry_delay minutes while it fails in a way that may pass; not the
+    /// one that a restore waits for, and somebody with it. stands is what the plan's folders stood on
+    /// before its own command.
     pub(super) async fn backup_with_retries(
         &self,
         op: &Operation,
@@ -257,8 +262,11 @@ impl Engine {
                     if code == "repo_missing" || code == "repo_wrong_password" {
                         self.tested(repo, false, &code).await;
                     }
-                    let attempt = lock(&op.state).row.attempt;
-                    if !retry || attempt > plan.retries || self.restores_in_place(&plan.id) {
+                    let (attempt, waited) = {
+                        let state = lock(&op.state);
+                        (state.row.attempt, state.row.trigger == FOR_RESTORE)
+                    };
+                    if !retry || waited || attempt > plan.retries {
                         return Err(OpError::Failed { code, text, retry });
                     }
                     let wait = u64::try_from(plan.retry_delay * 60).unwrap_or(60);
@@ -279,10 +287,6 @@ impl Engine {
                     self.record(op).await;
                     tokio::select! {
                         () = tokio::time::sleep(Duration::from_secs(wait)) => {}
-                        () = self.a_restore(&plan.id) => {
-                            self.log(op, "Not tried again: a restore of this plan waits", SOURCE_QUICKREST);
-                            return Err(OpError::Failed { code, text, retry });
-                        }
                         () = op.cancel.cancelled() => return Err(OpError::Cancelled),
                     }
                     let mut state = lock(&op.state);
@@ -291,13 +295,6 @@ impl Engine {
                 }
                 Err(OpError::Cancelled) => return Err(OpError::Cancelled),
             }
-        }
-    }
-
-    /// Wait until a restore in place of a plan is asked for.
-    async fn a_restore(&self, plan: &str) {
-        while !self.restores_in_place(plan) {
-            tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
 

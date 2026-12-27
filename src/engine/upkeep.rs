@@ -5,16 +5,19 @@
 use super::ahead::newest_first;
 use super::{
     Arc, BACKUP, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, DUMP, Duration, EXIT_OK,
-    EXIT_WRONG_PASSWORD, Engine, FileErrors, HOOK_LAST_WORDS, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError, OpResult,
-    Operation, PRUNE, Plan, RETENTION_WAITS, Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RESTIC,
-    SPACE_EVERY, SUCCESS, Signal, SubmitError, Target, VERIFY, VERIFY_FILES, VERIFY_MAX_SIZE, VERIFY_PART, Value, WAKE_FRESH,
-    WARNING, config, config_mark, history, json, keys, lock, maintenance_target, new_session, notify, paths, pick,
-    progress_of, prune_args, random, recovery, unchanged_source_hash,
+    EXIT_WRONG_PASSWORD, Engine, Exclusive, FileErrors, HOOK_LAST_WORDS, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError,
+    OpResult, Operation, PRUNE, Plan, RETENTION_WAITS, Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK, SOURCE_QUICKREST,
+    SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Signal, SubmitError, Target, VERIFY, VERIFY_FILES, VERIFY_MAX_SIZE, VERIFY_PART,
+    Value, WAKE_FRESH, WARNING, config, config_mark, history, json, keys, lock, maintenance_target, new_session, notify,
+    paths, pick, progress_of, prune_args, random, recovery, unchanged_source_hash,
 };
 use crate::restoring::{self, Request};
 use crate::storage::PACKS_PREFIX;
 use std::io::Write as _;
 use tokio::io::AsyncRead;
+
+/// How often a restore in place looks at the backups of its plan that it waits for.
+const LOOK_EVERY: Duration = Duration::from_millis(500);
 
 impl Engine {
     /// Wake the machine of a repository's storage before the operation uses it (wake).
@@ -353,27 +356,39 @@ impl Engine {
             self.refuse_away(op, &request, Some(&plan)).await?;
         }
         self.start(op);
+        let mut gave_way = Vec::new();
+        let result = self.restore_alone(op, &request, &plan, (&repo, &target), &mut gave_way).await;
+        // Once, whatever came of the restore.
+        if let Some(trigger) = gave_way.first() {
+            let _ = self.submit_again(&plan.id, trigger).await;
+        }
+        result
+    }
+
+    /// A restore in place, with the plan's files for itself: the backup first, the plan's commands around it.
+    /// The backups that gave way go to gave_way (Engine::give_way).
+    async fn restore_alone(
+        self: &Arc<Self>,
+        op: &Operation,
+        request: &Request,
+        plan: &Plan,
+        (repo, target): (&Repo, &Target),
+        gave_way: &mut Vec<String>,
+    ) -> OpResult<()> {
         if request.backup_first {
             op.phase("backup_first");
-            self.backup_before(op, &plan).await?;
+            self.backup_before(op, plan, gave_way).await?;
         }
-        // A backup may run for days, the first one: who asked is told what is waited for.
-        let runs = |one: &&Arc<Operation>| one.kind == BACKUP && one.plan.as_deref() == Some(&plan.id);
-        if let Some(backup) = lock(&self.active).values().find(runs).map(|one| one.id) {
-            op.phase("waits_backup");
-            let text = format!("Waiting for the backup of the plan to end (operation {backup})");
-            self.log(op, &text, SOURCE_QUICKREST);
-        }
-        let _alone = self.files_alone(&plan.id, &op.cancel).await?;
+        let _alone = self.files_for(op, &plan.id, gave_way).await?;
         let result = async {
             if !plan.hooks.restore_before.is_empty() {
                 op.phase("before_hook");
                 let name = &plan.hooks.restore_before;
-                self.hook(op, &plan, &repo, name, "restore_before", "", &op.cancel, HOOK_TIMEOUT)
+                self.hook(op, plan, repo, name, "restore_before", "", &op.cancel, HOOK_TIMEOUT)
                     .await?;
             }
             op.phase("restore");
-            self.restore_runs(op, &request, Some(&plan), &repo, &target).await
+            self.restore_runs(op, request, Some(plan), repo, target).await
         }
         .await;
         if plan.hooks.restore_after.is_empty() {
@@ -388,19 +403,32 @@ impl Engine {
         };
         let name = &plan.hooks.restore_after;
         let hooked = self
-            .hook(
-                op,
-                &plan,
-                &repo,
-                name,
-                "restore_after",
-                error,
-                &CancellationToken::new(),
-                limit,
-            )
+            .hook(op, plan, repo, name, "restore_after", error, &CancellationToken::new(), limit)
             .await;
         // The restore's own failure is the one to tell; the hook's is in the log.
         result.and(hooked)
+    }
+
+    /// Have the files of a plan for a restore alone. The backups that read none of them yet give way; one
+    /// that reads them is waited for, days perhaps when it is the first, and who asked is told.
+    async fn files_for(&self, op: &Operation, plan: &str, gave_way: &mut Vec<String>) -> OpResult<Exclusive> {
+        let mut files = std::pin::pin!(self.files_alone(plan, &op.cancel));
+        let mut told = false;
+        loop {
+            tokio::select! {
+                files = &mut files => return files,
+                () = tokio::time::sleep(LOOK_EVERY) => {}
+            }
+            gave_way.extend(self.give_way(plan).await);
+            let runs = |one: &&Arc<Operation>| one.kind == BACKUP && one.plan.as_deref() == Some(plan);
+            let backup = lock(&self.active).values().find(runs).map(|one| one.id);
+            if let Some(backup) = backup.filter(|_| !told) {
+                op.phase("waits_backup");
+                let text = format!("Waiting for the backup of the plan to end (operation {backup})");
+                self.log(op, &text, SOURCE_QUICKREST);
+                told = true;
+            }
+        }
     }
 
     /// Refuse a restore that would write in the place of a disk or a share that is not mounted, unless it
@@ -443,7 +471,7 @@ impl Engine {
     ///
     /// Not with none of the folders there, as after one was deleted by mistake, nor when all that is there
     /// is the empty folder of a disk that is away: the restore can take nothing away then.
-    async fn backup_before(self: &Arc<Self>, op: &Operation, plan: &Plan) -> OpResult<()> {
+    async fn backup_before(self: &Arc<Self>, op: &Operation, plan: &Plan, gave_way: &mut Vec<String>) -> OpResult<()> {
         let nothing = |why: &str| self.log(op, &format!("Nothing to back up first: {why}"), SOURCE_QUICKREST);
         if self.nothing_there(plan).await {
             nothing("none of the plan's folders is there");
@@ -453,6 +481,7 @@ impl Engine {
         // One of its own when that under way already fails: it may have been failing since before, and what
         // it lacked be there again.
         let backup = loop {
+            gave_way.extend(self.give_way(&plan.id).await);
             let (backup, own) = match self.submit_backup(&plan.id).await {
                 Ok(backup) => (backup, true),
                 Err(SubmitError::Duplicate(public)) => {
@@ -468,9 +497,12 @@ impl Engine {
                 &format!("Waiting for a backup of the plan first (operation {})", backup.id),
                 SOURCE_RESTIC,
             );
-            tokio::select! {
-                () = backup.finished() => {}
-                () = op.cancel.cancelled() => return Err(OpError::Cancelled),
+            loop {
+                tokio::select! {
+                    () = backup.finished() => break,
+                    () = op.cancel.cancelled() => return Err(OpError::Cancelled),
+                    () = tokio::time::sleep(LOOK_EVERY) => gave_way.extend(self.give_way(&plan.id).await),
+                }
             }
             if own || [SUCCESS, WARNING].contains(&backup.status().as_str()) {
                 break backup;

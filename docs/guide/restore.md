@@ -177,8 +177,9 @@ command, which may mount it.
   the restore goes on. It removes no snapshot, not even the oldest: the
   [retention](schedules-and-retention.md) goes on with the backup after it. What the plan leaves
   out today is not in it: such a file, when the older snapshot has it, is replaced for good.
-- **No backup of the same plan runs meanwhile**: it waits for the restore to end, so no
-  snapshot holds files half written.
+- **No backup of the same plan reads them meanwhile**: it waits for the restore to end, so no
+  snapshot holds files half written. A restore waits for one that is reading them, and says so; one that
+  has not begun to gives way, and is made again after the restore.
 - **Only under what the plan backs up now**, for **Where they were**: a path the plan no longer
   reads is restored into a folder instead.
 - **Never over a repository**, nor over the files of QuickRest's own state: those of this machine that

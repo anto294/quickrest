@@ -3,8 +3,9 @@
 //! Each operation is queued, then run in a task of its own, and recorded in history.db. Three
 //! limits order them:
 //!
-//! - a lock per plan's files: its backups share it, a restore that puts files back in place
-//!   holds it alone, so a backup never reads a folder half restored (it waits, queued);
+//! - a lock per plan's files: its backups share it until they have read them, a restore that
+//!   puts files back in place holds it alone, so a backup never reads a folder half restored
+//!   (it waits, queued); one that read nothing yet gives way to it (give_way);
 //! - a lock per repository: operations that only add or read (backup, copy into it, restore,
 //!   stats) share it; those that remove or rewrite (forget, prune, check, unlock, key change)
 //!   take it alone, and once one waits, new sharers wait behind it. restic has locks of its
@@ -206,6 +207,8 @@ const KEY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 const SAME_KEYS: usize = 5;
 /// How many times in a row a backup that a stop interrupted is queued again.
 const MAX_RESUMES: u64 = 3;
+/// The trigger of a backup that a restore in place waits for.
+const FOR_RESTORE: &str = "restore";
 /// The trigger of a backup queued again after a stop.
 pub const RESUME: &str = "resume";
 /// The fields of a status line of restic the page shows.
@@ -969,7 +972,13 @@ impl Engine {
     /// Not an async fn: submit starts operations, and one of them calling submit back would
     /// make its future hold itself. The box ends that loop.
     fn submit_backup<'a>(self: &'a Arc<Self>, plan: &'a str) -> Submitted<'a> {
-        Box::pin(self.submit(BACKUP, plan, Some(plan), "restore", json!({})))
+        Box::pin(self.submit(BACKUP, plan, Some(plan), FOR_RESTORE, json!({})))
+    }
+
+    /// Queue again a backup of a plan that gave way to a restore, by what it was started by; boxed as
+    /// submit_backup is.
+    fn submit_again<'a>(self: &'a Arc<Self>, plan: &'a str, trigger: &'a str) -> Submitted<'a> {
+        Box::pin(self.submit(BACKUP, plan, Some(plan), trigger, Value::Null))
     }
 
     /// Queue the recovery key of a repository that a backup has just written; boxed as submit_backup is.
@@ -1021,6 +1030,20 @@ impl Engine {
         self.end_waiting(&|op| op.plan.as_deref() == Some(plan), why).await;
     }
 
+    /// Have the backups of a plan that read none of its files yet give way to a restore in place: one that
+    /// waits for its next try or for its turn, or for a server that does not answer, would hold the files for
+    /// as long. What each was started by, for it to be made again after.
+    async fn give_way(&self, plan: &str) -> Vec<String> {
+        let reads_nothing = |op: &Operation| {
+            let state = lock(&op.state);
+            let opens = state.phase == "backup" && state.progress.is_empty();
+            state.row.trigger != FOR_RESTORE && (state.row.status == QUEUED || opens)
+        };
+        let of_it = |op: &Operation| op.kind == BACKUP && op.plan.as_deref() == Some(plan) && reads_nothing(op);
+        self.end_those(&of_it, "a restore of this plan waits, and it is made again after")
+            .await
+    }
+
     /// End those, among some, that wait for a time to come.
     async fn end_waiting(&self, of_them: &(dyn Fn(&Operation) -> bool + Sync), why: &str) {
         self.end_those(&|op| of_them(op) && op.waits_for_a_time(), why).await;
@@ -1050,13 +1073,16 @@ impl Engine {
             .await;
     }
 
-    /// End some operations, and wait for their end; their log says why.
-    async fn end_those(&self, those: &(dyn Fn(&Operation) -> bool + Sync), why: &str) {
+    /// End some operations, and wait for their end; their log says why. What each was started by.
+    async fn end_those(&self, those: &(dyn Fn(&Operation) -> bool + Sync), why: &str) -> Vec<String> {
         let active: Vec<Arc<Operation>> = lock(&self.active).values().cloned().collect();
+        let mut ended = Vec::new();
         for op in active.iter().filter(|op| those(op)) {
             self.log(op, &format!("Stopped: {why}"), SOURCE_QUICKREST);
             self.cancel(op.id).await;
+            ended.push(op.row().trigger);
         }
+        ended
     }
 
     /// Whether a hold is in force: the state is being replaced.

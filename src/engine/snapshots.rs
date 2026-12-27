@@ -29,12 +29,6 @@ impl Engine {
         found.cloned().collect()
     }
 
-    /// Whether one of them writes where the plan's files are, which it has for itself meanwhile.
-    pub(super) fn restores_in_place(&self, plan: &str) -> bool {
-        let restores = self.restores_of(plan);
-        restores.iter().any(|op| lock(&op.params)["into"] == "in_place")
-    }
-
     /// restic forget with the plan's retention, on its snapshots only; how many were removed.
     /// With deletions that wait (or some written down before), delayed_forget does it. None is, with a
     /// warning, while the newest snapshot is dated later than now (ahead.rs).
