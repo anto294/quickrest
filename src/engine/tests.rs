@@ -2299,6 +2299,28 @@ async fn backs_up_a_storage_folder_through_a_local_copy() {
     assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
     assert_eq!(op.row().summary.unwrap()["downloaded_files"], 3);
     assert!(!copy.exists());
+    // One that becomes so while it waits for its turn does not keep a place while it asks for another.
+    engine.store.save_settings(&json!({"max_concurrent": 1})).await.unwrap();
+    engine.resize();
+    let place = engine.slot(BACKUP, &[], &CancellationToken::new()).await.unwrap();
+    let mut folders = document.clone();
+    folders["source"] = json!("");
+    folders["source_path"] = json!("");
+    folders["paths"] = json!([dir.path().join("data/docs")]);
+    engine.store.save_plan(Some(&plan.id), &folders).await.unwrap();
+    let op = engine
+        .submit(BACKUP, &repo.id, Some(&plan.id), "manual", Value::Null)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+    drop(place);
+    let (status, told) = soon(&op).await;
+    assert_eq!(
+        (status.as_str(), &told["summary"]["downloaded_files"]),
+        (SUCCESS, &json!(3)),
+        "{told}"
+    );
     // A plan deleted, or back to folders of this machine, leaves no copy behind.
     std::fs::create_dir_all(&copy).unwrap();
     engine.tidy_copies(None).await;

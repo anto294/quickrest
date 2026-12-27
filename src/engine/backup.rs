@@ -135,8 +135,9 @@ impl Engine {
         } else {
             None
         };
-        // It may have been changed in the meantime.
+        // It may have been changed in the meantime, to one whose files come from a storage too.
         let (plan, repo, target) = self.planned(op).await?;
+        let turn = turn.filter(|_| plan.source.is_empty());
         self.prepare_backup(op, &plan).await;
         self.ping_start(op).await;
         let result = async {
