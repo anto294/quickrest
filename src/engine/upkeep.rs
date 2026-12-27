@@ -5,7 +5,7 @@
 use super::ahead::newest_first;
 use super::{
     Arc, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, DUMP, Duration, EXIT_OK,
-    EXIT_WRONG_PASSWORD, Engine, Exclusive, FileErrors, HOOK_LAST_WORDS, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError,
+    EXIT_WRONG_PASSWORD, Engine, FileErrors, FilesAlone, HOOK_LAST_WORDS, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError,
     OpResult, Operation, PRUNE, Plan, RESTORE, RETENTION_WAITS, Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK,
     SOURCE_QUICKREST, SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Signal, SubmitError, Target, VERIFY, VERIFY_FILES, VERIFY_MAX_SIZE,
     VERIFY_PART, Value, WAKE_FRESH, WARNING, config, config_mark, history, json, keys, lock, maintenance_target, new_session,
@@ -411,7 +411,7 @@ impl Engine {
     /// Have the files of a plan for a restore alone. The backups that read none of them yet give way; one
     /// that reads them is waited for, days perhaps when it is the first, as is another restore that writes
     /// them, and this one says which.
-    async fn files_for(&self, op: &Operation, plan: &str, gave_way: &mut Vec<String>) -> OpResult<Exclusive> {
+    async fn files_for(&self, op: &Operation, plan: &str, gave_way: &mut Vec<String>) -> OpResult<FilesAlone> {
         let mut files = std::pin::pin!(self.files_alone(plan, &op.cancel));
         let mut told = false;
         loop {

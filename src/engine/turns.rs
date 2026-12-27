@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock, watch};
 
-use super::{Exclusive, Shared};
+use super::Shared;
 
 /// How long who goes first waits in its turn before: pages that read one after the other, a second each,
 /// would otherwise keep the turn from who waits to have the repository alone.
@@ -27,8 +27,23 @@ pub struct Turns {
     pub(super) lock: Arc<RwLock<()>>,
     /// How many wait that go first.
     first: watch::Sender<usize>,
-    /// The operation that had it alone last.
-    holder: AtomicI64,
+    /// The operation that has it alone, 0 when none has.
+    holder: Arc<AtomicI64>,
+}
+
+/// A repository that an operation has alone, until it is dropped.
+pub struct Exclusive {
+    /// Whose it is, for who asks (Turns::holder).
+    holder: Arc<AtomicI64>,
+    /// Let go after it.
+    _lock: OwnedRwLockWriteGuard<()>,
+}
+
+impl Drop for Exclusive {
+    /// Nobody has it alone any more.
+    fn drop(&mut self) {
+        self.holder.store(0, Ordering::SeqCst);
+    }
 }
 
 /// One that goes first, for as long as it waits.
@@ -50,7 +65,7 @@ impl Default for Turns {
         Self {
             lock: Arc::default(),
             first: watch::channel(0).0,
-            holder: AtomicI64::new(0),
+            holder: Arc::default(),
         }
     }
 }
@@ -81,10 +96,7 @@ impl Turns {
                 let _ = first.wait_for(|count| *count > 0).await;
             };
             tokio::select! {
-                alone = Arc::clone(&self.lock).write_owned() => {
-                    self.holder.store(op, Ordering::SeqCst);
-                    return alone;
-                }
+                lock = Arc::clone(&self.lock).write_owned() => return self.held(op, lock),
                 () = someone => {}
             }
         }
@@ -97,14 +109,22 @@ impl Turns {
 
     /// Have it alone, for an operation, if nobody uses it now.
     pub fn try_alone(&self, op: i64) -> Option<Exclusive> {
-        let alone = Arc::clone(&self.lock).try_write_owned().ok()?;
-        self.holder.store(op, Ordering::SeqCst);
-        Some(alone)
+        let lock = Arc::clone(&self.lock).try_write_owned().ok()?;
+        Some(self.held(op, lock))
     }
 
-    /// The operation that has it alone, for who waits though it goes first.
-    pub fn holder(&self) -> i64 {
-        self.holder.load(Ordering::SeqCst)
+    /// It is of an operation now, that has its lock.
+    fn held(&self, op: i64, lock: OwnedRwLockWriteGuard<()>) -> Exclusive {
+        self.holder.store(op, Ordering::SeqCst);
+        Exclusive {
+            holder: Arc::clone(&self.holder),
+            _lock: lock,
+        }
+    }
+
+    /// The operation that has it alone now; one that waits to does not.
+    pub fn holder(&self) -> Option<i64> {
+        Some(self.holder.load(Ordering::SeqCst)).filter(|op| *op != 0)
     }
 }
 
@@ -134,7 +154,7 @@ mod tests {
         for _ in 0..3 {
             assert!(soon(turns.share_first()).await.is_some());
         }
-        assert!(!check.is_finished() && !prune.is_finished());
+        assert!(!check.is_finished() && !prune.is_finished() && turns.holder().is_none());
         // They are waiting again: one in its turn is behind them.
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(turns.try_share().is_none());
@@ -143,7 +163,7 @@ mod tests {
             tokio::select! { one = check => (one, 7), one = prune => (one, 8) }
         });
         let (one, holder) = alone.await.unwrap();
-        assert_eq!(turns.holder(), holder);
+        assert_eq!(turns.holder(), Some(holder));
         // One that has it already is waited for, and is the next one no more.
         assert!(soon(turns.share_first()).await.is_none());
         drop(one);
@@ -170,7 +190,9 @@ mod tests {
         for read in reads {
             read.await.unwrap();
         }
-        assert!(turns.try_alone(2).is_some());
-        assert_eq!(turns.holder(), 2);
+        let alone = turns.try_alone(2);
+        assert_eq!((alone.is_some(), turns.holder()), (true, Some(2)));
+        drop(alone);
+        assert_eq!(turns.holder(), None);
     }
 }

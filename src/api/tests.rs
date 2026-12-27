@@ -4031,6 +4031,18 @@ async fn a_locked_repository_is_told_to_who_asks() {
     let (_, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/test"), &[], "").await;
     assert_eq!(parsed(&body)["code"], "repo_locked", "{}", parsed(&body));
     assert!(left.exists());
+    // Not when it is an operation of here that has it alone, a check that goes on for hours.
+    let waits = dir.path().join("check-waits");
+    std::fs::write(&waits, "").unwrap();
+    let (_, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/check"), &[], "").await;
+    let check = core.parts.engine.active(parsed(&body)["id"].as_i64().unwrap()).unwrap();
+    while check.status() != "running" {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (_, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/test"), &[], "").await;
+    assert_eq!(parsed(&body)["state"], "ok", "{}", parsed(&body));
+    assert!(core.parts.engine.cancel(check.id).await);
+    std::fs::remove_file(&waits).unwrap();
     // Once unlocked, all is as before.
     assert_eq!(
         call(socket, "POST", &format!("/api/v1/repos/{id}/unlock"), &[], "").await.0,

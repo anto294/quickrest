@@ -109,7 +109,7 @@ use crate::restic::{
 };
 use crate::store::{KeyMissing, Store};
 
-use self::turns::Turns;
+use self::turns::{Exclusive, Turns};
 
 pub mod ahead;
 mod backup;
@@ -565,8 +565,8 @@ impl Operation {
 
 /// A repository's lock held to share it.
 type Shared = OwnedRwLockReadGuard<()>;
-/// A repository's lock held alone.
-type Exclusive = OwnedRwLockWriteGuard<()>;
+/// The lock of a plan's files held alone.
+type FilesAlone = OwnedRwLockWriteGuard<()>;
 /// Called with each operation that ended.
 pub type OnDone = Box<dyn Fn(&Operation) + Send + Sync>;
 /// Called when snapshots of a repository start to wait to be deleted: its name, how many,
@@ -1619,7 +1619,7 @@ impl Engine {
                 () = tokio::time::sleep(TOLD_AFTER), if !told => {}
             }
             told = true;
-            if let Some(other) = self.active(turns.holder()) {
+            if let Some(other) = turns.holder().and_then(|id| self.active(id)) {
                 op.phase("waits_repository");
                 let text = format!(
                     "Waiting for operation {} ({}) to end: it has the repository alone. To go on now, stop it in Activity",
@@ -1649,7 +1649,7 @@ impl Engine {
     }
 
     /// Hold the lock of a plan's files alone (a restore in place writes them).
-    async fn files_alone(&self, plan: &str, cancel: &CancellationToken) -> OpResult<Exclusive> {
+    async fn files_alone(&self, plan: &str, cancel: &CancellationToken) -> OpResult<FilesAlone> {
         let lock = Arc::clone(lock(&self.files).entry(plan.to_string()).or_default());
         tokio::select! {
             guard = lock.write_owned() => Ok(guard),
