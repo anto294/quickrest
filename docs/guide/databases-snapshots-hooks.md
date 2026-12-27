@@ -165,6 +165,9 @@ No arguments, no shell, an empty environment except:
 
 A hook may run for 15 minutes at most; after a cancel, the failure hook and the hook after a
 restore still run, for one minute at most. Its output goes to the operation's log (source **Hooks**).
+A power cut runs none: a backup goes on at the next start, with its hooks from the first, so what it had
+stopped starts again after it. With **Resume after a restart** off nothing starts it until the next
+backup, nor what a restore in place had stopped until it is asked for again.
 A hook has ended when its own program ends. What it started in the background goes on, and is not
 waited for: start a service with `systemctl start` or `docker start`, or send the output of a
 program started by hand elsewhere (`app >/dev/null 2>&1 &`), since nobody reads it any more.
