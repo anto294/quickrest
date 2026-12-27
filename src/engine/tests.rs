@@ -137,8 +137,12 @@ async fn a_snapshot_of_the_future_stops_the_retention() {
             "{why}"
         );
         assert_eq!((years(&repo).await, years(&copy).await), ((made, 1), (made, 1)));
-        // Once seen, it is looked for until it is gone, whatever the history still has.
+        // Once seen, it is looked for until it is gone, whatever the history still has; in a copy too that
+        // was not looked at yet.
         when(1.0);
+        if made == 2 {
+            engine.history.delete_meta(&format!("ahead:{copy}")).unwrap();
+        }
     }
     let asked = run(&engine, FORGET, &repo, Some(&plan), Value::Null).await;
     assert_eq!(
@@ -2131,6 +2135,26 @@ async fn a_deletion_that_is_due_waits_for_a_restore() {
     let restore = engine.submit(RESTORE, &repo, None, "manual", back).await.unwrap();
     let due = json!({"snapshots": [snapshot], "delayed": true});
     let early = run(&engine, FORGET, &repo, None, due.clone()).await;
+    // Of this plan: the deletions of another one go on.
+    let disk = engine.store.config().storages[0].id.clone();
+    let other = plan_on(&engine.store, dir.path(), &disk, "other", json!({})).await.id;
+    let target = engine
+        .store
+        .target(engine.store.config().repo(&other).unwrap(), None)
+        .unwrap();
+    let init = ["init".to_string()];
+    let never = CancellationToken::new();
+    let done = engine.restic.run(&target, &init, None, None, None, false, &never).await;
+    assert_eq!(done.unwrap().exit_code, 0);
+    let made = run(&engine, BACKUP, &other, Some(&other), Value::Null).await;
+    let one = made.row().summary.unwrap()["snapshot_id"].as_str().unwrap().to_string();
+    engine
+        .deletions
+        .ask(&other, std::slice::from_ref(&one), "ann", 0, 0)
+        .await
+        .unwrap();
+    let gone = run(&engine, FORGET, &other, None, json!({"snapshots": [one], "delayed": true})).await;
+    assert_eq!(gone.row().summary.unwrap()["forgot"], 1, "{:?}", gone.with_log());
     std::fs::write(&go, "").unwrap();
     restore.finished().await;
     assert_eq!((early.status(), restore.status()), (SUCCESS.to_string(), SUCCESS.to_string()));
@@ -2709,6 +2733,100 @@ async fn restores_over_the_files_in_place() {
         run(&engine, RESTORE, &repo, None, elsewhere).await.error_code().as_deref(),
         Some("restore_outside_inplace")
     );
+}
+
+/// A folder deleted by mistake comes back at once, with a backup asked first: there is nothing to back up,
+/// and nothing that the restore could take away. So it does while a backup of the night, which did not find
+/// the folder either, waits to be tried again. A backup that is made for a restore and fails is told at once.
+#[tokio::test]
+async fn a_folder_that_was_deleted_comes_back_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let docs = dir.path().join("data/docs");
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["paths"] = json!([docs]);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    assert_eq!(document["retries"], json!(2));
+    let made = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    let snapshot = made.row().summary.unwrap()["snapshot_id"].clone();
+    let back =
+        json!({"snapshot": snapshot, "paths": [docs], "into": "in_place", "existing": "rollback", "backup_first": true});
+    let read = || std::fs::read_to_string(docs.join("a.txt")).unwrap_or_default();
+    let restored = async || {
+        let op = engine.submit(RESTORE, &repo, None, "manual", back.clone()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), op.finished())
+            .await
+            .expect("at once");
+        op
+    };
+    std::fs::remove_dir_all(&docs).unwrap();
+    let op = restored().await;
+    assert_eq!(
+        (op.status(), read()),
+        (SUCCESS.to_string(), "hello".to_string()),
+        "{:?}",
+        op.with_log()
+    );
+    assert!(
+        op.with_log()["log"]
+            .to_string()
+            .contains("Nothing to back up first: none of the plan's folders is there")
+    );
+    // The backup of the night waits to be tried again, and has the plan's files.
+    std::fs::remove_dir_all(&docs).unwrap();
+    let night = engine
+        .submit(BACKUP, &repo, Some(&plan), "schedule", Value::Null)
+        .await
+        .unwrap();
+    while !lock(&night.state).progress.contains_key("retry_at") {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let op = restored().await;
+    assert_eq!(
+        (op.status(), read()),
+        (SUCCESS.to_string(), "hello".to_string()),
+        "{:?}",
+        op.with_log()
+    );
+    night.finished().await;
+    assert_eq!(night.error_code().as_deref(), Some("paths_missing"));
+    assert!(
+        night.with_log()["log"]
+            .to_string()
+            .contains("Not tried again: a restore of this plan waits")
+    );
+    // With files there, and a backup that fails: told at once, and nothing is written.
+    std::fs::write(docs.join("a.txt"), "since then").unwrap();
+    let says = dir.path().join("says-backup");
+    std::fs::write(&says, "Fatal: the server is on fire").unwrap();
+    let op = restored().await;
+    assert_eq!(
+        (op.error_code().as_deref(), read().as_str()),
+        (Some("restore_backup_failed"), "since then")
+    );
+    assert!(
+        op.row().error.unwrap().contains("the server is on fire"),
+        "{:?}",
+        op.with_log()
+    );
+    // One under way that fails is not the answer: what was wrong may be over.
+    let night = engine
+        .submit(BACKUP, &repo, Some(&plan), "schedule", Value::Null)
+        .await
+        .unwrap();
+    while !lock(&night.state).progress.contains_key("retry_at") {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::remove_file(&says).unwrap();
+    let op = restored().await;
+    assert_eq!(
+        (op.status(), read()),
+        (SUCCESS.to_string(), "hello".to_string()),
+        "{:?}",
+        op.with_log()
+    );
+    assert_eq!(night.status(), FAILED);
+    assert!(op.row().summary.unwrap()["backup_snapshot"].is_string());
 }
 
 #[tokio::test]

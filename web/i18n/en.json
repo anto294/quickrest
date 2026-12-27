@@ -780,7 +780,7 @@
   "error.restic_bad_output": "Restic gave an answer that cannot be read.",
   "error.restic_failed": "Restic failed.",
   "error.restic_missing": "Restic is not installed.",
-  "error.restore_backup_failed": "The backup before the restore failed: nothing was restored.",
+  "error.restore_backup_failed": "The backup before the restore failed, so nothing was restored. If there is nothing to keep of the files that are there now, restore without backing them up first.",
   "error.restore_cannot_create": "The folder cannot be made.",
   "error.restore_existing_invalid": "Not a valid choice for the files already there.",
   "error.restore_exists": "The folder exists already.",

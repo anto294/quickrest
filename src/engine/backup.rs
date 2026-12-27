@@ -221,8 +221,9 @@ impl Engine {
         }
     }
 
-    /// restic backup, tried again after retry_delay minutes while it fails in a way that may pass.
-    /// stands is what the plan's folders stood on before its own command.
+    /// restic backup, tried again after retry_delay minutes while it fails in a way that may pass; not when
+    /// a restore in place of the plan waits, and somebody for it. stands is what the plan's folders stood
+    /// on before its own command.
     pub(super) async fn backup_with_retries(
         &self,
         op: &Operation,
@@ -257,7 +258,7 @@ impl Engine {
                         self.tested(repo, false, &code).await;
                     }
                     let attempt = lock(&op.state).row.attempt;
-                    if !retry || attempt > plan.retries {
+                    if !retry || attempt > plan.retries || self.restores_in_place(&plan.id) {
                         return Err(OpError::Failed { code, text, retry });
                     }
                     let wait = u64::try_from(plan.retry_delay * 60).unwrap_or(60);
@@ -278,12 +279,23 @@ impl Engine {
                     self.record(op).await;
                     tokio::select! {
                         () = tokio::time::sleep(Duration::from_secs(wait)) => {}
+                        () = self.a_restore(&plan.id) => {
+                            self.log(op, "Not tried again: a restore of this plan waits", SOURCE_QUICKREST);
+                            return Err(OpError::Failed { code, text, retry });
+                        }
                         () = op.cancel.cancelled() => return Err(OpError::Cancelled),
                     }
                     lock(&op.state).row.attempt += 1;
                 }
                 Err(OpError::Cancelled) => return Err(OpError::Cancelled),
             }
+        }
+    }
+
+    /// Wait until a restore in place of a plan is asked for.
+    async fn a_restore(&self, plan: &str) {
+        while !self.restores_in_place(plan) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
 

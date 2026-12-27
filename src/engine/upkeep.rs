@@ -426,34 +426,57 @@ impl Engine {
     /// Back up plan and wait for it, before a restore in place writes over its files; a
     /// backup of the plan queued or running already is waited for instead. Its snapshot goes
     /// to the restore's summary: restoring that one in place undoes the restore.
+    ///
+    /// Not with none of the folders there, as after one was deleted by mistake, nor when all that is there
+    /// is the empty folder of a disk that is away: the restore can take nothing away then.
     async fn backup_before(self: &Arc<Self>, op: &Operation, plan: &Plan) -> OpResult<()> {
-        let failed = |text: &str| OpError::failed("restore_backup_failed", text);
-        let backup = match self.submit_backup(&plan.id).await {
-            Ok(backup) => backup,
-            Err(SubmitError::Duplicate(public)) => public
-                .get("id")
-                .and_then(Value::as_i64)
-                .and_then(|id| self.active(id))
-                .ok_or_else(|| failed("the plan's backup ended while it was asked for"))?,
-            Err(_) => return Err(failed("the backup could not be queued")),
-        };
-        self.log(
-            op,
-            &format!("Waiting for a backup of the plan first (operation {})", backup.id),
-            SOURCE_RESTIC,
-        );
-        tokio::select! {
-            () = backup.finished() => {}
-            () = op.cancel.cancelled() => return Err(OpError::Cancelled),
+        let nothing = |why: &str| self.log(op, &format!("Nothing to back up first: {why}"), SOURCE_QUICKREST);
+        let folders = plan.paths.clone();
+        let there = move || folders.iter().any(|folder| std::fs::symlink_metadata(folder).is_ok());
+        if !tokio::task::spawn_blocking(there).await.unwrap_or(true) {
+            nothing("none of the plan's folders is there");
+            return Ok(());
         }
-        let (status, error, snapshot) = {
+        let failed = |text: &str| OpError::failed("restore_backup_failed", text);
+        // One of its own when that under way already fails: it may have been failing since before, and what
+        // it lacked be there again.
+        let backup = loop {
+            let (backup, own) = match self.submit_backup(&plan.id).await {
+                Ok(backup) => (backup, true),
+                Err(SubmitError::Duplicate(public)) => {
+                    let one = public.get("id").and_then(Value::as_i64).and_then(|id| self.active(id));
+                    // It ended while it was asked for.
+                    let Some(one) = one else { continue };
+                    (one, false)
+                }
+                Err(_) => return Err(failed("the backup could not be queued")),
+            };
+            self.log(
+                op,
+                &format!("Waiting for a backup of the plan first (operation {})", backup.id),
+                SOURCE_RESTIC,
+            );
+            tokio::select! {
+                () = backup.finished() => {}
+                () = op.cancel.cancelled() => return Err(OpError::Cancelled),
+            }
+            if own || [SUCCESS, WARNING].contains(&backup.status().as_str()) {
+                break backup;
+            }
+        };
+        let (status, code, error, snapshot) = {
             let state = lock(&backup.state);
             (
                 state.row.status.clone(),
+                state.row.error_code.clone().unwrap_or_default(),
                 state.row.error.clone().unwrap_or_default(),
                 state.summary.get("snapshot_id").cloned(),
             )
         };
+        if code == "paths_unmounted" {
+            nothing(&error);
+            return Ok(());
+        }
         // A warning is a snapshot without what could not be read: said, and gone on with.
         if status != SUCCESS && status != WARNING {
             return Err(failed(&error));
