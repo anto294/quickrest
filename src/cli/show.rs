@@ -532,6 +532,9 @@ pub fn progress(op: &Value, names: &Names) -> String {
             |key| format!("{} of {}", size(&progress["bytes_done"]), size(&progress[key])),
         ));
     }
+    if progress["from_bytes"].as_f64().is_some_and(|n| n > 0.0) {
+        parts.push(text("operation.from_bytes", &[("size", size(&progress["from_bytes"]))]));
+    }
     if let Some(left) = progress["seconds_remaining"].as_f64().filter(|left| *left > 0.0) {
         parts.push(text("operation.remaining", &[("time", duration(left))]));
     }

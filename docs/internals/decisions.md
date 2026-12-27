@@ -409,7 +409,9 @@ So a folder, or a file larger than 1 GiB, can be prepared first: an operation wr
 
 The folder must be QuickRest's own: it is marked when it is first used, and only if it is empty, as `STAGING_DIR` is, since what is in it is deleted. A file is named by a random ID, never by what is in it, and is there for the page only once a second file says so, written last: what a power cut left halfway has none, and goes at the next start. The room is looked at before, with 512 MiB to spare, and again while it is written: a full disk would stop the history and the backups. That is also why they are prepared one at a time: two that look at the same room at once would both see it free.
 
-A restart stops one that is being prepared, and does not begin it again: whoever asked may not want it any more, and it would take the storage for hours.
+Who asks for one goes away: that is what it is for. So it must be found again: on the dashboard, not only on the page of its plan, and in the window of its operation. One that fails is notified as a restore is, and one that a restart stops is prepared again. It begins from its start each time, since restic cannot go on from the middle, so it does so three times and no more, and not for one that was asked for longer ago than a file is kept. The same path of the same snapshot, asked for by two people, is written once.
+
+A folder on a share may go away and come back. While it is away nothing is offered, and nothing is taken for deleted: what is in clear there would be forgotten, and stay.
 
 ## The snapshot list is kept, and read again when it may have changed
 

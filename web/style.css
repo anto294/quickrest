@@ -1285,7 +1285,12 @@ button.menu {
   flex-wrap: wrap;
 }
 
-.archives .break {
+.archives > li:last-child {
+  border-block-end: 0;
+}
+
+/* A path or a name on as many lines as it takes. */
+.break {
   overflow-wrap: anywhere;
 }
 

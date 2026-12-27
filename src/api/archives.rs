@@ -118,6 +118,22 @@ pub(super) async fn get_archives(State(app): State<App>, Path(id): Path<String>)
 }
 
 // ---------------------------
+//   get_all_archives
+// ---------------------------
+/// The files that are ready, of every repository, the last one first.
+pub(super) async fn get_all_archives(State(app): State<App>) -> Response {
+    let hours = app.parts.store.config().settings.archive_hours;
+    let archives = app.parts.engine.archives().cloned();
+    match blocking(move || archives.map(|every| every.all()).unwrap_or_default()).await {
+        Ok(ready) => {
+            let ready: Vec<Value> = ready.iter().map(|one| shown(one, hours)).collect();
+            Json(json!({"archives": ready, "hours": hours})).into_response()
+        }
+        Err(response) => response,
+    }
+}
+
+// ---------------------------
 //   part_asked
 // ---------------------------
 /// The part of a file of so many bytes that a Range header asks for, first and last byte: None for all of it

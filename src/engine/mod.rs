@@ -69,7 +69,8 @@
 //! has resume on (trigger "resume"). restic does not upload again what the interrupted run
 //! already indexed in the repository. One that was under way more than MAX_RESUMES times in a row
 //! when the host went down is left: a backup that brings it down must not do it at every start.
-//! The times that QuickRest was stopped do not count.
+//! The times that QuickRest was stopped do not count. A file that was being prepared for download is
+//! prepared again too, from its beginning (archive.rs).
 //!
 //! This file holds the queue, the slots and locks, and what every operation shares; the
 //! operations themselves are in backup.rs, snapshots.rs and upkeep.rs, each an `impl Engine`.
@@ -219,7 +220,8 @@ const KEY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 const SAME_KEYS: usize = 5;
 /// How long an operation that somebody waits for waits for another one before it says which.
 const TOLD_AFTER: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2000 });
-/// How many times in a row a backup that was under way when the machine went down is queued again.
+/// How many times in a row a backup that was under way when the machine went down is queued again; and how many
+/// times in all a file that is prepared for download.
 const MAX_RESUMES: u64 = 3;
 /// In the summary of a backup: that QuickRest was stopped while it ran, as when the machine is turned off.
 const STOPPED: &str = "stopped";
@@ -228,7 +230,7 @@ const STOPPED: &str = "stopped";
 pub const CUTS: &str = "cuts";
 /// The trigger of a backup that a restore in place waits for.
 const FOR_RESTORE: &str = "restore";
-/// The trigger of a backup queued again after a stop.
+/// The trigger of a backup, or of a file prepared for download, that is queued again after a stop.
 pub const RESUME: &str = "resume";
 /// The fields of a status line of restic the page shows.
 const PROGRESS_KEYS: &[&str] = &[
@@ -1212,10 +1214,11 @@ impl Engine {
         self.logs.add(source, &format!("#{} {text}", op.id));
     }
 
-    /// Queue again each backup a stop interrupted, for plans with resume on; call once, at the start.
+    /// Queue again each backup a stop interrupted, for plans with resume on, and each file that was being prepared
+    /// for download; call once, at the start.
     ///
     /// What does not go on is given back, for who waits for it to be told: the restores, whose files are half
-    /// there, and the backups stopped too many times in a row.
+    /// there, and what was stopped too many times.
     pub async fn resume(self: &Arc<Self>) -> Vec<Record> {
         let history = Arc::clone(&self.history);
         let interrupted = tokio::task::spawn_blocking(move || history.take_interrupted())
@@ -1229,6 +1232,7 @@ impl Engine {
                 &format!("#{} was a restore, stopped by a restart: it does not go on", old.id),
             );
         }
+        let (files, stopped): (Vec<Record>, Vec<Record>) = stopped.into_iter().partition(|old| old.row.kind == ARCHIVE);
         for old in stopped.into_iter().filter(|old| old.row.kind == BACKUP) {
             let Some(plan) = old.row.plan.as_deref().and_then(|id| config.plan(id)) else {
                 continue;
@@ -1266,6 +1270,11 @@ impl Engine {
                 Err(err) => self
                     .logs
                     .add(SOURCE_RESTIC, &format!("#{} cannot be queued again: {err:?}", old.id)),
+            }
+        }
+        for old in files {
+            if self.prepare_again(&old).await {
+                left.push(old);
             }
         }
         left

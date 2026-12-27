@@ -5182,6 +5182,92 @@ while [ -e {} ]; do sleep 0.05; done
     assert_eq!(engine.active_count(), 0);
 }
 
+/// A file that was being prepared for download when QuickRest stopped is prepared again at the next start, as it was
+/// asked and for whom: from its beginning, so not more than some times, and not when it was asked for longer ago
+/// than a file is kept.
+#[tokio::test]
+async fn a_file_being_prepared_is_prepared_again_after_a_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let ready = Arc::new(crate::archives::Archives::new(dir.path().join("downloads")));
+    engine.set_archives(Arc::clone(&ready));
+    let made = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    let snapshot = made.row().summary.unwrap()["snapshot_id"].clone();
+    let docs = dir.path().join("data/docs");
+    std::fs::write(dir.path().join("dump-hangs"), "").unwrap();
+    let asked = json!({"snapshot": "latest", "path": docs, "archive": "tar", "by": "ann"});
+    let op = engine.submit(ARCHIVE, &repo, None, "manual", asked).await.unwrap();
+    while op.public()["progress"]["phase"] != "archive" {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    engine.stop().await;
+    let left = engine.history.get(op.id).unwrap().unwrap().row;
+    assert_eq!(left.status, RUNNING);
+    let what = json!({"path": docs, "archive": "tar", "snapshot_id": snapshot, "by": "ann", STOPPED: true});
+    assert_eq!(left.summary, Some(what.clone()));
+    std::fs::remove_file(dir.path().join("dump-hangs")).unwrap();
+    let restart = |engine: Arc<Engine>| {
+        drop(engine);
+        let store = Arc::new(store_in(dir.path()));
+        let (restic, _) = fake_restic(dir.path());
+        let logs = LogBuffer::new(1000, false);
+        let engine = Engine::new(store, Arc::new(restic), logs, "testhost", dir.path().join("tmp"), false);
+        engine.set_archives(Arc::clone(&ready));
+        engine
+    };
+    let mut engine = restart(engine);
+    assert!(engine.resume().await.is_empty());
+    let under = engine.status();
+    assert_eq!(
+        (under.len(), &under[0]["kind"], &under[0]["trigger"]),
+        (1, &json!(ARCHIVE), &json!(RESUME))
+    );
+    let again = engine.active(under[0]["id"].as_i64().unwrap()).unwrap();
+    let (status, told) = soon(&again).await;
+    assert_eq!(status, SUCCESS, "{told}");
+    assert_eq!(
+        (&told["summary"]["resumes"], &told["summary"]["resumed_from"]),
+        (&json!(1), &json!(op.id))
+    );
+    let one = &ready.of(&repo)[0];
+    assert_eq!(
+        (told["summary"]["ready"].as_str(), one.by.as_str()),
+        (Some(one.id.as_str()), "ann")
+    );
+    // The last that is taken up; one more; one that was asked for too long ago; one of a repository that is gone.
+    for (resumes, hours, of, taken) in [
+        (MAX_RESUMES - 1, 0.0, repo.as_str(), true),
+        (MAX_RESUMES, 0.0, repo.as_str(), false),
+        (0, 25.0, repo.as_str(), false),
+        (0, 0.0, "gone0000", false),
+    ] {
+        let mut summary = what.clone();
+        summary["resumes"] = json!(resumes);
+        let row = OpRow {
+            kind: ARCHIVE.into(),
+            repo: Some(of.into()),
+            status: RUNNING.into(),
+            queued: history::now() - hours * 3600.0,
+            summary: Some(summary),
+            attempt: 1,
+            ..OpRow::default()
+        };
+        let id = engine.history.add(&row).unwrap();
+        engine.history.update(id, &row, None).unwrap();
+        engine = restart(engine);
+        let left = engine.resume().await;
+        // The one that was interrupted too many times is told to who waits for it.
+        assert_eq!(left.len(), usize::from(resumes == MAX_RESUMES), "{resumes} {hours}");
+        assert_eq!(engine.active_count(), usize::from(taken), "{resumes} {hours}");
+        for op in engine.status() {
+            let op = engine.active(op["id"].as_i64().unwrap()).unwrap();
+            op.finished().await;
+            // Counted on, or there would be no last time.
+            assert_eq!(op.row().summary.unwrap()["resumes"], json!(resumes + 1));
+        }
+    }
+}
+
 #[tokio::test]
 async fn checks_rotate_over_slices() {
     let dir = tempfile::tempdir().unwrap();
@@ -5487,6 +5573,7 @@ async fn what_is_prepared_for_download() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!((next.status().as_str(), left()), (QUEUED, 1));
+    assert_eq!(next.public()["progress"]["phase"], "waits_archive");
     // What removes snapshots does not wait for its end, with the backups of the plan behind: it is left for later.
     let asked_for = std::slice::from_ref(&snapshot);
     engine.deletions.ask(&repo, asked_for, "ann", 0, 0).await.unwrap();
@@ -5507,6 +5594,19 @@ async fn what_is_prepared_for_download() {
     assert_eq!(soon(&op).await.0, CANCELLED);
     let (status, told) = soon(&next).await;
     assert_eq!((status.as_str(), left()), (SUCCESS, 2), "{told}");
+    // Asked for again, it is not written again: it is the one that is ready.
+    let dumps = || commands.lock().unwrap().iter().filter(|line| line.contains(" dump ")).count();
+    let written = dumps();
+    let same = run(&engine, ARCHIVE, &repo, None, asked(&docs.join("a.txt"), "")).await;
+    let ready = |op: &Operation| op.row().summary.unwrap()["ready"].clone();
+    assert_eq!(
+        (same.status().as_str(), dumps(), left()),
+        (SUCCESS, written, 2),
+        "{}",
+        same.with_log()
+    );
+    assert_eq!(ready(&same), ready(&next));
+    assert_eq!(same.row().summary.unwrap()["size"], next.row().summary.unwrap()["size"]);
     // Broken off halfway.
     std::fs::write(dir.path().join("dump-breaks"), "").unwrap();
     let op = run(&engine, ARCHIVE, &repo, None, asked(&docs, "zip")).await;
@@ -5518,7 +5618,7 @@ async fn what_is_prepared_for_download() {
     let huge = kept.join(docs.join("a.txt").strip_prefix("/").unwrap());
     let free = paths::free_space(dir.path()).unwrap();
     std::fs::File::create(&huge).unwrap().set_len(free + (1 << 40)).unwrap();
-    let op = run(&engine, ARCHIVE, &repo, None, asked(&docs.join("a.txt"), "")).await;
+    let op = run(&engine, ARCHIVE, &repo, None, asked(&docs, "tar")).await;
     assert_eq!(
         (op.error_code().as_deref(), left()),
         (Some("archive_no_room"), 2),
@@ -5526,6 +5626,30 @@ async fn what_is_prepared_for_download() {
         op.with_log()
     );
     std::fs::File::create(&huge).unwrap();
+    // How much there is to write is told from the first moment; of a zip, whose size nobody knows, what goes in it.
+    std::fs::write(&huge, "some words").unwrap();
+    let hangs = [("dump-hangs", ""), ("dump-short", "0")].map(|(name, says)| (dir.path().join(name), says));
+    for (file, says) in &hangs {
+        std::fs::write(file, says).unwrap();
+    }
+    for (archive, key, other) in [("tar", "total_bytes", "from_bytes"), ("zip", "from_bytes", "total_bytes")] {
+        let asked = asked(&docs, archive);
+        let op = engine.submit(ARCHIVE, &repo, None, "manual", asked).await.unwrap();
+        for _ in 0..1000 {
+            if op.public()["progress"]["bytes_done"].is_number() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let told = op.public()["progress"].clone();
+        assert!(told[key].as_u64().is_some_and(|bytes| bytes >= 10), "{archive}: {told}");
+        assert!(told[other].is_null() && told["bytes_done"] == 0, "{archive}: {told}");
+        assert!(engine.cancel(op.id).await);
+        assert_eq!(soon(&op).await.0, CANCELLED);
+    }
+    for (file, _) in &hangs {
+        std::fs::remove_file(file).unwrap();
+    }
     // A backup of the folder above leaves them out.
     run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
     let excluded = format!("--exclude={}", folder.display());

@@ -12,9 +12,11 @@ function downloadAddress(repo, snapshot, path, archive = "") {
 }
 
 // What downloads an entry ({path, type, size}) of a snapshot: a link for a file, a button that
-// asks how for a folder or a large file. cls is of the look they have where they stand; back, if
-// any, opens again what the question took the place of.
+// asks how for a folder or a large file; nothing for a link, a pipe or a device, which hold nothing
+// to take and come with their folder. cls is of the look they have where they stand; back, if any,
+// opens again what the question took the place of.
 function downloadControl(repo, snapshot, entry, cls = "small", back = null) {
+  if (!["dir", "file"].includes(entry.type)) return null;
   if (entry.type !== "dir" && (entry.size || 0) <= LARGE_FILE) {
     return el("a", { href: downloadAddress(repo, snapshot, entry.path), download: "", class: cls }, cls.includes("button") ? icon("download") : null, t("action.download"));
   }
@@ -60,24 +62,60 @@ function downloadDialog(repo, snapshot, entry, over) {
 //   Those that are ready
 // ---------------------------
 
-// The card of a plan's files that are ready, from its repository and its copies: it is not there
-// when there is none, and is read again when the status says that they changed.
-function archivesCard(plan) {
+// The address of one that is ready.
+function archiveAddress(repo, id) {
+  return `/api/v1/repos/${encodeURIComponent(repo)}/archives/${encodeURIComponent(id)}`;
+}
+
+// The name of what an operation prepares, as who asked for it knows it.
+function archiveName(op) {
+  return ((op.summary || {}).path || "").split("/").filter(Boolean).pop() || "/";
+}
+
+// Begin to download one that is ready, as a click on its link does.
+function takeArchive(repo, id) {
+  const taken = el("a", { href: archiveAddress(repo, id), download: "", hidden: "" });
+  document.body.append(taken);
+  taken.click();
+  taken.remove();
+}
+
+// What the window of an operation that prepared one offers, once it is over: to download it, while it is there;
+// to prepare the same one again when it is not, or could not be made.
+async function archiveOffer(op) {
+  if (op.kind !== "archive" || !can("restore") || !OPERATION_DONE.includes(op.status)) return null;
+  const { ready, path, archive = "", snapshot_id: snapshot } = op.summary || {};
+  let gone = null;
+  if (ready) {
+    const answer = await api("GET", "/api/v1/archives");
+    if (answer.ok && answer.data.archives.some((one) => one.id === ready)) {
+      return el("a", { class: "button small", href: archiveAddress(op.repo, ready), download: "" }, icon("download"), t("action.download"));
+    }
+    gone = el("span", { class: "muted small", text: t(answer.ok ? "error.archive_gone" : `error.${answer.data.error}`) });
+  }
+  const there = path && snapshot && STATE.config.repos.some((repo) => repo.id === op.repo);
+  return [gone, there ? button(t("archive.again"), () => queue(`/api/v1/repos/${encodeURIComponent(op.repo)}/archives`, { snapshot, path, archive }), "secondary small", "storage") : null];
+}
+
+// The card of the files that are ready: those of a plan, from its repository and its copies, or
+// without one those of every plan, for the dashboard. It is not there when there is none, and is read
+// again when the status says that they changed.
+function archivesCard(plan = null) {
   const body = el("ul", { class: "rows archives" });
-  const node = card(t("archive.ready_title"), null, el("p", { class: "muted small", text: t("archive.ready_help") }), body);
+  const node = card(t("archive.ready_title"), null, el("p", { class: "muted small", text: t(plan ? "archive.ready_help" : "archive.ready_help_all") }), body);
   node.dataset.live = "1";
   node.hidden = true;
   let read = null;
   let asked = 0;
   const load = async () => {
     const mine = ++asked;
-    const repos = STATE.config.repos.filter((repo) => repo.plan === plan.id);
-    const answers = await Promise.all(repos.map((repo) => api("GET", `/api/v1/repos/${repo.id}/archives`)));
+    const answer = await api("GET", "/api/v1/archives");
     // They were asked for again meanwhile.
     if (mine !== asked) return;
-    const ready = answers.flatMap((answer) => (answer.ok ? answer.data.archives : [])).sort((a, b) => b.made - a.made);
+    const plans = new Map(STATE.config.repos.map((repo) => [repo.id, repo.plan]));
+    const ready = (answer.ok ? answer.data.archives : []).filter((one) => !plan || plans.get(one.repo) === plan.id);
     node.hidden = !ready.length;
-    clear(body).append(...ready.map((one) => archiveRow(one, load)));
+    clear(body).append(...ready.map((one) => archiveRow(one, plan ? "" : plans.get(one.repo), load)));
   };
   node.refresh = () => {
     const now = STATE.status ? STATE.status.archives : null;
@@ -90,14 +128,15 @@ function archivesCard(plan) {
   return node;
 }
 
-// One that is ready: what it is, for how long yet, to download or to delete now.
-function archiveRow(one, changed) {
-  const place = `/api/v1/repos/${one.repo}/archives/${one.id}`;
+// One that is ready: what it is, of which plan (where they are all together), for how long yet, to
+// download or to delete now.
+function archiveRow(one, planId, changed) {
+  const place = archiveAddress(one.repo, one.id);
   const left = ticking(el("span", { text: relative(one.ends) }), one.ends);
   return el("li", {},
     el("div", { class: "way-text" },
       el("strong", { class: "break", text: one.name }),
-      el("small", { class: "muted" }, `${bytes(one.size)} · `, one.by ? `${t("archive.by", { name: one.by })} · ` : "", t("archive.goes"), " ", left),
+      el("small", { class: "muted" }, planId ? [link(`#/plans/${planId}`, planName(planId)), " · "] : null, `${bytes(one.size)} · `, one.by ? `${t("archive.by", { name: one.by })} · ` : "", t("archive.goes"), " ", left),
       el("small", { class: "muted mono break", text: one.path })),
     el("div", { class: "row-actions" },
       el("a", { class: "button small", href: place, download: "" }, icon("download"), t("action.download")),

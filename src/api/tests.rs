@@ -5841,7 +5841,8 @@ async fn files_are_prepared_for_download() {
     };
     let list = async || parsed(&call(socket, "GET", &place, &anna, "").await.2)["archives"].clone();
     let revision = async || parsed(&call(socket, "GET", "/api/v1/status", &[], "").await.2)["archives"].clone();
-    assert_eq!((list().await, revision().await), (json!([]), json!(0)));
+    let none = revision().await;
+    assert_eq!((list().await, none.is_u64()), (json!([]), true));
 
     let done = prepare(&format!("{data}/a.txt"), "").await;
     assert_eq!(
@@ -5864,7 +5865,7 @@ async fn files_are_prepared_for_download() {
         ready["ends"].as_f64().unwrap() - ready["made"].as_f64().unwrap(),
         24.0 * 3600.0
     );
-    assert_eq!(revision().await, json!(1));
+    assert_eq!(revision().await.as_u64(), none.as_u64().map(|before| before + 1));
     let file = format!("{place}/{}", ready["id"].as_str().unwrap());
     let get = async |more: &[(&str, &str)]| {
         let headers = [&anna[..], more].concat();
@@ -5930,6 +5931,19 @@ async fn files_are_prepared_for_download() {
     for method in ["GET", "DELETE"] {
         assert_eq!(call(socket, method, &elsewhere, &anna, "").await.0, 404);
     }
+
+    // All of them together, for the dashboard: for who may restore, and not for a token kept to some plans.
+    let every = async |headers: &[(&str, &str)]| call(socket, "GET", "/api/v1/archives", headers, "").await;
+    let (status, _, body) = every(&anna).await;
+    let all = parsed(&body);
+    assert_eq!(
+        (status, all["hours"].clone(), all["archives"].clone()),
+        (200, json!(24), list().await)
+    );
+    assert_eq!(all["archives"].as_array().unwrap().len(), 2);
+    assert_eq!(every(&[("x-quickrest-roles", "viewer,operator")]).await.0, 403);
+    let kept = [("x-quickrest-roles", "restorer"), ("x-quickrest-plans", id.as_str())];
+    assert_eq!(every(&kept).await.0, 403);
 
     // Each is in the audit: asked for, taken (once, however many times it went on), deleted.
     assert_eq!(call(socket, "DELETE", &file, &anna, "").await.0, 200);

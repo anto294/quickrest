@@ -1390,6 +1390,10 @@ fn answers_in_words() {
     assert!(line.chars().count() <= 78 && line.ends_with("..."), "{line}");
     let line = show::progress(&op, &Names { config: Value::Null });
     assert_eq!(line, "Backup #7 of p: Backing up, 46%, 1.5 KiB of 3 GiB, 1h 1m left");
+    let zip = json!({"id": 8, "kind": "archive", "repo": "p", "status": "running", "progress": {
+        "phase": "archive", "bytes_done": 1536, "from_bytes": 3_221_225_472_u64}});
+    let line = show::progress(&zip, &Names { config: Value::Null });
+    assert!(line.ends_with(": Writing the file, 1.5 KiB, from 3 GiB of files"), "{line}");
     let name = show::restore_name("Été à la mer / 2026 with a name that goes on");
     assert!(
         name.starts_with("restore-t-la-mer-2026-with-a-n") && crate::paths::restore_name(&name),

@@ -4990,6 +4990,17 @@ test("what a cloud cannot do without is on the simple page", async ({ page }) =>
   }
 });
 
+/** The files that are ready to download, as the core would tell them: list() gives them, with "Documents" for
+ * their plan unless they say another repository. changed(method, route) answers what is asked beside. */
+async function readyToDownload(page, list, changed = (method, route) => route.fallback()) {
+  let plan = "";
+  await page.route("**/api/v1/archives", async (route) => {
+    if (!plan) plan = (await (await page.request.get("/api/v1/config")).json()).plans.find((one) => one.name === "Documents").id;
+    return route.fulfill({ json: { archives: list().map((one) => ({ repo: plan, ...one })), hours: 24 } });
+  });
+  await page.route(/\/api\/v1\/repos\/[a-z0-9]{8}\/archives(\/[a-z0-9]+)?$/, (route) => changed(route.request().method(), route));
+}
+
 test("a folder is downloaded at once or prepared first, and what is ready says for how long", async ({ page }) => {
   let revision = 1;
   const now = Date.now() / 1000;
@@ -4999,10 +5010,7 @@ test("a folder is downloaded at once or prepared first, and what is ready says f
   const asked = [];
   let answer = { status: 409, json: { error: "state_changing", problems: [] } };
   await answerWith(page, "/api/v1/status", (status) => (status.archives = revision));
-  await page.route(/\/api\/v1\/repos\/[a-z0-9]{8}\/archives(\/[a-z0-9]{12})?$/, (route) => {
-    const repo = route.request().url().split("/repos/")[1].slice(0, 8);
-    const method = route.request().method();
-    if (method === "GET") return route.fulfill({ json: { archives: ready.map((each) => ({ ...each, repo })), hours: 24 } });
+  await readyToDownload(page, () => ready, (method, route) => {
     asked.push([method, route.request().postDataJSON()]);
     if (method === "DELETE") ready = [];
     return route.fulfill(method === "DELETE" ? { json: {} } : answer);
@@ -5047,6 +5055,131 @@ test("a folder is downloaded at once or prepared first, and what is ready says f
   expect(asked.at(-1)[0]).toBe("DELETE");
 });
 
+test("what was prepared is found from the message, the dashboard and its operation, as long as it is there", async ({ page }) => {
+  const now = Date.now() / 1000;
+  const one = { id: "aaaaaaaaaaaa", snapshot: "abcd1234", path: "/srv/photos", archive: "zip", name: "photos.zip", size: 5 * 1024 ** 2, made: now, ends: now + 24 * 3600, by: "anna" };
+  const op = (id, status) => ({ id, kind: "archive", plan: null, repo: "", status, queued: now, started: now, ended: status === "running" ? null : now, trigger: "manual", progress: {}, summary: { path: "/srv/photos", archive: "zip", snapshot_id: "abcd1234", ...(status === "success" ? { ready: one.id, size: one.size } : {}) }, log: [] });
+  let running = true;
+  let ready = [];
+  const asked = [];
+  await readyToDownload(page, () => ready, (method, route) => {
+    // Only Firefox asks for a download where a test sees it.
+    if (method === "GET") return route.fulfill({ headers: { "Content-Disposition": 'attachment; filename="photos.zip"' }, body: "a zip" });
+    asked.push([method, route.request().postDataJSON()]);
+    return route.fulfill({ status: 202, json: { id: 778, kind: "archive", status: "queued" } });
+  });
+  const repo = async () => (await (await page.request.get("/api/v1/config")).json()).plans.find((plan) => plan.name === "Documents").id;
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.archives = ready.length;
+    status.operations = running ? [{ ...op(777, "running"), repo: status.plans[0].id }] : [];
+  });
+  await page.route(/\/api\/v1\/operations(\/777|\?limit=\d+)$/, async (route) => {
+    const ended = { ...op(777, "success"), repo: await repo() };
+    return route.fulfill({ json: route.request().url().endsWith("/777") ? ended : running ? [] : [ended] });
+  });
+  await logIn(page);
+  // While it is made: which one, and nothing to take yet.
+  const under = page.locator(".op", { hasText: "File to download" });
+  await expect(under).toContainText("/srv/photos");
+  const card = page.locator(".card", { hasText: "Ready to download" });
+  await expect(card).toBeHidden();
+  // Ready: the message has it at hand, and so has the dashboard, for who comes back later.
+  running = false;
+  ready = [one];
+  const toast = page.locator("#toasts .toast", { hasText: "photos is ready to download." });
+  const [taken] = await Promise.all([page.waitForEvent("download"), toast.getByRole("button", { name: "Download" }).click()]);
+  expect(taken.url()).toMatch(/\/archives\/aaaaaaaaaaaa$/);
+  await expect(card).toContainText("photos.zip");
+  await expect(card.getByRole("link", { name: "Documents" })).toHaveAttribute("href", /^#\/plans\/[a-z0-9]{8}$/);
+  await expect(card.getByRole("link", { name: "Download" })).toHaveAttribute("href", /\/archives\/aaaaaaaaaaaa$/);
+  expect(await overflows(page)).toEqual([]);
+  // Its operation offers it too; once it is gone, that is said in its place.
+  await page.evaluate(() => showOperation(777));
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("link", { name: "Download" })).toHaveAttribute("href", /\/archives\/aaaaaaaaaaaa$/);
+  await expect(dialog.getByRole("button", { name: "Prepare it again" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  ready = [];
+  await expect(card).toBeHidden();
+  await page.evaluate(() => showOperation(777));
+  await expect(dialog).toContainText("This file is not there any more");
+  await expect(dialog.getByRole("link", { name: "Download" })).toHaveCount(0);
+  // The same one, of the same snapshot, is a click away.
+  expect(await overflows(page)).toEqual([]);
+  await dialog.getByRole("button", { name: "Prepare it again" }).click();
+  await expect.poll(() => asked).toEqual([["POST", { snapshot: "abcd1234", path: "/srv/photos", archive: "zip" }]]);
+});
+
+test("a file that could not be prepared is told to who waits for it, with why", async ({ page }) => {
+  const op = (status, more = {}) => ({ id: 777, kind: "archive", plan: null, repo: "", status, queued: 1, started: 1, ended: 2, trigger: "manual", progress: {}, summary: { path: "/srv/photos", archive: "zip", snapshot_id: "abcd1234" }, log: [], ...more });
+  let running = op("queued", { progress: { phase: "waits_archive" } });
+  await readyToDownload(page, () => []);
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.operations = running ? [{ ...running, repo: status.plans[0].id }] : [];
+  });
+  await page.route(/\/api\/v1\/operations(\/777|\?limit=\d+)$/, async (route) => {
+    const repo = (await (await page.request.get("/api/v1/config")).json()).plans.find((plan) => plan.name === "Documents").id;
+    const ended = op("failed", { repo, error_code: "archive_no_room", error: "9 GiB are needed, and 1 GiB are free" });
+    return route.fulfill({ json: route.request().url().endsWith("/777") ? ended : running ? [] : [ended] });
+  });
+  await logIn(page);
+  const row = page.locator(".op", { hasText: "/srv/photos" });
+  await expect(row).toContainText("Waiting for another file to be prepared");
+  // How large a zip will be is not known: what goes in it is said.
+  running = op("running", { progress: { phase: "archive", bytes_done: 1.5 * 1024 ** 3, from_bytes: 10 * 1024 ** 3 } });
+  await expect(row).toContainText("1.5 GiB · from 10 GiB of files");
+  await expect(row).toContainText("Writing the file");
+  running = null;
+  const told = page.locator("#toasts .toast", { hasText: "photos could not be prepared: There is not enough room" });
+  await expect(told).toBeVisible();
+  // Once there is room it is asked for again from its operation: nobody looks for it in the snapshot anew.
+  await told.getByRole("button", { name: "Open" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("9 GiB are needed, and 1 GiB are free");
+  await expect(dialog.getByRole("button", { name: "Prepare it again" })).toBeVisible();
+});
+
+test("who may only restore gives up a file that is being prepared", async ({ page }) => {
+  const sent = [];
+  let running = true;
+  await answerWith(page, "/api/v1/auth", (auth) => (auth.roles = ["restorer"]));
+  await answerWith(page, "/api/v1/status", (status) => {
+    const under = (id, kind, more = {}) => ({ id, kind, plan: null, repo: status.plans[0].id, status: "running", queued: 1, started: 1, progress: {}, ...more });
+    status.operations = running ? [under(777, "archive", { summary: { path: "/srv/photos" } }), under(778, "check")] : [];
+  });
+  await readyToDownload(page, () => [], (method, route) => {
+    sent.push([method, route.request().url().split("/").pop()]);
+    running = false;
+    return route.fulfill({ json: { stopped: 777 } });
+  });
+  await logIn(page);
+  // A check is not theirs to stop.
+  const rows = page.locator(".op");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.filter({ hasText: "Check" }).getByRole("button", { name: "Cancel" })).toHaveCount(0);
+  await rows.filter({ hasText: "/srv/photos" }).getByRole("button", { name: "Cancel" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Stop it" }).click();
+  await expect(rows).toHaveCount(0);
+  expect(sent).toEqual([["DELETE", "777"]]);
+});
+
+test("a link or a pipe in a backup is not offered for download, for it holds nothing", async ({ page }) => {
+  await page.route(/\/api\/v1\/repos\/[a-z0-9]{8}\/ls\?/, (route) => {
+    const entry = (name, type, size) => ({ name, type, path: `/srv/${name}`, size, mtime: "2026-01-01T10:00:00Z" });
+    return route.fulfill({ json: { entries: [entry("a-folder", "dir", null), entry("a-file", "file", 5), entry("a-link", "symlink", null), entry("a-pipe", "fifo", null)], truncated: false } });
+  });
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("button", { name: "Browse", exact: true }).first().click();
+  const row = (name) => page.getByRole("dialog").getByRole("row", { name });
+  await expect(row("a-folder").getByRole("button", { name: "Download" })).toBeVisible();
+  await expect(row("a-file").getByRole("link", { name: "Download" })).toBeVisible();
+  for (const name of ["a-link", "a-pipe"]) {
+    await expect(row(name)).toBeVisible();
+    await expect(row(name).getByText("Download")).toHaveCount(0);
+  }
+});
+
 test("an older answer that comes last does not bring back what was deleted", async ({ page }) => {
   let revision = 1;
   const now = Date.now() / 1000;
@@ -5054,15 +5187,16 @@ test("an older answer that comes last does not bring back what was deleted", asy
   let ready = [made("a"), made("b"), made("c")];
   let late = null;
   await answerWith(page, "/api/v1/status", (status) => (status.archives = revision));
-  await page.route(/\/api\/v1\/repos\/[a-z0-9]{8}\/archives(\/[a-z0-9]{12})?$/, async (route) => {
-    const repo = route.request().url().split("/repos/")[1].slice(0, 8);
-    if (route.request().method() === "DELETE") {
-      ready = ready.slice(1);
-      return route.fulfill({ json: {} });
-    }
-    const answer = { json: { archives: ready.map((each) => ({ ...each, repo })), hours: 24 } };
-    // The one asked for after the first deletion comes once the second is over.
-    if (ready.length === 2) await new Promise((come) => (late = come));
+  await readyToDownload(page, () => ready, (method, route) => {
+    ready = ready.slice(1);
+    return route.fulfill({ json: {} });
+  });
+  // The list asked for after the first deletion comes once the second is over.
+  await page.route("**/api/v1/archives", async (route) => {
+    if (ready.length !== 2) return route.fallback();
+    const plan = (await (await page.request.get("/api/v1/config")).json()).plans.find((one) => one.name === "Documents").id;
+    const answer = { json: { archives: ready.map((one) => ({ ...one, repo: plan })), hours: 24 } };
+    await new Promise((come) => (late = come));
     return route.fulfill(answer);
   });
   await logIn(page);
@@ -5074,7 +5208,7 @@ test("an older answer that comes last does not bring back what was deleted", asy
   await expect.poll(() => late !== null).toBe(true);
   await card.getByRole("button", { name: "Delete now" }).nth(1).click();
   await expect(card.locator("li")).toHaveCount(1);
-  const last = page.waitForResponse((answer) => answer.url().endsWith("/archives") && answer.request().method() === "GET");
+  const last = page.waitForResponse((answer) => answer.url().endsWith("/api/v1/archives"));
   late();
   await (await last).finished();
   await page.evaluate(() => new Promise((drawn) => requestAnimationFrame(() => requestAnimationFrame(drawn))));

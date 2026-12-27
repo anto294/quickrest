@@ -119,9 +119,9 @@ What is notified:
 
 | Event | Urgent |
 |---|---|
-| A backup, a restore test, a check, a prune, a retention run, a restore or a maintenance failed, or completed with warnings | yes |
+| A backup, a restore test, a check, a prune, a retention run, a restore, a [file prepared for download](restore.md#download-at-once-or-prepared-first) or a maintenance failed, or completed with warnings | yes |
 | One of them completed (with "Every operation") | no |
-| A restart stopped a restore, or the machine went down so many times during a backup that it is not tried again | yes |
+| A restart stopped a restore; the machine went down so many times during a backup, or QuickRest was stopped so many times while it prepared a download, that it is not tried again | yes |
 | A plan went out of its recovery point objective, and when it is back | yes / no |
 | Snapshots will be deleted after a delay (delayed deletions) | yes |
 | A request waits for an admin's approval (four eyes) | yes |
