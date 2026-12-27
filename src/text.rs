@@ -97,6 +97,26 @@ pub fn clip(text: &str, limit: usize) -> String {
 }
 
 // ---------------------------
+//   size
+// ---------------------------
+/// So many bytes for a person to read, as the page writes them: "812 B", "1.4 GiB".
+#[allow(clippy::cast_precision_loss)]
+pub fn size(bytes: u64) -> String {
+    let mut left = bytes as f64;
+    for unit in ["B", "KiB", "MiB", "GiB", "TiB"] {
+        if left < 1024.0 || unit == "TiB" {
+            return if unit == "B" {
+                format!("{bytes} B")
+            } else {
+                format!("{left:.1} {unit}")
+            };
+        }
+        left /= 1024.0;
+    }
+    unreachable!("the last unit takes any number")
+}
+
+// ---------------------------
 //   Names in headers
 // ---------------------------
 /// What header_name encodes besides the bytes outside ASCII: control characters and "%".

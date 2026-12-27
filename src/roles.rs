@@ -4,7 +4,8 @@
 //!
 //! - viewer: sees the plans, storages, operations, logs, the dashboard and the report;
 //! - operator: also runs backups, checks, tests and maintenance, and cancels operations;
-//! - restorer: also browses the files of the snapshots, downloads them and restores them:
+//! - restorer: also browses the files of the snapshots, downloads them (at once, or prepared
+//!   on this machine first) and restores them:
 //!   into a new folder of RESTORE_ROOTS, or over the files in place where
 //!   RESTORE_INPLACE_ROOTS allows it, with the password again (restoring.rs);
 //! - admin: everything, the configuration, the keys, the people and the tokens included.
@@ -129,10 +130,17 @@ pub fn need(method: &Method, template: &str, path: &str) -> Need {
             | "/api/v1/repos/{repo}/diff"
             | "/api/v1/repos/{repo}/find"
             | "/api/v1/repos/{repo}/download"
+            | "/api/v1/repos/{repo}/archives"
+            | "/api/v1/repos/{repo}/archives/{archive}"
             | "/api/v1/restore/folders",
         )
+        // Who may take files out of a snapshot may have them prepared, and delete what is ready.
+        | ("DELETE", "/api/v1/repos/{repo}/archives/{archive}")
         // A preview writes nothing; it names the files in place it would change.
-        | ("POST", "/api/v1/repos/{repo}/restore" | "/api/v1/repos/{repo}/restore/preview") => Need::Restore,
+        | (
+            "POST",
+            "/api/v1/repos/{repo}/restore" | "/api/v1/repos/{repo}/restore/preview" | "/api/v1/repos/{repo}/archives",
+        ) => Need::Restore,
         // Keeping a snapshot that waits to be deleted deletes nothing, nor does pinning one
         // (unpinning lets the retention remove it: admin, and the password again).
         (

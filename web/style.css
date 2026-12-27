@@ -1227,6 +1227,73 @@ button.menu {
   margin-block-start: 1rem;
 }
 
+/* What to do to sign in to a service, one thing after the other. */
+.sign-in .steps {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  padding-inline-start: 1.3rem;
+}
+
+.sign-in .steps li::marker {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.sign-in .steps li > * + * {
+  margin-block-start: 0.5rem;
+}
+
+.sign-in .actions {
+  justify-content: flex-start;
+}
+
+/* What went well, on as many lines as it takes. */
+.sign-in .told {
+  color: var(--ok-text);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.sign-in .told > .icon {
+  vertical-align: -0.2em;
+  margin-inline-end: 0.35rem;
+}
+
+.way-text > * {
+  display: block;
+}
+
+/* Two ways to the same thing, each with what it means and its button. */
+.way {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 1rem;
+  padding: 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.way > .way-text,
+.archives > li > .way-text {
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+
+.archives > li {
+  flex-wrap: wrap;
+}
+
+.archives .break {
+  overflow-wrap: anywhere;
+}
+
+.archives .row-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+
 dl.facts {
   display: grid;
   grid-template-columns: minmax(110px, max-content) 1fr;

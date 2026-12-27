@@ -499,16 +499,12 @@ async function browseSnapshot(repo, plan, snap, path) {
     restore.changed();
   };
   const putBack = (entry) => (canPutBack(repo, entry.path) ? button(t("action.put_back"), () => putBackDialog(repo, snap, entry.path, entry.type !== "dir"), "link small") : null);
-  const download = (entry, archive) => {
-    const query = `snapshot=${encodeURIComponent(snap.id)}&path=${encodeURIComponent(entry.path)}${archive ? `&archive=${archive}` : ""}`;
-    return el("a", { href: `/api/v1/repos/${repo}/download?${query}`, download: "", class: "small" }, archive ? archive.toUpperCase() : t("action.download"));
-  };
   const rows = answer.data.entries.map((entry) => el("tr", {},
     el("td", {}, el("input", { type: "checkbox", "aria-label": entry.name, onchange: (e) => tick(entry, e.target.checked) })),
     el("td", {}, entry.type === "dir" ? button(entry.name, () => browseSnapshot(repo, plan, snap, entry.path), "link", "folder") : el("span", { class: "file" }, icon("file"), entry.name)),
     el("td", { text: entry.type === "dir" ? "" : bytes(entry.size) }),
     el("td", { class: "small muted", text: entry.mtime ? new Date(entry.mtime).toLocaleString(I18N.locale, { dateStyle: "short", timeStyle: "short" }) : "" }),
-    el("td", { class: "row-actions" }, entry.type === "dir" ? [download(entry, "zip"), " ", download(entry, "tar")] : download(entry, ""), " ", putBack(entry))));
+    el("td", { class: "row-actions" }, downloadControl(repo, snap.id, entry, "small", () => browseSnapshot(repo, plan, snap, path)), " ", putBack(entry))));
   const crumbs = el("nav", { class: "path-crumbs" }, button("/", () => browseSnapshot(repo, plan, snap, "/"), "link"));
   let walked = "";
   for (const part of path.split("/").filter(Boolean)) {
@@ -739,7 +735,7 @@ async function planPage(view, id, tab) {
   // What the plan is doing now: its backups, and the work on its repositories.
   const repos = new Set(STATE.config.repos.filter((r) => r.plan === plan.id).map((r) => r.id));
   const facts = planFacts(plan);
-  view.append(planHead(plan), ...planKeys(plan), planError(plan) || "", ...planDoubts(plan), runningCard((op) => op.plan === plan.id || repos.has(op.repo)), facts, charts);
+  view.append(planHead(plan), ...planKeys(plan), planError(plan) || "", ...planDoubts(plan), runningCard((op) => op.plan === plan.id || repos.has(op.repo)), archivesCard(plan), facts, charts);
   const panes = el("div");
   view.append(card(null, null, panes));
   const ops = await api("GET", `/api/v1/operations?plan=${plan.id}&limit=200`);

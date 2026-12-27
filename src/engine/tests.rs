@@ -5448,3 +5448,100 @@ fn progress_fields() {
     assert_eq!(OpError::Cancelled.text(), "cancelled");
     assert_eq!(OpError::from(ResticError::cancelled()), OpError::Cancelled);
 }
+
+/// A file prepared for download that is not finished leaves nothing: stopped, broken off, or with no room for
+/// it; and those that are ready are in no backup.
+#[tokio::test]
+async fn what_is_prepared_for_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, repo, plan) = setup(dir.path()).await;
+    let (restic, commands) = fake_restic(dir.path());
+    let (store, logs) = (Arc::clone(&first.store), LogBuffer::new(1000, false));
+    let engine = Engine::new(store, Arc::new(restic), logs, "testhost", dir.path().join("tmp"), false);
+    let folder = dir.path().join("data/own/downloads");
+    engine.set_archives(Arc::new(crate::archives::Archives::new(folder.clone())));
+    let made = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    let snapshot = made.row().summary.unwrap()["snapshot_id"].as_str().unwrap().to_string();
+    let docs = dir.path().join("data/docs");
+    let asked =
+        |path: &std::path::Path, archive: &str| json!({"snapshot": snapshot, "path": path, "archive": archive, "by": "ann"});
+    let left = || {
+        let names = std::fs::read_dir(&folder).unwrap().flatten();
+        let names = names.map(|entry| entry.file_name().to_string_lossy().into_owned());
+        names.filter(|name| !name.starts_with('.')).count()
+    };
+    // Stopped while restic writes.
+    std::fs::write(dir.path().join("dump-hangs"), "").unwrap();
+    let op = engine
+        .submit(ARCHIVE, &repo, None, "manual", asked(&docs, "tar"))
+        .await
+        .unwrap();
+    while !op.public()["progress"]["phase"].eq("archive") || left() == 0 {
+        assert!(engine.active(op.id).is_some(), "{}", op.with_log());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Another one waits for it: they are written one at a time.
+    let next = engine
+        .submit(ARCHIVE, &repo, None, "manual", asked(&docs.join("a.txt"), ""))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!((next.status().as_str(), left()), (QUEUED, 1));
+    // What removes snapshots does not wait for its end, with the backups of the plan behind: it is left for later.
+    let asked_for = std::slice::from_ref(&snapshot);
+    engine.deletions.ask(&repo, asked_for, "ann", 0, 0).await.unwrap();
+    let due = json!({"snapshots": [snapshot], "delayed": true});
+    for (plan, params, words) in [
+        (Some(plan.as_str()), Value::Null, "Retention left to the next backup"),
+        (None, due, "Not deleted yet"),
+    ] {
+        let trigger = if plan.is_some() { "manual" } else { "delayed" };
+        let forget = engine.submit(FORGET, &repo, plan, trigger, params).await.unwrap();
+        let (status, told) = soon(&forget).await;
+        assert!(status == SUCCESS && told["log"].to_string().contains(words), "{told}");
+    }
+    assert_eq!(engine.deletions.list().len(), 1);
+    engine.deletions.done(&repo, asked_for).await.unwrap();
+    std::fs::remove_file(dir.path().join("dump-hangs")).unwrap();
+    assert!(engine.cancel(op.id).await);
+    assert_eq!(soon(&op).await.0, CANCELLED);
+    let (status, told) = soon(&next).await;
+    assert_eq!((status.as_str(), left()), (SUCCESS, 2), "{told}");
+    // Broken off halfway.
+    std::fs::write(dir.path().join("dump-breaks"), "").unwrap();
+    let op = run(&engine, ARCHIVE, &repo, None, asked(&docs, "zip")).await;
+    assert_eq!((op.status().as_str(), left()), (FAILED, 2), "{}", op.with_log());
+    assert!(op.with_log()["error"].to_string().contains("the storage went away"));
+    std::fs::remove_file(dir.path().join("dump-breaks")).unwrap();
+    // More than the disk has: said before anything is written. No more than that: ext4 has no file over 16 TiB.
+    let kept = dir.path().join("repos/disk/main/data").join(&snapshot);
+    let huge = kept.join(docs.join("a.txt").strip_prefix("/").unwrap());
+    let free = paths::free_space(dir.path()).unwrap();
+    std::fs::File::create(&huge).unwrap().set_len(free + (1 << 40)).unwrap();
+    let op = run(&engine, ARCHIVE, &repo, None, asked(&docs.join("a.txt"), "")).await;
+    assert_eq!(
+        (op.error_code().as_deref(), left()),
+        (Some("archive_no_room"), 2),
+        "{}",
+        op.with_log()
+    );
+    std::fs::File::create(&huge).unwrap();
+    // A backup of the folder above leaves them out.
+    run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    let excluded = format!("--exclude={}", folder.display());
+    let last = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .rfind(|line| line.contains("backup --json"))
+        .cloned();
+    assert!(last.as_ref().is_some_and(|line| line.contains(&excluded)), "{last:?}");
+    // Nor does a restore go over them.
+    assert!(
+        engine
+            .in_use()
+            .await
+            .unwrap()
+            .contains(&folder.to_string_lossy().into_owned())
+    );
+}

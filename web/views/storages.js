@@ -146,12 +146,13 @@ function storageForm(kind, existing, onsaved) {
   const errorBox = el("p", { class: "error", role: "alert" });
   const controls = {};
   const secretControls = {};
-  root.append(el("div", { class: "kind-head" }, kindTile(kind), el("div", {}, el("strong", { text: kind.name }), el("p", { class: "muted small", text: kind.description || "" }))));
+  root.append(el("div", { class: "kind-head" }, kindTile(kind), el("div", {}, el("strong", { text: kind.name }), el("p", { class: "muted small", text: kind.description === kind.name ? "" : kind.description || "" }))));
   root.append(named("name", field(t("storage.name"), name, t("storage.name_help"))));
   let location = null;
   let providerSelect = null;
   let disk = null;
   let hostKeys = null;
+  let signs = null;
   if (storage.kind === "local") {
     location = textInput(storage.location, { class: "mono", placeholder: `${STATE.config.roots.repo[0] || "/backups"}/…` });
     // A disk plugged in when needed: the disk first, then the folder it is mounted at.
@@ -181,11 +182,13 @@ function storageForm(kind, existing, onsaved) {
         optionsBox.append(el("p", { class: "muted", text: t("storage.pick_provider") }));
         return;
       }
-      // An SFTP server's keys have a part of their own (hostKeyPart), not a line of text.
-      const all = optionsFor(backend, provider).filter((o) => !(backend.type === "sftp" && o.name === "host_keys"));
-      // A login token (Jottacloud) signs in from the page; other OAuth services need rclone authorize.
+      // An SFTP server's keys have a part of their own (hostKeyPart), not a line of text, and so has the
+      // access of Google Drive (signInPart).
+      const apart = { sftp: ["host_keys"], drive: ["client_id", "client_secret", "scope"] }[backend.type] || [];
+      const all = optionsFor(backend, provider).filter((o) => !apart.includes(o.name));
+      // A login token (Jottacloud) signs in from the page; what has to know more than the token needs rclone authorize.
       if (all.some((o) => o.name === "login_token")) optionsBox.append(banner("info", t("storage.login_token_help")));
-      else if (all.some((o) => o.name === "token")) optionsBox.append(banner("info", t("storage.oauth_help", { type: backend.type })));
+      else if (backend.authorize) optionsBox.append(banner("info", t("storage.oauth_help", { type: backend.type })));
       const basic = all.filter((o) => !o.advanced);
       const advanced = all.filter((o) => o.advanced);
       const add = (offered, box) => {
@@ -222,6 +225,10 @@ function storageForm(kind, existing, onsaved) {
         drawOptions();
       } });
       root.append(named("options.provider", field(t("storage.provider"), providerSelect)));
+    }
+    if (backend.sign_in) {
+      signs = signInPart(backend, storage, !existing, () => documentNow());
+      root.append(signs.node);
     }
     root.append(optionsBox);
     drawOptions();
@@ -284,7 +291,8 @@ function storageForm(kind, existing, onsaved) {
     appendOnly.input.addEventListener("change", () => (maintenanceField.hidden = !appendOnly.input.checked));
   }
   if (appendOnly) root.append(el("div", { class: "stack" }, el("h3", { text: t("storage.protection") }), appendOnly, maintenanceField));
-  const save = button(existing ? t("action.save") : t("action.save_and_test"), async () => {
+  // The storage as the form says it now.
+  const documentNow = () => {
     const documentToSend = {
       name: name.value.trim(),
       kind: storage.kind,
@@ -314,15 +322,35 @@ function storageForm(kind, existing, onsaved) {
         if (value) documentToSend.options[key] = value;
       }
       if (hostKeys && hostKeys.value()) documentToSend.options.host_keys = hostKeys.value();
+      if (signs) {
+        for (const [key, value] of Object.entries(signs.options())) if (value) documentToSend.options[key] = value;
+      }
     }
     for (const [key, control] of Object.entries(secretControls)) {
       const value = control.value_();
       if (value === null || value !== "") documentToSend.secrets[key] = value;
     }
+    if (signs) {
+      for (const [key, value] of Object.entries(signs.secrets())) if (value === null || value !== "") documentToSend.secrets[key] = value;
+    }
     // Saved secrets with no field here are kept, but for those of another provider.
     const sameProvider = !providerSelect || providerSelect.value === ((storage.options || {}).provider || "");
     if (sameProvider) {
-      for (const key of storage.secret_set || []) if (!(key in documentToSend.secrets) && !(key in secretControls)) documentToSend.secrets[key] = null;
+      for (const key of storage.secret_set || []) {
+        const shown = key in secretControls || (signs && key in signs.secrets());
+        if (!(key in documentToSend.secrets) && !shown) documentToSend.secrets[key] = null;
+      }
+    }
+    return documentToSend;
+  };
+  const save = button(existing ? t("action.save") : t("action.save_and_test"), async () => {
+    const documentToSend = documentNow();
+    if (signs) {
+      // Signed in just now, or before; or with a token, a key or a password written by hand.
+      const other = Object.keys(documentToSend.secrets).some((key) => !["client_secret", "token"].includes(key));
+      const written = documentToSend.secrets.token;
+      if (signs.signIn() && !written) documentToSend.sign_in = signs.signIn();
+      else if (!written && !signs.signedIn() && !other) return signs.ask();
     }
     save.disabled = true;
     errorBox.textContent = "";

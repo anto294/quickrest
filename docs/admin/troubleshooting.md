@@ -83,9 +83,11 @@ Other common cases:
 | The repository is not where it should be | a disk not mounted? mount it and test again; an emptied folder? **Create the repository again** (the old snapshots are not brought back) |
 | Testing a storage: the server does not answer, refuses the connection, or its name is not known | the message names the address tried: is the server on, does it listen on that port, is the name right? [The three cases](../guide/storages.md#test-it-the-green-dot) |
 | The disk or the share its folders are on is not mounted | mount it, and back up again; the older backups are all there ([what happens](../guide/plans.md#when-a-disk-is-not-mounted)) |
+| The service takes this sign-in no more (Google Drive, Dropbox…) | the access was withdrawn, or it ended: **Edit** the storage, **Sign in again** ([more](../guide/cloud-drives.md#when-it-does-not-work)) |
+| The Google Drive API is off in the project of your access | [turn it on](../guide/cloud-drives.md#3-turn-on-the-google-drive-api), and test again in some minutes |
 | Its disk is not plugged in | a USB disk storage: plug it in; with "Back up when it is plugged in" the plan runs then |
 | The disk where the files go is full | a restore stopped halfway: choose a folder on a disk with more room; the [preview](../guide/restore.md#the-preview) says how much there is |
-| A disk of this machine is full | the one with QuickRest's working files, `/var/lib/quickrest` or the copy of a storage (`STAGING_DIR`): free some room there; the log says which folder |
+| A disk of this machine is full | the one with QuickRest's working files, `/var/lib/quickrest`, the copy of a storage (`STAGING_DIR`) or a file prepared for download (`DOWNLOADS_DIR`): free some room there; the log says which folder |
 | Something of another kind stands in the way | a restore, or its preview, found a file or a link where the backup has a folder (one moved to another disk since, with a link in its place), or a folder where it has a file: the reason names it. Move it away and ask again |
 | The disk or the share where the files go is not mounted | mount it, then restore ([what happens](../guide/restore.md#when-the-disk-is-not-mounted)) |
 | The disk is plugged in but not mounted | add the `/etc/fstab` line the page gives and start its automount ([how](../guide/storages.md#usb-disks)) |
@@ -105,6 +107,7 @@ Other common cases:
 | The backup is not complete | files that vanished or could not be read during the backup, or folders of the plan that are not there: the reason names the first ones, the log the others. While an older backup has such a folder, the retention removes nothing ([why](../guide/plans.md#when-a-disk-is-not-mounted)) |
 | The last backup lacks something that older ones may have, so nothing is removed | the retention was asked for while the last backup has no disk, folder or files that were there: put it right and back up again, or [say that it is so](../guide/plans.md#when-a-disk-is-not-mounted) |
 | The newest snapshot is dated later than now, so none was removed | the clock of the machine is wrong (`timedatectl`), or it was when that snapshot was made: the reason names both times. With the clock right, delete the snapshots dated so, on the plan's page or with `quickrest delete-snapshots`: until then each new backup would be older than they are, and the first to go |
+| The system does not let QuickRest stop its own programs | a Podman container where AppArmor is on: take `no-new-privileges` out of its options and make it again; if it says so all the same, add `apparmor=unconfined` ([why](../getting-started/install.md#container-docker-podman)) |
 | A plan is late | its last scheduled run did not happen: QuickRest was stopped (a missed run is made when it starts again, with **Make up a missed run** on), the plan waited behind limits, or its disk was away |
 
 ### A damaged repository

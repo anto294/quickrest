@@ -18,9 +18,9 @@ use crate::api::{self, Parts};
 use crate::certs::CERTS_DIR;
 use crate::config::Roots;
 use crate::consts::{
-    CACHE_DIR, COMMAND_SOCKET, CONFIG_FILE, DEFAULT_CONFIG_DIR, ENGINE_NAME, Env, HISTORY_DB, HOME_DIR, HOOKS_DIR,
-    RCLONE_CONFIG, SECRETS_FILE, SOURCE_GATEWAY, SOURCE_QUICKREST, SOURCE_RESTIC, STAGING_DIR, TMP_DIR, VERSION, WEB_DIR,
-    env_flag, env_text,
+    CACHE_DIR, COMMAND_SOCKET, CONFIG_FILE, DEFAULT_CONFIG_DIR, DOWNLOADS_DIR, ENGINE_NAME, Env, HISTORY_DB, HOME_DIR,
+    HOOKS_DIR, RCLONE_CONFIG, SECRETS_FILE, SOURCE_GATEWAY, SOURCE_QUICKREST, SOURCE_RESTIC, STAGING_DIR, TMP_DIR, VERSION,
+    WEB_DIR, env_flag, env_text,
 };
 use crate::containers::{Containers, Here};
 use crate::engine::Engine;
@@ -69,6 +69,8 @@ pub struct Core {
     pub gateway: Option<Daemon>,
     /// The configuration folder.
     pub config_dir: PathBuf,
+    /// Whether it can stop its own programs (procs::signals_pass).
+    pub signals: bool,
 }
 
 // ---------------------------
@@ -154,7 +156,8 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
     }
     privsep::tighten_config(&config_dir, &log);
     // Before anything is written: what a stop left halfway is of nobody.
-    if privsep::is_alone(&config_dir) {
+    let alone = privsep::is_alone(&config_dir);
+    if alone {
         let left: usize = WRITTEN.iter().map(|name| crate::storage::tidy(&config_dir.join(name))).sum();
         if left > 0 {
             log(&format!(
@@ -176,6 +179,28 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
     let settled = crate::sealing::settle(env, &config_dir, &log).await?;
     let tmp = folder(config_dir.join(TMP_DIR), logs);
     let staging = folder(path_of(env, "STAGING_DIR", config_dir.join(STAGING_DIR)), logs);
+    let downloads = config_dir.join(DOWNLOADS_DIR);
+    let archives = Arc::new(crate::archives::Archives::new(path_of(
+        env,
+        "DOWNLOADS_DIR",
+        downloads.clone(),
+    )));
+    if alone {
+        let left = archives.load();
+        if left > 0 {
+            log(&format!(
+                "Removed {left} files prepared for download that a stop left halfway"
+            ));
+        }
+        // They are kept elsewhere now.
+        let left = archives.leave(&downloads);
+        if left > 0 {
+            log(&format!(
+                "Removed {left} files prepared for download from {}: DOWNLOADS_DIR is another folder now",
+                downloads.display()
+            ));
+        }
+    }
     let host = match env_text(env, "BACKUP_HOST") {
         "" => nix::unistd::gethostname()
             .ok()
@@ -239,6 +264,7 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
     let notifier = Notifier::start(Arc::clone(&store), Arc::clone(logs));
     let engine = Engine::new(Arc::clone(&store), Arc::clone(&restic), Arc::clone(logs), &host, tmp, protect);
     engine.set_sources(Arc::clone(&rclone), staging);
+    engine.set_archives(archives);
     let done = Arc::clone(&notifier);
     engine.set_on_done(Box::new(move |op| done.done(op)));
     let waiting = Arc::clone(&notifier);
@@ -282,6 +308,7 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
         disks,
         containers,
         turns: crate::api::Turns::default(),
+        sign_ins: crate::signin::SignIns::default(),
     });
 
     let mut user = privsep::web_user(env_text(env, "WEBUI_USER"), &log);
@@ -316,6 +343,7 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
         user,
         gateway,
         config_dir,
+        signals: crate::procs::signals_pass(&engine_bin).await,
     })
 }
 
@@ -465,7 +493,10 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
             &format!("quickrest {}: core started, the gateway runs as {}", *VERSION, user.name),
         ),
     }
-    let checks = startup_checks(&core.parts).await;
+    let mut checks = startup_checks(&core.parts).await;
+    if !core.signals {
+        checks.insert(0, json!({"code": "signals_refused", "params": {}}));
+    }
     for check in &checks {
         logs.add(
             SOURCE_QUICKREST,
@@ -534,6 +565,15 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
     }
     let commands = follow_commands(&core, &stop);
     stop.cancelled().await;
+    if !core.signals {
+        // Its programs cannot be told to stop, and would be waited for until somebody kills them all: in a
+        // container they end with this one.
+        let audits = [server.map(|(_, audit)| audit), commands.map(|(_, audit, _)| audit)];
+        for audit in audits.into_iter().flatten() {
+            audit.flush();
+        }
+        return Ok(());
+    }
     if let Some(gateway) = &core.gateway {
         gateway.stop().await;
     }
@@ -542,6 +582,7 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
     let _ = declared.await;
     let _ = disks.await;
     parts.engine.stop().await;
+    parts.sign_ins.stop().await;
     parts.notifier.stop().await;
     if let Some((task, audit)) = server {
         let _ = task.await;
@@ -668,7 +709,7 @@ mod tests {
     async fn builds_serves_and_stops() {
         let dir = tempfile::tempdir().unwrap();
         let fake_engine = fake().replace("fakes/restic", "fakes/engine");
-        let config = dir.path().join("config");
+        let (config, elsewhere) = (dir.path().join("config"), dir.path().join("elsewhere"));
         let env: Env = [
             ("CONFIG_DIR", config.to_str().unwrap()),
             ("ENGINE_BIN", fake_engine.as_str()),
@@ -676,6 +717,7 @@ mod tests {
             ("BACKUP_HOST", "box"),
             ("TZ", "UTC"),
             ("HTTPS_PROXY", "http://me:hunter2@proxy.example:3128"),
+            ("DOWNLOADS_DIR", elsewhere.to_str().unwrap()),
         ]
         .iter()
         .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
@@ -693,12 +735,16 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, "a secret").unwrap();
         }
+        // What was prepared for download in the folder that was used before.
+        let before = crate::archives::Archives::new(config.join(DOWNLOADS_DIR));
+        std::mem::forget(before.begin().unwrap());
+        assert!(before.folder().is_dir());
         let other = std::os::unix::net::UnixListener::bind(config.join(COMMAND_SOCKET)).unwrap();
         // One that never serves does not take its socket's folder away.
         let early = build(&env, &logs, Path::new("/bin/true")).await.unwrap();
         std::fs::remove_dir_all(early.socket.as_ref().unwrap().parent().unwrap()).unwrap();
         drop(early);
-        assert!(halves.iter().all(|path| path.exists()));
+        assert!(halves.iter().all(|path| path.exists()) && before.folder().is_dir());
         drop(other);
         // For an instant more it is open in what a test beside this one starts at that moment.
         while std::os::unix::net::UnixStream::connect(config.join(COMMAND_SOCKET)).is_ok() {
@@ -706,7 +752,7 @@ mod tests {
         }
         // The gateway's program: one that exits at once (the real one is this binary, run with "gateway").
         let core = build(&env, &logs, Path::new("/bin/true")).await.unwrap();
-        assert!(!halves.iter().any(|path| path.exists()));
+        assert!(!halves.iter().any(|path| path.exists()) && !before.folder().exists());
         assert_eq!(core.parts.host, "box");
         // restic and rclone go through the proxy; the log says so, without its login. One that is none stops the start.
         let given = core.parts.restic.base_env.get("HTTPS_PROXY").map(String::as_str);
@@ -730,7 +776,9 @@ mod tests {
         assert!(codes.contains(&"roots_unset".to_string()));
         assert!(codes.contains(&"snapshots_protected".to_string()));
         assert!(!codes.contains(&"restic_missing".to_string()), "{codes:?}");
+        assert!(core.signals);
         let stop = CancellationToken::new();
+        let parts = std::sync::Arc::clone(&core.parts);
         let task = tokio::spawn(serve(core, stop.clone()));
         for _ in 0..100 {
             if socket.exists() {
@@ -749,6 +797,11 @@ mod tests {
         let admin = [("x-quickrest-roles", "admin"), ("x-quickrest-reauth", "1")];
         let (status, ..) = api::tests::call(&commands, "POST", "/api/v1/key/reveal", &admin, "{}").await;
         assert_eq!(status, 403);
+        // Somebody is signing in to a storage: rclone listens for their browser, and stops with the core.
+        let begun = parts.sign_ins.begin(&parts.rclone, "drive", &BTreeMap::new()).await;
+        let listens = begun.unwrap().back();
+        let listens = listens.trim_start_matches("http://").trim_end_matches('/');
+        assert!(std::net::TcpStream::connect(listens).is_ok());
         stop.cancel();
         tokio::time::timeout(std::time::Duration::from_secs(20), task)
             .await
@@ -756,6 +809,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!socket.exists() && !commands.exists());
+        assert!(std::net::TcpStream::connect(listens).is_err());
         let lines: Vec<String> = logs.since(0).into_iter().map(|l| l.text).collect();
         assert!(lines.iter().any(|l| l.contains("core started")), "{lines:?}");
         let moved = "Storage \"Rest\": the login it showed, in an address or in an option, is kept among its secrets now";
@@ -791,5 +845,44 @@ mod tests {
         if let Some(folder) = core.socket.as_ref().and_then(|s| s.parent()) {
             std::fs::remove_dir_all(folder).unwrap();
         }
+    }
+
+    /// Where the system refuses the signals to its own programs, as in some containers of Podman's, that is said, and
+    /// the core ends at once when it is asked to: it would wait for its gateway until somebody kills them both.
+    #[tokio::test]
+    async fn signals_that_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gateway, there) = (dir.path().join("gateway"), dir.path().join("there"));
+        // One that no signal stops, as if it was refused; it ends with this test.
+        let text = format!(
+            "#!/bin/sh\ntrap '' TERM\ntouch '{0}'\nwhile [ -e '{0}' ]; do sleep 0.1; done\n",
+            there.display()
+        );
+        crate::procs::tests::program(&gateway, &text);
+        let env: Env = [
+            ("CONFIG_DIR", dir.path().join("config").to_string_lossy().into_owned()),
+            ("ENGINE_BIN", "/nonexistent/quickrest-engine".into()),
+        ]
+        .map(|(name, value)| (name.to_string(), value))
+        .into();
+        let logs = LogBuffer::new(500, false);
+        let mut core = build(&env, &logs, &gateway).await.unwrap();
+        assert!(core.signals, "they pass here");
+        core.signals = false;
+        let folder = core.socket.as_ref().and_then(|s| s.parent()).map(Path::to_path_buf);
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(serve(core, stop.clone()));
+        while !there.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        stop.cancel();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(10), task).await;
+        ended.expect("it does not wait for the gateway").unwrap().unwrap();
+        let said = logs
+            .since(0)
+            .into_iter()
+            .any(|line| line.text == "WARNING: signals_refused {}");
+        assert!(said, "{:?}", logs.since(0));
+        std::fs::remove_dir_all(folder.unwrap()).unwrap();
     }
 }

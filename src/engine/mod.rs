@@ -92,7 +92,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{self, CONFIG_TAG, PIN_TAG, Plan, Repo};
 use crate::consts::{
-    CACHE_DIR, CONFIG_FILE, HISTORY_DB, SECRETS_FILE, SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, WEB_DIR,
+    CACHE_DIR, CONFIG_FILE, DOWNLOADS_DIR, HISTORY_DB, SECRETS_FILE, SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE,
+    SOURCE_RESTIC, WEB_DIR,
 };
 use crate::deletions::{Deletions, MAX_DELAY_HOURS, local_time, now as now_seconds, same_snapshot};
 use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, Record, SUCCESS, WARNING};
@@ -112,6 +113,7 @@ use crate::store::{KeyMissing, Store};
 use self::turns::{Exclusive, Shared, Turns};
 
 pub mod ahead;
+mod archive;
 mod backup;
 mod snapshots;
 mod stands;
@@ -133,6 +135,7 @@ const OWN: &[&str] = &[
     "rclone.conf",
     crate::selfbackup::COPIES_DIR,
     CACHE_DIR,
+    DOWNLOADS_DIR,
     WEB_DIR,
 ];
 
@@ -146,6 +149,9 @@ pub const PRUNE: &str = "prune";
 pub const CHECK: &str = "check";
 /// A restore: into a new folder, into a folder chosen, or in place (restoring.rs).
 pub const RESTORE: &str = "restore";
+/// A file prepared for download: a folder of a snapshot as a zip or a tar, or a file of it (params
+/// "snapshot", "path", "archive", "by").
+pub const ARCHIVE: &str = "archive";
 /// restic unlock.
 pub const UNLOCK: &str = "unlock";
 /// restic stats.
@@ -646,6 +652,8 @@ pub struct Engine {
     disks: OnceLock<Arc<crate::disks::Watch>>,
     /// Looks at the containers of this machine; unset, no plan is looked after for its own.
     containers: OnceLock<Arc<crate::containers::Containers>>,
+    /// The files prepared for download; unset, none can be.
+    archives: OnceLock<Arc<crate::archives::Archives>>,
 }
 
 // ---------------------------
@@ -725,6 +733,7 @@ impl Engine {
             woken: Mutex::new(HashMap::new()),
             disks: OnceLock::new(),
             containers: OnceLock::new(),
+            archives: OnceLock::new(),
         })
     }
 
@@ -977,7 +986,7 @@ impl Engine {
             .values()
             .find(|op| {
                 let is_it = op.kind == kind && op.repo == repo && op.plan.as_deref() == plan;
-                kind != RESTORE && is_it && lock(&op.state).stage == Stage::Reads
+                ![RESTORE, ARCHIVE].contains(&kind) && is_it && lock(&op.state).stage == Stage::Reads
             })
             .cloned();
         if let Some(op) = same
@@ -1279,6 +1288,7 @@ impl Engine {
                 PRUNE => self.prune(&op).await,
                 CHECK => self.check(&op).await,
                 RESTORE => self.restore(&op).await,
+                ARCHIVE => self.archive(&op).await,
                 UNLOCK => self.simple(&op, UNLOCK, &["unlock"], false).await,
                 STATS => self.stats(&op).await,
                 KEY => self.key(&op).await,
@@ -1569,14 +1579,46 @@ impl Engine {
     /// (held::repositories), and the files of QuickRest's own state, which it has open (OWN).
     pub async fn in_use(&self) -> OpResult<Vec<String>> {
         let (config, disks, own) = (self.store.config(), self.disks.get().cloned(), self.store.dir());
+        let downloads = self.archives().map(|all| all.folder().to_path_buf());
         let look = move || {
             let mut found = crate::held::repositories(&config, &|path| Self::real(disks.as_deref(), path));
             let own = paths::realpath(&own);
             found.extend(OWN.iter().map(|name| own.join(name).to_string_lossy().into_owned()));
+            found.extend(downloads.map(|folder| paths::realpath(&folder).to_string_lossy().into_owned()));
             found
         };
         let looked = tokio::task::spawn_blocking(look).await;
         looked.map_err(|err| OpError::failed("internal_error", &err.to_string()))
+    }
+
+    /// Where a backup of a plan meets the files prepared for download: what they hold is in the backups already.
+    async fn downloads_in(&self, files: crate::held::Files) -> Vec<String> {
+        let Some(folder) = self.archives().map(|all| all.folder().to_path_buf()) else {
+            return Vec::new();
+        };
+        let disks = self.disks.get().cloned();
+        let look = move || {
+            let real = |path: &str| Self::real(disks.as_deref(), path);
+            crate::held::met(&files, &paths::realpath(&folder), &real)
+        };
+        tokio::task::spawn_blocking(look).await.unwrap_or_default()
+    }
+
+    /// Delete the files prepared for download whose time is over at now, and those of repositories that are
+    /// not there any more.
+    pub async fn expire_archives(&self, now: f64) {
+        let Some(archives) = self.archives().cloned() else { return };
+        let config = self.store.config();
+        let hours = config.settings.archive_hours;
+        let expire = move || archives.expire(now, hours, |repo| config.repo(repo).is_some());
+        for (one, deleted) in tokio::task::spawn_blocking(expire).await.unwrap_or_default() {
+            let path = crate::text::one_line(&one.path);
+            let said = match deleted {
+                Ok(()) => format!("The file prepared for download of {path} is deleted: its time was over"),
+                Err(err) => format!("ERROR: the file prepared for download of {path} cannot be deleted: {err}"),
+            };
+            self.logs.add(SOURCE_QUICKREST, &said);
+        }
     }
 
     /// The repositories of this machine among the files of a plan (held::Places).

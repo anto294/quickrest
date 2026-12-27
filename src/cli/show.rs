@@ -34,6 +34,7 @@ const SUMMARY_HIDDEN: &[&str] = &[
     "lacks",
     "cuts",
     "stopped",
+    "ready",
 ];
 /// The fields of a summary shown at the end of a command, in this order: `log` has all.
 const SUMMARY_SHORT: &[&str] = &[
@@ -1735,7 +1736,7 @@ pub fn settings_not_saved(data: &Value) -> String {
 
 /// How to set the key of the backups, where there is none.
 const GLOBAL_KEY_HINT: &str = "\nThe backups are encrypted with it. To make one: quickrest change-key. To give yours, without a password,\n\
-    a file with global_key: in it: quickrest config apply FILE";
+    a file with two lines, version: 1 and global_key: YOURS: quickrest config apply FILE";
 
 /// What is said to who makes a plan and does not say where, with more than one storage or none.
 pub fn which_storage(names: &Names) -> String {

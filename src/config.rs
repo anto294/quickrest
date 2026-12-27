@@ -1141,6 +1141,8 @@ pub struct Settings {
     /// How long a deletion of snapshots waits, in hours, kept until then if someone wants
     /// (deletions.rs); 0 deletes at once.
     pub delete_delay: i64,
+    /// How long a file prepared for download is kept, in hours (archives.rs).
+    pub archive_hours: i64,
     /// How much the page shows: "basic" (the essentials, safe defaults for the rest),
     /// "advanced" (every option), or "" until chosen at the first login.
     pub ui_mode: String,
@@ -1180,6 +1182,7 @@ impl Default for Settings {
             state_copies: STATE_COPIES,
             summary_schedule: SUMMARY_SCHEDULE.into(),
             delete_delay: 0,
+            archive_hours: crate::archives::HOURS,
             ui_mode: String::new(),
         }
     }
@@ -2561,6 +2564,12 @@ pub fn settings_from_json(data: &Value) -> Result<Settings, Vec<Problem>> {
             SUMMARY_SCHEDULE.into()
         },
         delete_delay: check.number("delete_delay", 0, 0, crate::deletions::MAX_DELAY_HOURS),
+        archive_hours: check.number(
+            "archive_hours",
+            crate::archives::HOURS,
+            crate::archives::HOURS_MIN,
+            crate::archives::HOURS_MAX,
+        ),
         ui_mode: check.choice("ui_mode", "", UI_MODES),
     };
     if !settings.email_host.is_empty()

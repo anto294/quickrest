@@ -171,11 +171,28 @@ back up nothing by themselves: each backup looks at them as it begins, and ends 
 |---|---|---|
 | `POST /api/v1/storages` | A | add a storage |
 | `PUT /api/v1/storages/{storage}`, `DELETE` | A | change, delete it (not while plans use it); in `secrets`, `null` keeps the one saved and `""` removes it; with another server, `null` answers `secret_server_changed` |
+| `POST /api/v1/storages/sign-in` | A | begin to [sign in](#signing-in-to-a-service) to the service of a storage |
+| `GET /api/v1/storages/sign-in/{id}`, `POST`, `DELETE` | A | how it goes; bring the address that the browser came back to (`{"address": …}`); give it up |
 | `POST /api/v1/storages/{storage}/test` | O | test the connection |
 | `GET /api/v1/storages/{storage}/folders?path=` | A | list its folders |
 | `POST /api/v1/storages/{storage}/repository` | A | look at a repository in it (for an import) |
 | `POST /api/v1/certificates` | A | fetch or read a certificate, to trust it ([when it cannot be fetched](#what-a-server-shows)) |
 | `POST /api/v1/host-keys` | A | fetch an SSH server's host key (`host`, `port`) or read pasted ones (`text`), to trust them in an SFTP storage ([when it cannot be fetched](#what-a-server-shows)) |
+
+#### Signing in to a service
+
+A storage on Google Drive, Dropbox and the other services with a sign-in through a browser gets its token so:
+
+1. `POST /api/v1/storages/sign-in` with the document of the storage, as for `POST /api/v1/storages`; for one
+   that is there, its ID in `storage`, and its secrets as `null`. The answer has the `id` of the sign-in, the
+   `address` of the service's page, for a person to open, and `back`, where their browser ends.
+2. `POST /api/v1/storages/sign-in/{id}` with that address, whole. It answers `{"state": "done"}`, or
+   `failed` with a `code` and why. `GET` says the same, `waiting` meanwhile: a browser on the machine of
+   QuickRest ends it by itself.
+3. The storage is saved with the ID in `sign_in`. The token is never told, and is kept for an hour.
+
+One at a time, for half an hour at most: a new one ends the one before. A service that cannot be signed in to
+so answers `sign_in_elsewhere`.
 
 #### What a server shows
 
@@ -224,6 +241,10 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `GET /api/v1/repos/{repo}/find?pattern=` | R | find files across snapshots |
 | `GET /api/v1/repos/{repo}/diff?from=&to=` | R | compare two snapshots |
 | `GET /api/v1/repos/{repo}/download?snapshot=&path=&archive=` | R | a file, or a folder as `zip` or `tar`; each one is in the audit log |
+| `POST /api/v1/repos/{repo}/archives` | R | prepare a file for download: `{"snapshot": …, "path": …, "archive": "zip"}` (`tar`, or none for a file); the operation (202), whose summary has the ID in `ready` once it is over |
+| `GET /api/v1/repos/{repo}/archives` | R | the files that are ready: `id`, `name`, `size`, `made`, `ends`, `by` |
+| `GET /api/v1/repos/{repo}/archives/{archive}` | R | the file, with its size; a part of it with `Range` (and `If-Range` with its `ETag`); each download is in the audit log |
+| `DELETE /api/v1/repos/{repo}/archives/{archive}` | R | delete it now; with the number of the operation, stop preparing it |
 | `POST /api/v1/repos/{repo}/restore` | R, P when it writes over files | restore `paths` (1–100) of `snapshot`. `into`: `"new"` (the default; with `root`, `name`), `"folder"` (with `folder`, inside `RESTORE_INPLACE_ROOTS`) or `"in_place"`. `existing`: `keep` (the default), `newer`, `replace`, or `rollback` (in place only). `full_paths` (default `true`): `false` restores entries of one folder by name. In place: `backup_first`, and `keep_current` for one file. 409 `restore_unmounted` where [the disk is not mounted](../guide/restore.md#when-the-disk-is-not-mounted), here and in the preview, unless `without_disk` is `true`. 409 `restore_no_backup_first` from a copy, when the plan's own repository, where that backup would go, cannot be used now |
 | `POST /api/v1/repos/{repo}/restore/preview` | R | what that restore would do, nothing written: `{"add", "replace", "delete", "same", "bytes", "free", "changes": [{"action", "path"}], "truncated", "partial", "spared", "untouched"}`; `spared` lists the folders a rollback keeps though the snapshot does not hold them, since they hold files the plan leaves out (the operation's summary has the same list). One at a time (`409 preview_busy`), 90 seconds at most |
 | `GET /api/v1/restore/folders?path=` | R | the folders inside one of `RESTORE_INPLACE_ROOTS` (without `path`: the roots) |

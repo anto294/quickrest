@@ -22,6 +22,7 @@ use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use nix::errno::Errno;
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use serde::Serialize;
@@ -431,6 +432,28 @@ pub async fn stop_child(child: &mut Child, signal: Signal, limit: Duration) -> O
     }
     let _ = child.start_kill();
     child.wait().await.ok()
+}
+
+// ---------------------------
+//   signals_pass
+// ---------------------------
+/// Whether the system lets this program send a signal to one that it starts (the engine, asked for its version):
+/// tried with a signal that nobody minds. One that cannot be started says nothing of it.
+///
+/// Podman gives a container, where AppArmor is on, a profile whose rules name that profile alone. With the option
+/// no-new-privileges, and on some systems for what is started inside, a process has another beside it: the rules do
+/// not match, every signal to it is refused, and nothing that runs can be stopped.
+pub async fn signals_pass(program: &str) -> bool {
+    let mut command = Command::new(program);
+    command.args(["restic", "version"]).env_clear().kill_on_drop(true);
+    let nothing = std::process::Stdio::null;
+    let started = command.stdin(nothing()).stdout(nothing()).stderr(nothing()).spawn();
+    let Ok(mut child) = started else { return true };
+    let pid = child.id().and_then(|pid| i32::try_from(pid).ok()).map(Pid::from_raw);
+    let refused = |answer| matches!(answer, Err(Errno::EACCES | Errno::EPERM));
+    let passes = pid.is_none_or(|pid| !refused(kill(pid, Signal::SIGWINCH)));
+    let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+    passes
 }
 
 // ---------------------------

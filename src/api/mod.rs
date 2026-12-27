@@ -66,6 +66,7 @@ use crate::store::{Store, StoreError};
 use crate::updates::Updates;
 
 mod activity;
+mod archives;
 mod keyring;
 mod metrics;
 mod plans;
@@ -79,6 +80,7 @@ pub mod tests;
 use self::activity::{
     cancel_operation, get_logs, get_operation, get_operations, post_approval_notice, post_notify_test, post_remove_operations,
 };
+use self::archives::{delete_archive, get_archive, get_archives, post_archive};
 use self::keyring::{
     post_key, post_key_reveal, post_recovery_kit, post_recovery_kit_saved, post_recovery_restore, post_repo_key,
 };
@@ -105,8 +107,8 @@ use self::state::{
 use self::storages::repository_summary;
 pub use self::storages::storage_saved;
 use self::storages::{
-    delete_storage, get_storage_folders, post_certificates, post_host_keys, post_probe_repository, save_new_storage,
-    save_storage, test_storage,
+    delete_sign_in, delete_storage, get_sign_in, get_storage_folders, post_certificates, post_host_keys,
+    post_probe_repository, post_sign_in, post_sign_in_answer, save_new_storage, save_storage, test_storage,
 };
 #[cfg(test)]
 use self::system::storage_space;
@@ -221,6 +223,8 @@ pub struct Parts {
     pub containers: Arc<crate::containers::Containers>,
     /// The turns of what goes one at a time.
     pub turns: Turns,
+    /// Who signs in to a storage's service through a browser.
+    pub sign_ins: crate::signin::SignIns,
 }
 
 // ---------------------------
@@ -697,6 +701,11 @@ fn routes(parts: Arc<Parts>, peers: Option<Vec<u32>>, commands: bool) -> (Router
         .route("/api/v1/config", get(get_config))
         .route("/api/v1/settings", put(put_settings))
         .route("/api/v1/storages", post(save_new_storage))
+        .route("/api/v1/storages/sign-in", post(post_sign_in))
+        .route(
+            "/api/v1/storages/sign-in/{id}",
+            get(get_sign_in).post(post_sign_in_answer).delete(delete_sign_in),
+        )
         .route("/api/v1/storages/{storage}", put(save_storage).delete(delete_storage))
         .route("/api/v1/storages/{storage}/test", post(test_storage))
         .route("/api/v1/storages/{storage}/folders", get(get_storage_folders))
@@ -717,6 +726,11 @@ fn routes(parts: Arc<Parts>, peers: Option<Vec<u32>>, commands: bool) -> (Router
         .route("/api/v1/repos/{repo}/diff", get(get_diff))
         .route("/api/v1/repos/{repo}/find", get(get_find))
         .route("/api/v1/repos/{repo}/download", get(get_download))
+        .route("/api/v1/repos/{repo}/archives", get(get_archives).post(post_archive))
+        .route(
+            "/api/v1/repos/{repo}/archives/{archive}",
+            get(get_archive).delete(delete_archive),
+        )
         .route("/api/v1/repos/{repo}/restore", post(post_restore))
         .route("/api/v1/repos/{repo}/restore/preview", post(post_restore_preview))
         .route("/api/v1/restore/folders", get(get_restore_folders))
@@ -852,6 +866,8 @@ async fn get_status(State(app): State<App>) -> Response {
         "broken": parts.store.broken().is_some(),
         "protect": parts.protect,
         "delete_delay": parts.engine.delete_delay(),
+        // Another number whenever the files prepared for download are others: to read them again.
+        "archives": parts.engine.archives().map(|all| all.revision()),
         "deletions": deletions_waiting(&parts),
         "recovery_kit": kit,
         "undelivered": undelivered,

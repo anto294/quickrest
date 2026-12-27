@@ -131,6 +131,48 @@ test("a file changed since its backup is put back where it was", async ({ page }
   expect(fs.readFileSync(path.join(docs, kept[0]), "utf8")).toBe("changed after the backup\n");
 });
 
+test("a folder prepared in the background is downloaded, goes on from where it broke off, and is deleted", async ({ page }) => {
+  await logIn(page);
+  await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+  await page.goto("/#/plans");
+  await page.getByText("Documents", { exact: true }).first().click();
+  const ready = page.locator(".card", { hasText: "Ready to download" });
+  await expect(ready).toBeHidden();
+  // The folder at the top of the snapshot, whole.
+  await page.getByRole("button", { name: "Browse", exact: true }).first().click();
+  const dialog = page.getByRole("dialog");
+  const top = path.join(root, "data").split("/").filter(Boolean)[0];
+  await dialog.getByRole("row", { name: top }).getByRole("button", { name: "Download" }).click();
+  await expect(dialog.getByRole("heading", { name: `Download ${top}` })).toBeVisible();
+  await dialog.getByRole("button", { name: "Prepare it" }).click();
+  // Back to the folders, and told when it is there.
+  await expect(dialog.locator("table.files")).toBeVisible();
+  await expect(page.locator("#toasts")).toContainText(`${top} is ready to download.`, { timeout: 60_000 });
+  await page.keyboard.press("Escape");
+  await expect(ready).toBeVisible();
+  await expect(ready).toContainText(`${top}.zip`);
+  await expect(ready).toContainText("deleted in 24 hours");
+  const [download] = await Promise.all([page.waitForEvent("download"), ready.getByRole("link", { name: "Download" }).click()]);
+  expect(download.suggestedFilename()).toBe(`${top}.zip`);
+  const whole = fs.readFileSync(await download.path());
+  // A zip, with the file and what was in it when it was backed up: its name is not compressed.
+  expect(whole.subarray(0, 2).toString()).toBe("PK");
+  expect(whole.includes("docs/note.txt")).toBe(true);
+  // The rest of it alone, as a browser asks for it when the connection broke, through the gateway too.
+  const address = await ready.getByRole("link", { name: "Download" }).getAttribute("href");
+  const rest = await page.request.get(address, { headers: { Range: `bytes=${whole.length - 100}-` } });
+  expect([rest.status(), rest.headers()["content-range"]]).toEqual([206, `bytes ${whole.length - 100}-${whole.length - 1}/${whole.length}`]);
+  expect((await rest.body()).equals(whole.subarray(whole.length - 100))).toBe(true);
+  // On the disk it is root's alone (here, of who runs the test).
+  const folder = path.join(root, "config", "downloads");
+  const file = fs.readdirSync(folder).find((name) => name.endsWith(".data"));
+  expect([fs.statSync(folder).mode & 0o777, fs.statSync(path.join(folder, file)).mode & 0o777]).toEqual([0o700, 0o600]);
+  await ready.getByRole("button", { name: "Delete now" }).click();
+  await expect(ready).toBeHidden();
+  expect(fs.readdirSync(folder).filter((name) => !name.startsWith("."))).toEqual([]);
+  expect((await page.request.get(address)).status()).toBe(404);
+});
+
 test("the key of a repository is changed, and the plan goes on with it", async ({ page }) => {
   await logIn(page);
   await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();

@@ -78,6 +78,7 @@ async fn start_on(store: Store, dir: &FsPath, peers: Option<Vec<u32>>, protect: 
     );
     std::fs::create_dir_all(dir.join("staging")).unwrap();
     engine.set_sources(Arc::clone(&store.rclone), dir.join("staging"));
+    engine.set_archives(Arc::new(crate::archives::Archives::new(dir.join("downloads"))));
     // The disks of a test: none plugged in, until a test says so (crate::disks::tests).
     let disks = Arc::new(crate::disks::Watch::new(crate::disks::tests::paths_in(dir)));
     engine.set_disks(Arc::clone(&disks));
@@ -110,6 +111,7 @@ async fn start_on(store: Store, dir: &FsPath, peers: Option<Vec<u32>>, protect: 
         disks,
         containers,
         turns: Turns::default(),
+        sign_ins: crate::signin::SignIns::default(),
     });
     let socket = dir.join("core.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -5677,4 +5679,293 @@ async fn containers_are_told() {
         (status, &problem["field"], &problem["code"]),
         (400, &json!("containers"), &json!("container_invalid"))
     );
+}
+
+/// A person signs in to the service of a storage from the page: the token is taken by the storage when it is
+/// saved, and is never told; and signs in again to one that is there, with the secret it has.
+#[tokio::test]
+async fn somebody_signs_in_to_a_storage() {
+    use crate::signin::tests::back_with;
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = core.socket.as_path();
+    let begin = "/api/v1/storages/sign-in";
+    let mut drive = json!({"name": "Drive", "kind": "rclone", "rclone_type": "drive",
+        "options": {"client_id": "me", "scope": "drive.file"}, "secrets": {"client_secret": "s3cret"}});
+    // As a storage that is saved: what is wrong is told of its field. And only where the page can.
+    let mut wrong = drive.clone();
+    wrong["options"]["config_dir"] = json!("/etc");
+    let (status, _, body) = call(socket, "POST", begin, &[], &wrong.to_string()).await;
+    assert_eq!(
+        (status, parsed(&body)["problems"][0]["field"].clone()),
+        (400, json!("options.config_dir"))
+    );
+    let other = json!({"name": "S", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "nas.lan"}});
+    let (status, _, body) = call(socket, "POST", begin, &[], &other.to_string()).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("sign_in_elsewhere")));
+    let mut busy = drive.clone();
+    busy["options"]["client_id"] = json!("busy");
+    let (status, _, body) = call(socket, "POST", begin, &[], &busy.to_string()).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (502, json!("sign_in_busy")));
+
+    let (status, _, body) = call(socket, "POST", begin, &[], &drive.to_string()).await;
+    let one = parsed(&body);
+    assert_eq!(status, 200, "{one}");
+    let mine = format!("{begin}/{}", one["id"].as_str().unwrap());
+    let (address, back) = (one["address"].as_str().unwrap(), one["back"].as_str().unwrap());
+    assert!(!one.to_string().contains("s3cret"));
+    let look = async || parsed(&call(socket, "GET", &mine, &[], "").await.2);
+    assert_eq!(look().await, json!({"state": "waiting"}));
+    // Not saved before it is done, nor with one that is not there.
+    for (id, code) in [(one["id"].clone(), "sign_in_waiting"), (json!("another"), "sign_in_over")] {
+        drive["sign_in"] = id;
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &drive.to_string()).await;
+        let problem = &parsed(&body)["problems"][0];
+        assert_eq!(
+            (status, &problem["field"], &problem["code"]),
+            (400, &json!("sign_in"), &json!(code))
+        );
+    }
+    let answer = |address: &str| json!({"address": address}).to_string();
+    let (status, _, body) = call(socket, "POST", &mine, &[], &answer("http://127.0.0.1/")).await;
+    let problem = &parsed(&body)["problems"][0];
+    assert_eq!(
+        (status, &problem["code"], &problem["params"]["back"]),
+        (400, &json!("sign_in_address"), &json!(back))
+    );
+    let (status, _, body) = call(socket, "POST", &mine, &[], &answer(&back_with(address, back, "code=abc"))).await;
+    assert_eq!((status, parsed(&body)), (200, json!({"state": "done"})));
+    assert_eq!(look().await, json!({"state": "done"}));
+    // With another client the token would be of no use.
+    drive["sign_in"] = one["id"].clone();
+    let mut changed = drive.clone();
+    changed["options"]["client_id"] = json!("other");
+    let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &changed.to_string()).await;
+    assert_eq!(
+        (status, parsed(&body)["problems"][0]["code"].clone()),
+        (400, json!("sign_in_changed"))
+    );
+    // Refused for something else, it can be sent again.
+    let mut nameless = drive.clone();
+    nameless["name"] = json!("");
+    assert_eq!(
+        call(socket, "POST", "/api/v1/storages", &[], &nameless.to_string()).await.0,
+        400
+    );
+    let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &drive.to_string()).await;
+    let saved = parsed(&body);
+    assert_eq!(status, 201, "{saved}");
+    assert_eq!(saved["storage"]["secret_names"], json!(["client_secret", "token"]));
+    assert!(!saved.to_string().contains("at-abc") && saved["storage"].get("sign_in").is_none());
+    let conf = || std::fs::read_to_string(&core.parts.store.rclone.conf).unwrap();
+    assert!(conf().contains("at-abc") && conf().contains("rt-me"), "{}", conf());
+    // Taken once.
+    assert_eq!(call(socket, "GET", &mine, &[], "").await.0, 404);
+    let logged = |words: &str| core.parts.logs.since(0).iter().any(|line| line.text.contains(words));
+    assert!(logged("Drive: somebody signed in to it from the page"));
+    assert!(!logged("abc") && !logged("s3cret"));
+
+    // Again, to the one that is there: its secret is not typed.
+    let id = saved["storage"]["id"].as_str().unwrap();
+    drive["secrets"] = json!({"client_secret": null, "token": null});
+    drive.as_object_mut().unwrap().remove("sign_in");
+    let mut asked = drive.clone();
+    asked["storage"] = json!(id);
+    let one = parsed(&call(socket, "POST", begin, &[], &asked.to_string()).await.2);
+    let mine = format!("{begin}/{}", one["id"].as_str().unwrap());
+    let there = back_with(one["address"].as_str().unwrap(), one["back"].as_str().unwrap(), "code=second");
+    assert_eq!(
+        parsed(&call(socket, "POST", &mine, &[], &answer(&there)).await.2)["state"],
+        "done"
+    );
+    drive["sign_in"] = one["id"].clone();
+    let place = format!("/api/v1/storages/{id}");
+    assert_eq!(call(socket, "PUT", &place, &[], &drive.to_string()).await.0, 200);
+    assert!(conf().contains("at-second") && !conf().contains("at-abc"), "{}", conf());
+    // Given up.
+    let one = parsed(&call(socket, "POST", begin, &[], &asked.to_string()).await.2);
+    let mine = format!("{begin}/{}", one["id"].as_str().unwrap());
+    assert_eq!(call(socket, "DELETE", &mine, &[], "").await.0, 200);
+    let (status, _, body) = call(socket, "POST", &mine, &[], &answer(&there)).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (404, json!("sign_in_over")));
+    // What a service sets beside the token is an option of the storage.
+    let mut cloud = json!({"name": "Cloud", "kind": "rclone", "rclone_type": "pcloud", "options": {}});
+    let one = parsed(&call(socket, "POST", begin, &[], &cloud.to_string()).await.2);
+    let mine_too = format!("{begin}/{}", one["id"].as_str().unwrap());
+    let there = back_with(one["address"].as_str().unwrap(), one["back"].as_str().unwrap(), "code=1");
+    assert_eq!(
+        parsed(&call(socket, "POST", &mine_too, &[], &answer(&there)).await.2)["state"],
+        "done"
+    );
+    cloud["sign_in"] = one["id"].clone();
+    let saved = parsed(&call(socket, "POST", "/api/v1/storages", &[], &cloud.to_string()).await.2);
+    assert_eq!(saved["storage"]["options"], json!({"hostname": "eapi.pcloud.com"}), "{saved}");
+    // For who manages the storages alone.
+    let viewer = [("x-quickrest-roles", "viewer,operator,restorer")];
+    for method in ["GET", "POST", "DELETE"] {
+        assert_eq!(call(socket, method, &mine, &viewer, "{}").await.0, 403, "{method}");
+    }
+    assert_eq!(call(socket, "POST", begin, &viewer, &asked.to_string()).await.0, 403);
+}
+
+/// A file or a folder of a snapshot is prepared on this machine, and then downloaded, whole or from where a
+/// download broke off, as many times as one likes; it goes when somebody says so, and in its time.
+#[tokio::test]
+async fn files_are_prepared_for_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = core.socket.as_path();
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    std::fs::write(format!("{data}/a.txt"), "0123456789").unwrap();
+    let document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [data]}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    idle(&core).await;
+    call(socket, "POST", &format!("/api/v1/plans/{id}/run"), &[], "").await;
+    idle(&core).await;
+    let place = format!("/api/v1/repos/{id}/archives");
+    let anna = [
+        ("x-quickrest-user", "anna"),
+        ("x-quickrest-client", "192.0.2.20"),
+        ("x-quickrest-roles", "restorer"),
+    ];
+    let prepare = async |path: &str, archive: &str| {
+        let asked = json!({"snapshot": "latest", "path": path, "archive": archive}).to_string();
+        let (status, _, body) = call(socket, "POST", &place, &anna, &asked).await;
+        let op = parsed(&body);
+        assert_eq!((status, &op["kind"]), (202, &json!("archive")), "{op}");
+        idle(&core).await;
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/operations/{}", op["id"]), &[], "").await;
+        parsed(&body)
+    };
+    let list = async || parsed(&call(socket, "GET", &place, &anna, "").await.2)["archives"].clone();
+    let revision = async || parsed(&call(socket, "GET", "/api/v1/status", &[], "").await.2)["archives"].clone();
+    assert_eq!((list().await, revision().await), (json!([]), json!(0)));
+
+    let done = prepare(&format!("{data}/a.txt"), "").await;
+    assert_eq!(
+        (&done["status"], &done["summary"]["size"]),
+        (&json!("success"), &json!(10)),
+        "{done}"
+    );
+    let ready = list().await[0].clone();
+    assert_eq!(done["summary"]["ready"], ready["id"]);
+    // The newest one when it was asked for: another may be the newest by the time that it is downloaded.
+    let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
+    let newest = parsed(&body)[0]["id"].clone();
+    assert!(newest.is_string());
+    assert_eq!(ready["snapshot"], newest);
+    assert_eq!(
+        (&ready["name"], &ready["size"], &ready["by"]),
+        (&json!("a.txt"), &json!(10), &json!("anna"))
+    );
+    assert_eq!(
+        ready["ends"].as_f64().unwrap() - ready["made"].as_f64().unwrap(),
+        24.0 * 3600.0
+    );
+    assert_eq!(revision().await, json!(1));
+    let file = format!("{place}/{}", ready["id"].as_str().unwrap());
+    let get = async |more: &[(&str, &str)]| {
+        let headers = [&anna[..], more].concat();
+        call(socket, "GET", &file, &headers, "").await
+    };
+    let (status, headers, body) = get(&[]).await;
+    assert_eq!((status, body.as_slice()), (200, b"0123456789".as_slice()));
+    let told = |headers: &HeaderMap, name: &str| headers.get(name).map(|value| value.to_str().unwrap().to_string());
+    assert_eq!(told(&headers, "content-length").as_deref(), Some("10"));
+    assert_eq!(told(&headers, "accept-ranges").as_deref(), Some("bytes"));
+    assert!(told(&headers, "content-disposition").unwrap().contains("filename=\"a.txt\""));
+    let tag = told(&headers, "etag").unwrap();
+    // From where it broke off, of the same file; of another one, all of it.
+    let (status, headers, body) = get(&[("range", "bytes=4-"), ("if-range", &tag)]).await;
+    assert_eq!((status, body.as_slice()), (206, b"456789".as_slice()));
+    assert_eq!(told(&headers, "content-range").as_deref(), Some("bytes 4-9/10"));
+    assert_eq!(told(&headers, "content-length").as_deref(), Some("6"));
+    // From another address too, as of a phone that changes network halfway.
+    let moved = [anna[0], ("x-quickrest-client", "192.0.2.21"), anna[2], ("range", "bytes=4-")];
+    assert_eq!(call(socket, "GET", &file, &moved, "").await.0, 206);
+    let (status, _, body) = get(&[("range", "bytes=4-"), ("if-range", "\"another\"")]).await;
+    assert_eq!((status, body.len()), (200, 10));
+    let (status, headers, _) = get(&[("range", "bytes=10-")]).await;
+    assert_eq!(
+        (status, told(&headers, "content-range").as_deref()),
+        (416, Some("bytes */10"))
+    );
+    let (status, headers, body) = call(socket, "HEAD", &file, &anna, "").await;
+    assert_eq!(
+        (status, body.len(), told(&headers, "content-length").as_deref()),
+        (200, 0, Some("10"))
+    );
+
+    // A folder as an archive, and never as if it were a file; nor a file as an archive.
+    let done = prepare(&data, "zip").await;
+    assert_eq!(done["status"], "success", "{done}");
+    let zip = list().await[0].clone();
+    assert_eq!((&zip["name"], &zip["archive"]), (&json!("data.zip"), &json!("zip")));
+    for (path, archive, code) in [
+        (data.clone(), "", "archive_invalid"),
+        (format!("{data}/a.txt"), "tar", "archive_invalid"),
+        (format!("{data}/none"), "", "path_missing"),
+    ] {
+        let failed = prepare(&path, archive).await;
+        assert_eq!(
+            (&failed["status"], &failed["error_code"]),
+            (&json!("failed"), &json!(code)),
+            "{failed}"
+        );
+    }
+    assert_eq!(list().await.as_array().unwrap().len(), 2);
+    let wrong = json!({"snapshot": "latest", "path": data, "archive": "rar"}).to_string();
+    assert_eq!(call(socket, "POST", &place, &anna, &wrong).await.0, 400);
+
+    // For who may take files out of the backups alone, and in the repository that it is of.
+    let viewer = [("x-quickrest-roles", "viewer,operator")];
+    for (method, at) in [("GET", &place), ("POST", &place), ("GET", &file), ("DELETE", &file)] {
+        assert_eq!(call(socket, method, at, &viewer, "{}").await.0, 403, "{method} {at}");
+    }
+    let other = json!({"name": "Other", "storage": disk, "path": "other", "paths": [data]}).to_string();
+    let other = parsed(&call(socket, "POST", "/api/v1/plans", &[], &other).await.2)["plan"]["id"].clone();
+    let elsewhere = file.replace(&id, other.as_str().unwrap());
+    for method in ["GET", "DELETE"] {
+        assert_eq!(call(socket, method, &elsewhere, &anna, "").await.0, 404);
+    }
+
+    // Each is in the audit: asked for, taken (once, however many times it went on), deleted.
+    assert_eq!(call(socket, "DELETE", &file, &anna, "").await.0, 200);
+    let (status, _, body) = get(&[]).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (404, json!("archive_gone")));
+    assert_eq!(call(socket, "DELETE", &file, &anna, "").await.0, 404);
+    let lines: Vec<String> = core.parts.logs.since(0).into_iter().map(|line| line.text).collect();
+    let count = |begins: &str| {
+        let ends = format!("by \"anna\" from \"192.0.2.20\": \"{data}/a.txt\"");
+        lines
+            .iter()
+            .filter(|line| line.starts_with(begins) && line.ends_with(&ends))
+            .count()
+    };
+    assert_eq!(
+        count("File prepared for download from the newest snapshot of Docs "),
+        1,
+        "{lines:#?}"
+    );
+    // Once: what went on from the middle has no line, and one that is the same is told with it (AuditLog).
+    assert_eq!(count("Download of a file prepared from "), 1, "{lines:#?}");
+    assert!(!lines.iter().any(|line| line.contains("192.0.2.21")), "{lines:#?}");
+    assert_eq!(count("Deleted, a file prepared for download from "), 1, "{lines:#?}");
+
+    // The other one goes by itself, by the hours of the settings.
+    let settings = json!({"max_concurrent": 2, "archive_hours": 2}).to_string();
+    assert_eq!(call(socket, "PUT", "/api/v1/settings", &[], &settings).await.0, 200);
+    let made = zip["made"].as_f64().unwrap();
+    core.parts.engine.expire_archives(made + 2.0 * 3600.0 - 1.0).await;
+    assert_eq!(list().await.as_array().unwrap().len(), 1);
+    core.parts.engine.expire_archives(made + 2.0 * 3600.0).await;
+    assert_eq!(list().await, json!([]));
+    let gone = |line: &crate::procs::LogLine| line.text.contains("is deleted: its time was over");
+    assert!(core.parts.logs.since(0).iter().any(gone));
+    for hours in [0, 169] {
+        let settings = json!({"max_concurrent": 2, "archive_hours": hours}).to_string();
+        assert_eq!(call(socket, "PUT", "/api/v1/settings", &[], &settings).await.0, 400);
+    }
 }

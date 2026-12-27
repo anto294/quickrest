@@ -66,6 +66,8 @@ pub struct Provider {
     /// The options; one name may appear several times in the file (once per S3 provider,
     /// for example): here it is secret or obscured if any of them is.
     pub options: BTreeMap<String, Setting>,
+    /// Whether a person signs in to it from the page (signin.rs).
+    pub sign_in: bool,
 }
 
 // ---------------------------
@@ -107,6 +109,9 @@ struct FileProvider {
     kind: String,
     /// Its options.
     options: Vec<FileOption>,
+    /// Whether a person signs in to it from the page.
+    #[serde(default)]
+    sign_in: bool,
 }
 
 /// An option in the file.
@@ -128,7 +133,10 @@ static PROVIDERS: LazyLock<BTreeMap<String, Provider>> = LazyLock::new(|| {
     let file: File = serde_json::from_slice(bytes).expect("providers.json is valid");
     let mut found = BTreeMap::new();
     for backend in file.providers {
-        let mut provider = Provider::default();
+        let mut provider = Provider {
+            sign_in: backend.sign_in,
+            ..Provider::default()
+        };
         for option in backend.options {
             let entry = provider.options.entry(option.name).or_default();
             entry.secret |= option.secret;

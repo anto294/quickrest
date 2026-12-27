@@ -368,6 +368,7 @@ function settingsBody(changes) {
     email_user: s.email_user || "", email_from: s.email_from || "", email_to: s.email_to || [],
     state_copy_schedule: s.state_copy_schedule ?? "15 0 * * *", state_copies: s.state_copies ?? 14, ui_mode: s.ui_mode || "",
     summary_schedule: s.summary_schedule ?? SUMMARY_DEFAULT, delete_delay: s.delete_delay ?? 0,
+    archive_hours: s.archive_hours ?? 24,
     rev: s.rev,
     ...changes,
   };
@@ -573,7 +574,13 @@ function generalPane(pane) {
     if (await saveSettings({ max_concurrent: Number(e.target.value) }, root, error, s)) toast(t("message.saved"), "ok");
   } });
   const instance = textInput(s.instance_name || "", { maxlength: 60, placeholder: STATE.config.host || "" });
+  const nameRow = settingRow(t("settings.instance_name"), t("settings.instance_name_help"), instance, "instance_name");
+  // While it is written the page is not drawn again: another setting may be saved meanwhile. It is saved as
+  // one leaves it, so there is nothing to ask about (ui.js, busy()).
+  instance.addEventListener("input", () => (nameRow.dataset.editing = ""));
+  instance.addEventListener("blur", () => delete nameRow.dataset.editing);
   const saveName = async () => {
+    delete nameRow.dataset.editing;
     if (instance.value.trim() === (s.instance_name || "")) return;
     if (await saveSettings({ instance_name: instance.value.trim() }, root, error, s)) toast(t("message.saved"), "ok");
   };
@@ -581,14 +588,21 @@ function generalPane(pane) {
   const mode = select([["basic", t("mode.basic")], ["advanced", t("mode.advanced")]], advancedMode() ? "advanced" : "basic", { onchange: async (e) => {
     if (await saveSettings({ ui_mode: e.target.value }, root, error, s)) toast(t("message.saved"), "ok");
   } });
+  const kept = s.archive_hours ?? 24;
+  const hours = [...new Set([1, 6, 24, 72, 168, kept])].sort((a, b) => a - b).map((n) => [n, delayText(n)]);
+  const archiveHours = select(hours, kept, { onchange: async (e) => {
+    if (await saveSettings({ archive_hours: Number(e.target.value) }, root, error, s)) toast(t("message.saved"), "ok");
+  } });
   const advanced = advancedMode();
   // A part of advanced mode is false in basic mode: left out.
   root.append(...[
     settingGroup("server", t("settings.instance"),
-      settingRow(t("settings.instance_name"), t("settings.instance_name_help"), instance, "instance_name"),
+      nameRow,
       settingRow(t("mode.title"), t("mode.help"), mode, "ui_mode")),
     advanced && settingGroup("activity", t("settings.operations"),
       settingRow(t("settings.max_concurrent"), t("settings.max_concurrent_help"), concurrent, "max_concurrent")),
+    settingGroup("file", t("archive.setting_title"),
+      settingRow(t("archive.setting"), t("archive.setting_help"), archiveHours, "archive_hours")),
     settingGroup("download", t("settings.updates"), updateRow()),
     error,
     advanced && more(t("settings.environment"), t("help.environment"),
@@ -1675,7 +1689,7 @@ function settingsTabs() {
 // The settings the search finds, by part: [part, key of the words shown]. Opening one goes
 // to its part and lights it up (settingsPage).
 const SETTINGS_INDEX = [
-  ["general", ["settings.instance_name", "mode.title", "settings.max_concurrent", "settings.updates", "settings.environment"]],
+  ["general", ["settings.instance_name", "mode.title", "settings.max_concurrent", "archive.setting", "settings.updates", "settings.environment"]],
   ["notifications", ["settings.notify_format", "settings.notify_url", "settings.email_host", "settings.notify_on", "settings.summary_schedule"]],
   ["backup", ["selfbackup.copies_title", "selfbackup.export_title", "selfbackup.import_title", "bring_back.title", "declared.title"]],
   ["system", ["system.programs", "system.server", "system.space"]],

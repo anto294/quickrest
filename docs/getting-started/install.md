@@ -40,7 +40,8 @@ The script and every package:
 - A browser that reaches port `28470` of the machine (from a private network by default).
 - Disk space in `/var/lib/quickrest` for the restic cache (grows with the repositories) and,
   for plans that back up a storage's folder, room for that folder's local copy
-  (`STAGING_DIR`).
+  (`STAGING_DIR`); room too for what you have [prepared for
+  download](../guide/restore.md#download-at-once-or-prepared-first) (`DOWNLOADS_DIR`).
 
 ## The install script (recommended)
 
@@ -153,8 +154,6 @@ services:
       - ./repositories:/repositories     # local repositories, if any
     cap_drop: [ALL]
     cap_add: [DAC_READ_SEARCH, DAC_OVERRIDE, CHOWN, FOWNER, FSETID, SETUID, SETGID, KILL]
-    security_opt:
-      - no-new-privileges:true
     read_only: true
     tmpfs:
       - /tmp
@@ -171,6 +170,12 @@ safest for a backup, they can only be restored into `/restore`.
 - **Allowed networks:** with rootless Docker or Docker Desktop every client has the address
   of Docker's own gateway, a private one: limit who reaches the port by publishing it on one
   address (`"192.168.1.10:28470:28470"`) or with a firewall.
+- **No `no-new-privileges`:** do not add it. QuickRest gives up new privileges by itself, for
+  all that it starts. As an option of the container it does harm with Podman where AppArmor is on
+  (Debian, Ubuntu): the system refuses QuickRest the signals to its own programs, so **Cancel** has no
+  effect, and the container is killed instead of stopped. The dashboard says so when it is the case.
+  If it says so without that option too, the rules that Podman gives the container are at fault: run it
+  with `--security-opt apparmor=unconfined`.
 - **Reload the configuration as code:** `docker kill -s HUP quickrest`.
 - **Secrets at rest:** a Docker secret as `SECRETS_KEY=file:/run/secrets/…`, see
   [Keys and recovery](../admin/keys-and-recovery.md#secrets-at-rest).

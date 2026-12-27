@@ -176,6 +176,20 @@ impl<'a> Places<'a> {
 }
 
 // ---------------------------
+//   met
+// ---------------------------
+/// Where a backup of these files meets a folder of this machine, which it really is: none when it is not
+/// among them.
+pub fn met(files: &Files, folder: &Path, real: Real<'_>) -> Vec<String> {
+    let met = |top: &String| {
+        let inside = folder.strip_prefix(real(top)).ok()?;
+        let path = Path::new(top).join(inside).to_string_lossy().into_owned();
+        Some(path.trim_end_matches('/').to_string())
+    };
+    files.folders.iter().filter_map(met).collect()
+}
+
+// ---------------------------
 //   repositories
 // ---------------------------
 /// The folders of all the repositories of this machine, as they really are.

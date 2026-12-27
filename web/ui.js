@@ -710,8 +710,9 @@ async function leaveView() {
 }
 
 // Whether drawing the view again would take something away: a dialog, the side panel or a
-// menu is open over it, or something is being written in it (a form with changes not saved,
-// or a page that is all one draft: data-editing). The view is then drawn once that is over.
+// menu is open over it, or something is being written in it (a form with changes not saved; or,
+// with data-editing, a page that is all one draft, and a field that is saved as one leaves it).
+// The view is then drawn once that is over.
 function busy() {
   return document.getElementById("dialog").open || !document.getElementById("panel").hidden
     || Boolean(document.querySelector(`.menu-list:popover-open, ${UNSAVED}, #view [data-editing]`));
