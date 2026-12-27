@@ -866,6 +866,31 @@ test("an install from the package repository, with apt, dnf or pacman, can be up
   }
 });
 
+test("a schedule made with the picker is one that the server takes, and is read back as it was made", async ({ page }) => {
+  await logIn(page);
+  const made = await page.evaluate(() => {
+    const states = [{ mode: "off" }];
+    for (const minute of [0, 7, 59]) {
+      for (const hours of [[0], [3, 15], [1, 9, 23]]) states.push({ mode: "daily", hours, minute });
+      for (const days of [[0], [1, 3, 5], [0, 1, 2, 3, 4, 5, 6]]) states.push({ mode: "weekly", days, hour: 23, minute });
+      for (const day of ["first", "last", "2", "31"]) states.push({ mode: "monthly", day, hour: 0, minute });
+      for (const every of EVERY_HOURS) states.push({ mode: "custom", kind: "hours", every, minute });
+      for (const nth of [1, 5]) for (const [weekday] of WEEKDAYS) states.push({ mode: "custom", kind: "nth", weekday, nth, hour: 12, minute });
+    }
+    for (const every of EVERY_MINUTES) for (const [from, to] of [[0, 23], [8, 18], [9, 9]]) states.push({ mode: "custom", kind: "minutes", every, from, to });
+    return states.map((state) => ({ state, cron: scheduleCron(state), again: parseSchedule(scheduleCron(state)), words: describeSchedule(scheduleCron(state)) }));
+  });
+  for (const { state, cron, again, words } of made) {
+    expect(again, cron).toEqual(state);
+    expect(words, cron).not.toMatch(/\{|undefined|NaN|Invalid/);
+  }
+  for (const { cron } of made.filter((one) => one.cron)) {
+    expect((await page.request.get(`/api/v1/cron?expr=${encodeURIComponent(cron)}`)).status(), cron).toBe(200);
+  }
+  // Sunday written twice is one day: Saturday is not in it.
+  expect(await page.evaluate(() => describeSchedule("30 2 * * 0,1,2,3,4,5,7"))).toMatch(/^(?!.*Saturday).*Friday, Sunday/);
+});
+
 test("whatever a plan or a storage is offered to choose, the server takes", async ({ page }) => {
   await answerWith(page, "/api/v1/config", (config) => {
     config.settings.ui_mode = "advanced";
