@@ -682,6 +682,7 @@
   "error.https_required": "HTTPS is required.",
   "error.id_invalid": "Not valid.",
   "error.ids_invalid": "Choose between 1 and 500 operations.",
+  "error.in_the_way": "Something of another kind stands in the way: a file or a link where a folder goes, or a folder where a file goes. The reason says where. Move it away, and ask again.",
   "error.internal_error": "Internal error.",
   "error.invalid_config": "Some fields need a fix: each one says what.",
   "error.invalid_document": "The request is not valid.",

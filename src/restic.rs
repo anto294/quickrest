@@ -121,11 +121,14 @@ static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\t\S+\.(go|s):\d+$
 /// How restic's check ends when it found something wrong: in the data, the index or the snapshots.
 const ERRORS_FOUND: &str = "repository contains errors";
 /// What restic says that has a code of the page: with a check, with "latest" where a plan has no
-/// snapshot, and with the ID of one that is not there.
+/// snapshot, with the ID of one that is not there, and in a restore over what became something else since:
+/// a folder that is a file or a link now, a file that is a folder with something in it.
 const SAID: &[(&str, &str)] = &[
     (ERRORS_FOUND, "repo_damaged"),
     ("no snapshot found", "no_snapshot"),
     ("no matching ID found", "snapshot_unknown"),
+    ("not a directory", "in_the_way"),
+    ("directory not empty", "in_the_way"),
 ];
 /// Where restic sends who has a damaged repository: to its own list of bugs. A disk or a server is what
 /// damages one, and what to do is in the documentation.
@@ -1484,6 +1487,12 @@ pub mod tests {
         assert_eq!(code_of(1, none, "x"), "no_snapshot");
         let unknown = "Fatal: failed to find snapshot: no matching ID found for prefix \"deadbeef\"";
         assert_eq!(code_of(1, unknown, "x"), "snapshot_unknown");
+        for words in [
+            "lstat /srv/docs/a: not a directory",
+            "remove /srv/docs/a: directory not empty",
+        ] {
+            assert_eq!(code_of(1, &format!("{words}\nFatal: There were 1 errors"), "x"), "in_the_way");
+        }
         assert_eq!(snapshot_id(Some("latest")).as_deref(), Some("latest"));
         assert_eq!(snapshot_id(Some("abc")), None);
         assert_eq!(snapshot_id(Some("--x")), None);

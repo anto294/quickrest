@@ -86,6 +86,7 @@ Other common cases:
 | Its disk is not plugged in | a USB disk storage: plug it in; with "Back up when it is plugged in" the plan runs then |
 | The disk where the files go is full | a restore stopped halfway: choose a folder on a disk with more room; the [preview](../guide/restore.md#the-preview) says how much there is |
 | A disk of this machine is full | the one with QuickRest's working files, `/var/lib/quickrest` or the copy of a storage (`STAGING_DIR`): free some room there; the log says which folder |
+| Something of another kind stands in the way | a restore, or its preview, found a file or a link where the backup has a folder (one moved to another disk since, with a link in its place), or a folder where it has a file: the reason names it. Move it away and ask again |
 | The disk or the share where the files go is not mounted | mount it, then restore ([what happens](../guide/restore.md#when-the-disk-is-not-mounted)) |
 | The disk is plugged in but not mounted | add the `/etc/fstab` line the page gives and start its automount ([how](../guide/storages.md#usb-disks)) |
 | QuickRest cannot write its history | the disk that holds its configuration (`/var/lib/quickrest`) is full or read-only: no operation starts, and a notification says so once. Free some room: the scheduled backups missed meanwhile start by themselves within a minute (with **Make up a missed run** on, as it is unless changed) |
