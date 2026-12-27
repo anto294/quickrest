@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.13] - 2026-12-28
+
 ### Added
 
 - **Docker and Podman containers are chosen by name in a plan.** Their data is in folders one has to look for, and the template "Docker volumes" took all of them together, databases included. **Containers**, in **What**, lists those of the machine by project: ticking one takes the volumes and folders it keeps its data in, with its `compose.yaml`. A PostgreSQL, a MySQL or a MariaDB is backed up by its dump, never by its files, and the plan for it comes filled in. Each backup then looks at the containers again, and ends with a warning when they keep something that no plan backs up, a volume added since for example, or are gone. See [Containers](docs/guide/plans.md#containers).
@@ -711,7 +713,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.12...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.13...HEAD
+[0.3.13]: https://github.com/anto294/quickrest/compare/v0.3.12...v0.3.13
 [0.3.12]: https://github.com/anto294/quickrest/compare/v0.3.11...v0.3.12
 [0.3.11]: https://github.com/anto294/quickrest/compare/v0.3.10...v0.3.11
 [0.3.10]: https://github.com/anto294/quickrest/compare/v0.3.9...v0.3.10
