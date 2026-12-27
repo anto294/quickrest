@@ -1250,7 +1250,7 @@ async fn repositories_plans_and_operations() {
     }
     drop(held);
     // One that waits to have it alone, behind a long operation, does not keep the page from reading.
-    let long = core.parts.engine.repo_lock(&id).read_owned().await;
+    let long = core.parts.engine.turns(&id).share().await;
     assert_eq!(
         call(socket, "POST", &format!("/api/v1/repos/{id}/check"), &[], "").await.0,
         202
@@ -4078,6 +4078,41 @@ async fn ask_and_leave(socket: &FsPath, uri: &str, headers: &[(&str, &str)], bod
     let request = format!("POST {uri} HTTP/1.1\r\n{}\r\n{body}", lines.concat());
     stream.write_all(request.as_bytes()).await.unwrap();
     begun.await;
+}
+
+/// A check that waits for a long download to end keeps nobody from looking: it steps aside, as for the copy of
+/// a backup, and is made once the download is over, or given up.
+#[tokio::test]
+async fn a_long_download_keeps_nobody_from_looking() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let data = dir.path().join("data");
+    std::fs::write(data.join("a.txt"), "one").unwrap();
+    let document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [data]}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    idle(&core).await;
+    call(socket, "POST", &format!("/api/v1/plans/{id}/run"), &[], "").await;
+    idle(&core).await;
+    std::fs::write(dir.path().join("dump-hangs"), "").unwrap();
+    let mut download = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let path = format!("/api/v1/repos/{id}/download?snapshot=latest&path={}/a.txt", data.display());
+    let request = format!("GET {path} HTTP/1.1\r\nhost: core\r\n\r\n");
+    download.write_all(request.as_bytes()).await.unwrap();
+    let mut begun = [0; 12];
+    download.read_exact(&mut begun).await.unwrap();
+    assert_eq!(&begun, b"HTTP/1.1 200");
+    let (_, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/check"), &[], "").await;
+    let check = core.parts.engine.active(parsed(&body)["id"].as_i64().unwrap()).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (status, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots?refresh=1"), &[], "").await;
+    assert_eq!((status, check.status().as_str()), (200, "queued"), "{}", parsed(&body));
+    drop(download);
+    idle(&core).await;
+    assert_eq!(check.status(), SUCCESS, "{}", check.with_log());
 }
 
 /// A change is finished, and has its line in the audit log, though who asked went away; what

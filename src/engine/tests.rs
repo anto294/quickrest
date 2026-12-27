@@ -3188,6 +3188,14 @@ async fn a_backup_does_not_wait_for_a_long_restore() {
         .save_settings(&json!({"instance_name": "another"}))
         .await
         .unwrap();
+    // Nor does who looks, behind a check that waits for the restore.
+    let check = engine.submit(CHECK, &repo, None, "schedule", Value::Null).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let turns = engine.turns(&repo);
+    let looks = tokio::time::timeout(Duration::from_secs(5), turns.share_first()).await;
+    assert!(looks.is_ok() && check.status() == QUEUED);
+    drop(looks);
+    assert!(engine.cancel(check.id).await);
     let night = engine
         .submit(BACKUP, &repo, Some(&repo), "schedule", Value::Null)
         .await

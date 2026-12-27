@@ -383,7 +383,7 @@ pub(super) async fn get_download(
     args.extend(latest_filter(&snapshot, &repo_plan(parts, &id)));
     args.extend(["--".to_string(), snapshot.clone(), path.clone()]);
     let shared = match read_repo(parts, &id, &mut target).await {
-        Ok(shared) => shared,
+        Ok(shared) => shared.that_lasts(),
         Err(busy) => return busy,
     };
     let Ok((mut running, redact)) = parts.restic.spawn(&target, &args, None) else {
@@ -438,7 +438,7 @@ pub(super) async fn get_download(
         );
     };
     let stream = futures_util::stream::unfold(
-        (Some(Bytes::from(first)), stdout, running, shared, Some(broke_off)),
+        (Some(Bytes::from(first)), stdout, running, Some(shared), Some(broke_off)),
         |(first, mut stdout, mut running, shared, broke_off)| async move {
             if let Some(first) = first.filter(|f| !f.is_empty()) {
                 return Some((Ok(first), (None, stdout, running, shared, broke_off)));
@@ -457,7 +457,7 @@ pub(super) async fn get_download(
                         // Never a complete-looking file: the connection breaks.
                         Some((
                             Err(std::io::Error::other("restic dump failed")),
-                            (None, stdout, running, shared_none(), None),
+                            (None, stdout, running, None, None),
                         ))
                     }
                 }
@@ -482,13 +482,6 @@ pub(super) async fn get_download(
     // An empty file: restic has ended, and there is nothing more to read or to wait for.
     let body = if empty { Body::empty() } else { Body::from_stream(stream) };
     (headers, body).into_response()
-}
-
-/// A lock guard that holds nothing, for the end of a failed download.
-pub(super) fn shared_none() -> tokio::sync::OwnedRwLockReadGuard<()> {
-    Arc::new(tokio::sync::RwLock::new(()))
-        .try_read_owned()
-        .expect("a new lock is free")
 }
 
 // ---------------------------

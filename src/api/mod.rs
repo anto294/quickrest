@@ -47,6 +47,7 @@ use crate::consts::{
 };
 use crate::cron;
 use crate::dashboard;
+use crate::engine::turns::Shared;
 use crate::engine::{
     ADOPT, BACKUP, CHECK, COMMAND, Engine, FORGET, Hold, MAINTAIN, PIN, PRUNE, RECOVERY, RESTORE, STATS, SubmitError, UNLOCK,
     VERIFY,
@@ -1292,7 +1293,7 @@ fn append_only(config: &crate::config::Config, repo: &str) -> bool {
 /// one that has it; else repo_busy, rather than the gateway's timeout. target then has
 /// the key of now: the operation waited for may have changed it. And it is asked: a lock that
 /// another machine, or a run that did not end, left in the repository is told in seconds too.
-async fn read_repo(parts: &Parts, id: &str, target: &mut Target) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, Response> {
+async fn read_repo(parts: &Parts, id: &str, target: &mut Target) -> Result<Shared, Response> {
     let shared = tokio::time::timeout(READ_WAIT, parts.engine.turns(id).share_first())
         .await
         .map_err(|_| error(409, "repo_busy"))?;

@@ -109,7 +109,7 @@ use crate::restic::{
 };
 use crate::store::{KeyMissing, Store};
 
-use self::turns::{Exclusive, Turns};
+use self::turns::{Exclusive, Shared, Turns};
 
 pub mod ahead;
 mod backup;
@@ -117,7 +117,7 @@ mod snapshots;
 mod stands;
 #[cfg(test)]
 mod tests;
-mod turns;
+pub mod turns;
 mod upkeep;
 
 pub use stands::lacks;
@@ -574,8 +574,8 @@ impl Operation {
     }
 }
 
-/// A repository's lock held to share it.
-type Shared = OwnedRwLockReadGuard<()>;
+/// The lock of a plan's files shared.
+type FilesShared = OwnedRwLockReadGuard<()>;
 /// The lock of a plan's files held alone.
 type FilesAlone = OwnedRwLockWriteGuard<()>;
 /// Called with each operation that ended.
@@ -1626,7 +1626,7 @@ impl Engine {
             tokio::select! {
                 shared = &mut turn => {
                     op.phase(&phase);
-                    return Ok(shared);
+                    return Ok(shared.that_lasts());
                 }
                 () = op.cancel.cancelled() => return Err(OpError::Cancelled),
                 () = tokio::time::sleep(TOLD_AFTER), if !told => {}
@@ -1653,7 +1653,7 @@ impl Engine {
     }
 
     /// Share the lock of a plan's files (a backup reads them).
-    async fn files_shared(&self, plan: &str, cancel: &CancellationToken) -> OpResult<Shared> {
+    async fn files_shared(&self, plan: &str, cancel: &CancellationToken) -> OpResult<FilesShared> {
         let lock = Arc::clone(lock(&self.files).entry(plan.to_string()).or_default());
         tokio::select! {
             guard = lock.read_owned() => Ok(guard),
