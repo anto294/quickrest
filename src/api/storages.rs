@@ -199,26 +199,46 @@ fn path_there(repo: &Repo) -> Option<&str> {
 }
 
 // ---------------------------
-//   misplaced
+//   First
 // ---------------------------
-/// Why nothing can be made where a repository should be: its first folder, that has to be a bucket or a
-/// share of the storage, is not there (bucket_missing, container_missing, share_missing). None when it
-/// is, on a storage where any folder will do, and when nobody can tell.
-pub(super) async fn misplaced(parts: &Parts, repo: &Repo) -> Option<Failure> {
+/// What is known of the first folder of a repository, that on some storages has to be a bucket, a container
+/// or a share (first_of).
+pub(super) enum First {
+    /// It is not there, so nothing can be made in it: bucket_missing, container_missing, share_missing.
+    Missing(Failure),
+    /// It is there; with the variable that has rclone take it as it is, for the kinds that have one.
+    There(Option<String>),
+    /// Nobody can tell, or any folder will do.
+    Unknown,
+}
+
+// ---------------------------
+//   first_of
+// ---------------------------
+/// Look at the first folder of a repository, on a storage where it has to be one of those that are there.
+pub(super) async fn first_of(parts: &Parts, repo: &Repo) -> First {
     let config = parts.store.config();
-    let storage = config.storage(&repo.storage)?;
-    let remote = config.remote(&repo.storage)?;
+    let first = path_there(repo).and_then(|path| path.split('/').next());
+    let (Some(storage), Some(remote), Some(first)) = (config.storage(&repo.storage), config.remote(&repo.storage), first)
+    else {
+        return First::Unknown;
+    };
     let what = storage.first_folder();
-    let first = path_there(repo)?.split('/').next()?;
     if what.is_empty() {
-        return None;
+        return First::Unknown;
     }
-    let failure = list_folder(parts, storage, remote, first).await.err()?;
-    (failure.code == "storage_missing").then(|| Failure {
-        code: format!("{what}_missing"),
-        params: json!({"name": first}),
-        text: failure.text,
-    })
+    match list_folder(parts, storage, remote, first).await {
+        Ok(()) => {
+            let option = crate::providers::find(&storage.rclone_type).and_then(crate::providers::Provider::there_already);
+            First::There(option.map(|option| storage.rclone_variable(option)))
+        }
+        Err(failure) if failure.code == "storage_missing" => First::Missing(Failure {
+            code: format!("{what}_missing"),
+            params: json!({"name": first}),
+            text: failure.text,
+        }),
+        Err(_) => First::Unknown,
+    }
 }
 
 // ---------------------------
@@ -226,7 +246,7 @@ pub(super) async fn misplaced(parts: &Parts, repo: &Repo) -> Option<Failure> {
 // ---------------------------
 /// Why the server of a repository cannot be reached, within reach::CONNECT_TIMEOUT: its name is
 /// not found, it refuses the connection or it does not answer; or why nothing can be done there: it
-/// refuses the login (CLOSED), the bucket or the share is not there (misplaced). None when it can, and for
+/// refuses the login (CLOSED), the bucket or the share is not there (First). None when it can, and for
 /// any other failure (a listing refused at the top says nothing of a folder below); None for a folder of
 /// this machine.
 pub(super) async fn unreached(parts: &Parts, repo: &Repo) -> Option<Failure> {
@@ -236,7 +256,12 @@ pub(super) async fn unreached(parts: &Parts, repo: &Repo) -> Option<Failure> {
         Some(remote) => match list_folder(parts, storage, remote, "").await {
             Err(failure) if CLOSED.contains(&failure.code.as_str()) => return Some(failure),
             Err(failure) if UNREACHED.contains(&failure.code.as_str()) => failure,
-            _ => return misplaced(parts, repo).await,
+            _ => {
+                return match first_of(parts, repo).await {
+                    First::Missing(failure) => Some(failure),
+                    First::There(_) | First::Unknown => None,
+                };
+            }
         },
         None if storage.kind == "rest" => {
             let server = Server::at(&storage.location)?;

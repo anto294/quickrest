@@ -69,6 +69,9 @@ pub(crate) const TEST_CONNECT_TIMEOUT: &str = "--contimeout=20s";
 /// The password of an anonymous FTP login left without one: what FTP programs send there
 /// (an address, by tradition), since some servers refuse an empty one.
 const ANONYMOUS_PASSWORD: &str = "anonymous@";
+/// What rclone says when it could not make the folder of a new repository, or the bucket it is in: nothing
+/// was written there yet.
+pub const NOT_MADE: &str = "Create repo failed to Mkdir";
 /// The code of a folder that a login may not see (not_shown), the top of the storage more often than not.
 pub const NOT_SHOWN: &str = "storage_not_shown";
 /// The name of the OAuth token option.

@@ -124,12 +124,16 @@ share named `backup`. It is proposed like that: in the bucket or the share that 
 there, or in the only one there is. Where there are more, the page shows them, and a click puts the
 folder in one. A storage with plans in more than one bucket is fine.
 
+A cloud login that may make buckets makes one that is not there, with its first plan. It is better made
+in the service's own page, where its region and its settings are chosen.
+
 ### A key for one bucket
 
 The login of a cloud is best kept to what the backups need: a key that works in one bucket, as an AWS
 policy, an application key of Backblaze or a token of Cloudflare R2 can be. It has to be allowed to
-list, read, write and delete what is in that bucket: restic removes its own locks, and what a prune
-frees.
+list, read, write and delete what is in that bucket, and nothing else: restic removes its own locks, and
+what a prune frees. In a policy of AWS that is `s3:ListBucket` on the bucket, and `s3:GetObject`,
+`s3:PutObject` and `s3:DeleteObject` on what is in it; on Cloudflare R2, a token of *Object Read & Write*.
 
 Such a key is often not allowed to list the buckets, which is what the test of a storage asks for. The
 first test then says that **the storage does not show this login what is at its top**. Go on: write
@@ -351,6 +355,7 @@ A storage's **grade** is a judgement of the backend for restic repositories (con
 | S3 (`s3`) | 2026-12-27 | Garage 2.6, and the server of rclone | in full |
 | WebDAV (`webdav`) | 2026-12-27 | Nextcloud 35, and the server of rclone | in full |
 | FTP (`ftp`) | 2026-12-27 | vsftpd 3.0, and the server of rclone | in full |
+| Azure Blob Storage (`azureblob`) | 2026-12-27 | Azurite 3.38, Microsoft's emulator | in full |
 | Google Drive (`drive`) | 2026-12-27 | the service | sign-in from the page with an access of one's own, backup, restore, check, restore test, prune |
 | Jottacloud (`jottacloud`) | 2026-12-11 | the service | backup |
 
@@ -362,8 +367,8 @@ check after it; a plan that makes its copy there; and, where rclone reaches it, 
 the storage itself. All of it on servers of a test machine, with some hundred files and tens of MiB: how
 fast a kind is, or what a service does with a terabyte, is not in it.
 
-Every other kind has not been tried with QuickRest yet: Amazon's own S3 and the other clouds are among
-them. A report of a kind that works (or does not) is welcome.
+Every other kind has not been tried with QuickRest yet: Amazon's own S3, Azure itself and the other
+clouds are among them. A report of a kind that works (or does not) is welcome.
 
 ## Every kind
 

@@ -87,6 +87,13 @@ impl Provider {
             .collect()
     }
 
+    /// Its option for a bucket or a container that is there: with it rclone takes that as it is, and does not
+    /// make it first. None for a kind without one.
+    pub fn there_already(&self) -> Option<&str> {
+        let named = ["no_check_bucket", "no_check_container"];
+        named.into_iter().find(|name| self.options.contains_key(*name))
+    }
+
     /// The names of its secret options, and of those that may hold a secret (PROXIES).
     pub fn secrets(&self) -> Vec<&str> {
         self.options
@@ -211,6 +218,16 @@ mod tests {
             ["bucket", "bucket", "container", "share"]
         );
         assert_eq!(["sftp", "webdav", "drive", "azurefiles", "netstorage"].map(first), [""; 5]);
+        assert_eq!(
+            ["s3", "gcs", "azureblob", "b2", "smb"].map(|kind| find(kind).unwrap().there_already()),
+            [
+                Some("no_check_bucket"),
+                Some("no_check_bucket"),
+                Some("no_check_container"),
+                None,
+                None
+            ]
+        );
         // A proxy may be given in clear, or kept with its login.
         for kind in ["sftp", "ftp"] {
             let backend = find(kind).unwrap();

@@ -327,6 +327,8 @@ On S3 and what is like it the first folder of a path is a bucket, on SMB a share
 
 The key to recommend is one that is limited to its bucket. It may not list the buckets, which was all the test of a storage did: it was red for good while the backups went well. When the top is not shown, the test looks at the folders that the plans have there. Before the first plan nothing can be learned, and the words say what to do without saying that the key is good: some servers (Garage) refuse a wrong one in the same way.
 
+Nor may such a key make a bucket, which rclone does for each new repository without looking whether it is there: AWS, Cloudflare R2 and Azure refuse, and the repository could not be made. rclone has an option not to (`no_check_bucket`), that nobody would think of. It is not turned on for all: where the login may make buckets, one that is not there is made. When the first try is refused and the bucket answers, the repository is made once more with that option; the runs after it do not need it, since restic lists the bucket before it writes there.
+
 What rclone knows of a refusal, restic does not: for S3 it is told "500 Internal Server Error", and tries again for a quarter of an hour. So after such an end the storage itself is asked, once, and what it says is the reason of the failure.
 
 ## CSV exports are made in the page, and never run as formulas

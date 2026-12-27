@@ -3537,7 +3537,8 @@ async fn a_storage_out_of_reach_says_why_and_where() {
 }
 
 /// A key made for one bucket is not shown the others: the test of its storage says so, and so does the list of
-/// its folders, until a plan is there in the bucket; from then on that tells that it works.
+/// its folders, until a plan is there in the bucket; from then on that tells that it works. Nor may it make
+/// one: the repository is made in the bucket as it is.
 #[tokio::test]
 async fn a_key_of_one_bucket_works_and_is_told_so() {
     let dir = tempfile::tempdir().unwrap();
@@ -3565,10 +3566,39 @@ async fn a_key_of_one_bucket_works_and_is_told_so() {
     assert_eq!(folders("backups").await.0, 200);
     assert_eq!(folders("photos").await.1, json!({"error": "storage_missing", "problems": []}));
     // Of the plan the repository answers, so the storage is tested again, in its bucket.
-    let plan = json!({"name": "Docs", "storage": id, "path": "backups/docs", "paths": [data]});
-    let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &plan.to_string()).await;
-    let body = parsed(&body);
-    assert_eq!(status, 201, "{body}");
+    let makes_none = dir.path().join("makes-no-bucket");
+    std::fs::write(&makes_none, "").unwrap();
+    let plan = async |name: &str, bucket: &str| {
+        let document = json!({"name": name, "storage": id, "path": format!("{bucket}/{name}"), "paths": [data]});
+        let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document.to_string()).await;
+        let body = parsed(&body);
+        assert_eq!(status, 201, "{body}");
+        body["tested"][body["plan"]["id"].as_str().unwrap()].clone()
+    };
+    let as_it_is = || {
+        core.parts
+            .logs
+            .since(0)
+            .iter()
+            .filter(|line| line.text == BUCKET_AS_IT_IS)
+            .count()
+    };
+    assert_eq!((plan("Docs", "backups").await["state"].clone(), as_it_is()), (json!("ok"), 1));
+    // What goes wrong then is what is told; and what is no matter of the bucket is not tried a second time.
+    let failed = |tested: Value, why: &str| {
+        assert_eq!(
+            (&tested["code"], &tested["params"]["text"]),
+            (&json!("repo_init_failed"), &json!(why))
+        );
+    };
+    std::fs::write(&makes_none, "Fatal: the key may write nothing").unwrap();
+    failed(plan("Read", "backups").await, "the key may write nothing");
+    assert_eq!(as_it_is(), 2);
+    let says = dir.path().join("says-init");
+    std::fs::write(&says, "Fatal: repository already contains keys").unwrap();
+    failed(plan("Half", "backups").await, "repository already contains keys");
+    assert_eq!(as_it_is(), 2);
+    std::fs::remove_file(&says).unwrap();
     let of = async || {
         let (_, _, config) = call(socket, "GET", "/api/v1/config", &[], "").await;
         parsed(&config)["storages"][0].clone()
@@ -3585,6 +3615,9 @@ async fn a_key_of_one_bucket_works_and_is_told_so() {
         "options": {"provider": "Other", "endpoint": "https://closed-photos.lan"}});
     let (_, _, body) = call(socket, "PUT", &format!("/api/v1/storages/{id}"), &[], &changed.to_string()).await;
     assert_eq!(said(&parsed(&body)["tested"]), refused);
+    // In a bucket that is not there nothing is tried a second time.
+    let nowhere = plan("Letters", "backups").await;
+    assert_eq!((nowhere["code"].clone(), as_it_is()), (json!("bucket_missing"), 2));
     core.stop.cancel();
 }
 

@@ -1162,17 +1162,32 @@ async fn run_test(parts: &Arc<Parts>, repo_id: &str, init: bool, limit: Duration
             parts
                 .logs
                 .add(SOURCE_RESTIC, &format!("Creating the repository {}", repo.name));
-            let created = parts
-                .restic
-                .run(&target, &["init".into()], None, Some(&mut { hear }), None, false, &cancel)
-                .await?;
+            let args = ["init".to_string()];
+            let make = async |target: &Target| {
+                let mut told = hear;
+                let made = parts.restic.run(target, &args, None, Some(&mut told), None, false, &cancel);
+                made.await
+            };
+            let mut created = make(&target).await?;
             if created.exit_code != EXIT_OK {
-                let mut failure: Failure =
-                    ResticError::exited(&created.error_text(), created.exit_code, "repo_init_failed").into();
-                if let Some(misplaced) = storages::misplaced(parts, repo).await {
-                    (failure.code, failure.params) = (misplaced.code, misplaced.params);
+                let said = created.error_text();
+                let mut failure: Failure = ResticError::exited(&said, created.exit_code, "repo_init_failed").into();
+                match storages::first_of(parts, repo).await {
+                    storages::First::Missing(missing) => (failure.code, failure.params) = (missing.code, missing.params),
+                    // rclone makes the bucket of a new repository without a look, and a key for one bucket may
+                    // make none: it is told that this one is there.
+                    storages::First::There(Some(variable)) if said.contains(crate::rclone::NOT_MADE) => {
+                        parts.logs.add(SOURCE_RESTIC, BUCKET_AS_IT_IS);
+                        let mut there = target.clone();
+                        there.plain.insert(variable, "true".into());
+                        created = make(&there).await?;
+                        failure = ResticError::exited(&created.error_text(), created.exit_code, "repo_init_failed").into();
+                    }
+                    storages::First::There(_) | storages::First::Unknown => {}
                 }
-                return Err(failure);
+                if created.exit_code != EXIT_OK {
+                    return Err(failure);
+                }
             }
             // Only a creation that happened is in the audit log.
             parts
@@ -1211,6 +1226,10 @@ async fn run_test(parts: &Arc<Parts>, repo_id: &str, init: bool, limit: Duration
     parts.logs.add(SOURCE_RESTIC, &format!("Test of {} failed: {why}", repo.name));
     Err(failure.told())
 }
+
+/// What the log says when rclone could not make the bucket of a new repository, and it is there.
+const BUCKET_AS_IT_IS: &str =
+    "This login may make no bucket or container, and this one is there: making the repository in it as it is";
 
 /// The history.db meta key (with a repository's ID) of a repository to create when its disk
 /// is plugged in: its plan was saved while it was away.
