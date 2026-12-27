@@ -355,6 +355,11 @@ def main():
     slow = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "cat-slow"
     if command == "cat" and slow.exists():
         time.sleep(float(slow.read_text()))
+    # With a file COMMAND-waits in FAKE_RESTIC_STATE, that command goes on once it is not there any more.
+    waits = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / f"{command}-waits"
+    until = time.monotonic() + 120
+    while waits.exists() and time.monotonic() < until:
+        time.sleep(0.02)
     folder, data = load(url, password)
     open_cache()
     # With a file never-answers in its folder, a repository is on a server that stops answering once it is open.

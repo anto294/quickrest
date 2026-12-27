@@ -1264,12 +1264,12 @@ fn append_only(config: &crate::config::Config, repo: &str) -> bool {
 // ---------------------------
 //   read_repo
 // ---------------------------
-/// Share a repository with the other reads, waiting at most READ_WAIT for an operation
-/// that holds it alone; else repo_busy, rather than the gateway's timeout. target then has
+/// Share a repository before the operations that wait to have it alone, waiting at most READ_WAIT for
+/// one that has it; else repo_busy, rather than the gateway's timeout. target then has
 /// the key of now: the operation waited for may have changed it. And it is asked: a lock that
 /// another machine, or a run that did not end, left in the repository is told in seconds too.
 async fn read_repo(parts: &Parts, id: &str, target: &mut Target) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, Response> {
-    let shared = tokio::time::timeout(READ_WAIT, parts.engine.repo_lock(id).read_owned())
+    let shared = tokio::time::timeout(READ_WAIT, parts.engine.turns(id).share_first())
         .await
         .map_err(|_| error(409, "repo_busy"))?;
     if let Some(key) = parts.store.key_now(id) {

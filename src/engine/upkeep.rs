@@ -113,7 +113,7 @@ impl Engine {
         let retention =
             params.get("retention").and_then(Value::as_bool).unwrap_or(false) && plan.forget && !plan.retention.empty();
         let prune = params.get("prune").and_then(Value::as_bool).unwrap_or(false);
-        let (_slot, _alone) = self.slot_and_exclusive(PRUNE, &[&repo.storage], &repo.id, &op.cancel).await?;
+        let (_slot, _alone) = self.slot_and_exclusive(op, PRUNE, &[&repo.storage], &repo.id).await?;
         let target = self.with_key_now(&target, &repo.id);
         self.start(op);
         self.log(
@@ -192,7 +192,7 @@ impl Engine {
         }
         // A prune or a check typed here keeps to the storage's places, as a queued one does.
         let heavy = if crate::console::is_heavy(&args) { PRUNE } else { COMMAND };
-        let (_slot, _alone) = self.slot_and_exclusive(heavy, &[&repo.storage], &repo.id, &op.cancel).await?;
+        let (_slot, _alone) = self.slot_and_exclusive(op, heavy, &[&repo.storage], &repo.id).await?;
         let target = self.with_key_now(&target, &repo.id);
         self.start(op);
         self.log(op, &format!("$ restic {}", args.join(" ")), SOURCE_RESTIC);
@@ -248,7 +248,7 @@ impl Engine {
             args.push(format!("--read-data-subset={}", repo.check_subset));
         }
         {
-            let (_slot, _alone) = self.slot_and_exclusive(CHECK, &[&repo.storage], &repo.id, &op.cancel).await?;
+            let (_slot, _alone) = self.slot_and_exclusive(op, CHECK, &[&repo.storage], &repo.id).await?;
             let target = self.with_key_now(&target, &repo.id);
             self.start(op);
             self.restic(op, &target, &args, None, None).await?;
@@ -556,7 +556,7 @@ impl Engine {
                 s.insert("untouched".into(), json!(untouched));
             });
         }
-        let _shared = self.shared(&[&repo.id], &op.cancel).await?;
+        let _shared = self.shared_first(op, &repo.id).await?;
         let target = &self.with_key_now(target, &repo.id);
         self.start(op);
         // Set aside last, once nothing is left to wait for: the file is away from its place
@@ -736,7 +736,7 @@ impl Engine {
         if new.is_empty() {
             return Err(OpError::failed("internal_error", "no new key"));
         }
-        let _alone = tokio::time::timeout(KEY_WAIT, self.exclusive(&repo.id, &op.cancel))
+        let _alone = tokio::time::timeout(KEY_WAIT, self.exclusive(op, &repo.id))
             .await
             .map_err(|_| OpError::failed("repo_not_free", ""))??;
         let (repo, old) = self.repo_opened(&op.repo, &new)?;

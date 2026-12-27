@@ -2960,6 +2960,62 @@ async fn a_restore_waits_while_the_files_are_read() {
     assert_eq!(soon(&op).await.0, SUCCESS);
 }
 
+/// A check that waits for a long operation, as the first copy to a server far away, does not have the restores
+/// wait behind it; one that has the repository alone is waited for, and the restore says which it is.
+#[tokio::test]
+async fn a_restore_goes_before_a_check_that_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, [repo, _], back) = plan_with_a_copy(dir.path()).await;
+    let far = dir.path().join("repos/far/copy/never-answers");
+    std::fs::write(&far, "").unwrap();
+    let long = engine
+        .submit(BACKUP, &repo, Some(&repo), "schedule", Value::Null)
+        .await
+        .unwrap();
+    while lock(&long.state).phase != "replicas" {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let check = engine.submit(CHECK, &repo, None, "schedule", Value::Null).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let root = dir.path().join("restore").to_string_lossy().into_owned();
+    let elsewhere = |name: &str| json!({"snapshot": back["snapshot"], "paths": back["paths"], "root": root, "name": name});
+    for ask in [elsewhere("one")] {
+        let (status, told) = soon(&engine.submit(RESTORE, &repo, None, "manual", ask).await.unwrap()).await;
+        assert_eq!(status, SUCCESS, "{told}");
+        assert!(!told["log"].to_string().contains("Waiting for operation"), "{told}");
+        assert_eq!((long.status().as_str(), check.status().as_str()), (RUNNING, QUEUED));
+    }
+    std::fs::write(dir.path().join("check-waits"), "").unwrap();
+    assert!(engine.cancel(long.id).await);
+    while check.status() != RUNNING {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ask = async |ask: Value| engine.submit(RESTORE, &repo, None, "manual", ask).await.unwrap();
+    let mut in_place = back.clone();
+    in_place["backup_first"] = json!(false);
+    let waiting = [ask(elsewhere("two")).await, ask(in_place).await];
+    for op in &waiting {
+        while lock(&op.state).phase != "waits_repository" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    // What it does is said again, once its turn has come.
+    std::fs::write(dir.path().join("repos/disk/docs/never-answers"), "").unwrap();
+    assert!(engine.cancel(check.id).await);
+    let named = format!(
+        "Waiting for operation {} (check) to end: it has the repository alone",
+        check.id
+    );
+    for (op, phase) in waiting.iter().zip(["", "restore"]) {
+        while lock(&op.state).phase == "waits_repository" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!((op.status().as_str(), lock(&op.state).phase.as_str()), (RUNNING, phase));
+        assert!(op.with_log()["log"].to_string().contains(&named), "{:?}", op.with_log());
+        assert!(engine.cancel(op.id).await);
+    }
+}
+
 #[tokio::test]
 async fn a_restore_in_place_runs_its_hooks_and_holds_the_backups() {
     let dir = tempfile::tempdir().unwrap();

@@ -65,8 +65,10 @@ first time only.
 - **Queue and limits:** a heavy operation (backup, prune, check) starts when both its storage
   and the node have room ([limits](storages.md#concurrency-and-limits)); otherwise it waits,
   queued, in order.
-- **One repository, one operation:** operations on the same repository never overlap. A
-  prune or a check due while the plan's backup runs moves after it.
+- **Who waits for whom:** a backup, a copy and a restore use a repository together. A prune, a
+  check and a deletion have it alone: one that is due while others use it moves after them. Whoever
+  looks at a snapshot or restores never waits for one that has not begun; while one runs, a restore
+  says which it waits for.
 - **Already queued:** a run due while the same run is still queued is not queued twice.
 - **Random start delay:** a plan can wait up to 120 minutes after its time, so plans set for
   the same minute do not all start at once.

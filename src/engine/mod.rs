@@ -8,7 +8,8 @@
 //!   (it waits, queued); one that read nothing yet gives way to it (give_way);
 //! - a lock per repository: operations that only add or read (backup, copy into it, restore,
 //!   stats) share it; those that remove or rewrite (forget, prune, check, unlock, key change)
-//!   take it alone, and once one waits, new sharers wait behind it. restic has locks of its
+//!   take it alone, and once one waits, new sharers wait behind it, but for a restore and
+//!   whatever else somebody waits for (turns.rs). restic has locks of its
 //!   own; this keeps quickrest from starting what restic would make wait or refuse. Two
 //!   locks are always taken in the order of the repositories' IDs, so a copy between two
 //!   repositories can never wait on another going the other way;
@@ -106,12 +107,15 @@ use crate::restic::{
 };
 use crate::store::{KeyMissing, Store};
 
+use self::turns::Turns;
+
 pub mod ahead;
 mod backup;
 mod snapshots;
 mod stands;
 #[cfg(test)]
 mod tests;
+mod turns;
 mod upkeep;
 
 pub use stands::lacks;
@@ -205,6 +209,8 @@ const KEY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 /// The keys with the same password a key change removes, at most: an earlier change that
 /// stopped halfway may have left one more.
 const SAME_KEYS: usize = 5;
+/// How long an operation that somebody waits for waits for another one before it says which.
+const TOLD_AFTER: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2000 });
 /// How many times in a row a backup that a stop interrupted is queued again.
 const MAX_RESUMES: u64 = 3;
 /// The trigger of a backup that a restore in place waits for.
@@ -566,8 +572,8 @@ pub struct Engine {
     /// Held while an operation is queued, from the look for one like it to its place among the
     /// active ones: two of the same asked at the same instant are one, and the other is told.
     submitting: tokio::sync::Mutex<()>,
-    /// The lock of each repository.
-    locks: Mutex<HashMap<String, Arc<RwLock<()>>>>,
+    /// The turns on each repository.
+    turns: Mutex<HashMap<String, Arc<Turns>>>,
     /// The lock of each plan's files: shared by its backups, held alone by a restore that
     /// puts files back in place, so no backup reads a folder half restored.
     files: Mutex<HashMap<String, Arc<RwLock<()>>>>,
@@ -662,7 +668,7 @@ impl Engine {
             delay_forced: OnceLock::new(),
             active: Mutex::new(BTreeMap::new()),
             submitting: tokio::sync::Mutex::new(()),
-            locks: Mutex::new(HashMap::new()),
+            turns: Mutex::new(HashMap::new()),
             files: Mutex::new(HashMap::new()),
             slots: Mutex::new((size, Arc::new(Semaphore::new(usize::try_from(size).unwrap_or(1))))),
             storage_slots: Mutex::new(HashMap::new()),
@@ -863,9 +869,15 @@ impl Engine {
         disks.not_mounted(storage).await.then(|| storage.name.clone())
     }
 
-    /// The lock of a repository.
+    /// The turns on a repository.
+    pub fn turns(&self, repo_id: &str) -> Arc<Turns> {
+        Arc::clone(lock(&self.turns).entry(repo_id.to_string()).or_default())
+    }
+
+    /// The lock of a repository, for a test to hold it as an operation does.
+    #[cfg(test)]
     pub fn repo_lock(&self, repo_id: &str) -> Arc<RwLock<()>> {
-        Arc::clone(lock(&self.locks).entry(repo_id.to_string()).or_default())
+        Arc::clone(&self.turns(repo_id).lock)
     }
 
     /// Follow a change of max_concurrent (for the operations queued from now on).
@@ -1421,7 +1433,7 @@ impl Engine {
         let mut ids: Vec<&str> = repos.to_vec();
         ids.sort_unstable();
         ids.dedup();
-        ids.into_iter().map(|id| self.repo_lock(id).try_read_owned().ok()).collect()
+        ids.into_iter().map(|id| self.turns(id).try_share()).collect()
     }
 
     /// The places of a heavy operation and its repositories shared, both or neither: a place is
@@ -1451,18 +1463,18 @@ impl Engine {
     /// The places of a heavy operation and its repository held alone, both or neither: see slot_and_shared.
     async fn slot_and_exclusive(
         &self,
+        op: &Operation,
         kind: &str,
         storages: &[&str],
         repo: &str,
-        cancel: &CancellationToken,
     ) -> OpResult<(Vec<OwnedSemaphorePermit>, Exclusive)> {
         loop {
-            let permits = self.slot(kind, storages, cancel).await?;
-            if let Ok(guard) = self.repo_lock(repo).try_write_owned() {
+            let permits = self.slot(kind, storages, &op.cancel).await?;
+            if let Some(guard) = self.turns(repo).try_alone(op.id) {
                 return Ok((permits, guard));
             }
             drop(permits);
-            let guard = self.exclusive(repo, cancel).await?;
+            let guard = self.exclusive(op, repo).await?;
             if let Some(permits) = self.try_slot(kind, storages) {
                 return Ok((permits, guard));
             }
@@ -1518,21 +1530,49 @@ impl Engine {
         ids.dedup();
         let mut guards = Vec::new();
         for id in ids {
-            let lock = self.repo_lock(id);
+            let turns = self.turns(id);
             tokio::select! {
-                guard = lock.read_owned() => guards.push(guard),
+                guard = turns.share() => guards.push(guard),
                 () = cancel.cancelled() => return Err(OpError::Cancelled),
             }
         }
         Ok(guards)
     }
 
-    /// Hold the lock of a repository alone.
-    async fn exclusive(&self, repo: &str, cancel: &CancellationToken) -> OpResult<Exclusive> {
-        let lock = self.repo_lock(repo);
+    /// Share a repository for an operation that somebody waits for: before those that wait to have it alone
+    /// (turns.rs). While one has it, for hours perhaps when it is a check, this one says which.
+    async fn shared_first(&self, op: &Operation, repo: &str) -> OpResult<Shared> {
+        let turns = self.turns(repo);
+        let mut turn = std::pin::pin!(turns.share_first());
+        let phase = lock(&op.state).phase.clone();
+        let mut told = false;
+        loop {
+            tokio::select! {
+                shared = &mut turn => {
+                    op.phase(&phase);
+                    return Ok(shared);
+                }
+                () = op.cancel.cancelled() => return Err(OpError::Cancelled),
+                () = tokio::time::sleep(TOLD_AFTER), if !told => {}
+            }
+            told = true;
+            if let Some(other) = self.active(turns.holder()) {
+                op.phase("waits_repository");
+                let text = format!(
+                    "Waiting for operation {} ({}) to end: it has the repository alone. To go on now, stop it in Activity",
+                    other.id, other.kind
+                );
+                self.log(op, &text, SOURCE_QUICKREST);
+            }
+        }
+    }
+
+    /// Have a repository alone.
+    async fn exclusive(&self, op: &Operation, repo: &str) -> OpResult<Exclusive> {
+        let turns = self.turns(repo);
         tokio::select! {
-            guard = lock.write_owned() => Ok(guard),
-            () = cancel.cancelled() => Err(OpError::Cancelled),
+            guard = turns.alone(op.id) => Ok(guard),
+            () = op.cancel.cancelled() => Err(OpError::Cancelled),
         }
     }
 

@@ -1248,6 +1248,19 @@ async fn repositories_plans_and_operations() {
         let (status, _, body) = call(socket, "GET", &path, &[], "").await;
         assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("repo_busy")), "{path}");
     }
+    drop(held);
+    // One that waits to have it alone, behind a long operation, does not keep the page from reading.
+    let long = core.parts.engine.repo_lock(&id).read_owned().await;
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/repos/{id}/check"), &[], "").await.0,
+        202
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (status, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots?refresh=1"), &[], "").await;
+    assert_eq!((status, core.parts.engine.active_count()), (200, 1), "{}", parsed(&body));
+    drop(long);
+    idle(&core).await;
+    let held = core.parts.engine.repo_lock(&id).write_owned().await;
     assert_eq!(
         call(socket, "POST", &format!("/api/v1/repos/{id}/prune"), &[], "").await.0,
         202

@@ -1240,6 +1240,7 @@
   "phase.size": "Measuring",
   "phase.snapshot": "Taking a snapshot",
   "phase.waits_backup": "Waiting for the backup of this plan to end",
+  "phase.waits_repository": "Waiting for an operation that has the repository alone",
   "plan.all_states": "Every state",
   "plan.all_storages": "Every storage",
   "plan.all_tags": "All tags",

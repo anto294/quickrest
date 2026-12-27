@@ -231,7 +231,7 @@ impl Engine {
             if let Some(code) = self.keeps_all(&repo) {
                 return Err(OpError::failed(code, ""));
             }
-            let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+            let _alone = self.exclusive(op, &repo.id).await?;
             let target = self.with_key_now(&target, &repo.id);
             self.start(op);
             // One of them may be the one that is restored: they are asked for again within the hour.
@@ -287,7 +287,7 @@ impl Engine {
         if let Some(code) = self.keeps_all(&repo) {
             return Err(OpError::failed(code, ""));
         }
-        let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+        let _alone = self.exclusive(op, &repo.id).await?;
         let target = self.with_key_now(&target, &repo.id);
         self.start(op);
         let removed = self.forget(op, &plan, &repo, &target).await?;
@@ -321,7 +321,7 @@ impl Engine {
             return Err(OpError::failed(code, ""));
         }
         let first = {
-            let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+            let _alone = self.exclusive(op, &repo.id).await?;
             let target = self.with_key_now(&target, &repo.id);
             self.start(op);
             let listed = self.restic.json(&target, &["snapshots"], &op.cancel).await?;
@@ -363,7 +363,7 @@ impl Engine {
                 }
                 let (other, other_target) = self.repo(&other.id)?;
                 self.wake(op, &other.storage).await;
-                let _alone = self.exclusive(&other.id, &op.cancel).await?;
+                let _alone = self.exclusive(op, &other.id).await?;
                 let other_target = self.with_key_now(&other_target, &other.id);
                 let listed = self.restic.json(&other_target, &["snapshots"], &op.cancel).await?;
                 let same: Vec<Value> = listed
@@ -413,7 +413,7 @@ impl Engine {
             return Err(OpError::failed(code, ""));
         }
         let tag = format!("{}{}", config::PLAN_TAG_PREFIX, repo.plan);
-        let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+        let _alone = self.exclusive(op, &repo.id).await?;
         let target = self.with_key_now(&target, &repo.id);
         self.start(op);
         let listed = self.restic.json(&target, &["snapshots"], &op.cancel).await?;
@@ -474,7 +474,7 @@ impl Engine {
     pub(super) async fn simple(&self, op: &Operation, kind: &str, args: &[&str], record: bool) -> OpResult<()> {
         let (repo, target) = self.repo(&op.repo)?;
         {
-            let (_slot, _alone) = self.slot_and_exclusive(kind, &[&repo.storage], &repo.id, &op.cancel).await?;
+            let (_slot, _alone) = self.slot_and_exclusive(op, kind, &[&repo.storage], &repo.id).await?;
             let target = self.with_key_now(&target, &repo.id);
             self.start(op);
             let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();

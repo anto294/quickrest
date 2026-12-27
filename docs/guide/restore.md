@@ -165,6 +165,16 @@ there all the same**, or `--without-disk` from a terminal: the preview then says
 A plan with a [command before a restore](databases-snapshots-hooks.md#hooks) is looked at after that
 command, which may mount it.
 
+### When it waits
+
+A restore begins at once, also while a backup or a copy that lasts for days goes on. It waits, and
+Activity says for which operation, only for:
+
+- a **prune** or a **check** that is running, which has the repository alone. To go on now, stop it in
+  Activity: nothing is lost, and it is made again at its next time;
+- with **Where they were**, a backup of the plan that is reading the same files, or another restore that
+  is writing them.
+
 ### Safeguards of a restore over files
 
 - **The password again**, and with [four eyes](../admin/safeguards.md) on, the approval of a

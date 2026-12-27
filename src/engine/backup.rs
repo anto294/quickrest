@@ -709,7 +709,7 @@ impl Engine {
                 SOURCE_RESTIC,
             );
         } else if forget {
-            let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+            let _alone = self.exclusive(op, &repo.id).await?;
             let target = self.with_key_now(target, &repo.id);
             op.phase("retention");
             match self.forget(op, plan, repo, &target).await {
@@ -783,7 +783,7 @@ impl Engine {
                     self.restic(op, &replica_target, &args, None, Some(&source)).await?;
                 }
                 if forget && self.keeps_all(&replica).is_none() {
-                    let _alone = self.exclusive(&replica.id, &op.cancel).await?;
+                    let _alone = self.exclusive(op, &replica.id).await?;
                     let replica_target = self.with_key_now(&replica_target, &replica.id);
                     self.forget(op, plan, &replica, &replica_target).await?;
                 }
@@ -909,7 +909,7 @@ impl Engine {
                 }
             }
             if self.keeps_all(repo).is_none() {
-                let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+                let _alone = self.exclusive(op, &repo.id).await?;
                 let target = self.with_key_now(target, &repo.id);
                 // Not by a count of restic's, which goes by the dates: those of a clock that was ahead would
                 // take the place of each new one.
