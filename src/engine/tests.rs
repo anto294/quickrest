@@ -3068,8 +3068,18 @@ async fn the_backup_before_a_restore_is_of_now() {
     let other = run(&engine, BACKUP, &another, Some(&another), Value::Null).await;
     let (status, told) = soon(&other).await;
     assert!(status == SUCCESS && !told["log"].to_string().contains("left to"), "{told}");
-    // Which takes them in the copy once it has made its own.
+    // Which takes them in the copy once it has made its own, and not without end: what is made while it does is
+    // left to the next one.
+    let again = dir.path().join("stats-waits");
+    std::fs::write(&again, "").unwrap();
     std::fs::remove_file(&copying).unwrap();
+    while !long.with_log()["log"].to_string().contains("Once more") {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (status, told) = soon(&*night().await).await;
+    let left = format!("left to the next backup: operation {} is still at its own", long.id);
+    assert!(status == SUCCESS && told["log"].to_string().contains(&left), "{told}");
+    std::fs::remove_file(&again).unwrap();
     let (status, told) = soon(&long).await;
     assert_eq!(status, SUCCESS, "{told}");
     let log = told["log"].to_string();

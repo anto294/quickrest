@@ -217,12 +217,12 @@ impl Engine {
             self.after_backup(op, now.as_ref().unwrap_or(plan), repo, target).await?;
             {
                 let mut state = lock(&op.state);
-                match state.stage {
-                    Stage::More => state.stage = Stage::Rest,
-                    Stage::Rest => state.stage = Stage::Over,
-                    Stage::Reads | Stage::Over => {}
-                }
-                if state.stage != Stage::Rest {
+                state.stage = match state.stage {
+                    Stage::More => Stage::Last,
+                    Stage::Reads => Stage::Reads,
+                    Stage::Rest | Stage::Last | Stage::Over => Stage::Over,
+                };
+                if state.stage != Stage::Last {
                     return Ok(());
                 }
             }
@@ -232,23 +232,24 @@ impl Engine {
 
     /// Whom a backup leaves its retention and its copies to: to an earlier one that is still at its own, and
     /// makes them once more, for two copies at once would send the same data twice; or to the next one, when
-    /// somebody waits for this. Each copies all that a copy lacks. None when it makes them itself.
+    /// that one does so already, or somebody waits for this. Each copies all that a copy lacks. None when it
+    /// makes them itself.
     fn rest_left(&self, op: &Operation, plan: &Plan) -> Option<String> {
-        let takes = |one: &&Arc<Operation>| {
+        let takes = |one: &Arc<Operation>| {
             // Under its lock, or it could end in between.
             let mut state = lock(&one.state);
             let of_it = one.id != op.id && one.kind == BACKUP && one.plan.as_deref() == Some(&plan.id);
-            let at_it = of_it && matches!(state.stage, Stage::Rest | Stage::More);
-            if at_it {
-                state.stage = Stage::More;
+            match state.stage {
+                Stage::Rest | Stage::More if of_it => {
+                    state.stage = Stage::More;
+                    Some(format!("operation {}, which is at its own", one.id))
+                }
+                Stage::Last if of_it => Some(format!("the next backup: operation {} is still at its own", one.id)),
+                _ => None,
             }
-            at_it
         };
-        let earlier = lock(&self.active).values().find(takes).map(|one| one.id);
-        earlier.map_or_else(
-            || op.is_for_restore().then(|| "the next backup: a restore waits".into()),
-            |id| Some(format!("operation {id}, which is at its own")),
-        )
+        let earlier = lock(&self.active).values().find_map(takes);
+        earlier.or_else(|| op.is_for_restore().then(|| "the next backup: a restore waits".into()))
     }
 
     /// What the containers a plan was made for keep that no plan backs up, a volume added since for

@@ -368,6 +368,9 @@ enum Stage {
     Rest,
     /// So it is, and another one, made meanwhile, left its own rest to it: it does it once more.
     More,
+    /// It does it once more, and no more than once: with a backup every hour it would never end, and what goes
+    /// wrong with its copies would never be told.
+    Last,
     /// It ends, or left its rest to another one.
     Over,
 }
