@@ -122,7 +122,7 @@ A plan can run programs at five moments:
 | Before the backup | once the backup has [its turn](schedules-and-retention.md#how-runs-share-the-machine), before restic starts | stops the backup, which is reported as failed (and the failure hook runs) |
 | After a backup | after a backup that went well (with or without warnings), its retention and its copies | the operation ends as failed |
 | After a failure | after a failed or cancelled backup (a failed before hook included) | written in the log; the operation stays failed |
-| Before a restore in place | before a restore writes files back [where they were](restore.md#restore) (after its own backup, when one is taken first) | stops the restore: nothing is written (the hook after it still runs) |
+| Before a restore in place | before a restore writes files back [where they were](restore.md#restore): after its own backup, when one is taken first, and once it has its turn | stops the restore: nothing is written (the hook after it still runs) |
 | After a restore in place | after that restore, whether it went well, failed or was cancelled | the restore ends as failed; when it had failed already, its own error stays |
 
 The two restore hooks are for what must not run while its files are replaced: stop a service
@@ -197,9 +197,9 @@ esac
 
 Choose `cloud` before the backup, after a backup and after a failure: the last one starts them again
 when the backup fails or is cancelled. They are down for as long as the backup runs, its
-[copies](plans.md#copies-3-2-1) included: the first backup and the first copy are the longest, days
-perhaps with a server far away, so make them without the hook. A database that is stopped makes no
-dump, so its plan runs at another hour.
+[copies](plans.md#copies-3-2-1) included, and while one that failed waits for its next try. The first
+backup and the first copy are the longest, days perhaps with a server far away: make them without the
+hook. A database that is stopped makes no dump, so its plan runs at another hour.
 
 **A volume with a disk or a share of its own** (`driver_opts` with a `device` in `compose.yaml`: NFS,
 SMB, a partition) is mounted only while a container that has it runs. Stopped, its folder is there and

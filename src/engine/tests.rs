@@ -3299,6 +3299,16 @@ async fn a_restore_in_place_runs_its_hooks_and_holds_the_backups() {
     assert!(waiting.row().started.unwrap() >= restoring.row().ended.unwrap());
     assert_eq!(std::fs::read_to_string(docs.join("a.txt")).unwrap(), "hello");
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "restore_before \nrestore_after \n");
+    // Not before its turn on the repository has come: a check of hours may be under way there.
+    std::fs::write(docs.join("a.txt"), "changed").unwrap();
+    std::fs::write(&log, "").unwrap();
+    let held = engine.repo_lock(&repo).write_owned().await;
+    let op = engine.submit(RESTORE, &repo, None, "manual", restore.clone()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "", "{:?}", op.with_log());
+    drop(held);
+    assert_eq!(soon(&op).await.0, SUCCESS);
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "restore_before \nrestore_after \n");
     // A failing hook before stops the restore with nothing written; the one after still runs.
     set_hooks("fail.sh").await;
     std::fs::write(docs.join("a.txt"), "changed").unwrap();

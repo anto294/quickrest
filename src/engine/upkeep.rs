@@ -7,9 +7,9 @@ use super::{
     Arc, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, DUMP, Duration, EXIT_OK,
     EXIT_WRONG_PASSWORD, Engine, FileErrors, FilesAlone, HOOK_LAST_WORDS, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError,
     OpResult, Operation, PRUNE, Plan, RESTORE, RETENTION_WAITS, Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK,
-    SOURCE_QUICKREST, SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Signal, SubmitError, Target, VERIFY, VERIFY_FILES, VERIFY_MAX_SIZE,
-    VERIFY_PART, Value, WAKE_FRESH, WARNING, config, config_mark, history, json, keys, lock, maintenance_target, new_session,
-    notify, paths, pick, progress_of, prune_args, random, recovery, unchanged_source_hash,
+    SOURCE_QUICKREST, SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Shared, Signal, SubmitError, Target, VERIFY, VERIFY_FILES,
+    VERIFY_MAX_SIZE, VERIFY_PART, Value, WAKE_FRESH, WARNING, config, config_mark, history, json, keys, lock,
+    maintenance_target, new_session, notify, paths, pick, progress_of, prune_args, random, recovery, unchanged_source_hash,
 };
 use crate::restoring::{self, Request};
 use crate::storage::PACKS_PREFIX;
@@ -347,7 +347,7 @@ impl Engine {
             }
         });
         if !request.in_place() {
-            return self.restore_runs(op, &request, plan.as_ref(), &repo, &target).await;
+            return self.restore_runs(op, &request, plan.as_ref(), (&repo, &target), None).await;
         }
         let plan = plan.ok_or_else(|| OpError::failed("restore_in_place_unsupported", ""))?;
         // Refused before the backup and the hooks when it cannot run at all; a hook may mount what is away.
@@ -379,6 +379,13 @@ impl Engine {
             self.backup_before(op, plan, gave_way).await?;
         }
         let _alone = self.files_for(op, &plan.id, gave_way).await?;
+        // Its turn on the repository before the plan's command, which may stop what uses the files: a check
+        // that is under way there may go on for hours.
+        let turn = if plan.hooks.restore_before.is_empty() {
+            None
+        } else {
+            Some(self.shared_first(op, &repo.id).await?)
+        };
         let result = async {
             if !plan.hooks.restore_before.is_empty() {
                 op.phase("before_hook");
@@ -387,7 +394,7 @@ impl Engine {
                     .await?;
             }
             op.phase("restore");
-            self.restore_runs(op, request, Some(plan), repo, target).await
+            self.restore_runs(op, request, Some(plan), (repo, target), turn).await
         }
         .await;
         if plan.hooks.restore_after.is_empty() {
@@ -533,14 +540,15 @@ impl Engine {
 
     /// Run restic for each run of a restore, the destination made first; the totals of the
     /// runs go to the summary. A restore that found nothing of what was asked fails: restic
-    /// itself ends well on a path the snapshot does not hold.
+    /// itself ends well on a path the snapshot does not hold. turn is its share of the repository,
+    /// when it has it already.
     async fn restore_runs(
         &self,
         op: &Operation,
         request: &Request,
         plan: Option<&Plan>,
-        repo: &Repo,
-        target: &Target,
+        (repo, target): (&Repo, &Target),
+        turn: Option<Shared>,
     ) -> OpResult<()> {
         self.refuse_away(op, request, plan).await?;
         let runs = self.restore_plan(request, plan, true).await?;
@@ -553,7 +561,10 @@ impl Engine {
                 s.insert("untouched".into(), json!(untouched));
             });
         }
-        let _shared = self.shared_first(op, &repo.id).await?;
+        let _shared = match turn {
+            Some(shared) => shared,
+            None => self.shared_first(op, &repo.id).await?,
+        };
         let target = &self.with_key_now(target, &repo.id);
         self.start(op);
         // Set aside last, once nothing is left to wait for: the file is away from its place
