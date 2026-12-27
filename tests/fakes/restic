@@ -10,6 +10,7 @@ file priorities in FAKE_RESTIC_STATE, each command and the niceness it runs
 at are appended to it. scan is the engine's own program, answered here too.
 """
 
+import fcntl
 import json
 import os
 import secrets
@@ -44,6 +45,10 @@ def fault(item, err):
         wrong({"message_type": "error", "error": {"message": message}, "during": during, "item": str(item)})
 
 
+# What each repository had when it was read: save tells by it what this command changes.
+READ = {}
+
+
 def load(url, password):
     folder = Path(url)
     meta = folder / "repo.json"
@@ -54,6 +59,7 @@ def load(url, password):
     if not any(key["password"] == password for key in data["keys"]):
         print("Fatal: wrong password or no key found", file=sys.stderr)
         sys.exit(12)
+    READ[folder] = {name: {one["id"] for one in data[name]} for name in ("keys", "snapshots")}
     return folder, data
 
 
@@ -113,10 +119,25 @@ def open_cache():
 def save(folder, data):
     """Write repo.json in one step: another command may read it at the same moment (the
     recovery key is added in the background while the repository is tested), and half a
-    file is not JSON."""
+    file is not JSON. With what others added or removed since it was read: restic lets two
+    write in a repository at once, as a backup beside the copy of another."""
+    meta = folder / "repo.json"
+    turn = os.open(folder, os.O_RDONLY)
+    fcntl.flock(turn, fcntl.LOCK_EX)
+    if folder in READ and meta.exists():
+        there = json.loads(meta.read_text())
+        for name, before in READ[folder].items():
+            if {one["id"] for one in there[name]} == before:
+                continue
+            mine = {one["id"]: one for one in data[name]}
+            kept = [mine.get(one["id"], one) for one in there[name] if one["id"] in mine or one["id"] not in before]
+            known = before | {one["id"] for one in kept}
+            data[name] = kept + [one for one in data[name] if one["id"] not in known]
     fresh = folder / f"repo.json.{os.getpid()}.tmp"
     fresh.write_text(json.dumps(data))
-    os.replace(fresh, folder / "repo.json")
+    os.replace(fresh, meta)
+    READ[folder] = {name: {one["id"] for one in data[name]} for name in ("keys", "snapshots")}
+    os.close(turn)
 
 
 def pattern_matches(pattern, inner, any_case):
@@ -449,8 +470,6 @@ def main():
         slow = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "backup-slow"
         if slow.exists():
             time.sleep(float(slow.read_text()))
-            # With what others wrote in the meantime.
-            folder, data = load(url, password)
         # The files named in a file stored-again: the repository had lost parts of them.
         lost = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "stored-again"
         for name in lost.read_text().split() if lost.exists() else []:
