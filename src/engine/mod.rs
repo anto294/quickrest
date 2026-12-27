@@ -878,6 +878,11 @@ impl Engine {
         lock(&self.active).len()
     }
 
+    /// Whether a restore is queued or runs.
+    pub fn is_restoring(&self) -> bool {
+        lock(&self.active).values().any(|op| op.kind == RESTORE)
+    }
+
     /// Queue an operation; Duplicate when the same one (kind, plan or repository) is queued or running.
     pub async fn submit(
         self: &Arc<Self>,

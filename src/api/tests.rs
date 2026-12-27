@@ -1117,6 +1117,22 @@ async fn repositories_plans_and_operations() {
     crate::procs::tests::program(&dir.path().join("hooks/mount.sh"), "#!/bin/sh\n");
     core.parts.store.save_plan(Some(&plan), &document).await.unwrap();
     assert_eq!(call(socket, "POST", &preview_path, &[], &back).await.0, 200);
+    // While one is under way QuickRest does not update itself: that would stop it halfway.
+    let go = dir.path().join("go");
+    let waits = format!("#!/bin/sh\nwhile [ ! -e {} ]; do sleep 0.05; done\nexit 1\n", go.display());
+    crate::procs::tests::program(&dir.path().join("hooks/mount.sh"), &waits);
+    assert_eq!(
+        call(socket, "POST", &restore_path, &[(HEADER_REAUTH, "1")], &back).await.0,
+        202
+    );
+    let update = async || {
+        let answer = call(socket, "POST", "/api/v1/update/install", &[(HEADER_REAUTH, "1")], "").await;
+        parsed(&answer.2)["error"].clone()
+    };
+    assert_eq!(update().await, "update_restore");
+    std::fs::write(&go, "").unwrap();
+    idle(&core).await;
+    assert_eq!(update().await, "update_not_allowed");
     document["hooks"] = json!({});
     core.parts.store.save_plan(Some(&plan), &document).await.unwrap();
     std::fs::remove_file(&fstab).unwrap();

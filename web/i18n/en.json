@@ -901,6 +901,7 @@
   "error.update_none": "There is no newer release.",
   "error.update_not_allowed": "Updating from the page is off: set UPDATE_FROM_UI=true in /etc/quickrest/env.",
   "error.update_not_here": "This install cannot be updated from the page: only an install from the APT repository can.",
+  "error.update_restore": "A restore is under way, and the update would stop it halfway: update once it has ended.",
   "error.update_running": "An update is already running.",
   "error.url_invalid": "Not a valid address.",
   "error.user_exists": "That name is taken.",
