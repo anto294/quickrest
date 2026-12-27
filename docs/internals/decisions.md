@@ -723,7 +723,7 @@ A plan has one address for its health check, and the services do not agree on wh
 
 There is no setting for the kind of service. It would be one more thing to choose, and a wrong choice would show only at the first backup that fails, when the monitor stays green.
 
-What the service is told is how the operation ended, whatever ended it: a hook after the backup, a disk that is not mounted, a plan that is no longer valid, a cancel. Only a backup stopped with QuickRest is not a failure: it goes on at the next start, and if it does not, the service warns by itself that nothing came.
+What the service is told is how the operation ended, whatever ended it: a hook after the backup, a disk that is not mounted, a plan that is no longer valid, a cancel. Only a backup stopped with QuickRest is not a failure, nor one that it ended by itself to be made again: it goes on at the next start, or after the restore that it gave way to, and if it does not, the service warns by itself that nothing came.
 
 ## The command line asks the service, on a socket of its own
 

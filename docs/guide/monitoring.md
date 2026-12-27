@@ -168,7 +168,8 @@ QuickRest is). Two kinds of service are known, from the address alone:
 | It fails, is cancelled, or ends with warnings | down, with the log | down, with the reason |
 
 A backup stopped with QuickRest (an update, a restart of the machine) is not told as a
-failure: it goes on at the next start. The requests themselves are in
+failure: it goes on at the next start. Nor is one that gives way to a restore, or to a change of its
+plan, and is made again. The requests themselves are in
 [Integrations](../reference/integrations.md#health-check-pings).
 
 ## Metrics (Prometheus)

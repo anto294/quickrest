@@ -3920,7 +3920,8 @@ fn pings(log: &[String]) -> Vec<String> {
 
 /// A plan's health check is told how each backup ends, however it ends: a hook that fails
 /// after it and a backup that cannot start too. Only one stopped with the core is told
-/// nothing: it goes on at the next start.
+/// nothing: it goes on at the next start. And one that is ended to be made again, as when it gives way to a
+/// restore.
 #[tokio::test]
 async fn a_health_check_is_told_how_each_backup_ends() {
     let dir = tempfile::tempdir().unwrap();
@@ -3982,7 +3983,11 @@ async fn a_health_check_is_told_how_each_backup_ends() {
         .save_plan(Some(&plan), &with(json!({"hooks": {"before": "wait.sh"}})))
         .await
         .unwrap();
-    for (stop, told) in [(false, vec!["start", "fail"]), (true, vec!["start"])] {
+    for (by, told) in [
+        ("hand", vec!["start", "fail"]),
+        ("itself", vec!["start"]),
+        ("stop", vec!["start"]),
+    ] {
         let op = engine
             .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
             .await
@@ -3990,10 +3995,10 @@ async fn a_health_check_is_told_how_each_backup_ends() {
         while op.public()["progress"]["phase"] != "before_hook" {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        if stop {
-            engine.stop().await;
-        } else {
-            assert!(engine.cancel(op.id).await);
+        match by {
+            "hand" => assert!(engine.cancel(op.id).await),
+            "itself" => assert_eq!(engine.end_those(&|one| one.id == op.id, "for a test").await, ["manual"]),
+            _ => engine.stop().await,
         }
         let log = engine.history.get(op.id).unwrap().unwrap().log.unwrap();
         assert_eq!(pings(&log), told, "{log:?}");

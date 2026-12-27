@@ -393,6 +393,8 @@ struct OpState {
     /// The repositories that a backup works with, or waits to, by their IDs and addresses: that of its plan, and
     /// the copy that it makes.
     places: Vec<(String, String)>,
+    /// Whether QuickRest ended it by itself, to be made again (Engine::end_those): no failure.
+    made_again: bool,
     /// The last status line of restic.
     progress: Map<String, Value>,
     /// What it is doing ("backup", "retention", "replicas", a hook...), empty before it starts.
@@ -1006,6 +1008,7 @@ impl Engine {
                 holds_old: false,
                 stage: Stage::Reads,
                 places: Vec::new(),
+                made_again: false,
                 progress: Map::new(),
                 phase: String::new(),
                 extra: Map::new(),
@@ -1150,6 +1153,7 @@ impl Engine {
         let mut ended = Vec::new();
         for op in active.iter().filter(|op| those(op)) {
             self.log(op, &format!("Stopped: {why}"), SOURCE_QUICKREST);
+            lock(&op.state).made_again = true;
             self.cancel(op.id).await;
             ended.push(op.row().trigger);
         }
@@ -1301,9 +1305,11 @@ impl Engine {
             }
         };
         let stopped = result == Err(OpError::Cancelled) && self.closing.load(Ordering::SeqCst);
-        // One stopped with the core is not told as a failure: it goes on at the next start.
-        // If it does not, its health check warns by itself that nothing came.
-        if op.kind == BACKUP && !stopped {
+        // One stopped with the core is not told as a failure: it goes on at the next start. Nor is one that
+        // gave way to another operation, or to the plan as it was changed. If nothing follows, its health
+        // check warns by itself that nothing came.
+        let made_again = lock(&op.state).made_again && result == Err(OpError::Cancelled);
+        if op.kind == BACKUP && !stopped && !made_again {
             self.ping_end(&op, &result).await;
         }
         if stopped {
