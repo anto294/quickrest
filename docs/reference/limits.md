@@ -116,6 +116,9 @@ Two kinds of default appear below:
 | Paths of one restore | 1–100 |
 | Preview of a restore | stopped after 90 seconds (it then says it is partial); one at a time; the first 5,000 changes, 200 shown in the page |
 | Folders a rollback keeps though the snapshot does not hold them | 500; with more, the rollback is refused |
+| A download straight from a backup that stands still, as one left paused | ends after an hour |
+| Files prepared for download | one at a time; refused when less than 512 MiB would be left on their disk; begun again after a restart, up to three times |
+| Signing in to a cloud from the page | one at a time, within 30 minutes; the storage saved within an hour after it |
 | Restic console output kept | the last 400 lines |
 | Lists of files, changes of a comparison | the first 5,000 entries |
 | Snapshots read again from outside | within 6 hours, or at once with Read again |
