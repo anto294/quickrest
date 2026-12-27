@@ -2502,6 +2502,20 @@ async fn a_restore_does_not_fill_the_place_of_a_disk() {
         (restore(into_folder).await.0, restore(into_new).await.0),
         (String::new(), String::new())
     );
+    // With nothing of the plan there but the empty folder of the share, asked so with a backup first: there
+    // is nothing to back up, nor that the restore could take away.
+    mount(&[(&nas, "nfs4", "nas:/share")]);
+    change(json!({"paths": [nas], "hooks": {}})).await;
+    let made = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(made.status(), SUCCESS, "{:?}", made.with_log());
+    let snapshot = made.row().summary.unwrap()["snapshot_id"].clone();
+    std::fs::remove_dir_all(format!("{nas}/photos")).unwrap();
+    mount(&[]);
+    let first = json!({"paths": [nas], "snapshot": snapshot, "without_disk": true, "backup_first": true});
+    let (code, _, log) = restore(first).await;
+    assert!(code.is_empty() && there(&photo), "{log}");
+    let empty = format!("Nothing to back up first: {nas} is empty, and nas:/share is not mounted there");
+    assert!(log.contains(&empty), "{log}");
 }
 
 /// A restore that cannot write a file says which one and why, in its log and in its reason, in words.
