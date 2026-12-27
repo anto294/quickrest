@@ -1330,7 +1330,7 @@
   "plan.hook_failure": "After a failure",
   "plan.hook_restore_after": "After a restore in place",
   "plan.hook_restore_before": "Before a restore in place",
-  "plan.hooks_help": "Run a program before the backup (for example to dump a database), after it, or on failure; and before and after a restore over the files where they were (for example to stop a service and start it again).",
+  "plan.hooks_help": "Run a program before the backup (for example to dump a database), after it and its copies, or on failure; and before and after a restore over the files where they were (for example to stop a service and start it again).",
   "plan.iexcludes": "Leave out, by pattern, whatever the case",
   "plan.iexcludes_help": "As above, but *.jpg also matches PHOTO.JPG.",
   "plan.key_missing": "The encryption key is not set yet",
