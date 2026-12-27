@@ -4956,6 +4956,7 @@ while [ -e {} ]; do sleep 0.05; done
     let left = engine.history.get(op.id).unwrap().unwrap();
     assert_eq!(left.row.status, RUNNING);
     assert!(left.log.unwrap().iter().any(|l| l.contains("Interrupted by a stop")));
+    assert_eq!(left.row.summary.unwrap()[STOPPED], true);
     std::fs::remove_file(&flag).unwrap();
     drop(store);
     drop(engine);
@@ -5012,8 +5013,7 @@ while [ -e {} ]; do sleep 0.05; done
     assert!(engine.logs.since(0).iter().any(|line| line.text == told), "{told}");
     engine.active(again[0]["id"].as_i64().unwrap()).unwrap().finished().await;
     row.trigger = RESUME.into();
-    // Interrupted MAX_RESUMES times already, or of a plan with resume off: not queued again.
-    let interrupted = |summary: Value| {
+    let interrupted = |engine: &Engine, summary: Value| {
         let row = OpRow {
             summary: Some(summary),
             ..row.clone()
@@ -5021,7 +5021,29 @@ while [ -e {} ]; do sleep 0.05; done
         let id = engine.history.add(&row).unwrap();
         engine.history.update(id, &row, None).unwrap();
     };
-    interrupted(json!({"resumes": MAX_RESUMES}));
+    // Interrupted MAX_RESUMES times already, or of a plan with resume off: not queued again. Not so when
+    // QuickRest was stopped, as on a machine that is turned off each evening: it goes on however many they were.
+    let mut engine = engine;
+    for (summary, cuts) in [
+        (json!({"resumes": 30, CUTS: 0, STOPPED: true}), 0),
+        (json!({"resumes": 30, CUTS: MAX_RESUMES, STOPPED: true}), 0),
+        (json!({"resumes": 30, CUTS: MAX_RESUMES - 1}), MAX_RESUMES),
+    ] {
+        interrupted(&engine, summary);
+        engine = {
+            drop(engine);
+            restart(dir.path())
+        };
+        assert!(engine.resume().await.is_empty());
+        let again = engine.active(engine.status()[0]["id"].as_i64().unwrap()).unwrap();
+        let (status, told) = soon(&again).await;
+        let summary = &told["summary"];
+        assert_eq!(
+            (status.as_str(), &summary["resumes"], &summary[CUTS]),
+            (SUCCESS, &json!(31), &json!(cuts))
+        );
+    }
+    interrupted(&engine, json!({"resumes": MAX_RESUMES, CUTS: MAX_RESUMES}));
     let engine = {
         drop(engine);
         restart(dir.path())

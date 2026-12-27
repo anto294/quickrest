@@ -67,9 +67,9 @@
 //! totals from the scan before) is saved in history.db every PROGRESS_SAVE. At the next start,
 //! resume() queues again, before anything else, each backup a stop interrupted, when its plan
 //! has resume on (trigger "resume"). restic does not upload again what the interrupted run
-//! already indexed in the repository. One queued again MAX_RESUMES times in a row, and
-//! interrupted each time, is left: a backup that brings the host down must not do it at every
-//! start.
+//! already indexed in the repository. One that was under way more than MAX_RESUMES times in a row
+//! when the host went down is left: a backup that brings it down must not do it at every start.
+//! The times that QuickRest was stopped do not count.
 //!
 //! This file holds the queue, the slots and locks, and what every operation shares; the
 //! operations themselves are in backup.rs, snapshots.rs and upkeep.rs, each an `impl Engine`.
@@ -213,8 +213,13 @@ const KEY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 const SAME_KEYS: usize = 5;
 /// How long an operation that somebody waits for waits for another one before it says which.
 const TOLD_AFTER: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2000 });
-/// How many times in a row a backup that a stop interrupted is queued again.
+/// How many times in a row a backup that was under way when the machine went down is queued again.
 const MAX_RESUMES: u64 = 3;
+/// In the summary of a backup: that QuickRest was stopped while it ran, as when the machine is turned off.
+const STOPPED: &str = "stopped";
+/// In the summary of a backup: how many times in a row it was under way when the machine went down, or
+/// QuickRest was killed.
+pub const CUTS: &str = "cuts";
 /// The trigger of a backup that a restore in place waits for.
 const FOR_RESTORE: &str = "restore";
 /// The trigger of a backup queued again after a stop.
@@ -1222,23 +1227,21 @@ impl Engine {
             if !plan.resume {
                 continue;
             }
-            let resumes = old
-                .row
-                .summary
-                .as_ref()
-                .and_then(|s| s.get("resumes"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                + 1;
-            if resumes > MAX_RESUMES {
+            let told = |key: &str| old.row.summary.as_ref().and_then(|summary| summary.get(key));
+            let number = |key: &str| told(key).and_then(Value::as_u64).unwrap_or(0);
+            let resumes = number("resumes") + 1;
+            // On a machine that is turned off each evening the first one goes on for many days: it does not
+            // bring the machine down.
+            let cuts = if told(STOPPED).is_some() { 0 } else { number(CUTS) + 1 };
+            if cuts > MAX_RESUMES {
                 self.logs.add(
                     SOURCE_RESTIC,
-                    &format!("#{} interrupted {resumes} times in a row: not queued again", old.id),
+                    &format!("#{} interrupted {cuts} times in a row: not queued again", old.id),
                 );
                 left.push(old);
                 continue;
             }
-            let mut params = json!({"resumes": resumes, "resumed_from": old.id});
+            let mut params = json!({"resumes": resumes, CUTS: cuts, "resumed_from": old.id});
             if let Some(estimate) = old.progress.as_ref().and_then(estimate_of_progress) {
                 params["estimate"] = Value::Object(estimate);
             }
@@ -1316,6 +1319,9 @@ impl Engine {
             // Stopped with the core: left queued or running in history.db, with its progress,
             // so the next start sees it interrupted (and resume() may queue it again).
             self.log(&op, "Interrupted by a stop of quickrest", SOURCE_RESTIC);
+            op.summary(|s| {
+                s.insert(STOPPED.into(), json!(true));
+            });
             // It may have changed them before it was stopped (a backup in its replicas).
             let changed = self.changed_repos(&op);
             if !changed.is_empty() {

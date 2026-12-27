@@ -107,7 +107,7 @@ A backup lets go of the files once it has read them, and the next one is made be
 
 ## Interrupted backups resume, at most three times
 
-A long first backup can take days, and a host restarts in the meantime. The progress of every running operation is saved in history.db every 5 seconds; a stop of QuickRest leaves its operations there as they were, and the next start queues each interrupted backup again before the scheduler runs (plans with `resume`, on by default). restic itself does not upload again what the interrupted run had already indexed, so a resume costs a new scan, not a new upload. A backup is queued again three times in a row at most: one that brings the host down (memory, a crash) must not do it at every start.
+A long first backup can take days, and a host restarts in the meantime. The progress of every running operation is saved in history.db every 5 seconds; a stop of QuickRest leaves its operations there as they were, and the next start queues each interrupted backup again before the scheduler runs (plans with `resume`, on by default). restic itself does not upload again what the interrupted run had already indexed, so a resume costs a new scan, not a new upload. A backup is queued again three times in a row at most when the host went down under it: one that brings it down (memory, a crash) must not do it at every start. The times that QuickRest was stopped do not count (`stopped` in the summary of the one that it stopped, `cuts` in that of the next): on a machine that is turned off each evening a first backup takes many of them, and would be left on the fourth.
 
 While restic scans, it does not know the totals yet: the page shows the totals of the last backup, or of the interrupted run's scan, as an estimate.
 

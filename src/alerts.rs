@@ -21,7 +21,7 @@ use crate::assets;
 use crate::config::LANGUAGES;
 use crate::consts::SOURCE_ALERTS;
 use crate::email::{self, Email};
-use crate::engine::{BACKUP, CHECK, FORGET, MAINTAIN, Operation, PRUNE, RESTORE, VERIFY};
+use crate::engine::{BACKUP, CHECK, CUTS, FORGET, MAINTAIN, Operation, PRUNE, RESTORE, VERIFY};
 use crate::history::{FAILED, History, Record, SUCCESS, WARNING};
 use crate::notify::{self, NOTIFY_UNANSWERED, NotifyError};
 use crate::procs::{LogBuffer, lock};
@@ -544,7 +544,7 @@ impl Notifier {
             let name = place.map_or_else(|| name.clone(), |place| format!("{name} ({place})"));
             self.alarm("notify.restore_interrupted", &[("{name}", &name)]);
         } else {
-            let times = told("resumes").and_then(Value::as_u64).unwrap_or(0) + 1;
+            let times = told(CUTS).and_then(Value::as_u64).unwrap_or(0) + 1;
             let values = [("{name}", name.as_str()), ("{count}", &times.to_string())];
             self.alarm("notify.backup_given_up", &values);
         }
@@ -987,8 +987,11 @@ mod tests {
         );
         let (text, _) = old(RESTORE, json!({})).unwrap();
         assert!(text.contains("stopped the restore of Main: what it had"), "{text}");
-        let (text, _) = old(BACKUP, json!({"resumes": 3})).unwrap();
-        assert!(text.contains("stopped the backup of Main 4 times in a row"), "{text}");
+        let (text, _) = old(BACKUP, json!({"resumes": 9, "cuts": 3})).unwrap();
+        assert!(
+            text.contains("went down 4 times in a row during the backup of Main"),
+            "{text}"
+        );
         store
             .save_settings(&json!({"notify_format": "json", "notify_on": "never"}))
             .await

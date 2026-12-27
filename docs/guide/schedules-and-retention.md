@@ -83,7 +83,9 @@ first time only.
   needs no other times. The nightly copy of QuickRest's own state and the summary of the week are made up
   in any case.
 - **Resumed backups:** a backup interrupted by a stop is queued again first at the next start
-  (per plan, on by default).
+  (per plan, on by default), as many times as it takes on a machine that is turned off each evening.
+  One that was under way four times in a row when the machine went down by itself waits for its next
+  run instead, and a notification says so: it may be what brings it down.
 - **USB disks away:** scheduled runs of a plan whose disk is not plugged in are not queued;
   the plan backs up when the disk is plugged in, if that option is on, and the prunes, checks and
   restore tests that were due there meanwhile are made after it.

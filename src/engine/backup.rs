@@ -9,11 +9,11 @@ use serde::{Deserialize, Serialize};
 use super::ahead::older;
 use super::stands::{INCOMPLETE, Looked, Stood};
 use super::{
-    Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CancellationToken, Duration, EXIT_INCOMPLETE, EXIT_NO_REPO,
-    EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, FileErrors, HOOK_TIMEOUT, MISSING_NAMED, OpError, OpResult,
-    Operation, OwnedSemaphorePermit, PathBuf, Plan, QUEUED, RETENTION_WAITS, Redactor, Repo, SOURCE_QUICKREST, SOURCE_RCLONE,
-    SOURCE_RESTIC, SUCCESS, SUMMARY_KEYS, Shared, Stage, Target, Value, WARNING, config, config_mark, download_progress,
-    estimate_of_summary, history, json, lock, paths, pick, progress_of, recovery,
+    Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CUTS, CancellationToken, Duration, EXIT_INCOMPLETE,
+    EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, FileErrors, HOOK_TIMEOUT, MISSING_NAMED, OpError,
+    OpResult, Operation, OwnedSemaphorePermit, PathBuf, Plan, QUEUED, RETENTION_WAITS, Redactor, Repo, SOURCE_QUICKREST,
+    SOURCE_RCLONE, SOURCE_RESTIC, SUCCESS, SUMMARY_KEYS, Shared, Stage, Target, Value, WARNING, config, config_mark,
+    download_progress, estimate_of_summary, history, json, lock, paths, pick, progress_of, recovery,
 };
 use crate::ground::Stand;
 use crate::history::LACKS;
@@ -270,10 +270,11 @@ impl Engine {
     /// Before a backup: note a resumed one in its log and summary, and set the estimate of the
     /// totals (from the interrupted run's scan, else from the last backup that ended).
     pub(super) async fn prepare_backup(&self, op: &Operation, plan: &Plan) {
-        let (resumes, resumed_from, estimate) = {
+        let (resumes, cuts, resumed_from, estimate) = {
             let params = lock(&op.params);
             (
                 params.get("resumes").and_then(Value::as_u64),
+                params.get(CUTS).and_then(Value::as_u64).unwrap_or(0),
                 params.get("resumed_from").and_then(Value::as_i64),
                 params.get("estimate").and_then(Value::as_object).cloned(),
             )
@@ -281,6 +282,7 @@ impl Engine {
         if let (Some(resumes), Some(from)) = (resumes, resumed_from) {
             op.summary(|s| {
                 s.insert("resumes".into(), json!(resumes));
+                s.insert(CUTS.into(), json!(cuts));
                 s.insert("resumed_from".into(), json!(from));
             });
             self.log(
