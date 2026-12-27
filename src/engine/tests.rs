@@ -2169,6 +2169,73 @@ async fn a_deletion_that_is_due_waits_for_a_restore() {
     assert!(engine.deletions.list().is_empty());
 }
 
+/// A deletion that is due and the retention asked by hand do not wait for a restore of the plan that has its
+/// turn already, for hours perhaps, with the backups of the plan behind them; and one that had begun to wait
+/// before the restore was asked looks again when its turn comes. One that somebody chose, with no delay, is
+/// not left: it is made when its turn comes.
+#[tokio::test]
+async fn what_removes_snapshots_does_not_wait_for_a_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let made = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    let snapshot = made.row().summary.unwrap()["snapshot_id"].as_str().unwrap().to_string();
+    let made = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    let another = made.row().summary.unwrap()["snapshot_id"].clone();
+    let asked = std::slice::from_ref(&snapshot);
+    engine.deletions.ask(&repo, asked, "ann", 0, 0).await.unwrap();
+    let due = json!({"snapshots": [snapshot], "delayed": true});
+    let left = async |op: &Operation, words: &str| {
+        let (status, told) = soon(op).await;
+        assert_eq!(status, SUCCESS, "{told}");
+        assert!(told["log"].to_string().contains(words), "{told}");
+        assert_eq!(engine.deletions.list().len(), 1);
+    };
+    // The restore has its turn, and its command waits.
+    let (docs, go) = (dir.path().join("data/docs"), dir.path().join("go"));
+    let hooks = dir.path().join("hooks");
+    std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = format!("#!/bin/sh\nwhile [ ! -e {} ]; do sleep 0.05; done\n", go.display());
+    program(&hooks.join("wait.sh"), &script);
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["hooks"] = json!({"restore_before": "wait.sh"});
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let back = json!({"snapshot": snapshot, "paths": [docs], "into": "in_place", "existing": "replace"});
+    let restore = engine.submit(RESTORE, &repo, None, "manual", back.clone()).await.unwrap();
+    while lock(&restore.state).phase != "before_hook" {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let deletion = engine.submit(FORGET, &repo, None, "delayed", due.clone()).await.unwrap();
+    left(&deletion, "Not deleted yet: a restore of this plan").await;
+    let by_hand = engine
+        .submit(FORGET, &repo, Some(&plan), "manual", Value::Null)
+        .await
+        .unwrap();
+    left(&by_hand, "Retention left to the next backup").await;
+    let chosen = json!({"snapshots": [another]});
+    let chosen = engine.submit(FORGET, &repo, None, "manual", chosen).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        (chosen.status().as_str(), lock(&restore.state).phase.as_str()),
+        (QUEUED, "before_hook")
+    );
+    std::fs::write(&go, "").unwrap();
+    assert_eq!(soon(&restore).await.0, SUCCESS);
+    let (status, told) = soon(&chosen).await;
+    assert_eq!((status.as_str(), &told["summary"]["forgot"]), (SUCCESS, &json!(1)), "{told}");
+    // The deletion waits for its turn when the restore is asked, and that one waits for the files.
+    let files = engine.files_shared(&plan, &CancellationToken::new()).await.unwrap();
+    let turn = engine.turns(&repo).share().await;
+    let deletion = engine.submit(FORGET, &repo, None, "delayed", due).await.unwrap();
+    while engine.turns(&repo).try_share().is_some() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let restore = engine.submit(RESTORE, &repo, None, "manual", back).await.unwrap();
+    drop(turn);
+    left(&deletion, "Not deleted yet: a restore of this plan").await;
+    drop(files);
+    assert_eq!(soon(&restore).await.0, SUCCESS);
+}
+
 /// A plan backing up a folder of a storage: downloaded into its local copy, the copy backed
 /// up; an empty copy fails; a copy not kept is removed after the backup.
 #[tokio::test]

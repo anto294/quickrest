@@ -29,11 +29,24 @@ impl Engine {
         found.cloned().collect()
     }
 
+    /// Whether the deletion of snapshots that waited their time is left for later, which the log says: while a
+    /// restore of the plan waits or runs, for one of them may be the one restored. They are asked for again
+    /// within the hour.
+    fn deletion_left(&self, op: &Operation, plan: &str) -> bool {
+        let left = !self.restores_of(plan).is_empty();
+        if left {
+            self.start(op);
+            self.log(op, "Not deleted yet: a restore of this plan waits, or runs", SOURCE_QUICKREST);
+        }
+        left
+    }
+
     /// Whether a plan's retention is left to its next backup, which the log says: while a restore of the plan
     /// waits or runs, for the snapshot that it is of may be the next to go.
     pub(super) fn retention_left(&self, op: &Operation, plan: &str) -> bool {
         let left = !self.restores_of(plan).is_empty();
         if left {
+            self.start(op);
             self.log(
                 op,
                 "Retention left to the next backup: a restore of this plan waits, or runs",
@@ -237,12 +250,15 @@ impl Engine {
             if let Some(code) = self.keeps_all(&repo) {
                 return Err(OpError::failed(code, ""));
             }
+            // Before its turn too: a restore that has the repository may take hours, and who waits to have it
+            // alone keeps the backups of the plan behind.
+            if delayed && self.deletion_left(op, &repo.plan) {
+                return Ok(());
+            }
             let _alone = self.exclusive(op, &repo.id).await?;
             let target = self.with_key_now(&target, &repo.id);
             self.start(op);
-            // One of them may be the one that is restored: they are asked for again within the hour.
-            if delayed && !self.restores_of(&repo.plan).is_empty() {
-                self.log(op, "Not deleted yet: a restore of this plan waits, or runs", SOURCE_QUICKREST);
+            if delayed && self.deletion_left(op, &repo.plan) {
                 return Ok(());
             }
             let ids = if delayed {
@@ -292,6 +308,13 @@ impl Engine {
         let (repo, target) = self.repo(&op.repo)?;
         if let Some(code) = self.keeps_all(&repo) {
             return Err(OpError::failed(code, ""));
+        }
+        // Before its turn too, as a deletion that is due.
+        if self.retention_left(op, &plan.id) {
+            op.summary(|s| {
+                s.insert("forgot".into(), json!(0));
+            });
+            return Ok(());
         }
         let _alone = self.exclusive(op, &repo.id).await?;
         let target = self.with_key_now(&target, &repo.id);
