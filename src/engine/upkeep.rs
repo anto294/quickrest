@@ -4,12 +4,12 @@
 
 use super::ahead::newest_first;
 use super::{
-    Arc, BACKUP, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, DUMP, Duration, EXIT_OK,
+    Arc, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, DUMP, Duration, EXIT_OK,
     EXIT_WRONG_PASSWORD, Engine, Exclusive, FileErrors, HOOK_LAST_WORDS, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError,
-    OpResult, Operation, PRUNE, Plan, RETENTION_WAITS, Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK, SOURCE_QUICKREST,
-    SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Signal, SubmitError, Target, VERIFY, VERIFY_FILES, VERIFY_MAX_SIZE, VERIFY_PART,
-    Value, WAKE_FRESH, WARNING, config, config_mark, history, json, keys, lock, maintenance_target, new_session, notify,
-    paths, pick, progress_of, prune_args, random, recovery, unchanged_source_hash,
+    OpResult, Operation, PRUNE, Plan, RESTORE, RETENTION_WAITS, Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK,
+    SOURCE_QUICKREST, SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Signal, SubmitError, Target, VERIFY, VERIFY_FILES, VERIFY_MAX_SIZE,
+    VERIFY_PART, Value, WAKE_FRESH, WARNING, config, config_mark, history, json, keys, lock, maintenance_target, new_session,
+    notify, paths, pick, progress_of, prune_args, random, recovery, unchanged_source_hash,
 };
 use crate::restoring::{self, Request};
 use crate::storage::PACKS_PREFIX;
@@ -376,7 +376,6 @@ impl Engine {
         gave_way: &mut Vec<String>,
     ) -> OpResult<()> {
         if request.backup_first {
-            op.phase("backup_first");
             self.backup_before(op, plan, gave_way).await?;
         }
         let _alone = self.files_for(op, &plan.id, gave_way).await?;
@@ -410,7 +409,8 @@ impl Engine {
     }
 
     /// Have the files of a plan for a restore alone. The backups that read none of them yet give way; one
-    /// that reads them is waited for, days perhaps when it is the first, and who asked is told.
+    /// that reads them is waited for, days perhaps when it is the first, as is another restore that writes
+    /// them, and this one says which.
     async fn files_for(&self, op: &Operation, plan: &str, gave_way: &mut Vec<String>) -> OpResult<Exclusive> {
         let mut files = std::pin::pin!(self.files_alone(plan, &op.cancel));
         let mut told = false;
@@ -420,15 +420,23 @@ impl Engine {
                 () = tokio::time::sleep(LOOK_EVERY) => {}
             }
             gave_way.extend(self.give_way(plan).await);
-            let runs = |one: &&Arc<Operation>| one.kind == BACKUP && one.plan.as_deref() == Some(plan);
-            let backup = lock(&self.active).values().find(runs).map(|one| one.id);
-            if let Some(backup) = backup.filter(|_| !told) {
-                op.phase("waits_backup");
-                let text = format!("Waiting for the backup of the plan to end (operation {backup})");
+            // The first of them: the others wait too.
+            let uses = |one: &&Arc<Operation>| one.id != op.id && (one.reads(plan) || self.restores_over(one, plan));
+            let other = lock(&self.active).values().find(uses).cloned();
+            if let Some(other) = other.filter(|_| !told) {
+                op.phase("waits_plan");
+                let text = format!("Waiting for operation {} ({}) of the plan to end", other.id, other.kind);
                 self.log(op, &text, SOURCE_QUICKREST);
                 told = true;
             }
         }
+    }
+
+    /// Whether an operation is a restore of a plan in place.
+    fn restores_over(&self, op: &Operation, plan: &str) -> bool {
+        op.kind == RESTORE
+            && lock(&op.params)["into"] == "in_place"
+            && self.store.config().repo(&op.repo).is_some_and(|repo| repo.plan == plan)
     }
 
     /// Refuse a restore that would write in the place of a disk or a share that is not mounted, unless it
@@ -465,9 +473,9 @@ impl Engine {
         tokio::task::spawn_blocking(look).await.unwrap_or(false)
     }
 
-    /// Back up plan and wait for it, before a restore in place writes over its files; a
-    /// backup of the plan queued or running already is waited for instead. Its snapshot goes
-    /// to the restore's summary: restoring that one in place undoes the restore.
+    /// Back up plan and wait for it, before a restore in place writes over its files. Its snapshot goes
+    /// to the restore's summary: restoring that one in place undoes the restore. So it is one that begins
+    /// now: what a backup under way has read may have changed since.
     ///
     /// Not with none of the folders there, as after one was deleted by mistake, nor when all that is there
     /// is the empty folder of a disk that is away: the restore can take nothing away then.
@@ -478,36 +486,25 @@ impl Engine {
             return Ok(());
         }
         let failed = |text: &str| OpError::failed("restore_backup_failed", text);
-        // One of its own when that under way already fails: it may have been failing since before, and what
-        // it lacked be there again.
         let backup = loop {
-            gave_way.extend(self.give_way(&plan.id).await);
-            let (backup, own) = match self.submit_backup(&plan.id).await {
-                Ok(backup) => (backup, true),
-                Err(SubmitError::Duplicate(public)) => {
-                    let one = public.get("id").and_then(Value::as_i64).and_then(|id| self.active(id));
-                    // It ended while it was asked for.
-                    let Some(one) = one else { continue };
-                    (one, false)
-                }
+            drop(self.files_for(op, &plan.id, gave_way).await?);
+            match self.submit_backup(&plan.id).await {
+                Ok(backup) => break backup,
+                // Another one was queued in the meantime.
+                Err(SubmitError::Duplicate(_)) => {}
                 Err(_) => return Err(failed("the backup could not be queued")),
-            };
-            self.log(
-                op,
-                &format!("Waiting for a backup of the plan first (operation {})", backup.id),
-                SOURCE_RESTIC,
-            );
-            loop {
-                tokio::select! {
-                    () = backup.finished() => break,
-                    () = op.cancel.cancelled() => return Err(OpError::Cancelled),
-                    () = tokio::time::sleep(LOOK_EVERY) => gave_way.extend(self.give_way(&plan.id).await),
-                }
-            }
-            if own || [SUCCESS, WARNING].contains(&backup.status().as_str()) {
-                break backup;
             }
         };
+        op.phase("backup_first");
+        self.log(
+            op,
+            &format!("Waiting for a backup of the plan first (operation {})", backup.id),
+            SOURCE_RESTIC,
+        );
+        tokio::select! {
+            () = backup.finished() => {}
+            () = op.cancel.cancelled() => return Err(OpError::Cancelled),
+        }
         let (status, code, error, snapshot) = {
             let state = lock(&backup.state);
             (

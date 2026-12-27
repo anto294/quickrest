@@ -27,7 +27,9 @@
 //! key is wrong or the repository missing), forget with the plan's retention (unless
 //! PROTECT_SNAPSHOTS), the copy to each replica and forget there, then the "after" or
 //! "failure" hook, the ping and the notification. A backup whose source could not be read
-//! whole (exit 3) is a warning: the snapshot exists, without what was unreadable.
+//! whole (exit 3) is a warning: the snapshot exists, without what was unreadable. The copies may
+//! go on for days: another backup of the plan is made beside them, and leaves its own to that
+//! one (Stage).
 //!
 //! Every path is checked again here, as real paths, before restic or a hook starts
 //! (paths.rs): the configuration may predate a change of the roots.
@@ -354,6 +356,23 @@ pub enum SubmitError {
 }
 
 // ---------------------------
+//   Stage
+// ---------------------------
+/// How far a backup is, for another one of its plan that is made beside it once it has read the files: its
+/// copies may go on for days, as the first one to a server far away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// It reads the files, or is to. In a plan with a command that comes after it, until its end.
+    Reads,
+    /// It let go of them, and is at the rest: the retention, the copies.
+    Rest,
+    /// So it is, and another one, made meanwhile, left its own rest to it: it does it once more.
+    More,
+    /// It ends, or left its rest to another one.
+    Over,
+}
+
+// ---------------------------
 //   OpState
 // ---------------------------
 /// What changes while an operation runs.
@@ -366,6 +385,8 @@ struct OpState {
     /// Whether the older backups are to stay, whatever the retention: this one lacks something that
     /// they had, a disk that is not mounted for example (stands.rs).
     holds_old: bool,
+    /// How far a backup is.
+    stage: Stage,
     /// The last status line of restic.
     progress: Map<String, Value>,
     /// What it is doing ("backup", "retention", "replicas", a hook...), empty before it starts.
@@ -471,6 +492,16 @@ impl Operation {
     /// The error code, when it failed.
     pub fn error_code(&self) -> Option<String> {
         lock(&self.state).row.error_code.clone()
+    }
+
+    /// Whether a restore waits for it: a backup made first.
+    fn is_for_restore(&self) -> bool {
+        lock(&self.state).row.trigger == FOR_RESTORE
+    }
+
+    /// Whether it reads the files of a plan, or is to.
+    fn reads(&self, plan: &str) -> bool {
+        self.kind == BACKUP && self.plan.as_deref() == Some(plan) && lock(&self.state).stage == Stage::Reads
     }
 
     /// Whether it waits for a time to come: its random delay, or the next try of a backup that failed.
@@ -928,9 +959,13 @@ impl Engine {
         }
         // Its row is written between the look and the insert: one submission at a time.
         let _one = self.submitting.lock().await;
+        // A backup is made beside one that has read the files (Stage).
         let same = lock(&self.active)
             .values()
-            .find(|op| kind != RESTORE && op.kind == kind && op.repo == repo && op.plan.as_deref() == plan)
+            .find(|op| {
+                let is_it = op.kind == kind && op.repo == repo && op.plan.as_deref() == plan;
+                kind != RESTORE && is_it && lock(&op.state).stage == Stage::Reads
+            })
             .cloned();
         if let Some(op) = same
             && !op.written().await
@@ -963,6 +998,7 @@ impl Engine {
                 row,
                 warned: false,
                 holds_old: false,
+                stage: Stage::Reads,
                 progress: Map::new(),
                 phase: String::new(),
                 extra: Map::new(),

@@ -29,19 +29,25 @@ impl Engine {
         found.cloned().collect()
     }
 
-    /// restic forget with the plan's retention, on its snapshots only; how many were removed.
-    /// With deletions that wait (or some written down before), delayed_forget does it. None is, with a
-    /// warning, while the newest snapshot is dated later than now (ahead.rs).
-    ///
-    /// None either while a restore of the plan waits or runs: the snapshot that it is of may be the next to
-    /// go, and the backup made before a restore in place would take it away from under it.
-    pub(super) async fn forget(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<u64> {
-        if !self.restores_of(&plan.id).is_empty() {
+    /// Whether a plan's retention is left to its next backup, which the log says: while a restore of the plan
+    /// waits or runs, for the snapshot that it is of may be the next to go.
+    pub(super) fn retention_left(&self, op: &Operation, plan: &str) -> bool {
+        let left = !self.restores_of(plan).is_empty();
+        if left {
             self.log(
                 op,
                 "Retention left to the next backup: a restore of this plan waits, or runs",
                 SOURCE_QUICKREST,
             );
+        }
+        left
+    }
+
+    /// restic forget with the plan's retention, on its snapshots only; how many were removed.
+    /// With deletions that wait (or some written down before), delayed_forget does it. None is, with a
+    /// warning, while the newest snapshot is dated later than now (ahead.rs); nor while the plan is restored.
+    pub(super) async fn forget(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<u64> {
+        if self.retention_left(op, &plan.id) {
             return Ok(0);
         }
         if let Some(words) = self.ahead(op, plan, repo, target).await {

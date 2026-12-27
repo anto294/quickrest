@@ -196,9 +196,10 @@ esac
 ```
 
 Choose `cloud` before the backup, after a backup and after a failure: the last one starts them again
-when the backup fails or is cancelled. They are down for as long as the backup runs, and the
-first one is the longest: make it once without the hook. A database that is stopped makes no dump,
-so its plan runs at another hour.
+when the backup fails or is cancelled. They are down for as long as the backup runs, its
+[copies](plans.md#copies-3-2-1) included: the first backup and the first copy are the longest, days
+perhaps with a server far away, so make them without the hook. A database that is stopped makes no
+dump, so its plan runs at another hour.
 
 **A volume with a disk or a share of its own** (`driver_opts` with a `device` in `compose.yaml`: NFS,
 SMB, a partition) is mounted only while a container that has it runs. Stopped, its folder is there and

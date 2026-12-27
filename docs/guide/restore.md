@@ -180,7 +180,8 @@ Activity says for which operation, only for:
 - **The password again**, and with [four eyes](../admin/safeguards.md) on, the approval of a
   second admin who sees where the restore writes and how.
 - **Back up first** (ticked): the plan backs up the files as they are now before anything is
-  written, so the restore itself can be undone from that snapshot. If that backup fails, nothing is
+  written, so the restore itself can be undone from that snapshot. It makes no copies, since you wait:
+  the next backup does. If that backup fails, nothing is
   restored: untick it when there is nothing to keep of the files that are there now. It is unticked
   by itself when the plan's own repository is lost, or its disk away, and you restore from a copy.
   With none of the plan's folders there, as after one was deleted, there is nothing to back up, and

@@ -409,10 +409,6 @@ def main():
         target = folder / "data" / snap["id"]
         files, size, errors = 0, 0, 0
         out({"message_type": "status", "percent_done": 0, "total_files": 0, "files_done": 0, "total_bytes": 0, "bytes_done": 0})
-        # With a file backup-slow in FAKE_RESTIC_STATE it takes its seconds to read the files.
-        slow = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "backup-slow"
-        if slow.exists():
-            time.sleep(float(slow.read_text()))
         if "stdin" in opts:
             name = opts["stdin-filename"][0]
             content = sys.stdin.buffer.read()
@@ -449,6 +445,12 @@ def main():
         for err in closed:
             errors += 1
             fault(err.filename, err)
+        # With a file backup-slow in FAKE_RESTIC_STATE it takes its seconds, with these files read already.
+        slow = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "backup-slow"
+        if slow.exists():
+            time.sleep(float(slow.read_text()))
+            # With what others wrote in the meantime.
+            folder, data = load(url, password)
         # The files named in a file stored-again: the repository had lost parts of them.
         lost = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "stored-again"
         for name in lost.read_text().split() if lost.exists() else []:

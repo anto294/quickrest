@@ -2591,7 +2591,7 @@ async fn the_backup_before_a_restore_leaves_its_snapshot() {
             .log
             .unwrap()
             .iter()
-            .any(|line| line.contains("Retention left to the next backup"))
+            .any(|line| line.contains("Its retention and its copies are left to the next backup: a restore waits"))
     );
     assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
     let there = ids().await;
@@ -2896,7 +2896,8 @@ async fn a_backup_that_read_nothing_gives_way_to_a_restore() {
 }
 
 /// One that reads the files is waited for, days perhaps when it is the first, and the restore says so; not
-/// once they are read: its copies may go on for as long. Nor is one of another plan.
+/// once they are read: its copies may go on for as long. Nor is one of another plan. Another restore of the
+/// plan in place is.
 #[tokio::test]
 async fn a_restore_waits_while_the_files_are_read() {
     let dir = tempfile::tempdir().unwrap();
@@ -2923,8 +2924,7 @@ async fn a_restore_waits_while_the_files_are_read() {
         .unwrap();
     let (status, told) = soon(&*ask().await).await;
     assert_eq!((status.as_str(), another.status().as_str()), (SUCCESS, QUEUED), "{told}");
-    assert!(!told["log"].to_string().contains("Waiting for the backup"));
-    assert!(engine.cancel(another.id).await);
+    assert!(!told["log"].to_string().contains("Waiting for operation"));
     let slow = dir.path().join("backup-slow");
     std::fs::write(&slow, "2").unwrap();
     let long = night().await;
@@ -2932,11 +2932,13 @@ async fn a_restore_waits_while_the_files_are_read() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let op = ask().await;
-    phase(&op, "waits_backup").await;
+    phase(&op, "waits_plan").await;
     let (status, told) = soon(&op).await;
     assert_eq!((status.as_str(), soon(&long).await.0.as_str()), (SUCCESS, SUCCESS), "{told}");
-    let waited = format!("Waiting for the backup of the plan to end (operation {})", long.id);
+    let waited = format!("Waiting for operation {} (backup) of the plan to end", long.id);
     assert!(told["log"].to_string().contains(&waited), "{told}");
+    assert_eq!(another.status(), QUEUED);
+    assert!(engine.cancel(another.id).await);
     std::fs::remove_file(&slow).unwrap();
     // The copy's server does not answer: the files were read long before.
     std::fs::write(dir.path().join("repos/far/copy/never-answers"), "").unwrap();
@@ -2955,9 +2957,107 @@ async fn a_restore_waits_while_the_files_are_read() {
     let long = night().await;
     phase(&long, "replicas").await;
     let op = ask().await;
-    phase(&op, "waits_backup").await;
+    phase(&op, "waits_plan").await;
     assert!(engine.cancel(long.id).await);
     assert_eq!(soon(&op).await.0, SUCCESS);
+    let held = engine.repo_lock(&repo).write_owned().await;
+    let one = ask().await;
+    phase(&one, "restore").await;
+    let two = ask().await;
+    phase(&two, "waits_plan").await;
+    drop(held);
+    let (told, waited) = (
+        soon(&two).await,
+        format!("Waiting for operation {} (restore) of the plan", one.id),
+    );
+    assert!(told.0 == SUCCESS && told.1["log"].to_string().contains(&waited), "{told:?}");
+    assert_eq!(soon(&one).await.0, SUCCESS);
+}
+
+/// The backup made before a restore in place is of the files as they are when the restore is asked for: not
+/// the one under way, that may have read them hours before, whether it reads them still or makes its copies.
+/// It waits for no place, and makes no copies itself; the next one does.
+#[tokio::test]
+async fn the_backup_before_a_restore_is_of_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, [repo, copy], back) = plan_with_a_copy(dir.path()).await;
+    let note = dir.path().join("data/docs/a.txt");
+    engine.store.save_settings(&json!({"max_concurrent": 1})).await.unwrap();
+    engine.resize();
+    let restored = async |long: &Operation| {
+        std::fs::write(&note, "since then").unwrap();
+        let (status, told) = soon(&engine.submit(RESTORE, &repo, None, "manual", back.clone()).await.unwrap()).await;
+        assert_eq!(status, SUCCESS, "{told}");
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "hello");
+        let made = told["summary"]["backup_operation"].as_i64().unwrap();
+        assert_ne!(made, long.id, "{told}");
+        // Restoring its snapshot undoes the restore.
+        let undo = json!({"snapshot": told["summary"]["backup_snapshot"], "paths": back["paths"], "into": "in_place", "existing": "rollback"});
+        let undone = run(&engine, RESTORE, &repo, None, undo).await;
+        assert_eq!(undone.status(), SUCCESS, "{} {told}", undone.with_log());
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "since then");
+        engine.history.get(made).unwrap().unwrap()
+    };
+    let night = async || {
+        std::fs::write(&note, "of the night").unwrap();
+        engine
+            .submit(BACKUP, &repo, Some(&repo), "schedule", Value::Null)
+            .await
+            .unwrap()
+    };
+    // It reads the files, and has read them as they were.
+    let slow = dir.path().join("backup-slow");
+    std::fs::write(&slow, "1").unwrap();
+    let long = night().await;
+    while lock(&long.state).progress.is_empty() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    restored(&long).await;
+    assert_eq!(soon(&long).await.0, SUCCESS);
+    std::fs::remove_file(&slow).unwrap();
+    // It has read them, and its copy goes on for days, with the only place there is.
+    let copying = dir.path().join("copy-waits");
+    std::fs::write(&copying, "").unwrap();
+    let long = night().await;
+    while lock(&long.state).phase != "replicas" {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let first = restored(&long).await;
+    // So does the one of the next night, that has a place to wait for.
+    engine.store.save_settings(&json!({"max_concurrent": 2})).await.unwrap();
+    engine.resize();
+    let (status, told) = soon(&*night().await).await;
+    assert_eq!((status.as_str(), long.status().as_str()), (SUCCESS, RUNNING), "{told}");
+    let left = format!(
+        "Its retention and its copies are left to operation {}, which is at its own",
+        long.id
+    );
+    let made = [
+        first.row.summary.unwrap()["snapshot_id"].clone(),
+        told["summary"]["snapshot_id"].clone(),
+    ];
+    for log in [first.log.unwrap().join("\n"), told["log"].to_string()] {
+        assert!(log.contains(&left) && !log.contains("Copying to"), "{log}");
+    }
+    // Which takes them in the copy once it has made its own.
+    std::fs::remove_file(&copying).unwrap();
+    let (status, told) = soon(&long).await;
+    assert_eq!(status, SUCCESS, "{told}");
+    let log = told["log"].to_string();
+    assert_eq!(
+        (log.matches("Once more").count(), log.matches("Copying to").count()),
+        (1, 2),
+        "{log}"
+    );
+    let copy = engine.store.target(engine.store.config().repo(&copy).unwrap(), None).unwrap();
+    let there = engine
+        .restic
+        .json(&copy, &["snapshots"], &CancellationToken::new())
+        .await
+        .unwrap();
+    for one in made {
+        assert!(there.as_array().unwrap().iter().any(|there| there["id"] == one), "{there}");
+    }
 }
 
 /// A check that waits for a long operation, as the first copy to a server far away, does not have the restores
@@ -2979,7 +3079,7 @@ async fn a_restore_goes_before_a_check_that_waits() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let root = dir.path().join("restore").to_string_lossy().into_owned();
     let elsewhere = |name: &str| json!({"snapshot": back["snapshot"], "paths": back["paths"], "root": root, "name": name});
-    for ask in [elsewhere("one")] {
+    for ask in [elsewhere("one"), back.clone()] {
         let (status, told) = soon(&engine.submit(RESTORE, &repo, None, "manual", ask).await.unwrap()).await;
         assert_eq!(status, SUCCESS, "{told}");
         assert!(!told["log"].to_string().contains("Waiting for operation"), "{told}");
