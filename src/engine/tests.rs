@@ -5513,10 +5513,11 @@ async fn what_is_prepared_for_download() {
     assert_eq!((op.status().as_str(), left()), (FAILED, 2), "{}", op.with_log());
     assert!(op.with_log()["error"].to_string().contains("the storage went away"));
     std::fs::remove_file(dir.path().join("dump-breaks")).unwrap();
-    // More than the disk has: said before anything is written.
+    // More than the disk has: said before anything is written. No more than that: ext4 has no file over 16 TiB.
     let kept = dir.path().join("repos/disk/main/data").join(&snapshot);
     let huge = kept.join(docs.join("a.txt").strip_prefix("/").unwrap());
-    std::fs::File::create(&huge).unwrap().set_len(1 << 50).unwrap();
+    let free = paths::free_space(dir.path()).unwrap();
+    std::fs::File::create(&huge).unwrap().set_len(free + (1 << 40)).unwrap();
     let op = run(&engine, ARCHIVE, &repo, None, asked(&docs.join("a.txt"), "")).await;
     assert_eq!(
         (op.error_code().as_deref(), left()),
