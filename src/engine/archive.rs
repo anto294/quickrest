@@ -87,9 +87,10 @@ impl Engine {
             });
             let words = format!("Preparing again the file of #{from}, interrupted by a stop");
             self.log(op, &words, SOURCE_QUICKREST);
-            // Written down now: how many times it was is known at the next start, whatever happens to this one.
-            self.record(op).await;
         }
+        // Written down now, while it may wait for hours: the next start knows what to prepare, and how many times
+        // it was tried, whatever happens to this machine.
+        self.record(op).await;
         let (repo, target) = self.repo(&op.repo)?;
         let _turn = if let Ok(turn) = archives.turn.try_lock() {
             turn

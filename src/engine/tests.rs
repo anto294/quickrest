@@ -5215,10 +5215,19 @@ async fn a_file_being_prepared_is_prepared_again_after_a_stop() {
     let docs = dir.path().join("data/docs");
     std::fs::write(dir.path().join("dump-hangs"), "").unwrap();
     let asked = json!({"snapshot": "latest", "path": docs, "archive": "tar", "by": "ann"});
-    let op = engine.submit(ARCHIVE, &repo, None, "manual", asked).await.unwrap();
+    let op = engine.submit(ARCHIVE, &repo, None, "manual", asked.clone()).await.unwrap();
     while op.public()["progress"]["phase"] != "archive" {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    // One that waits behind it is written down with what it is of, should the power go away now.
+    let queued = engine.submit(ARCHIVE, &repo, None, "manual", asked).await.unwrap();
+    let written = |id: i64| engine.history.get(id).unwrap().unwrap().row;
+    while written(queued.id).summary.is_none() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(written(queued.id).status, QUEUED);
+    assert_eq!(written(queued.id).summary.unwrap()["path"], json!(docs));
+    assert!(engine.cancel(queued.id).await);
     engine.stop().await;
     let left = engine.history.get(op.id).unwrap().unwrap().row;
     assert_eq!(left.status, RUNNING);
