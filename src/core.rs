@@ -505,7 +505,9 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
             );
         }
         // Before the scheduler: the interrupted backups take the first places.
-        parts.engine.resume().await;
+        for left in parts.engine.resume().await {
+            parts.notifier.left(&left);
+        }
     }
     let kept = |what: &'static str| (what, Arc::clone(&logs), stop.clone());
     let (with, until) = (Arc::clone(&core.scheduler), stop.clone());

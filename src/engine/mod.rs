@@ -91,7 +91,7 @@ use crate::consts::{
     CACHE_DIR, CONFIG_FILE, HISTORY_DB, SECRETS_FILE, SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, WEB_DIR,
 };
 use crate::deletions::{Deletions, MAX_DELAY_HOURS, local_time, now as now_seconds, same_snapshot};
-use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, SUCCESS, WARNING};
+use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, Record, SUCCESS, WARNING};
 use crate::keys;
 use crate::notify;
 use crate::paths;
@@ -1098,13 +1098,23 @@ impl Engine {
     }
 
     /// Queue again each backup a stop interrupted, for plans with resume on; call once, at the start.
-    pub async fn resume(self: &Arc<Self>) {
+    ///
+    /// What does not go on is given back, for who waits for it to be told: the restores, whose files are half
+    /// there, and the backups stopped too many times in a row.
+    pub async fn resume(self: &Arc<Self>) -> Vec<Record> {
         let history = Arc::clone(&self.history);
         let interrupted = tokio::task::spawn_blocking(move || history.take_interrupted())
             .await
             .unwrap_or_default();
         let config = self.store.config();
-        for old in interrupted.iter().filter(|r| r.row.kind == BACKUP) {
+        let (mut left, stopped): (Vec<Record>, _) = interrupted.into_iter().partition(|old| old.row.kind == RESTORE);
+        for old in &left {
+            self.logs.add(
+                SOURCE_RESTIC,
+                &format!("#{} was a restore, stopped by a restart: it does not go on", old.id),
+            );
+        }
+        for old in stopped.into_iter().filter(|old| old.row.kind == BACKUP) {
             let Some(plan) = old.row.plan.as_deref().and_then(|id| config.plan(id)) else {
                 continue;
             };
@@ -1124,6 +1134,7 @@ impl Engine {
                     SOURCE_RESTIC,
                     &format!("#{} interrupted {resumes} times in a row: not queued again", old.id),
                 );
+                left.push(old);
                 continue;
             }
             let mut params = json!({"resumes": resumes, "resumed_from": old.id});
@@ -1139,6 +1150,7 @@ impl Engine {
                     .add(SOURCE_RESTIC, &format!("#{} cannot be queued again: {err:?}", old.id)),
             }
         }
+        left
     }
 
     /// Run an operation to its end, saving its progress every PROGRESS_SAVE, and record it.

@@ -4585,9 +4585,25 @@ while [ -e {} ]; do sleep 0.05; done
         drop(engine);
         restart(dir.path())
     };
-    engine.resume().await;
+    let left = engine.resume().await;
+    assert_eq!((left.len(), left[0].row.kind.as_str()), (1, BACKUP));
     assert_eq!(engine.active_count(), 0);
     assert!(engine.logs.since(0).iter().any(|l| l.text.contains("not queued again")));
+    // A restore does not go on either, and is given back to be told: its files are half there.
+    let row = OpRow {
+        kind: RESTORE.into(),
+        repo: Some(repo.clone()),
+        status: RUNNING.into(),
+        queued: 1.0,
+        ..OpRow::default()
+    };
+    let stopped = engine.history.add(&row).unwrap();
+    let engine = {
+        drop(engine);
+        restart(dir.path())
+    };
+    let left = engine.resume().await;
+    assert_eq!((left.len(), left[0].id, engine.active_count()), (1, stopped, 0));
     let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
     document["resume"] = json!(false);
     engine.store.save_plan(Some(&plan), &document).await.unwrap();
