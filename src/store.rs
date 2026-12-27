@@ -639,13 +639,40 @@ impl Store {
     pub async fn save_storage(&self, id: Option<&str>, data: &Value) -> Result<Storage, StoreError> {
         let _guard = self.save_lock.lock().await;
         let config = self.config();
-        let vault = self.vault();
+        let (storage, values, _) = self.checked_storage(&config, &self.vault(), id, data)?;
+        self.keep_storage(&config, storage, &values).await
+    }
+
+    /// What rclone signs in with to the service of a storage: its type and its options, with the secrets
+    /// typed and those saved. The document is that of a storage about to be saved, and is checked as such.
+    pub fn sign_in_options(&self, id: Option<&str>, data: &Value) -> Result<(String, BTreeMap<String, String>), StoreError> {
+        let (config, vault) = self.config_and_vault();
+        let (storage, values, saved) = self.checked_storage(&config, &vault, id, data)?;
+        let mut options = storage.options;
+        for name in storage.secret_names {
+            let value = values.get(&name).cloned().flatten().or_else(|| saved.get(&name).cloned());
+            if let Some(value) = value {
+                options.insert(name, value);
+            }
+        }
+        Ok((storage.rclone_type, options))
+    }
+
+    /// The storage of a document as it would be saved (id: the one that it changes), the secrets sent with
+    /// it (none for one that stays as it is) and those saved: checked, and nothing written.
+    fn checked_storage(
+        &self,
+        config: &Config,
+        vault: &Vault,
+        id: Option<&str>,
+        data: &Value,
+    ) -> Result<CheckedStorage, StoreError> {
         let old = match id {
             Some(id) => Some(config.storage(id).ok_or_else(StoreError::not_found)?.clone()),
             None => None,
         };
         old.as_ref().map_or(Ok(()), |old| same_as_read(data, old))?;
-        let new_id = id.map_or_else(|| Self::free_id(&config), str::to_string);
+        let new_id = id.map_or_else(|| Self::free_id(config), str::to_string);
         let rclone_type = (data.get("kind").and_then(Value::as_str) == Some("rclone"))
             .then(|| data.get("rclone_type").and_then(Value::as_str).unwrap_or_default());
         let (values, mut problems) = secret_values(data, rclone_type);
@@ -693,11 +720,20 @@ impl Store {
                 }
             }
         }
-        let storage = match storage {
-            Some(storage) if problems.is_empty() => storage,
-            _ => return Err(StoreError::problems(problems)),
-        };
-        let mut next = (*config).clone();
+        match storage {
+            Some(storage) if problems.is_empty() => Ok((storage, values, saved)),
+            _ => Err(StoreError::problems(problems)),
+        }
+    }
+
+    /// Write a storage that was checked, with the secrets sent with it (checked_storage).
+    async fn keep_storage(
+        &self,
+        config: &Config,
+        storage: Storage,
+        values: &BTreeMap<String, Option<String>>,
+    ) -> Result<Storage, StoreError> {
+        let mut next = config.clone();
         match next.storages.iter_mut().find(|s| s.id == storage.id) {
             Some(slot) => *slot = storage.clone(),
             None => next.storages.push(storage.clone()),
@@ -1490,6 +1526,9 @@ fn keep_logins_apart(config: &mut Config, change: &mut Change) {
         config.derive();
     }
 }
+
+/// A storage that was checked, the secrets sent with it (none for one that stays as it is), and those saved.
+type CheckedStorage = (Storage, BTreeMap<String, Option<String>>, BTreeMap<String, String>);
 
 // ---------------------------
 //   secret_values

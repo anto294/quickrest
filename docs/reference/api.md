@@ -171,11 +171,28 @@ back up nothing by themselves: each backup looks at them as it begins, and ends 
 |---|---|---|
 | `POST /api/v1/storages` | A | add a storage |
 | `PUT /api/v1/storages/{storage}`, `DELETE` | A | change, delete it (not while plans use it); in `secrets`, `null` keeps the one saved and `""` removes it; with another server, `null` answers `secret_server_changed` |
+| `POST /api/v1/storages/sign-in` | A | begin to [sign in](#signing-in-to-a-service) to the service of a storage |
+| `GET /api/v1/storages/sign-in/{id}`, `POST`, `DELETE` | A | how it goes; bring the address that the browser came back to (`{"address": …}`); give it up |
 | `POST /api/v1/storages/{storage}/test` | O | test the connection |
 | `GET /api/v1/storages/{storage}/folders?path=` | A | list its folders |
 | `POST /api/v1/storages/{storage}/repository` | A | look at a repository in it (for an import) |
 | `POST /api/v1/certificates` | A | fetch or read a certificate, to trust it ([when it cannot be fetched](#what-a-server-shows)) |
 | `POST /api/v1/host-keys` | A | fetch an SSH server's host key (`host`, `port`) or read pasted ones (`text`), to trust them in an SFTP storage ([when it cannot be fetched](#what-a-server-shows)) |
+
+#### Signing in to a service
+
+A storage on Google Drive, Dropbox and the other services with a sign-in through a browser gets its token so:
+
+1. `POST /api/v1/storages/sign-in` with the document of the storage, as for `POST /api/v1/storages`; for one
+   that is there, its ID in `storage`, and its secrets as `null`. The answer has the `id` of the sign-in, the
+   `address` of the service's page, for a person to open, and `back`, where their browser ends.
+2. `POST /api/v1/storages/sign-in/{id}` with that address, whole. It answers `{"state": "done"}`, or
+   `failed` with a `code` and why. `GET` says the same, `waiting` meanwhile: a browser on the machine of
+   QuickRest ends it by itself.
+3. The storage is saved with the ID in `sign_in`. The token is never told, and is kept for an hour.
+
+One at a time, for half an hour at most: a new one ends the one before. A service that cannot be signed in to
+so answers `sign_in_elsewhere`.
 
 #### What a server shows
 

@@ -4821,3 +4821,170 @@ test("the keyboard goes back to the same choice only, and never takes the place 
     return document.activeElement === document.body;
   })).toBe(true);
 });
+
+/** The sign-ins of the page answered here, as the core would: where one leads, and how it goes, which the
+ * test changes. What was sent is in the lists. */
+async function signInsAnswered(page) {
+  const told = { begun: [], brought: [], ended: [], saved: [], now: { state: "waiting" }, comes: { state: "done" } };
+  await page.route("**/api/v1/storages/sign-in", (route) => {
+    told.begun.push(route.request().postDataJSON());
+    const id = `one-${told.begun.length}`;
+    return route.fulfill({ json: { id, address: `https://accounts.example.com/auth?state=${id}`, back: "http://127.0.0.1:53682/" } });
+  });
+  await page.route("**/api/v1/storages/sign-in/*", (route) => {
+    const method = route.request().method();
+    if (method === "GET") return route.fulfill({ json: told.now });
+    if (method === "DELETE") {
+      told.ended.push(route.request().url().split("/").pop());
+      return route.fulfill({ json: {} });
+    }
+    const { address } = route.request().postDataJSON();
+    told.brought.push(address);
+    if (address.includes("code=")) return route.fulfill({ json: told.comes });
+    const problem = { field: "", code: "sign_in_address", params: { back: "http://127.0.0.1:53682/" } };
+    return route.fulfill({ status: 400, json: { error: "sign_in_address", problems: [problem] } });
+  });
+  // Nothing is saved: what would be is what counts.
+  await page.route(/\/api\/v1\/storages(\/[a-z0-9]{8})?$/, (route) => {
+    told.saved.push(route.request().postDataJSON());
+    return route.fulfill({ status: 400, json: { error: "invalid_config", problems: [] } });
+  });
+  return told;
+}
+
+/** The file that Google gives for an access, as Playwright chooses one. */
+const accessFile = (installed) => ({ name: "client_secret.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(installed)) });
+
+test("a person signs in to Google Drive with an access of their own, on the simple page too", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => (config.settings.ui_mode = "basic"));
+  const told = await signInsAnswered(page);
+  await logIn(page);
+  await page.goto("/#/storages/new");
+  await page.getByRole("button", { name: /Google Drive/ }).click();
+  const part = page.locator(".sign-in");
+  const wrong = part.locator(":scope > .error");
+  // The recommended way is chosen, and each step leads to its page, beside this one.
+  await expect(part.getByRole("radio", { name: /An access of your own/ })).toBeChecked();
+  const google = part.getByRole("link", { name: "Open Google's page" });
+  await expect(google).toHaveAttribute("href", "https://console.cloud.google.com/auth/overview/personal");
+  await expect(google).toHaveAttribute("target", "_blank");
+  await expect(google).toHaveAttribute("rel", "noopener noreferrer");
+  // Nothing begins without an access, and nothing is saved without a sign-in.
+  await part.getByRole("button", { name: "Sign in to Google Drive" }).click();
+  await expect(wrong).toHaveText(/First make the access at Google/);
+  await page.getByRole("button", { name: "Save and test" }).click();
+  await expect(wrong).toHaveText("Sign in first.");
+  expect([told.begun, told.saved]).toEqual([[], []]);
+  // Another file is told as such; the right one gives the ID, the secret and the project.
+  const chooser = part.locator('input[type="file"]');
+  await chooser.setInputFiles(accessFile({ web: { client_id: "a", client_secret: "b" } }));
+  await expect(part.getByRole("status")).toHaveText(/This is not the file/);
+  await chooser.setInputFiles(accessFile({ installed: { client_id: "me.apps.googleusercontent.com", client_secret: "s3cret", project_id: "a-project & more" } }));
+  await expect(part.getByRole("status")).toHaveText("Read: a-project & more");
+  await expect(part.getByRole("link", { name: "Open the Google Drive API" })).toHaveAttribute("href", "https://console.cloud.google.com/apis/library/drive.googleapis.com?project=a-project%20%26%20more");
+  await part.getByRole("button", { name: "Sign in to Google Drive" }).click();
+  const leads = part.getByRole("link", { name: "Open Google Drive", exact: true });
+  await expect(leads).toHaveAttribute("href", "https://accounts.example.com/auth?state=one-1");
+  expect(told.begun[0]).toMatchObject({ kind: "rclone", rclone_type: "drive", options: { client_id: "me.apps.googleusercontent.com", scope: "drive.file", use_trash: "false" }, secrets: { client_secret: "s3cret" } });
+  expect(await overflows(page)).toEqual([]);
+  // To back up what is in the Drive it is to be seen whole: another permission, so another sign-in.
+  await part.getByText("Let it see the whole Drive").click();
+  await expect(leads).toBeHidden();
+  await part.getByRole("button", { name: "Sign in to Google Drive" }).click();
+  await expect(leads).toBeVisible();
+  expect(told.begun[1].options).toMatchObject({ client_id: "me.apps.googleusercontent.com", scope: "drive" });
+  await part.getByText("Let it see the whole Drive").click();
+  await part.getByRole("button", { name: "Sign in to Google Drive" }).click();
+  await expect(leads).toHaveAttribute("href", "https://accounts.example.com/auth?state=one-3");
+  expect(told.begun[2].options.scope).toBe("drive.file");
+  // What is not the address says what it looks like, once, and the sign-in goes on.
+  const address = part.getByRole("textbox", { name: "The address" });
+  await address.fill("https://accounts.example.com/auth?state=one-1");
+  await part.getByRole("button", { name: "Finish" }).click();
+  await expect(wrong).toHaveText(/^This is not the address to bring back: it begins with http:\/\/127\.0\.0\.1:53682\/, and has "code=" in it\.[^(]*$/);
+  await address.fill("http://127.0.0.1:53682/?state=one-1&code=4%2Fabc");
+  await part.getByRole("button", { name: "Finish" }).click();
+  await expect(part.getByText("Signed in. Save the storage to use it.")).toBeVisible();
+  await expect(wrong).toHaveText("");
+  expect(told.brought[1]).toBe("http://127.0.0.1:53682/?state=one-1&code=4%2Fabc");
+  // The storage is saved with the sign-in, not with a token: the page never has one.
+  await page.getByRole("button", { name: "Save and test" }).click();
+  await expect.poll(() => told.saved.length).toBe(1);
+  expect(told.saved[0]).toMatchObject({ sign_in: "one-3", options: { scope: "drive.file" }, secrets: { client_secret: "s3cret" } });
+  expect(told.saved[0].secrets).not.toHaveProperty("token");
+  // With another access it is to be done again.
+  await part.getByRole("radio", { name: /The access that rclone shares/ }).check();
+  await expect(part.getByText("Signed in.")).toBeHidden();
+  expect(told.ended).toContain("one-3");
+  await part.getByRole("button", { name: "Sign in to Google Drive" }).click();
+  await expect(leads).toBeVisible();
+  expect(told.begun[3].options.scope).toBe("drive");
+  expect(told.begun[3].options).not.toHaveProperty("client_id");
+  expect(told.begun[3].secrets).not.toHaveProperty("client_secret");
+});
+
+test("a sign-in ends by itself in a browser on the same machine, or says why it did not", async ({ page }) => {
+  const told = await signInsAnswered(page);
+  await logIn(page);
+  await page.goto("/#/storages/new");
+  await page.getByRole("button", { name: /^Dropbox/ }).click();
+  const part = page.locator(".sign-in");
+  const wrong = part.locator(":scope > .error");
+  // Nothing to prepare for the other services: only the sign-in.
+  await expect(part.getByRole("radio")).toHaveCount(0);
+  await part.getByRole("button", { name: "Sign in to Dropbox" }).click();
+  await expect(part.getByRole("link", { name: "Open Dropbox" })).toBeVisible();
+  told.now = { state: "failed", code: "sign_in_refused", params: { text: "access_denied" } };
+  await expect(wrong).toHaveText(/The access was not approved/);
+  told.now = { state: "waiting" };
+  await part.getByRole("button", { name: "Sign in to Dropbox" }).click();
+  await expect(wrong).toHaveText("");
+  told.now = { state: "done" };
+  await expect(part.getByText("Signed in. Save the storage to use it.")).toBeVisible();
+  // Given up with its form: the one under way is left to end by itself, and is asked for no more.
+  told.now = { state: "waiting" };
+});
+
+test("a storage that was signed in to keeps its sign-in, and can have another", async ({ page }) => {
+  const drive = { id: "drive000", name: "My Drive", kind: "rclone", rclone_type: "drive", location: "", options: { client_id: "me", scope: "drive.file" }, secret_set: ["client_secret", "token"], max_concurrent: 2, rev: "r1" };
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "basic";
+    config.storages.push({ ...config.storages[0], ...drive });
+  });
+  const told = await signInsAnswered(page);
+  await logIn(page);
+  await page.goto("/#/storages");
+  await page.locator(".card", { hasText: "My Drive" }).getByRole("button", { name: "Edit" }).click();
+  const part = page.locator(".sign-in");
+  const wrong = part.locator(":scope > .error");
+  await expect(part.getByText("Signed in", { exact: true })).toBeVisible();
+  // Saved as it is, the token and the secret stay, and so does the permission.
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => told.saved.length).toBe(1);
+  expect(told.saved[0]).toMatchObject({ options: { client_id: "me", scope: "drive.file" }, secrets: { client_secret: null, token: null } });
+  expect(told.saved[0]).not.toHaveProperty("sign_in");
+  // Again, with the secret that the core has.
+  await part.getByRole("button", { name: "Sign in again" }).click();
+  await expect(part.getByRole("textbox", { name: "The address" })).toBeVisible();
+  expect(told.begun[0]).toMatchObject({ storage: "drive000", secrets: { client_secret: null } });
+  // With another access the token there is of no use, and the whole Drive is asked for: the files made with the
+  // one before would not be seen.
+  await part.getByRole("button", { name: "Cancel" }).click();
+  await part.getByRole("textbox", { name: "Client ID" }).fill("another");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(wrong).toHaveText("Sign in first.");
+  await part.getByRole("button", { name: "Sign in to Google Drive" }).click();
+  await expect.poll(() => told.begun.length).toBe(2);
+  expect(told.begun[1].options).toMatchObject({ client_id: "another", scope: "drive" });
+});
+
+test("what a cloud cannot do without is on the simple page", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => (config.settings.ui_mode = "basic"));
+  await logIn(page);
+  for (const [name, fields] of [[/^Microsoft OneDrive/, ["token", "drive id", "drive type"]], [/^Google Cloud Storage/, ["service account credentials"]], [/^Zoho/, ["token"]]]) {
+    await page.goto("/#/storages/new");
+    await page.getByRole("button", { name }).first().click();
+    for (const field of fields) await expect(page.getByLabel(field, { exact: true })).toBeVisible();
+    await page.goto("/#/storages");
+  }
+});

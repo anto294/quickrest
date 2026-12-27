@@ -112,7 +112,7 @@ pub struct RcloneError {
 // ---------------------------
 impl RcloneError {
     /// An error with a code.
-    fn new(text: impl Into<String>, code: &'static str) -> Self {
+    pub(crate) fn new(text: impl Into<String>, code: &'static str) -> Self {
         Self {
             text: text.into(),
             code,
@@ -276,6 +276,28 @@ fn sftp_code(text: &str) -> Option<&'static str> {
 }
 
 // ---------------------------
+//   access_code
+// ---------------------------
+/// The page's code for a service that a person signed in to (signin.rs) and that lets rclone in no more,
+/// None when it says something else: sign_in_again (the token was withdrawn, or it ended, or there is none),
+/// drive_api_off (the project of a Google access has the Drive API off).
+pub fn access_code(text: &str) -> Option<&'static str> {
+    let ended = [
+        "couldn't fetch token: invalid_grant",
+        "maybe token expired?",
+        "empty token found",
+    ];
+    let off = ["API has not been used in project", "accessNotConfigured"];
+    if ended.iter().any(|part| text.contains(part)) {
+        Some("sign_in_again")
+    } else if off.iter().any(|part| text.contains(part)) {
+        Some("drive_api_off")
+    } else {
+        None
+    }
+}
+
+// ---------------------------
 //   Rclone impl
 // ---------------------------
 impl Rclone {
@@ -343,13 +365,14 @@ impl Rclone {
         self.run_with(args, stdin, &[]).await
     }
 
-    /// Run rclone with more environment variables: its exit code, stdout and stderr.
-    async fn run_with(
+    /// Start rclone in a session of its own, with more environment variables (an empty one takes the variable
+    /// away), its output to be read by the caller; what goes to stdin is written beside.
+    pub(crate) fn start(
         &self,
         args: &[&str],
-        stdin: Option<&[u8]>,
+        stdin: Option<Vec<u8>>,
         more_env: &[(&str, &str)],
-    ) -> Result<(i32, String, String), RcloneError> {
+    ) -> Result<Running, RcloneError> {
         let mut command = Command::new(&self.binary);
         command
             .args(&self.prefix)
@@ -373,15 +396,26 @@ impl Rclone {
                 .spawn()
                 .map_err(|err| RcloneError::new(format!("cannot run rclone: {err}"), "rclone_missing"))?,
         );
-        let input = running.child().stdin.take();
+        if let (Some(mut pipe), Some(data)) = (running.child().stdin.take(), stdin) {
+            tokio::spawn(async move {
+                let _ = pipe.write_all(&data).await;
+            });
+        }
+        Ok(running)
+    }
+
+    /// Run rclone with more environment variables: its exit code, stdout and stderr.
+    async fn run_with(
+        &self,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        more_env: &[(&str, &str)],
+    ) -> Result<(i32, String, String), RcloneError> {
+        let mut running = self.start(args, stdin.map(<[u8]>::to_vec), more_env)?;
         let stdout = running.child().stdout.take().expect("piped");
         let stderr = running.child().stderr.take().expect("piped");
         let limit = usize::try_from(OUTPUT_LIMIT).unwrap_or(usize::MAX);
         let work = async {
-            if let (Some(mut pipe), Some(data)) = (input, stdin) {
-                let _ = pipe.write_all(data).await;
-                drop(pipe);
-            }
             let (out, err) = tokio::join!(
                 crate::procs::read_start(stdout, limit),
                 crate::procs::read_start(stderr, limit)
@@ -551,8 +585,13 @@ impl Rclone {
                 .lines()
                 .last()
                 .map_or_else(|| format!("rclone exited with code {code}"), str::to_string);
-            let sftp = if remote.kind == "sftp" { sftp_code(&last) } else { None };
-            let (code, params) = match (sftp, connection_code(&last)) {
+            // Google's answer goes on for some lines.
+            let known = if remote.kind == "sftp" {
+                sftp_code(&last)
+            } else {
+                access_code(&err)
+            };
+            let (code, params) = match (known, connection_code(&last)) {
                 (Some(code), _) => (code, Value::Null),
                 (None, Some((code, address))) => (code, json!({"address": address})),
                 (None, None) => ("rclone_failed", Value::Null),
@@ -843,6 +882,23 @@ pub mod tests {
             Some("storage_auth")
         );
         assert_eq!(sftp_code("dial tcp 192.168.1.5:22: connect: connection refused"), None);
+    }
+
+    /// A sign-in that is over, and an access of Google's half made, say so: as rclone 1.76 and Google word them.
+    #[test]
+    fn accesses_that_ended_have_codes_of_their_own() {
+        for text in [
+            "couldn't find root directory ID: Get \"https://www.googleapis.com/drive/v3/files/root\": couldn't fetch token: invalid_grant: maybe token expired? - try refreshing with \"rclone config reconnect g:\"",
+            "failed to configure Dropbox: empty token found - please run \"rclone config reconnect d:\"",
+        ] {
+            assert_eq!(access_code(text), Some("sign_in_again"), "{text}");
+        }
+        let off = "googleapi: Error 403: Google Drive API has not been used in project 1 before or it is disabled.\nDetails:\n[]\n, accessNotConfigured";
+        assert_eq!(access_code(off), Some("drive_api_off"));
+        assert_eq!(
+            access_code("googleapi: Error 403: Rate Limit Exceeded, rateLimitExceeded"),
+            None
+        );
     }
 
     /// What goes wrong at the proxy is told of the proxy, with its address, and not of the storage.

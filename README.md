@@ -43,7 +43,8 @@ or in [docs/](docs/README.md). The copy of each release is kept at
   (install script, container, `.deb`, `.rpm`, Arch, package repository).
 - **Storages**: local folders, USB disks, REST servers and every rclone backend (SFTP, S3, B2,
   Azure, Google Cloud Storage, Swift, WebDAV, SMB, cloud drives…), set up with a guided flow.
-  A **green dot** marks what was tested successfully. → [Storages](docs/guide/storages.md)
+  A **green dot** marks what was tested successfully. → [Storages](docs/guide/storages.md),
+  [Google Drive and other cloud drives](docs/guide/cloud-drives.md)
 - **Plans** at a glance, each with **its own restic repository**: what, where, when, how long
   to keep, with interactive schedules, visual retention, maintenance, and copies to other
   storages (3-2-1). → [Plans](docs/guide/plans.md), [Schedules and retention](docs/guide/schedules-and-retention.md)

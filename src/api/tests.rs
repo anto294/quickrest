@@ -110,6 +110,7 @@ async fn start_on(store: Store, dir: &FsPath, peers: Option<Vec<u32>>, protect: 
         disks,
         containers,
         turns: Turns::default(),
+        sign_ins: crate::signin::SignIns::default(),
     });
     let socket = dir.join("core.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -5677,4 +5678,131 @@ async fn containers_are_told() {
         (status, &problem["field"], &problem["code"]),
         (400, &json!("containers"), &json!("container_invalid"))
     );
+}
+
+/// A person signs in to the service of a storage from the page: the token is taken by the storage when it is
+/// saved, and is never told; and signs in again to one that is there, with the secret it has.
+#[tokio::test]
+async fn somebody_signs_in_to_a_storage() {
+    use crate::signin::tests::back_with;
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = core.socket.as_path();
+    let begin = "/api/v1/storages/sign-in";
+    let mut drive = json!({"name": "Drive", "kind": "rclone", "rclone_type": "drive",
+        "options": {"client_id": "me", "scope": "drive.file"}, "secrets": {"client_secret": "s3cret"}});
+    // As a storage that is saved: what is wrong is told of its field. And only where the page can.
+    let mut wrong = drive.clone();
+    wrong["options"]["config_dir"] = json!("/etc");
+    let (status, _, body) = call(socket, "POST", begin, &[], &wrong.to_string()).await;
+    assert_eq!(
+        (status, parsed(&body)["problems"][0]["field"].clone()),
+        (400, json!("options.config_dir"))
+    );
+    let other = json!({"name": "S", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "nas.lan"}});
+    let (status, _, body) = call(socket, "POST", begin, &[], &other.to_string()).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("sign_in_elsewhere")));
+    let mut busy = drive.clone();
+    busy["options"]["client_id"] = json!("busy");
+    let (status, _, body) = call(socket, "POST", begin, &[], &busy.to_string()).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (502, json!("sign_in_busy")));
+
+    let (status, _, body) = call(socket, "POST", begin, &[], &drive.to_string()).await;
+    let one = parsed(&body);
+    assert_eq!(status, 200, "{one}");
+    let mine = format!("{begin}/{}", one["id"].as_str().unwrap());
+    let (address, back) = (one["address"].as_str().unwrap(), one["back"].as_str().unwrap());
+    assert!(!one.to_string().contains("s3cret"));
+    let look = async || parsed(&call(socket, "GET", &mine, &[], "").await.2);
+    assert_eq!(look().await, json!({"state": "waiting"}));
+    // Not saved before it is done, nor with one that is not there.
+    for (id, code) in [(one["id"].clone(), "sign_in_waiting"), (json!("another"), "sign_in_over")] {
+        drive["sign_in"] = id;
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &drive.to_string()).await;
+        let problem = &parsed(&body)["problems"][0];
+        assert_eq!(
+            (status, &problem["field"], &problem["code"]),
+            (400, &json!("sign_in"), &json!(code))
+        );
+    }
+    let answer = |address: &str| json!({"address": address}).to_string();
+    let (status, _, body) = call(socket, "POST", &mine, &[], &answer("http://127.0.0.1/")).await;
+    let problem = &parsed(&body)["problems"][0];
+    assert_eq!(
+        (status, &problem["code"], &problem["params"]["back"]),
+        (400, &json!("sign_in_address"), &json!(back))
+    );
+    let (status, _, body) = call(socket, "POST", &mine, &[], &answer(&back_with(address, back, "code=abc"))).await;
+    assert_eq!((status, parsed(&body)), (200, json!({"state": "done"})));
+    assert_eq!(look().await, json!({"state": "done"}));
+    // With another client the token would be of no use.
+    drive["sign_in"] = one["id"].clone();
+    let mut changed = drive.clone();
+    changed["options"]["client_id"] = json!("other");
+    let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &changed.to_string()).await;
+    assert_eq!(
+        (status, parsed(&body)["problems"][0]["code"].clone()),
+        (400, json!("sign_in_changed"))
+    );
+    // Refused for something else, it can be sent again.
+    let mut nameless = drive.clone();
+    nameless["name"] = json!("");
+    assert_eq!(
+        call(socket, "POST", "/api/v1/storages", &[], &nameless.to_string()).await.0,
+        400
+    );
+    let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &drive.to_string()).await;
+    let saved = parsed(&body);
+    assert_eq!(status, 201, "{saved}");
+    assert_eq!(saved["storage"]["secret_names"], json!(["client_secret", "token"]));
+    assert!(!saved.to_string().contains("at-abc") && saved["storage"].get("sign_in").is_none());
+    let conf = || std::fs::read_to_string(&core.parts.store.rclone.conf).unwrap();
+    assert!(conf().contains("at-abc") && conf().contains("rt-me"), "{}", conf());
+    // Taken once.
+    assert_eq!(call(socket, "GET", &mine, &[], "").await.0, 404);
+    let logged = |words: &str| core.parts.logs.since(0).iter().any(|line| line.text.contains(words));
+    assert!(logged("Drive: somebody signed in to it from the page"));
+    assert!(!logged("abc") && !logged("s3cret"));
+
+    // Again, to the one that is there: its secret is not typed.
+    let id = saved["storage"]["id"].as_str().unwrap();
+    drive["secrets"] = json!({"client_secret": null, "token": null});
+    drive.as_object_mut().unwrap().remove("sign_in");
+    let mut asked = drive.clone();
+    asked["storage"] = json!(id);
+    let one = parsed(&call(socket, "POST", begin, &[], &asked.to_string()).await.2);
+    let mine = format!("{begin}/{}", one["id"].as_str().unwrap());
+    let there = back_with(one["address"].as_str().unwrap(), one["back"].as_str().unwrap(), "code=second");
+    assert_eq!(
+        parsed(&call(socket, "POST", &mine, &[], &answer(&there)).await.2)["state"],
+        "done"
+    );
+    drive["sign_in"] = one["id"].clone();
+    let place = format!("/api/v1/storages/{id}");
+    assert_eq!(call(socket, "PUT", &place, &[], &drive.to_string()).await.0, 200);
+    assert!(conf().contains("at-second") && !conf().contains("at-abc"), "{}", conf());
+    // Given up.
+    let one = parsed(&call(socket, "POST", begin, &[], &asked.to_string()).await.2);
+    let mine = format!("{begin}/{}", one["id"].as_str().unwrap());
+    assert_eq!(call(socket, "DELETE", &mine, &[], "").await.0, 200);
+    let (status, _, body) = call(socket, "POST", &mine, &[], &answer(&there)).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (404, json!("sign_in_over")));
+    // What a service sets beside the token is an option of the storage.
+    let mut cloud = json!({"name": "Cloud", "kind": "rclone", "rclone_type": "pcloud", "options": {}});
+    let one = parsed(&call(socket, "POST", begin, &[], &cloud.to_string()).await.2);
+    let mine_too = format!("{begin}/{}", one["id"].as_str().unwrap());
+    let there = back_with(one["address"].as_str().unwrap(), one["back"].as_str().unwrap(), "code=1");
+    assert_eq!(
+        parsed(&call(socket, "POST", &mine_too, &[], &answer(&there)).await.2)["state"],
+        "done"
+    );
+    cloud["sign_in"] = one["id"].clone();
+    let saved = parsed(&call(socket, "POST", "/api/v1/storages", &[], &cloud.to_string()).await.2);
+    assert_eq!(saved["storage"]["options"], json!({"hostname": "eapi.pcloud.com"}), "{saved}");
+    // For who manages the storages alone.
+    let viewer = [("x-quickrest-roles", "viewer,operator,restorer")];
+    for method in ["GET", "POST", "DELETE"] {
+        assert_eq!(call(socket, method, &mine, &viewer, "{}").await.0, 403, "{method}");
+    }
+    assert_eq!(call(socket, "POST", begin, &viewer, &asked.to_string()).await.0, 403);
 }

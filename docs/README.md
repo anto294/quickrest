@@ -19,6 +19,7 @@ and why, read [Concepts](getting-started/concepts.md), then
 | Page | What it covers |
 |---|---|
 | [Storages](guide/storages.md) | every kind, testing, limits and bandwidth windows, Wake-on-LAN, certificates, append-only storages, USB disks, how fit each backend is |
+| [Google Drive and other cloud drives](guide/cloud-drives.md) | signing in with a browser, step by step: Google Drive, Dropbox, Box, pCloud, OneDrive |
 | [Plans](guide/plans.md) | the plan editor step by step, sources and filters, dry run, maintenance, advanced options, copies, the plan's page, the restic console, importing a repository |
 | [Schedules and retention](guide/schedules-and-retention.md) | the schedule picker, cron syntax, time zones, queues and limits, retention presets and counts, prune |
 | [Databases, snapshots, hooks](guide/databases-snapshots-hooks.md) | PostgreSQL, MySQL and MariaDB dumps; ZFS and btrfs snapshots; hook programs |

@@ -6,6 +6,13 @@ takes them). "config create NAME jottacloud ... config_login_token=T --config FI
 the section a Jottacloud sign-in leaves; a token starting with "bad" is refused, and the
 command line must not hold the token.
 
+"authorize" signs in as rclone does: it listens on a port of this machine (any that is free), names
+its address, leads from there to the page of the service (auth_url, or accounts.example.com), and
+prints the token once the browser is back with a code. The code "bad" is refused, as is a client whose
+secret is "wrong", and the client "me" without one; the client "busy" finds the port taken, "silent" says nothing, "lost" names a page
+that is not one, and "plain" one that is not encrypted. The secret must not be in the command line, and a
+token that is there already must not be sent.
+
 FAKE_RCLONE_FAIL=1 makes lsjson fail; so does a remote that is missing, or whose name or host starts with "bad".
 A host starting with "noanswer", "refused" or "nohost" fails to connect as Go words it: no answer
 (only with a --contimeout of less than a minute, as the test of a storage gives; without one the
@@ -18,12 +25,16 @@ new or changed, deletes what is gone), writing JSON log lines with "stats" on st
 does with --use-json-log. A missing source folder, or a remote as lsjson refuses, fails (exit 3).
 """
 
+import base64
 import configparser
 import filecmp
+import http.server
 import json
 import os
 import shutil
 import sys
+import time
+import urllib.parse
 
 
 def log(level, msg, **extra):
@@ -89,10 +100,79 @@ def sync(args):
     log("notice", "stats", stats={"bytes": moved, "totalBytes": moved, "transfers": moved, "totalTransfers": moved, "deletes": 0, "eta": None})
 
 
+def note(text):
+    """A line of rclone's log."""
+    print(f"2026/01/01 00:00:00 NOTICE: {text}", file=sys.stderr, flush=True)
+
+
+def authorize(args):
+    """Sign in to a service: args are its type and the options, base64 of their JSON."""
+    kind, given = args[0], json.loads(base64.b64decode(args[1] + "=" * (-len(args[1]) % 4)))
+    client, back = given.get("client_id", "shared"), {}
+    if given.get("client_secret") and given["client_secret"] in " ".join(sys.argv):
+        sys.exit("the client's secret is on the command line")
+    if "token" in given:
+        sys.exit("the token of before was sent")
+    if "--config=/dev/null" not in sys.argv:
+        sys.exit("it would read rclone.conf, and ask for its password")
+    if client == "busy":
+        note("Fatal error: failed to start auth webserver: listen tcp 127.0.0.1:53682: bind: address already in use")
+        sys.exit(1)
+    if client == "silent":
+        time.sleep(60)
+    state = base64.urlsafe_b64encode(os.urandom(9)).decode()
+
+    class Browser(http.server.BaseHTTPRequestHandler):
+        """What the browser asks for on this machine."""
+
+        def log_message(self, *_args):
+            """Nothing."""
+
+        def do_GET(self):
+            """/auth leads to the service; any other brings back what it said."""
+            asked = urllib.parse.urlsplit(self.path)
+            here = f"http://127.0.0.1:{self.server.server_port}/"
+            if asked.path == "/auth":
+                page = given.get("auth_url", f"http{'' if client == 'plain' else 's'}://accounts.example.com/auth")
+                query = {"client_id": client, "scope": given.get("scope", ""), "redirect_uri": here, "state": state}
+                self.send_response(307)
+                self.send_header("Location", "nowhere" if client == "lost" else f"{page}?{urllib.parse.urlencode(query)}")
+            else:
+                back.update(urllib.parse.parse_qsl(asked.query))
+                self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Browser)
+    note('Make sure your Redirect URL is set to "http://127.0.0.1:53682/" in your custom config.')
+    note(f"Please go to the following link: http://127.0.0.1:{server.server_port}/auth?state={state}")
+    note("Log in and authorize rclone for access")
+    note("Waiting for code...")
+    while not back:
+        server.handle_request()
+    if back.get("state") != state or "code" not in back:
+        why = "No code returned by remote server: " + back.get("error", "") if back.get("state") == state else "Expecting another state"
+        note(f"Fatal error: failed to get token: Error: Auth Error\nCode: \nDescription: {why}\nHelp: ")
+        sys.exit(1)
+    secret = given.get("client_secret", "wrong" if client == "me" else "")
+    refused = "invalid_client" if secret == "wrong" else "invalid_grant" if back["code"] == "bad" else None
+    if refused:
+        note(f'Fatal error: failed to get token: oauth2: "{refused}" "Not that one."')
+        sys.exit(1)
+    token = json.dumps({"access_token": "at-" + back["code"], "refresh_token": "rt-" + client, "expiry": "2026-01-01T01:00:00Z"})
+    found = json.dumps({"token": token, **({"hostname": "eapi.pcloud.com"} if kind == "pcloud" else {})})
+    print("Paste the following into your remote machine --->")
+    print(base64.b64encode(found.encode()).decode().rstrip("="))
+    print("<---End paste")
+
+
 def main():
     args = sys.argv[1:]
     if os.environ.get("QR_ARGS_STDIN") == "1":
         args += [a for a in sys.stdin.read().split("\0") if a]
+    if args[:1] == ["authorize"]:
+        authorize([arg for arg in args[1:] if not arg.startswith("-")])
+        return
     if args[:2] == ["config", "create"]:
         if any(a.startswith("config_login_token=") for a in sys.argv[1:]):
             print("the login token is on the command line", file=sys.stderr)

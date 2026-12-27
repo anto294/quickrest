@@ -42,9 +42,9 @@ form or the API sends.
      user `anonymous`, QuickRest then sends `anonymous@`, as FTP programs do.
 4. **Save and test.**
 
-Services that sign in through a browser (Google Drive, OneDrive, Dropbox, Box…) need a token:
-on any computer with a browser run `rclone authorize "<type>"` and paste the token it prints
-into the token field. Jottacloud signs in with a personal login token from its security
+Services that sign in through a browser (Google Drive, Dropbox, Box, pCloud…) are signed in to
+from the form, with nothing to install: [Google Drive and other cloud drives](cloud-drives.md)
+has it step by step. Jottacloud signs in with a personal login token from its security
 settings: QuickRest uses it once and keeps only the access it gets.
 
 ### Changing a saved password
@@ -314,6 +314,7 @@ A storage's **grade** is a judgement of the backend for restic repositories (con
 | Kind | When | What |
 |---|---|---|
 | Local folder (`local`) | 2026-12-11 | backup, restore, check, prune, find, diff |
+| Google Drive (`drive`) | 2026-12-27 | sign-in from the page with an access of one's own, backup, restore, check, restore test, prune |
 | Jottacloud (`jottacloud`) | 2026-12-11 | backup |
 
 Every other kind has not been tried with QuickRest yet. A report of a kind that works (or does not) is welcome.

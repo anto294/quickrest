@@ -282,6 +282,7 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
         disks,
         containers,
         turns: crate::api::Turns::default(),
+        sign_ins: crate::signin::SignIns::default(),
     });
 
     let mut user = privsep::web_user(env_text(env, "WEBUI_USER"), &log);
@@ -542,6 +543,7 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
     let _ = declared.await;
     let _ = disks.await;
     parts.engine.stop().await;
+    parts.sign_ins.stop().await;
     parts.notifier.stop().await;
     if let Some((task, audit)) = server {
         let _ = task.await;
@@ -731,6 +733,7 @@ mod tests {
         assert!(codes.contains(&"snapshots_protected".to_string()));
         assert!(!codes.contains(&"restic_missing".to_string()), "{codes:?}");
         let stop = CancellationToken::new();
+        let parts = std::sync::Arc::clone(&core.parts);
         let task = tokio::spawn(serve(core, stop.clone()));
         for _ in 0..100 {
             if socket.exists() {
@@ -749,6 +752,11 @@ mod tests {
         let admin = [("x-quickrest-roles", "admin"), ("x-quickrest-reauth", "1")];
         let (status, ..) = api::tests::call(&commands, "POST", "/api/v1/key/reveal", &admin, "{}").await;
         assert_eq!(status, 403);
+        // Somebody is signing in to a storage: rclone listens for their browser, and stops with the core.
+        let begun = parts.sign_ins.begin(&parts.rclone, "drive", &BTreeMap::new()).await;
+        let listens = begun.unwrap().back();
+        let listens = listens.trim_start_matches("http://").trim_end_matches('/');
+        assert!(std::net::TcpStream::connect(listens).is_ok());
         stop.cancel();
         tokio::time::timeout(std::time::Duration::from_secs(20), task)
             .await
@@ -756,6 +764,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!socket.exists() && !commands.exists());
+        assert!(std::net::TcpStream::connect(listens).is_err());
         let lines: Vec<String> = logs.since(0).into_iter().map(|l| l.text).collect();
         assert!(lines.iter().any(|l| l.contains("core started")), "{lines:?}");
         let moved = "Storage \"Rest\": the login it showed, in an address or in an option, is kept among its secrets now";

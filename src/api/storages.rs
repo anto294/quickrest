@@ -1,5 +1,6 @@
-//! The storages: their tests, saving and deleting them, signing in to a provider,
-//! their certificates, the repositories already in them and their folders.
+//! The storages: their tests, saving and deleting them, signing in to a provider (a login token,
+//! or a person through a browser), their certificates, the repositories already in them and
+//! their folders.
 
 use super::{
     App, Arc, Bytes, CONFIG_TAG, CancellationToken, FOLDER_LIMIT, Failure, HashMap, ID, IntoResponse, JOTTACLOUD, Json,
@@ -11,6 +12,7 @@ use super::{
 use crate::engine::ahead::made_at;
 use crate::proxy;
 use crate::reach::{self, Server};
+use crate::signin::{Outcome, SignIn};
 
 /// The codes of a server that cannot be reached, straight or through a proxy.
 const UNREACHED: [&str; 6] = [
@@ -220,6 +222,16 @@ pub(super) async fn write_storage(app: &App, id: Option<&str>, body: &Bytes) -> 
         Ok(data) => data,
         Err(response) => return response,
     };
+    let (data, signed_in) = match signed_in(&app.parts, data) {
+        Ok(found) => found,
+        Err(code) => {
+            return error_with(
+                400,
+                "invalid_config",
+                &json!([{"field": "sign_in", "code": code, "params": {}}]),
+            );
+        }
+    };
     // A disk's storage is where the disk is mounted: a folder inside that place would
     // count as not mounted for ever. Said now, with where the disk is.
     let text = |name: &str| data.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
@@ -242,6 +254,11 @@ pub(super) async fn write_storage(app: &App, id: Option<&str>, body: &Bytes) -> 
         Ok(storage) => storage,
         Err(err) => return store_error(&app.parts, err),
     };
+    if let Some(one) = signed_in {
+        app.parts.sign_ins.forget(&one);
+        let told = format!("{}: somebody signed in to it from the page", storage.name);
+        app.parts.logs.add(SOURCE_RCLONE, &told);
+    }
     let tested = storage_saved(&app.parts, &storage).await;
     let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
     (status, Json(json!({"storage": storage, "tested": tested}))).into_response()
@@ -314,6 +331,133 @@ pub(super) async fn sign_in(parts: &Parts, mut data: Value) -> Result<Value, Res
             ))
         }
     }
+}
+
+// ---------------------------
+//   signed_in
+// ---------------------------
+/// A storage sent with the ID of a sign-in from the page (sign_in): with the token that waits for it, and
+/// what goes with that; and the ID, to forget it once saved.
+fn signed_in(parts: &Parts, mut data: Value) -> Result<(Value, Option<String>), &'static str> {
+    let Some(id) = data.as_object_mut().and_then(|storage| storage.remove("sign_in")) else {
+        return Ok((data, None));
+    };
+    let one = id.as_str().and_then(|id| parts.sign_ins.find(id)).ok_or("sign_in_over")?;
+    let kind = data
+        .get("rclone_type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let provider = crate::providers::find(&kind).ok_or("sign_in_changed")?;
+    let sent = data.get("options").and_then(Value::as_object);
+    let sent = sent.into_iter().flatten();
+    let options = sent.filter_map(|(name, value)| Some((name.clone(), value.as_str()?.trim().to_string())));
+    for (name, value) in one.options(&kind, &options.collect())? {
+        let place = match provider.options.get(&name) {
+            Some(option) if option.secret => "secrets",
+            Some(_) => "options",
+            None => continue,
+        };
+        if !data.get(place).is_some_and(Value::is_object) {
+            data[place] = json!({});
+        }
+        data[place][name] = Value::String(value);
+    }
+    Ok((data, Some(one.id.clone())))
+}
+
+// ---------------------------
+//   post_sign_in
+// ---------------------------
+/// Begin to sign in to the service of a storage (the document that would be saved; "storage" is the ID of the
+/// one it changes): the page of the service to open, and where the browser comes back to.
+pub(super) async fn post_sign_in(State(app): State<App>, body: Bytes) -> Response {
+    let parts = &app.parts;
+    let mut data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let storage = data.as_object_mut().and_then(|data| data.remove("storage"));
+    let id = storage.as_ref().and_then(Value::as_str);
+    let (kind, options) = match parts.store.sign_in_options(id, &data) {
+        Ok(found) => found,
+        Err(err) => return store_error(parts, err),
+    };
+    let Some(provider) = crate::providers::find(&kind).filter(|provider| provider.sign_in) else {
+        return error(400, "sign_in_elsewhere");
+    };
+    match parts.sign_ins.begin(&parts.rclone, &kind, &options).await {
+        Ok(one) => Json(json!({"id": one.id, "address": one.address, "back": one.back()})).into_response(),
+        Err(err) => {
+            let secrets = options.iter().filter(|(name, _)| provider.secrets().contains(&name.as_str()));
+            let text = Redactor::new(secrets.map(|(_, value)| value)).apply(&err.text);
+            parts
+                .logs
+                .add(SOURCE_RCLONE, &format!("ERROR: sign-in to {kind} failed: {text}"));
+            let problem = json!([{"field": "", "code": err.code, "params": {"text": text}}]);
+            error_with(502, err.code, &problem)
+        }
+    }
+}
+
+// ---------------------------
+//   the_sign_in
+// ---------------------------
+/// The sign-in with an ID, or the answer that it is over.
+fn the_sign_in(parts: &Parts, id: &str) -> Result<Arc<SignIn>, Response> {
+    parts.sign_ins.find(id).ok_or_else(|| error(404, "sign_in_over"))
+}
+
+// ---------------------------
+//   get_sign_in
+// ---------------------------
+/// How a sign-in goes: a browser on this very machine ends it by itself.
+pub(super) async fn get_sign_in(State(app): State<App>, Path(id): Path<String>) -> Response {
+    match the_sign_in(&app.parts, &id) {
+        Ok(one) => Json(one.now().shown()).into_response(),
+        Err(over) => over,
+    }
+}
+
+// ---------------------------
+//   post_sign_in_answer
+// ---------------------------
+/// The address that the browser came back to ("address"), and what came of it.
+pub(super) async fn post_sign_in_answer(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
+    let data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let one = match the_sign_in(&app.parts, &id) {
+        Ok(one) => one,
+        Err(over) => return over,
+    };
+    let pasted = data.get("address").and_then(Value::as_str).unwrap_or_default();
+    match one.answer(pasted).await {
+        Ok(outcome) => {
+            if let Outcome::Failed(code, text) = &outcome {
+                app.parts.logs.add(
+                    SOURCE_RCLONE,
+                    &format!("ERROR: a sign-in from the page failed: {code} {text}"),
+                );
+            }
+            Json(outcome.shown()).into_response()
+        }
+        Err(code) => error_with(
+            400,
+            code,
+            &json!([{"field": "", "code": code, "params": {"back": one.back()}}]),
+        ),
+    }
+}
+
+// ---------------------------
+//   delete_sign_in
+// ---------------------------
+/// Give up a sign-in.
+pub(super) async fn delete_sign_in(State(app): State<App>, Path(id): Path<String>) -> Response {
+    app.parts.sign_ins.forget(&id);
+    Json(json!({})).into_response()
 }
 
 // ---------------------------

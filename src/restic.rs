@@ -147,8 +147,8 @@ static ASK_RESTIC: LazyLock<Regex> = LazyLock::new(|| {
 // ---------------------------
 //   code_of
 // ---------------------------
-/// The page's code for a run of restic that failed: by its exit code, else by what it said (SAID, or that
-/// there was no room left); default for anything else.
+/// The page's code for a run of restic that failed: by its exit code, else by what it said (SAID, that
+/// there was no room left, or that a service lets it in no more); default for anything else.
 pub fn code_of(exit_code: i32, said: &str, default: &str) -> String {
     match exit_code {
         EXIT_NO_REPO => "repo_missing",
@@ -159,6 +159,7 @@ pub fn code_of(exit_code: i32, said: &str, default: &str) -> String {
             let gone = || NO_SNAPSHOT.is_match(said).then_some("snapshot_unknown");
             let lacks = || NO_FOLDER.is_match(said).then_some("restore_nothing");
             let codes = no_room(said).or_else(known).or_else(gone).or_else(lacks);
+            let codes = codes.or_else(|| crate::rclone::access_code(said));
             codes.unwrap_or(default)
         }
     }
@@ -1519,6 +1520,8 @@ pub mod tests {
         ] {
             assert_eq!(code_of(1, &format!("{words}\nFatal: There were 1 errors"), "x"), "in_the_way");
         }
+        let ended = "rclone: couldn't fetch token: invalid_grant: maybe token expired?\nFatal: unable to open repository";
+        assert_eq!(code_of(1, ended, "x"), "sign_in_again");
         assert_eq!(snapshot_id(Some("latest")).as_deref(), Some("latest"));
         assert_eq!(snapshot_id(Some("abc")), None);
         assert_eq!(snapshot_id(Some("--x")), None);

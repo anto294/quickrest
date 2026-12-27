@@ -194,6 +194,27 @@ PRESETS = {
     # Jottacloud keeps deleted files in its trash, where they still count against the
     # quota: restic's prune would free nothing.
     "jottacloud": {"hard_delete": "true"},
+    # So does Google Drive, for 30 days.
+    "drive": {"use_trash": "false"},
+}
+
+# The services that a person signs in to from the page (src/signin.rs): with the token, and what
+# rclone sets beside it, there is nothing else to ask. A client of one's own is seldom needed.
+SIGN_IN = {
+    "box", "drive", "dropbox", "hidrive", "huaweidrive", "kdrive", "pcloud", "premiumizeme", "putio", "sharefile",
+    "yandex",
+}
+SIGN_IN_ADVANCED = {"client_id", "client_secret"}
+# Those whose token has to be taken with "rclone authorize" on a computer with a browser, since they
+# want to know something more after it (which drive, which region).
+AUTHORIZE = {"onedrive", "zoho"}
+
+# Options without which nothing connects, that rclone's own setup fills in: shown among the main
+# ones, or who keeps to the simple page would look for them in vain.
+NEEDED = {
+    ("gcs", "service_account_credentials"),
+    ("onedrive", "token"), ("onedrive", "drive_id"), ("onedrive", "drive_type"),
+    ("zoho", "token"),
 }
 
 # Options of quickrest's own, put before rclone's: {backend: [option]}. A Jottacloud
@@ -281,6 +302,10 @@ def option_of(option, presets, kind):
     if option["Name"] in presets:
         found["preset"] = presets[option["Name"]]
         found.pop("advanced", None)
+    if kind in SIGN_IN and option["Name"] in SIGN_IN_ADVANCED:
+        found["advanced"] = True
+    if (kind, option["Name"]) in NEEDED:
+        found.pop("advanced", None)
     if secret(option):
         found["secret"] = True
     if option.get("IsPassword"):
@@ -319,6 +344,8 @@ def main():
                 "name": backend["Description"].split(" (")[0].split(",")[0].strip(),
                 "description": first_paragraph(backend["Description"]),
                 "category": category,
+                **({"sign_in": True} if kind in SIGN_IN else {}),
+                **({"authorize": True} if kind in AUTHORIZE else {}),
                 "options": EXTRA_OPTIONS.get(kind, [])
                 + [option_of(o, PRESETS.get(kind, {}), kind) for o in backend["Options"] if not denied(o)],
             }
