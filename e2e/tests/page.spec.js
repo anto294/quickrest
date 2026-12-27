@@ -4072,6 +4072,17 @@ test("with the storage of a plan lost the page says how a copy takes its place",
   expect(await overflows(page)).toEqual([]);
   await restoreFrom("");
   await expect(backUpFirst).toBeChecked();
+  // Nor with the disk of that repository away.
+  await page.evaluate(() => {
+    const [main] = STATE.config.repos;
+    main.tested = { state: "ok", at: 1, code: "" };
+    STATE.status.disks = { [main.storage]: { present: false, running: [] } };
+  });
+  await restoreFrom("copyone1");
+  await expect(backUpFirst).not.toBeChecked();
+  await page.evaluate(() => (STATE.status.disks = {}));
+  await restoreFrom("copyone1");
+  await expect(backUpFirst).toBeChecked();
   await page.keyboard.press("Escape");
   copy = "failed";
   await page.reload();

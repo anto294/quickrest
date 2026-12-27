@@ -77,7 +77,9 @@ Browse or Find). Then choose **where to**:
 | **A folder I choose** | writes into a folder of your choice, made if it is not there | the folder is inside `RESTORE_INPLACE_ROOTS` |
 | **Where they were** | puts the files back at the paths they were backed up from | those paths are inside `RESTORE_INPLACE_ROOTS`, and still among the folders the plan backs up |
 
-A new folder is restored at once. Ownership, permissions and times are restored as they were.
+A new folder is restored at once. Ownership, permissions and times are restored as they were. The owner
+is a number (the UID, and the GID of the group): on another machine the same number may be somebody
+else's, so make its users with the numbers they had, or change the owner afterwards.
 
 **The environment decides, not the page.** A restore over existing files is closed until root
 names the folders it may write in, in `/etc/quickrest/env` (or the container's environment),
@@ -170,7 +172,8 @@ command, which may mount it.
 - **Back up first** (ticked): the plan backs up the files as they are now before anything is
   written, so the restore itself can be undone from that snapshot. If that backup fails,
   nothing is restored: untick it when there is nothing to keep of the files that are there now. It is
-  unticked by itself when the plan's own repository is lost and you restore from a copy. With none of the plan's folders there, as
+  unticked by itself when the plan's own repository is lost, or its disk away, and you restore from a
+  copy. With none of the plan's folders there, as
   after one was deleted, there is nothing to back up, and the restore goes on. It removes no snapshot, not
   even the oldest: the [retention](schedules-and-retention.md) goes on with the backup after it. What the
   plan leaves out today is not in it: such a file, when the older snapshot has it, is replaced for good.
