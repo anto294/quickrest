@@ -116,6 +116,7 @@ use self::turns::{Exclusive, Shared, Turns};
 pub mod ahead;
 mod archive;
 mod backup;
+pub mod elsewhere;
 mod snapshots;
 mod stands;
 #[cfg(test)]
@@ -421,6 +422,8 @@ struct OpState {
     extra: Map<String, Value>,
     /// What it did so far.
     summary: Map<String, Value>,
+    /// When the snapshot of a backup was made, once it is (elsewhere.rs).
+    made: Option<i64>,
     /// Its log.
     log: VecDeque<String>,
 }
@@ -558,6 +561,13 @@ impl Operation {
         change(&mut lock(&self.state).summary);
     }
 
+    /// What restic says of a backup at its end, once its snapshot is there.
+    fn backed_up(&self, told: &Value) {
+        let mut state = lock(&self.state);
+        state.made = elsewhere::made_by(told);
+        state.summary.extend(pick(told, SUMMARY_KEYS));
+    }
+
     /// A number of the summary, 0 when it is not there.
     fn counted(&self, key: &str) -> u64 {
         lock(&self.state).summary.get(key).and_then(Value::as_u64).unwrap_or(0)
@@ -661,6 +671,8 @@ pub struct Engine {
     containers: OnceLock<Arc<crate::containers::Containers>>,
     /// The files prepared for download; unset, none can be.
     archives: OnceLock<Arc<crate::archives::Archives>>,
+    /// When QuickRest ran here, for the snapshots that somebody else made.
+    here: Arc<Mutex<elsewhere::Here>>,
 }
 
 // ---------------------------
@@ -713,6 +725,7 @@ impl Engine {
                 &format!("ERROR: the list of deletions that wait cannot be read, it was set aside: {problem}"),
             );
         }
+        let here = elsewhere::Here::of(&store.history);
         Arc::new(Self {
             history: Arc::clone(&store.history),
             store,
@@ -741,6 +754,7 @@ impl Engine {
             disks: OnceLock::new(),
             containers: OnceLock::new(),
             archives: OnceLock::new(),
+            here: Arc::new(Mutex::new(here)),
         })
     }
 
@@ -1034,6 +1048,7 @@ impl Engine {
                 phase: String::new(),
                 extra: Map::new(),
                 summary: Map::new(),
+                made: None,
                 log: VecDeque::new(),
             }),
             cancel: CancellationToken::new(),
@@ -1206,6 +1221,7 @@ impl Engine {
         for op in all {
             op.finished().await;
         }
+        self.ran_here().await;
     }
 
     /// The queued and running operations, for the page.

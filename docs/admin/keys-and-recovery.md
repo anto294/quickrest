@@ -150,7 +150,8 @@ The schedules start again at once, and a plan whose time has passed runs: turn *
 schedules paused** on (`--paused` in the terminal, `paused: true` for the API) to have every plan come
 back with its schedule off instead. Do so for a trial on a second machine while the first still backs up,
 or when the folders of the new machine are to be checked first; then resume the plans one by
-one, or all at once from the list of plans. The history of operations starts empty (it is not
+one, or all at once from the list of plans. **Never leave both at work**: they would
+[count each other's backups](troubleshooting.md#two-machines-with-the-same-plans). The history of operations starts empty (it is not
 in the repositories).
 
 **Then restore the files.** A backup that runs before they are back finds none, or a few: it ends with a

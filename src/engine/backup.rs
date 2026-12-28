@@ -12,8 +12,8 @@ use super::{
     Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CUTS, CancellationToken, Duration, EXIT_INCOMPLETE,
     EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, FileErrors, HOOK_TIMEOUT, MISSING_NAMED, OpError,
     OpResult, Operation, OwnedSemaphorePermit, PathBuf, Plan, QUEUED, RETENTION_WAITS, Redactor, Repo, SOURCE_QUICKREST,
-    SOURCE_RCLONE, SOURCE_RESTIC, SUCCESS, SUMMARY_KEYS, Shared, Stage, Target, Value, WARNING, config, config_mark,
-    download_progress, estimate_of_summary, history, json, lock, paths, pick, progress_of, recovery,
+    SOURCE_RCLONE, SOURCE_RESTIC, SUCCESS, Shared, Stage, Target, Value, WARNING, config, config_mark, download_progress,
+    estimate_of_summary, history, json, lock, paths, pick, progress_of, recovery,
 };
 use crate::ground::Stand;
 use crate::history::LACKS;
@@ -358,7 +358,9 @@ impl Engine {
                 let target = self.with_key_now(target, &repo.id);
                 self.start(op);
                 op.phase("backup");
-                self.backup_once(op, plan, repo, &target, copy, stands).await
+                let backed = self.backup_once(op, plan, repo, &target, copy, stands).await;
+                self.remember_made(op, plan, backed.is_ok()).await;
+                backed
             }
             .await;
             match attempt {
@@ -611,7 +613,7 @@ impl Engine {
         let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
             Some("status") => op.progress(progress_of(data)),
             Some("error") => closed.extend(unread.add(self, op, "read", data).filter(had).map(|error| error.item)),
-            Some("summary") => op.summary(|summary| summary.extend(pick(data, SUMMARY_KEYS))),
+            Some("summary") => op.backed_up(data),
             _ => {}
         };
         let exit_code = match taken {
@@ -773,7 +775,7 @@ impl Engine {
             Some("error") => {
                 unread.add(self, op, "read", data);
             }
-            Some("summary") => op.summary(|summary| summary.extend(pick(data, SUMMARY_KEYS))),
+            Some("summary") => op.backed_up(data),
             _ => {}
         };
         let mut on_text = self.heard(op);
@@ -893,9 +895,12 @@ impl Engine {
                     // A repository that lets nothing go has every snapshot there was: those that the
                     // copy has forgotten would go there again each night, to be forgotten again. With one
                     // dated later than now the retention would keep that, and the one just made would not
-                    // be copied; it waits in the copy too.
+                    // be copied; it waits in the copy too. So it does with some that were not made here.
                     let chosen = forget && self.keeps_all(repo).is_some() && self.keeps_all(&replica).is_none();
-                    let args = if chosen && self.ahead(op, plan, repo, &source).await.is_none() {
+                    let args = if chosen
+                        && self.ahead(op, plan, repo, &source).await.is_none()
+                        && self.made_elsewhere(op, plan, &source).await.is_none()
+                    {
                         let kept = self.kept_by_retention(op, plan, &source).await?;
                         ["copy", "--"].map(str::to_string).into_iter().chain(kept).collect()
                     } else {

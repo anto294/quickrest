@@ -127,6 +127,7 @@ Other common cases:
 | The disk or the share where the files go is not mounted | mount it, then restore ([what happens](../guide/restore.md#when-the-disk-is-not-mounted)) |
 | The files would be inside the container | nothing of the machine is mounted at the folder of the restore: mount one there, or have them written all the same and copy them out of it (`docker cp`) before it is made again |
 | Backed up, but inside the container | nothing of the machine is mounted where the storage is: the next update of the image takes the backups away. [Take them out of it](../getting-started/install.md#out-of-the-container) |
+| Backed up, but another QuickRest backs up this plan too, in the same place | a copy of this machine still runs, or the old one after a move: [find it and stop it](#two-machines-with-the-same-plans). Nothing is removed meanwhile |
 | Backed up, but there is no file in it, and there never was one | the folder of the plan is empty: is it the right one, and is what should be there mounted? If it is meant to be so, open the plan and save it |
 | The disk is plugged in but not mounted | add the `/etc/fstab` line the page gives and start its automount ([how](../guide/storages.md#usb-disks)) |
 | QuickRest cannot write its history | the disk that holds its configuration (`/var/lib/quickrest`) is full or read-only: no operation starts, and a notification says so once. Free some room: the scheduled backups missed meanwhile start by themselves within a minute (with **Make up a missed run** on, as it is unless changed) |
@@ -149,6 +150,29 @@ Other common cases:
 | `/config cannot be written by uid 0`, and the container does not start | where SELinux is on (Fedora, RHEL), add `label=disable` to its options ([why](../getting-started/install.md#container-docker-podman)). With another number, `user:` is in its options: give the folder to that user |
 | The system does not let QuickRest stop its own programs | a Podman container where AppArmor is on: take `no-new-privileges` out of its options and make it again; if it says so all the same, add `apparmor=unconfined` ([why](../getting-started/install.md#container-docker-podman)) |
 | A plan is late | its last scheduled run did not happen: QuickRest was stopped (a missed run is made when it starts again, with **Make up a missed run** on), the plan waited behind limits, or its disk was away |
+
+### Two machines with the same plans
+
+"Backed up, but another QuickRest backs up this plan too, in the same place": the repository has snapshots of
+the plan that this QuickRest did not make. It happens when a machine is copied with its configuration, and both
+go on: a container or a virtual machine that was cloned to try something, the old server left on after a move.
+The two make each backup once each, at the same hours, and the retention counts them together: with an empty or
+an old folder on one of them, its snapshots would take the place of the good ones. So nothing is removed while it
+lasts, on either side.
+
+1. **Find the other one.** The log of the backup names the last snapshots that were not made here, with the
+   machine and the number of files. The name may be the same one, on a copy.
+2. **Stop it**, or pause its plans: **Pause** in the list of its plans, or `sudo quickrest pause PLAN`.
+3. **Delete its snapshots**: on the plan's page, **Choose them** in the notice over the list takes all of them,
+   then **Delete**. There, and in `quickrest snapshots PLAN`, each says *Not made here*. To keep them instead,
+   open the plan and save it: from then on they count as its own.
+
+The next backup applies the retention again. A machine that was brought back to an earlier day, from a backup or
+a snapshot of the whole machine, is another matter: it has made the snapshots of the days in between itself,
+and nothing is said of them.
+
+Up to 0.3.13 nobody said it. If you have cloned or moved a machine with QuickRest, look once at the latest
+snapshots of its plans: they should have the files that you expect.
 
 ### A damaged repository
 

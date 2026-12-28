@@ -3802,6 +3802,46 @@ test("what is inside the container is said: the configuration, a storage, the fi
   expect(await overflows(page)).toEqual([]);
 });
 
+test("a snapshot that another machine made of the same plan says so in the list", async ({ page }) => {
+  let others = 1;
+  await answerWith(page, "/api/v1/repos/*/snapshots?*", (answer) => {
+    const [one] = answer.snapshots;
+    const more = Array.from({ length: others }, (_, i) => ({ ...one, id: `${i}`.padStart(64, "e"), short_id: `${i}`.padStart(8, "e"), elsewhere: true, pinned: i === 3 }));
+    answer.snapshots = [{ ...one, id: "f".repeat(64), short_id: "ffffffff" }, ...more, one];
+  });
+  await answerWith(page, "/api/v1/status", (status) => {
+    for (const plan of status.plans) if (plan.last && others) Object.assign(plan.last, { status: "warning", error_code: "made_elsewhere", error: "1 of the snapshots since 2026-12-28 02:00 was not made here, the last one on 2026-12-28 02:00 by a-server-with-a-long-name" });
+  });
+  await logIn(page);
+  await openPlan(page);
+  const mark = page.locator("tr").filter({ has: page.locator(".state", { hasText: "Not made here" }) });
+  await expect(mark).toHaveCount(1);
+  await expect(mark).toContainText("eeeeeee0");
+  // Whole on a phone too, where the row is a card.
+  const [row, badge] = [await mark.boundingBox(), await mark.locator(".state", { hasText: "Not made here" }).boundingBox()];
+  expect(badge.x + badge.width).toBeLessThanOrEqual(row.x + row.width);
+  await expect(page.locator("#view").getByText("Backed up, but another QuickRest backs up this plan too, in the same place")).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, "tr .state")).toEqual([]);
+  // A copy that went on for a month: all of its own are chosen at once, those of other pages too, but for a pinned one.
+  const notice = page.locator("#view .banner", { hasText: "made by another QuickRest with this plan" });
+  await notice.getByRole("button", { name: "Choose it" }).click();
+  await expect(page.locator(".chosen-actions")).toContainText("1 chosen");
+  others = 31;
+  await page.reload();
+  await expect(notice).toContainText("31 snapshots here were made by another QuickRest with this plan, and the retention waits");
+  await notice.getByRole("button", { name: "Choose them" }).click();
+  await expect(page.locator(".chosen-actions")).toContainText(/30 chosen · \d+ on other pages/);
+  await expect(page.getByRole("button", { name: "Delete the chosen snapshots" })).toBeEnabled();
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, "#view .banner")).toEqual([]);
+  others = 0;
+  await page.reload();
+  await expect(page.locator("tr", { hasText: "ffffffff" })).toBeVisible();
+  await expect(mark).toHaveCount(0);
+  await expect(notice).toHaveCount(0);
+});
+
 test("a folder without files is said when it is counted, and so is that none is there to be backed up", async ({ page }) => {
   const folder = (at, files, more = {}) => ({ path: at, files, dirs: 1, others: 0, bytes: files, apart: [], ...more });
   let truncated = false;

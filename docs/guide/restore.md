@@ -15,6 +15,8 @@ chosen above the list), newest first, with its time, ID, size and what changed:
 
 - **New files**, **Changed files**: compared with the snapshot before.
 - **Pinned**: kept by every retention.
+- **Not made here**: another QuickRest has the same plan, and the retention waits
+  ([what to do](../admin/troubleshooting.md#two-machines-with-the-same-plans)).
 
 QuickRest keeps the list and reads it again after each operation that may change it. What is
 changed from outside (another machine, restic by hand) shows within 6 hours, or at once with

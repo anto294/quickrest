@@ -65,7 +65,8 @@ impl Engine {
 
     /// restic forget with the plan's retention, on its snapshots only; how many were removed.
     /// With deletions that wait (or some written down before), delayed_forget does it. None is, with a
-    /// warning, while the newest snapshot is dated later than now (ahead.rs); nor while the plan is restored.
+    /// warning, while the newest snapshot is dated later than now (ahead.rs), or somebody else makes snapshots of
+    /// the plan too (elsewhere.rs); nor while the plan is restored.
     pub(super) async fn forget(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<u64> {
         if self.retention_left(op, &plan.id) {
             return Ok(0);
@@ -73,6 +74,11 @@ impl Engine {
         if let Some(words) = self.ahead(op, plan, repo, target).await {
             self.log(op, &format!("Retention not applied: {words}"), SOURCE_QUICKREST);
             op.warn("clock_wrong", &words);
+            return Ok(0);
+        }
+        if let Some(words) = self.made_elsewhere(op, plan, target).await {
+            self.log(op, &format!("Retention not applied: {words}"), SOURCE_QUICKREST);
+            op.warn("made_elsewhere", &words);
             return Ok(0);
         }
         let delay = self.delete_delay();
@@ -477,6 +483,8 @@ impl Engine {
             args.extend(chunk.iter().map(|id| (*id).to_string()));
             self.restic(op, &target, &args, None, None).await?;
         }
+        // Also those made since the plan has backups here, as by a script that went on until today.
+        self.take_as_they_are(&repo.plan, false).await;
         self.log(op, &format!("{} snapshots are now the plan's", ids.len()), SOURCE_RESTIC);
         op.summary(|s| {
             s.insert("adopted".into(), json!(ids.len()));

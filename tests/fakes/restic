@@ -508,6 +508,10 @@ def main():
         snap["summary"] = {"total_files_processed": files, "total_bytes_processed": size}
         data["snapshots"].append(snap)
         save(folder, data)
+        # With a file answer-lost there the snapshot is in the repository, and nobody hears of it.
+        if (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "answer-lost").exists():
+            print("Fatal: unable to save snapshot: connection reset by peer", file=sys.stderr)
+            sys.exit(1)
         out({"message_type": "status", "percent_done": 1, "total_files": files, "files_done": files, "total_bytes": size, "bytes_done": size})
         out(
             {
@@ -519,6 +523,7 @@ def main():
                 "total_files_processed": files,
                 "total_bytes_processed": size,
                 "total_duration": 0.1,
+                "backup_start": snap["time"],
                 "snapshot_id": snap["id"],
             }
         )

@@ -1459,7 +1459,9 @@ pub fn snapshots(snapshots: &Value, plan: &str) -> String {
                     .map_or_else(|| NOTHING.into(), |n| n.to_string()),
                 size(&summary["total_bytes_processed"]),
                 snapshot["host"].as_str().unwrap_or(NOTHING).to_string(),
-                if snapshot["pinned"] == true {
+                if snapshot["elsewhere"] == true {
+                    text("snapshot.elsewhere", &[])
+                } else if snapshot["pinned"] == true {
                     "pinned".into()
                 } else {
                     String::new()
