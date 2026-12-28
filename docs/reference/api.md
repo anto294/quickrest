@@ -173,7 +173,7 @@ back up nothing by themselves: each backup looks at them as it begins, and ends 
 | `PUT /api/v1/storages/{storage}`, `DELETE` | A | change, delete it (not while plans use it); in `secrets`, `null` keeps the one saved and `""` removes it; with another server, `null` answers `secret_server_changed` |
 | `POST /api/v1/storages/sign-in` | A | begin to [sign in](#signing-in-to-a-service) to the service of a storage |
 | `GET /api/v1/storages/sign-in/{id}`, `POST`, `DELETE` | A | how it goes; bring the address that the browser came back to (`{"address": …}`); give it up |
-| `POST /api/v1/storages/{storage}/test` | O | test the connection: `{"state", "at", "code", "params"}`, as each storage and repository has it in the configuration (`tested`). `state` is `ok`, `failed` or `untested`; where `code` alone does not tell why, `params.text` is what the server said |
+| `POST /api/v1/storages/{storage}/test` | O | test the connection: `{"state", "at", "code", "params"}`, as each storage and repository has it in the configuration (`tested`). `state` is `ok`, `failed` or `untested`; where `code` alone does not tell why, `params.text` is what the server said. An `ok` with the code `storage_new` is of a folder of this machine that is not there yet: the first plan makes it |
 | `GET /api/v1/storages/{storage}/folders?path=` | A | list its folders |
 | `POST /api/v1/storages/{storage}/repository` | A | look at a repository in it (for an import) |
 | `POST /api/v1/certificates` | A | fetch or read a certificate, to trust it ([when it cannot be fetched](#what-a-server-shows)) |

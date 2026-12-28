@@ -3802,6 +3802,28 @@ test("what is inside the container is said: the configuration, a storage, the fi
   expect(await overflows(page)).toEqual([]);
 });
 
+test("a storage in a folder that is not there yet is ready, and says who makes it", async ({ page }) => {
+  await logIn(page);
+  await page.goto("/#/storages/new");
+  const panel = page.locator("#panel");
+  await panel.getByRole("button", { name: /^Local folder/ }).click();
+  await panel.getByLabel("Name", { exact: true }).fill("Not there yet");
+  await panel.getByLabel("Folder", { exact: true }).fill(path.join(root, "repos", `new-${Date.now()}`, "deeper"));
+  await panel.getByRole("button", { name: "Save and test" }).click();
+  await expect(panel.locator(".banner")).toHaveText("Ready: the folder is not there yet, and the first plan makes it. If it is to be on another disk or on a share, mount that first.");
+  await expect(panel.locator(".banner.info")).toBeVisible();
+  await expect(panel.getByRole("button", { name: "New plan on it" })).toBeVisible();
+  // There is nothing to look at in it.
+  await expect(panel.getByRole("button", { name: "Browse the storage" })).toHaveCount(0);
+  expect(await overflows(page)).toEqual([]);
+  await panel.getByRole("button", { name: "Done" }).click();
+  const card = page.locator(".card.storage", { hasText: "Not there yet" });
+  await expect(card.locator(".tested-chip")).toHaveText("Works");
+  await card.getByRole("button", { name: "Delete" }).click();
+  await page.locator("#dialog").getByRole("button", { name: "Delete" }).click();
+  await expect(card).toHaveCount(0);
+});
+
 test("a snapshot that another machine made of the same plan says so in the list", async ({ page }) => {
   let others = 1;
   await answerWith(page, "/api/v1/repos/*/snapshots?*", (answer) => {

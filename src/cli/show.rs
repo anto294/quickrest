@@ -1227,6 +1227,12 @@ pub fn calendar(calendar: &Value, names: &Names, days: u32) -> String {
     shown
 }
 
+/// A test of a storage that went well: also of a folder that is not there yet.
+pub fn test_went_well(tested: &Value) -> String {
+    let new = tested["code"] == crate::api::IS_NEW;
+    text(if new { "storage.test_new" } else { "storage.test_ok" }, &[])
+}
+
 /// Why a storage or a repository that was tested cannot be used now; None when it can.
 pub fn test_failure(tested: &Value) -> Option<String> {
     if tested["waiting"] == "disk_absent" {
@@ -1692,7 +1698,7 @@ pub fn saved(kind: Kind, one: &Value, changes: Option<&[String]>, tested: &Value
             let _ = write!(told, " {}", text("disk.away_test", &[]));
         }
         Kind::Storage if tested["state"] == "ok" => {
-            let _ = write!(told, " {}", text("storage.test_ok", &[]));
+            let _ = write!(told, " {}", test_went_well(tested));
         }
         Kind::Storage | Kind::Settings => {}
     }

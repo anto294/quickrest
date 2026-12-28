@@ -384,12 +384,15 @@ async fn repositories_plans_and_operations() {
     let core = start(dir.path(), None, false).await;
     let socket = &core.socket;
     let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
-    // A storage whose folder is missing fails its test; once made, it passes.
+    // A storage whose folder is not there yet is ready, and says it: the first plan makes it.
     let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
     let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
     assert_eq!(status, 201);
     let body = parsed(&body);
-    assert_eq!(body["tested"]["code"], "storage_missing");
+    assert_eq!(
+        (&body["tested"]["state"], &body["tested"]["code"]),
+        (&json!("ok"), &json!("storage_new"))
+    );
     let storage = body["storage"]["id"].as_str().unwrap().to_string();
     std::fs::create_dir_all(&location).unwrap();
     let (status, _, body) = call(socket, "PUT", &format!("/api/v1/storages/{storage}"), &[], &document).await;
@@ -5271,6 +5274,35 @@ async fn an_end_is_told_once_it_is_written() {
     assert_eq!(again, 202, "not taken for the one that ended");
     holder.join().unwrap();
     idle(&core).await;
+}
+
+/// The folder of a storage that is not there: of a new one nothing is wrong, since the first plan makes it; of one that a
+/// plan uses it is lost, and so is one under a root that is not there itself.
+#[tokio::test]
+async fn a_folder_that_is_not_there_yet_is_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let place = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let document = json!({"name": "Disk", "kind": "local", "location": place("repos/new/disk")});
+    let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+    let id = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+    let test = format!("/api/v1/storages/{id}/test");
+    let tested = async || {
+        let told = parsed(&call(socket, "POST", &test, &[], "").await.2);
+        (told["state"].clone(), told["code"].clone())
+    };
+    assert_eq!(tested().await, (json!("ok"), json!("storage_new")));
+    std::fs::rename(place("repos"), place("away")).unwrap();
+    assert_eq!(tested().await, (json!("failed"), json!("storage_missing")));
+    std::fs::rename(place("away"), place("repos")).unwrap();
+    core.parts.store.set_global_key("global-key-123").await.unwrap();
+    std::fs::create_dir_all(place("data")).unwrap();
+    let plan = json!({"name": "Data", "storage": id, "path": "data", "paths": [place("data")]});
+    assert_eq!(call(socket, "POST", "/api/v1/plans", &[], &plan.to_string()).await.0, 201);
+    assert_eq!(tested().await, (json!("ok"), json!("")));
+    std::fs::remove_dir_all(place("repos/new")).unwrap();
+    assert_eq!(tested().await, (json!("failed"), json!("storage_missing")));
 }
 
 /// In a container where nothing was mounted there, the folders where a repository or a restore may go are told as

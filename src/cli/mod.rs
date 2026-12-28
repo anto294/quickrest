@@ -1045,6 +1045,11 @@ async fn test(asked: &Asked, service: &Service, console: &mut Console<'_>) -> St
     let create = asked.has(&CREATE).then(|| json!({"create": true}));
     let tested = service.ask("POST", &path, create.as_ref()).await?;
     let why = show::test_failure(&tested);
+    let fine = if tested["code"] == crate::api::IS_NEW {
+        "storage.test_new"
+    } else {
+        fine
+    };
     if asked.has(&JSON) {
         console.say_json(&tested);
         return Ok(if why.is_none() { EXIT_OK } else { EXIT_FAILED });

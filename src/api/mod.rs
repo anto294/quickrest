@@ -107,7 +107,7 @@ use self::state::{
 };
 #[cfg(test)]
 use self::storages::repository_summary;
-pub use self::storages::storage_saved;
+pub use self::storages::{IS_NEW, storage_saved};
 use self::storages::{
     delete_sign_in, delete_storage, get_sign_in, get_storage_folders, post_certificates, post_host_keys,
     post_probe_repository, post_sign_in, post_sign_in_answer, save_new_storage, save_storage, test_storage,

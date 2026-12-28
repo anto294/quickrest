@@ -709,6 +709,11 @@ function testFailed(tested) {
   return notShown(tested) ? testError(tested) : t("storage.test_failed", { error: testError(tested) });
 }
 
+// Of one that went well: ready, or a folder that is not there yet, which the first plan makes.
+function testWell(tested) {
+  return t(tested.code === "storage_new" ? "storage.test_new" : "storage.test_ok");
+}
+
 // After a save: the test's outcome, and the next steps.
 function savedStep(answer) {
   const storage = answer.storage;
@@ -720,11 +725,11 @@ function savedStep(answer) {
   const fstab = storage.disk_uuid && STATE.status && STATE.status.disks && STATE.status.disks[storage.id] && STATE.status.disks[storage.id].fstab;
   return el("div", { class: "stack" },
     el("div", { class: "kind-head" }, kindTile(kind, storage), el("div", {}, el("strong", { text: storage.name }), el("p", { class: "muted small mono", text: storageWhere(storage) }))),
-    away ? banner("info", t("disk.saved_away")) : ok ? banner("info", t("storage.test_ok")) : banner(notShown(tested) ? "warning" : "error", testFailed(tested)),
+    away ? banner("info", t("disk.saved_away")) : ok ? banner("info", testWell(tested)) : banner(notShown(tested) ? "warning" : "error", testFailed(tested)),
     storage.disk_uuid && fstab !== true ? diskSetup(storage) : null,
     el("div", { class: "actions" },
       ok || away ? null : button(t("action.edit"), () => editStoragePanel({ ...storage, secret_set: storage.secret_names }), "secondary", "edit"),
-      ok && storage.kind !== "rest" ? button(t("action.browse_storage"), () => pickStoragePath(storage.id, "", () => {}), "secondary", "folder") : null,
+      ok && storage.kind !== "rest" && tested.code !== "storage_new" ? button(t("action.browse_storage"), () => pickStoragePath(storage.id, "", () => {}), "secondary", "folder") : null,
       button(t("action.new_plan_here"), () => {
         closePanel();
         STATE.planStorage = storage.id;
@@ -774,7 +779,7 @@ async function testStorage(storage) {
     return;
   }
   const ok = answer.ok && answer.data.state === "ok";
-  toast(ok ? t("storage.test_ok") : testFailed(answer.data), ok ? "ok" : notShown(answer.data) ? "warning" : "error");
+  toast(ok ? testWell(answer.data) : testFailed(answer.data), ok ? "ok" : notShown(answer.data) ? "warning" : "error");
   await refresh();
 }
 
