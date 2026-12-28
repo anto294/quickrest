@@ -1094,6 +1094,29 @@ pub struct Asked {
 }
 
 // ---------------------------
+//   meant
+// ---------------------------
+/// What somebody meant who wrote a command that is not there: one that is, but for a slip or two or by the name that
+/// others give it, or what the system does.
+fn meant(name: &str) -> Option<String> {
+    let known = match name {
+        "start" | "stop" | "restart" => {
+            return Some(format!(
+                "The system does it: systemctl {name} quickrest, or docker {name} and the name of the container."
+            ));
+        }
+        "run" => "backup",
+        "list" => "plans",
+        "delete" | "forget" => "delete-snapshots",
+        _ => {
+            let slips = if name.chars().count() < 5 { 1 } else { 2 };
+            crate::environment::nearest(name, COMMANDS.iter().map(|command| command.name), slips)?
+        }
+    };
+    Some(format!("Is it quickrest {known}?"))
+}
+
+// ---------------------------
 //   Asked impl
 // ---------------------------
 impl Asked {
@@ -1101,7 +1124,10 @@ impl Asked {
     pub fn read(arguments: &[String]) -> Result<Self, String> {
         let name = arguments.first().map_or("", String::as_str);
         let Some(command) = COMMANDS.iter().find(|c| c.name == name) else {
-            return Err(format!("there is no command {name:?}: quickrest --help lists them"));
+            return Err(match meant(name) {
+                Some(words) => format!("there is no command {name:?}. {words} All of them: quickrest --help"),
+                None => format!("there is no command {name:?}: quickrest --help lists them"),
+            });
         };
         let mut asked = Self {
             command,

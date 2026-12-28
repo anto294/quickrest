@@ -178,7 +178,19 @@ fn commands_are_read() {
         (&["-", "--json", "--"].map(String::from)[..], Some("two"))
     );
     for (wrong, says) in [
-        (&["bakcup", "Data"][..], "there is no command \"bakcup\""),
+        (
+            &["bakcup", "Data"][..],
+            "there is no command \"bakcup\". Is it quickrest backup? All of them: quickrest --help",
+        ),
+        (&["staus"], "there is no command \"staus\". Is it quickrest status?"),
+        (&["logs"], "there is no command \"logs\". Is it quickrest log?"),
+        (&["run", "Data"], "there is no command \"run\". Is it quickrest backup?"),
+        (
+            &["restart"],
+            "there is no command \"restart\". The system does it: systemctl restart quickrest",
+        ),
+        (&["nonsense"], "there is no command \"nonsense\": quickrest --help lists them"),
+        (&["sh"], "there is no command \"sh\""),
         (&["backup"], "usage: quickrest backup [--no-wait] [--json] PLAN"),
         (&["backup", "Data", "more"], "usage: quickrest backup"),
         (

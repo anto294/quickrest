@@ -17,6 +17,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - With no folder of the machine mounted to be backed up, the page showed an empty list, and nothing else. It says what is missing.
 - A variable of the environment that was not text in UTF-8, any variable, ended every command and the service with an error of the program.
 - The log names what is not as it should be at the start in words, no longer by a code.
+- A command with a slip in it, or by the name that other programs give it, is answered with the one that was meant: `quickrest staus`, `logs`, `run`, `start`. `quickrest version` prints the version, as `--version` does.
 - `quickrest update`, typed by hand, answered with a setting that it had not found, also in a container. It says how this install is updated. And a command typed in a container where no service runs no longer says to start one with `systemctl`.
 
 ## [0.3.13] - 2026-12-28

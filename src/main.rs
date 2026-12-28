@@ -114,7 +114,7 @@ async fn run() -> ExitCode {
         }
         ["config", "check", file] => config_check(&env, file).await,
         ["config", "export"] => config_export(&env),
-        ["--version"] => {
+        ["--version" | "-V" | "-v" | "version"] => {
             println!("quickrest {}", *VERSION);
             Ok(())
         }

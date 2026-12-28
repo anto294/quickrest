@@ -202,7 +202,7 @@ fn meant(name: &str) -> Option<&'static str> {
 //   nearest
 // ---------------------------
 /// The name that a word is, but for so many slips at most: the first of the nearest.
-fn nearest<'a>(word: &str, names: impl Iterator<Item = &'a str>, slips: usize) -> Option<&'a str> {
+pub fn nearest<'a>(word: &str, names: impl Iterator<Item = &'a str>, slips: usize) -> Option<&'a str> {
     names
         .map(|name| (apart(&word.to_lowercase(), &name.to_lowercase()), name))
         .filter(|(apart, _)| *apart <= slips)
