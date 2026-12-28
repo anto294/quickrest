@@ -38,6 +38,8 @@ services:
       - ./config:/config
       - /home:/source/home:ro
       - /etc:/source/etc:ro
+      # The whole machine, in the place of these two (what the system makes up, as /proc, is left out):
+      # - /:/source:ro
       - ./restore:/restore
       - ./repositories:/repositories
       # To choose the other containers in a plan and dump their databases: Docker's socket, and

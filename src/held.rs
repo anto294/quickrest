@@ -145,11 +145,7 @@ impl<'a> Places<'a> {
                 break;
             }
         }
-        let patterns = |list: &[String], any_case: bool| {
-            let patterns = list.iter().filter_map(|text| Pattern::parse(text, any_case));
-            patterns.collect::<Vec<_>>()
-        };
-        let excluded = [patterns(&files.excludes, false), patterns(&files.iexcludes, true)].concat();
+        let left_out = left_out(files);
         let mut found: BTreeMap<String, Held> = BTreeMap::new();
         for folder in &files.folders {
             let top = self.real(folder);
@@ -160,7 +156,7 @@ impl<'a> Places<'a> {
                     .to_string_lossy()
                     .trim_end_matches('/')
                     .to_string();
-                if excluded.iter().any(|pattern| pattern.matches(&path)) {
+                if left_out(&path) {
                     continue;
                 }
                 let held = Held {
@@ -173,6 +169,19 @@ impl<'a> Places<'a> {
         }
         found.into_values().collect()
     }
+}
+
+// ---------------------------
+//   left_out
+// ---------------------------
+/// Whether the exclusions of a plan leave out a path, as far as they can be read.
+pub fn left_out(files: &Files) -> impl Fn(&str) -> bool + use<> {
+    let patterns = |list: &[String], any_case: bool| {
+        let patterns = list.iter().filter_map(|text| Pattern::parse(text, any_case));
+        patterns.collect::<Vec<_>>()
+    };
+    let excluded = [patterns(&files.excludes, false), patterns(&files.iexcludes, true)].concat();
+    move |path| excluded.iter().any(|pattern| pattern.matches(path))
 }
 
 // ---------------------------

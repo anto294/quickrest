@@ -75,8 +75,8 @@
 //! This file holds the queue, the slots and locks, and what every operation shares; the
 //! operations themselves are in backup.rs, snapshots.rs and upkeep.rs, each an `impl Engine`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -97,6 +97,7 @@ use crate::consts::{
     SOURCE_RESTIC, WEB_DIR,
 };
 use crate::deletions::{Deletions, MAX_DELAY_HOURS, local_time, now as now_seconds, same_snapshot};
+use crate::ground::MadeUp;
 use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, Record, SUCCESS, WARNING};
 use crate::keys;
 use crate::notify;
@@ -1658,6 +1659,34 @@ impl Engine {
             };
             self.logs.add(SOURCE_QUICKREST, &said);
         }
+    }
+
+    /// Where a backup of a plan meets what the system makes up, as /proc in the folder of a whole machine
+    /// (ground::made_up): no file of it is on a disk, and to read all of it takes for ever.
+    pub async fn made_up_in(&self, files: crate::held::Files) -> Vec<MadeUp> {
+        let Some(disks) = self.disks.get().cloned() else {
+            return Vec::new();
+        };
+        let look = move || {
+            let real = |path: &str| Self::real(Some(&disks), path);
+            let left_out = crate::held::left_out(&files);
+            let mut found = BTreeSet::new();
+            for folder in &files.folders {
+                let alone = crate::held::Files {
+                    folders: vec![folder.clone()],
+                    ..crate::held::Files::default()
+                };
+                for place in disks.made_up(&real(folder)) {
+                    let met = crate::held::met(&alone, Path::new(&place.path), &real);
+                    let met = met.into_iter().filter(|path| !left_out(path));
+                    // The first ones are named: those of the machine come before those of its containers.
+                    let depth = |path: &str| path.matches('/').count();
+                    found.extend(met.map(|path| (depth(&path), MadeUp { path, ..place.clone() })));
+                }
+            }
+            found.into_iter().map(|(_, place)| place).collect()
+        };
+        tokio::task::spawn_blocking(look).await.unwrap_or_default()
     }
 
     /// The repositories of this machine among the files of a plan (held::Places).

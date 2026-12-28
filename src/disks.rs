@@ -643,6 +643,11 @@ impl Watch {
         inside(folder) && inside(&self.real(folder))
     }
 
+    /// What in a folder, as it really is, no backup should read (ground::made_up); blocking.
+    pub fn made_up(&self, folder: &Path) -> Vec<ground::MadeUp> {
+        ground::made_up(&read(&self.paths.mountinfo), folder)
+    }
+
     /// Whether the storage can be reached: always, unless it is on a disk that is not plugged in.
     pub fn present(&self, storage: &Storage) -> bool {
         if storage.disk_uuid.is_empty() {

@@ -4029,7 +4029,7 @@ test("the repositories among the folders of a plan are told, and those of others
     const body = route.request().postDataJSON();
     asked.push(body);
     const left = held.filter((repo) => repo.left_out || !body.excludes.length);
-    return route.fulfill({ json: { files: 3, dirs: 1, others: 0, bytes: 9, folders: [{ path: "/srv", files: 3, dirs: 1, others: 0, bytes: 9, inside: "", apart: [] }], missing: [], links: [], repositories: left, errors: 0, unreadable: [], truncated: false } });
+    return route.fulfill({ json: { files: 3, dirs: 1, others: 0, bytes: 9, folders: [{ path: "/srv", files: 3, dirs: 1, others: 0, bytes: 9, inside: "", apart: [] }], missing: [], links: [], repositories: left, made_up: ["/srv/proc", "/srv/sys", "/srv/a/sys", "/srv/b/sys", "/srv/c/sys", "/srv/d/sys"], errors: 0, unreadable: [], truncated: false } });
   });
   await logIn(page);
   await openPlan(page);
@@ -4039,6 +4039,7 @@ test("the repositories among the folders of a plan are told, and those of others
   const panel = page.getByRole("dialog");
   await panel.getByRole("button", { name: "Count" }).click();
   await expect(panel).toContainText("Not backed up, since it would grow by itself at each backup: /srv/repos/documents");
+  await expect(panel).toContainText("Left out by itself: /srv/proc, /srv/sys, /srv/a/sys, /srv/b/sys, /srv/c/sys, and 1 more. The system makes up what is there");
   const others = panel.locator(".banner", { hasText: "The backups of other plans are in these folders, and are backed up once more: Photos" });
   expect(await faintWords(page, ".count-row, .banner")).toEqual([]);
   await others.getByRole("button", { name: "Leave them out" }).click();

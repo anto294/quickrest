@@ -16,6 +16,8 @@ const COUNT_WAIT_MS = 1500;
 const COUNT_WAITS = 45;
 // How often a count that runs looks whether its page is still there.
 const COUNT_WATCH_MS = 500;
+// How many of the folders that the system makes up are named.
+const MADE_UP_NAMED = 5;
 
 // ---------------------------
 //   What is asked, what is left
@@ -55,6 +57,14 @@ function repositoriesTold(repos, onleave = null) {
     own.length ? el("p", { class: "muted small", text: t("held.own", { paths: own.join(", ") }) }) : null,
     others.length ? banner("info", t("held.others", { names }), onleave ? button(t("held.leave_out"), () => onleave(others.map((repo) => repo.path)), "secondary small") : null) : null,
   ];
+}
+
+// What the backups leave out by themselves for no file of it is on a disk: the first folders by name, a machine
+// with many containers has some for each.
+function madeUpTold(paths) {
+  const [named, more] = [paths.slice(0, MADE_UP_NAMED), paths.length - MADE_UP_NAMED];
+  if (more > 0) named.push(t("plan.and_more", { count: more }));
+  return paths.length ? el("p", { class: "muted small", text: t("dry_run.made_up", { paths: named.join(", ") }) }) : null;
 }
 
 // What is left of a folder counted once the presets chosen are left out: { files, bytes }.
@@ -137,6 +147,7 @@ function folderCount(draft, auto, onchange, onproblems, onfollow, onleave) {
       hollow.length ? banner("warning", t("dry_run.no_files", { paths: hollow.join(", ") })) : null,
       (data.links || []).map(({ path, to }) => banner("warning", t("dry_run.link", { path, to }), button(t("dry_run.follow"), () => onfollow(path, to), "secondary small"))),
       repositoriesTold(data.repositories || [], onleave),
+      madeUpTold(data.made_up || []),
       data.errors ? banner("warning", t("dry_run.unreadable", { count: data.errors, n: number(data.errors) })) : null,
       data.errors ? el("ul", { class: "mono small muted" }, data.unreadable.map((item) => el("li", { text: `${item.item}: ${item.error}` }))) : null,
     ].flat().filter(Boolean);

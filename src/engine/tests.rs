@@ -4914,26 +4914,37 @@ async fn plan_over_its_repository(dir: &std::path::Path) -> (Arc<Engine>, String
     (engine, plan, commands)
 }
 
-/// The first backup of a version that leaves out the plan's own repository, after one of a version that took it:
-/// there are far fewer files, and none is missing. Those that are missing are told all the same.
+/// The first backup of a version that leaves out the plan's own repository, and what the system makes up in its folder,
+/// after one of a version that took them: there are far fewer files, and none is missing. Those that are missing are
+/// told all the same.
 #[tokio::test]
 async fn a_backup_without_its_own_repository_lacks_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let (engine, plan, _) = plan_over_its_repository(dir.path()).await;
-    engine.set_disks(Arc::new(crate::disks::Watch::new(crate::disks::tests::paths_in(dir.path()))));
+    let (engine, plan, commands) = plan_over_its_repository(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
     let (docs, packs) = (dir.path().join("srv/docs"), dir.path().join("srv/backups/own/packs"));
+    let made_up = dir.path().join("srv/proc");
+    let line = format!("30 1 0:5 / {} rw - proc proc rw\n", made_up.display());
+    std::fs::write(&paths.mountinfo, line).unwrap();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
     std::fs::create_dir(&packs).unwrap();
+    std::fs::create_dir(&made_up).unwrap();
     let fill = |folder: &std::path::Path, files: std::ops::Range<usize>| {
         for n in files {
             std::fs::write(folder.join(format!("f{n}")), "x").unwrap();
         }
     };
     fill(&packs, 0..40);
+    fill(&made_up, 0..70);
     fill(&docs, 0..11);
     let backup = async || run(&engine, BACKUP, &plan, Some(&plan), Value::Null).await.with_log();
     let told = backup().await;
     assert_eq!(told["status"], SUCCESS, "{told}");
-    assert!(told["summary"]["total_files_processed"].as_u64().unwrap() > 50, "{told}");
+    assert!(told["summary"]["total_files_processed"].as_u64().unwrap() > 120, "{told}");
+    let said = format!("Left out, made up by the system: {}\"", made_up.display());
+    assert!(told["log"].to_string().contains(&said), "{told}");
+    let given = commands.lock().unwrap().join("\n");
+    assert!(given.contains(&format!(" --exclude={}/* ", made_up.display())), "{given}");
     // From here on it is left out, by a version that remembers what it finds: nothing is, as yet.
     std::fs::write(dir.path().join("leaves-out"), "").unwrap();
     let updated = || engine.history.delete_meta(&format!("stood:{plan}")).unwrap();
@@ -4954,6 +4965,35 @@ async fn a_backup_without_its_own_repository_lacks_nothing() {
     let told = backup().await;
     assert_eq!((&told["status"], &told["error"]), (&json!(SUCCESS), &Value::Null), "{told}");
     assert_eq!(told["summary"]["total_files_processed"], 12, "{told}");
+}
+
+/// What the system makes up in the folders of a plan is told by the names that they have there, the outer ones first;
+/// what the plan leaves out by itself is not told.
+#[tokio::test]
+async fn what_the_system_makes_up_in_a_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _, plan) = setup(dir.path()).await;
+    let docs = dir.path().join("data/docs").to_string_lossy().into_owned();
+    let link = dir.path().join("data/link").to_string_lossy().into_owned();
+    std::os::unix::fs::symlink(&docs, &link).unwrap();
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let line = |(place, kind): (&str, &str)| format!("30 1 0:5 / {docs}/{place} rw - {kind} {kind} rw\n");
+    let mounted = [
+        ("a/b/proc", "proc"),
+        ("sys", "sysfs"),
+        ("skip/proc", "proc"),
+        ("run", "tmpfs"),
+    ];
+    std::fs::write(&paths.mountinfo, mounted.map(line).concat()).unwrap();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    let mut plan = engine.store.config().plan(&plan).unwrap().clone();
+    plan.excludes = vec![format!("{link}/skip")];
+    plan.paths = vec![link.clone()];
+    let found = engine.made_up_in((&plan).into()).await;
+    let found: Vec<String> = found.into_iter().map(|place| place.path).collect();
+    assert_eq!(found, [format!("{link}/sys"), format!("{link}/a/b/proc")]);
+    plan.source = "elsewhere".into();
+    assert!(engine.made_up_in((&plan).into()).await.is_empty());
 }
 
 /// A plan of a folder that holds its own repository leaves it out, and no restore goes over it: not even

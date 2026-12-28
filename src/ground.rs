@@ -39,6 +39,38 @@ static UNNAMED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("/volumes/[0-9a-f]{64}/_data(/|$)").expect("a valid expression"));
 /// What is in the path of a volume of Kubernetes that goes away with its pod.
 const EMPTY_DIR: &str = "/kubernetes.io~empty-dir/";
+/// The filesystems with no file of anybody: the kernel makes up what is in them as one looks, or a program shows there
+/// what is kept elsewhere. A file of /proc says that it has 128 TiB, and some of /sys never end.
+const MADE_UP: [&str; 25] = [
+    "binfmt_misc",
+    "bpf",
+    "cgroup",
+    "cgroup2",
+    "configfs",
+    "debugfs",
+    "devpts",
+    "devtmpfs",
+    "efivarfs",
+    "fuse.gvfsd-fuse",
+    "fuse.lxcfs",
+    "fuse.portal",
+    "fusectl",
+    "hugetlbfs",
+    "mqueue",
+    "nfsd",
+    "nsfs",
+    "proc",
+    "pstore",
+    "resctrl",
+    "rpc_pipefs",
+    "securityfs",
+    "selinuxfs",
+    "sysfs",
+    "tracefs",
+];
+/// Those of them that cannot be read at all: what the session of a user shows to nobody else, root included, and a
+/// namespace, which is mounted on a file, as Docker keeps those of its networks.
+const CLOSED: [&str; 3] = ["fuse.gvfsd-fuse", "fuse.portal", "nsfs"];
 
 // ---------------------------
 //   Ground
@@ -215,6 +247,68 @@ pub fn inside(paths: &Paths, folder: &Path) -> bool {
             || mount.root.contains(EMPTY_DIR)
     };
     paths.contained && holding(mounts(&read(&paths.mountinfo)), folder).is_some_and(goes)
+}
+
+// ---------------------------
+//   MadeUp
+// ---------------------------
+/// A place among folders where no file is anybody's (MADE_UP).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MadeUp {
+    /// Its path.
+    pub path: String,
+    /// Whether nothing of it can be read, not even that it is a folder (CLOSED).
+    pub closed: bool,
+}
+
+// ---------------------------
+//   MadeUp impl
+// ---------------------------
+impl MadeUp {
+    /// The pattern that leaves it out of a backup. The folder itself stays, with nothing in it: a machine that is
+    /// restored needs it, to mount the same there at its start.
+    pub fn pattern(&self) -> String {
+        let place = crate::restoring::literal(&self.path);
+        if self.closed {
+            place
+        } else {
+            format!("{}/*", place.trim_end_matches('/'))
+        }
+    }
+}
+
+// ---------------------------
+//   made_up
+// ---------------------------
+/// What in a folder, as it really is, no backup should read (MADE_UP): each place that holds such, but for those inside
+/// another one; or the folder itself, when it is in one of them. mountinfo is /proc/self/mountinfo.
+pub fn made_up(mountinfo: &str, folder: &Path) -> Vec<MadeUp> {
+    let is = |mount: &&Mount| MADE_UP.contains(&mount.fs_type.as_str());
+    let of = |mount: &Mount, path: &Path| MadeUp {
+        path: path.to_string_lossy().into_owned(),
+        closed: CLOSED.contains(&mount.fs_type.as_str()),
+    };
+    let mounted = mounts(mountinfo);
+    if let Some(mount) = holding(mounted.clone(), folder).as_ref().filter(is) {
+        return vec![of(mount, folder)];
+    }
+    // Of two at the same point the last one hides the other.
+    let shown = |mount: &&Mount| mounted.iter().rfind(|other| other.point == mount.point) == Some(*mount);
+    let inside = mounted.iter().filter(|mount| Path::new(&mount.point).starts_with(folder));
+    let mut found: Vec<MadeUp> = inside
+        .filter(is)
+        .filter(shown)
+        .map(|mount| of(mount, Path::new(&mount.point)))
+        .collect();
+    found.sort();
+    found.dedup();
+    let all = found.clone();
+    let outer = |one: &MadeUp| {
+        all.iter()
+            .any(|other| other != one && Path::new(&one.path).starts_with(&other.path))
+    };
+    found.retain(|one| !outer(one));
+    found
 }
 
 // ---------------------------
@@ -725,6 +819,50 @@ mod tests {
         // Nobody can tell without the table of the mounts.
         std::fs::write(&paths.mountinfo, "").unwrap();
         all(&paths, &goes, false);
+    }
+
+    /// What the system makes up among folders: each place by its own, but for those in another one. Not what another mount
+    /// hides, nor memory, where somebody may keep files. A folder in one of them is made up as well.
+    #[test]
+    fn what_the_system_makes_up() {
+        let mounted = [
+            ("/", "ext4"),
+            ("/proc", "proc"),
+            ("/source", "ext4"),
+            ("/source/dev", "devtmpfs"),
+            ("/source/dev/shm", "tmpfs"),
+            ("/source/old", "proc"),
+            ("/source/old", "ext4"),
+            ("/source/proc", "proc"),
+            ("/source/proc/sys/fs/binfmt_misc", "binfmt_misc"),
+            ("/source/processes", "xfs"),
+            ("/source/run", "tmpfs"),
+            ("/source/run/docker/netns/1-a", "nsfs"),
+            ("/source/run/user/1000/doc", "fuse.portal"),
+            ("/source/srv/a[1]/sys", "sysfs"),
+        ];
+        let line = |(point, kind): &(&str, &str)| format!("30 1 0:5 / {point} rw - {kind} {kind} rw\n");
+        let mountinfo: String = mounted.iter().map(line).collect();
+        let patterns = |folder: &str| {
+            let found = made_up(&mountinfo, Path::new(folder));
+            found.iter().map(MadeUp::pattern).collect::<Vec<_>>()
+        };
+        let of_source = [
+            "/source/dev/*",
+            "/source/proc/*",
+            "/source/run/docker/netns/1-a",
+            "/source/run/user/1000/doc",
+            "/source/srv/a\\[1\\]/sys/*",
+        ];
+        assert_eq!(patterns("/source"), of_source);
+        assert_eq!(patterns("/"), [&["/proc/*"], &of_source[..]].concat());
+        assert_eq!(patterns("/source/proc"), ["/source/proc/*"]);
+        assert_eq!(patterns("/source/proc/sys/net"), ["/source/proc/sys/net/*"]);
+        for none in ["/source/old", "/source/processes", "/source/etc", "/srv"] {
+            assert_eq!(patterns(none), [""; 0], "{none}");
+        }
+        assert!(MADE_UP.is_sorted() && CLOSED.iter().all(|kind| MADE_UP.contains(kind)));
+        assert!(made_up("", Path::new("/")).is_empty());
     }
 
     /// What is mounted where a folder is: the deepest point over it, with its UUID where udev knows it.

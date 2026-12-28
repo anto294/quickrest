@@ -372,7 +372,7 @@ impl Engine {
             }
         }
         let files = match &last {
-            Some((files, id)) => files.saturating_sub(self.of_repositories(op, plan, target, id).await),
+            Some((files, id)) => files.saturating_sub(self.left_out_now(op, plan, target, id).await),
             None => 0,
         };
         Stood {
@@ -382,12 +382,13 @@ impl Engine {
         }
     }
 
-    /// How many files of a snapshot of a plan are of the repositories that its backups leave out (held.rs). Until
-    /// 0.3.12 they were in it, when they were among its folders: without them there are far fewer files,
-    /// and nothing is missing.
-    async fn of_repositories(&self, op: &Operation, plan: &Plan, target: &Target, snapshot: &str) -> u64 {
+    /// How many files of a snapshot of a plan are of what its backups leave out by themselves: the repositories (held.rs)
+    /// and what the system makes up (ground::made_up). Until 0.3.12 the first were in it, when they were among its folders,
+    /// and until 0.3.13 the others: without them there are far fewer files, and nothing is missing.
+    async fn left_out_now(&self, op: &Operation, plan: &Plan, target: &Target, snapshot: &str) -> u64 {
         let held = self.repositories_in(plan.into()).await;
-        let held: Vec<String> = held.into_iter().filter(|held| held.left_out).map(|held| held.path).collect();
+        let mut held: Vec<String> = held.into_iter().filter(|held| held.left_out).map(|held| held.path).collect();
+        held.extend(self.made_up_in(plan.into()).await.into_iter().map(|place| place.path));
         if held.is_empty() {
             return 0;
         }

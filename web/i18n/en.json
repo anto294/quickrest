@@ -622,6 +622,7 @@
   "dry_run.help": "Counts the files and their size in the folders chosen, less what the filters leave out. Nothing is saved and no file is read: only their names and sizes.",
   "dry_run.inside": "inside {folder}",
   "dry_run.link": "{path} is a link: a backup has the link alone, and nothing of what it leads to, {to}.",
+  "dry_run.made_up": "Left out by itself: {paths}. The system makes up what is there as one looks, and nothing of it is on a disk.",
   "dry_run.missing": "Not there now, a backup would leave them out: {paths}",
   "dry_run.no_files": "There is no file in {paths}. Is it the right folder, and is what should be there mounted?",
   "dry_run.takes": "A backup would take",

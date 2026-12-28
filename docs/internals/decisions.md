@@ -653,6 +653,12 @@ A plan now leaves out its own repositories (`src/held.rs`), the copies' too, by 
 
 A restore never goes over a repository of this machine, whose it may be. One inside a folder that is put back is excluded from the run, which then starts from the folder itself (restic takes includes or excludes, not both), and from what a rollback deletes; the preview and the log name it. This holds for the snapshots made before, which have it. A repository chosen by itself is refused: somebody who needs one from a backup restores it into another folder, and imports it.
 
+## What the system makes up is no file of anybody
+
+Who backs up a whole machine from a container gives it `/`, and has `/proc`, `/sys` and `/dev` in the bargain. restic reads what it finds. One file of `/proc` says that it has 128 TiB, the maps of the memory of each process are read for gigabytes, and some of the files that show what the kernel does never end: tried on a virtual machine with little on it, the backup was at 0% after two minutes, with 17 days to go. Up to 0.3.13 that was all that somebody saw who had not known to exclude them.
+
+The table of the mounts names the filesystem of each folder, so nothing is guessed from a name: what is on one of those that the kernel makes up (`MADE_UP` in `src/ground.rs`) is left out, by the count as by the backup, and both say it. The folder itself stays, empty: a system that is restored mounts them there at its start, and does not start without. Memory (`tmpfs`) is not among them, since some keep files in it, nor are the layers of the containers: these end, and somebody may want them. A rollback leaves alone what is there, as whatever a plan leaves out: deleting from `/dev` what a snapshot does not have would be the end of the machine.
+
 ## A backup on the disk of its files: said, never refused, and never taken for safe
 
 A backup on the disk of its own files is lost with them, and nothing said so: such a plan was as green as the others. The editor says it while the storage is being chosen, when choosing another one costs nothing. It does not refuse: the second disk may come later, and a backup on the same disk still gives back a file deleted by mistake. The warning goes as soon as one storage of the plan is elsewhere; what the others share with the files stays marked beside them.

@@ -15,7 +15,7 @@ use super::{
     SOURCE_RCLONE, SOURCE_RESTIC, SUCCESS, Shared, Stage, Target, Value, WARNING, config, config_mark, download_progress,
     estimate_of_summary, history, json, lock, paths, pick, progress_of, recovery,
 };
-use crate::ground::Stand;
+use crate::ground::{MadeUp, Stand};
 use crate::history::LACKS;
 use crate::restic::{FileError, is_full};
 
@@ -27,6 +27,16 @@ const SETS_KEPT: usize = 8;
 /// What look_at_sources gives: the folders that are there, those that are links with where they
 /// lead, and what they stand on, where that can be told.
 type Sources = (Vec<String>, Vec<(String, String)>, Option<Looked>);
+
+/// What a backup leaves out for no file of it is on a disk, in words; None when there is nothing of it.
+fn told_made_up(places: &[MadeUp]) -> Option<String> {
+    let named: Vec<&str> = places.iter().take(MISSING_NAMED).map(|place| place.path.as_str()).collect();
+    let more = match places.len().saturating_sub(MISSING_NAMED) {
+        0 => String::new(),
+        more => format!(" (and {more} more)"),
+    };
+    (!named.is_empty()).then(|| format!("Left out, made up by the system: {}{more}", named.join(", ")))
+}
 
 /// Why a backup is not whole, in words: the folders of the plan that were not there, and what could
 /// not be read.
@@ -586,6 +596,11 @@ impl Engine {
                 "a repository that holds this plan's"
             };
             self.log(op, &format!("Left out, {whose}: {}", held.path), SOURCE_QUICKREST);
+        }
+        let made_up = self.made_up_in(plan.into()).await;
+        args.extend(made_up.iter().map(|place| format!("--exclude={}", place.pattern())));
+        if let Some(words) = told_made_up(&made_up) {
+            self.log(op, &words, SOURCE_QUICKREST);
         }
         // The folders read from snapshots of their filesystems, taken now (not for a local copy).
         let taken = if plan.fs_snapshot && copy.is_none() {

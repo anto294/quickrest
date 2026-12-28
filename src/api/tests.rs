@@ -1695,6 +1695,23 @@ async fn the_repositories_among_the_files_are_told() {
     document["id"] = json!(id);
     let (_, _, body) = call(socket, "POST", "/api/v1/plans/dry-run", &[], &document.to_string()).await;
     assert_eq!(parsed(&body)["repositories"], held, "{}", parsed(&body));
+    // What the system makes up there is not counted, and told.
+    let files = parsed(&body)["files"].clone();
+    assert_eq!(parsed(&body)["made_up"], json!([]));
+    let made_up = at("srv/proc");
+    std::fs::create_dir(&made_up).unwrap();
+    std::fs::write(at("srv/proc/kcore"), "of 128 TiB").unwrap();
+    let mountinfo = crate::disks::tests::paths_in(&top).mountinfo;
+    std::fs::write(&mountinfo, format!("30 1 0:5 / {made_up} rw - proc proc rw\n")).unwrap();
+    let (_, _, body) = call(socket, "POST", "/api/v1/plans/dry-run", &[], &document.to_string()).await;
+    let counted = parsed(&body);
+    assert_eq!(
+        (&counted["files"], &counted["made_up"]),
+        (&files, &json!([made_up])),
+        "{counted}"
+    );
+    std::fs::remove_file(&mountinfo).unwrap();
+    std::fs::remove_dir_all(&made_up).unwrap();
     let (status, _, _) = call(socket, "POST", &format!("/api/v1/plans/{id}/run"), &[], "").await;
     assert_eq!(status, 202);
     idle(&core).await;

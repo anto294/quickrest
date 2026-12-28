@@ -2338,6 +2338,19 @@ exit 3
                 );
             }
         }
+        // What the system makes up is an empty folder for a backup, and a file of it is not there.
+        let place = |path: &str, closed: bool| {
+            let path = tree.join(path).to_string_lossy().into_owned();
+            format!("--exclude={}", crate::ground::MadeUp { path, closed }.pattern())
+        };
+        let count = async |filters: &[String]| {
+            let args = [filters, &["--".to_string(), tree.to_string_lossy().into_owned()]].concat();
+            let one = restic.scan(&args, Duration::from_secs(60)).await.unwrap().folders.remove(0);
+            (one.files, one.dirs)
+        };
+        let (files, dirs) = count(&[]).await;
+        let left = count(&[place("a/.cache", false), place("w/.cargo/bin/tool", true)]).await;
+        assert_eq!(left, (files - 4, dirs - 1), "three files and a folder of one, and the other");
         // What makes no sense is refused, not counted as something else.
         for odd in ["--apart=caches", "--apart=caches=!x", "--apart=caches=["] {
             let args = [odd.to_string(), "--".into(), tree.to_string_lossy().into_owned()];

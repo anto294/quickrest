@@ -275,6 +275,24 @@ The repositories of **other** plans there are backed up like any other file: som
 this machine so. The count under the folders names those plans, and **Leave them out** adds their
 repositories to what is left out.
 
+### The whole machine
+
+A plan may take all of a machine: `/`, once `BACKUP_ROOTS=/` allows it, or, in a container, `/source` with
+the volume `- /:/source:ro`. What the system makes up is left out by itself: `/proc`, `/sys`, `/dev` and the
+like, where nothing is on a disk. Their folders stay in the backup, empty, for the machine that is restored to
+have them. The count, and the log of each backup, name them.
+
+Look at the count before you save it:
+
+- other disks and shares that are mounted there are in it too, that of the backups included (but for the plan's
+  own repository). **Stay on the same disk**, among the filters, leaves them out;
+- the images and the containers of Docker, in `/var/lib/docker/overlay2`, are large, and are made again from
+  their compose files: leave them out by that path (`/source/var/lib/docker/overlay2` in a container), and keep
+  the [volumes](#containers), where the data is;
+- the snapshots that the system keeps of its own disks, as those of Snapper in `/.snapshots` and
+  `/home/.snapshots`, or of Timeshift, are whole copies of it, each read from the first file to the last: leave
+  them out (`**/.snapshots`).
+
 ## When
 
 The schedule picker: Off (manual only), Every day, Every week, Every month, Custom, or a cron

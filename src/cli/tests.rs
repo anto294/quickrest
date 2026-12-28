@@ -3316,13 +3316,20 @@ async fn a_dry_run_from_the_terminal() {
     assert!(told.ends_with(": permission denied\n") && !told.contains('\u{1b}'), "{told}");
     // The repositories in the folders: its own, left out, and that of another plan.
     let held = json!([{"path": "/srv/r/data", "plan": "data0000", "left_out": true}, {"path": "/srv/r/photos", "plan": "photos00", "left_out": false}]);
-    let counted =
-        json!({"files": 1, "bytes": 5, "folders": [], "missing": [], "truncated": false, "errors": 0, "repositories": held});
+    let counted = json!({"files": 1, "bytes": 5, "folders": [], "missing": [], "truncated": false, "errors": 0,
+        "repositories": held, "made_up": ["/srv/p\u{1b}roc", "/srv/sys"]});
     assert_eq!(
         show::dry_run("Data", &counted, None, &names),
         "A backup of Data: 1 file, 5 B\n  Not backed up, since it would grow by itself at each backup: /srv/r/data, the repository of \
          the backups themselves.\n! The backups of other plans are in these folders, and are backed up once more: Photos \
-         (/srv/r/photos)\n"
+         (/srv/r/photos)\n  Left out by itself: /srv/p\\u{1b}roc, /srv/sys. The system makes up what is there as one looks, and \
+         nothing of it is on a disk.\n"
+    );
+    let many = json!({"files": 1, "bytes": 5, "folders": [], "made_up": ["/a", "/b", "/c", "/d", "/e", "/f", "/g"]});
+    let told = show::dry_run("Data", &many, None, &names);
+    assert!(
+        told.contains("Left out by itself: /a, /b, /c, /d, /e, and 2 more. The system"),
+        "{told}"
     );
 }
 

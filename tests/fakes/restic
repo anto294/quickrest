@@ -263,7 +263,8 @@ def missing(ident, tags):
 
 def scan(opts, pos):
     """Count the files of each folder as the engine's scan does: --exclude patterns are matched on names
-    alone, and so are those of --apart=NAME=PATTERN, counted apart for each combination of names.
+    alone (but for "/a/b/*", all that is in a folder), and so are those of --apart=NAME=PATTERN, counted
+    apart for each combination of names.
 
     With a file scan-slow in FAKE_RESTIC_STATE, it tells how far it is in the first folder and then hangs.
     """
@@ -285,6 +286,10 @@ def scan(opts, pos):
             continue
         files, dirs, size, apart = 0, 1, 0, {}
         for root, folders, names in os.walk(source):
+            # "/a/b/*" leaves out all that is in that folder.
+            if any(p.endswith("/*") and f"{root}/".startswith(p[:-1]) for p in excluded):
+                folders[:] = []
+                continue
             folders[:] = [f for f in folders if not any(fnmatch(f, p) for p in excluded)]
             dirs += len(folders)
             for name in names:
@@ -462,10 +467,10 @@ def main():
             snap["paths"] = ["/" + name]
             files, size = 1, len(content)
         closed = []
-        # With a file leaves-out in FAKE_RESTIC_STATE it takes nothing of the folders of --exclude; without it,
-        # all of them, as a version of before that asked for none.
+        # With a file leaves-out in FAKE_RESTIC_STATE it takes nothing of the folders of --exclude, whole or of all
+        # that is in them ("/*"); without it, all of them, as a version of before that asked for none.
         leaves = (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "leaves-out").exists()
-        apart = tuple(f"{folder}/" for folder in opts.get("exclude", []) if leaves and folder.startswith("/"))
+        apart = tuple(f"{folder.removesuffix('/*')}/" for folder in opts.get("exclude", []) if leaves and folder.startswith("/"))
         for source in pos:
             # All of it before anything is copied: the repository may be among the files, and what a
             # copy writes there would be found and copied again, with no end where it is listed last.
@@ -556,18 +561,19 @@ def main():
                     inner = "/" + told(entry.relative_to(root))
                     out({"name": told(entry.name), "type": "file", "path": inner, "size": entry.stat().st_size, "mtime": stamp, "struct_type": "node"})
             return
-        base = folder / "data" / snap["id"] / pos[1].lstrip("/")
         out({**snap, "struct_type": "snapshot"})
-        # As restic does: the path itself first when the snapshot holds it (the root has no entry
+        # As restic does: each path itself first when the snapshot holds it (the root has no entry
         # of its own), then what a folder holds; nothing for a path that is not there.
-        if pos[1].strip("/") and (base.is_dir() or base.is_file()):
-            kind = "dir" if base.is_dir() else "file"
-            out({"name": told(base.name), "type": kind, "path": told("/" + pos[1].strip("/")), "size": base.stat().st_size if kind == "file" else None, "struct_type": "node"})
-        if base.is_dir():
-            for entry in sorted(base.rglob("*") if "recursive" in opts else base.iterdir()):
-                inner = "/" + told(entry.relative_to(folder / "data" / snap["id"]))
-                kind = "dir" if entry.is_dir() else "file"
-                out({"name": told(entry.name), "type": kind, "path": inner, "size": entry.stat().st_size if kind == "file" else None, "struct_type": "node"})
+        for wanted in pos[1:]:
+            base = folder / "data" / snap["id"] / wanted.lstrip("/")
+            if wanted.strip("/") and (base.is_dir() or base.is_file()):
+                kind = "dir" if base.is_dir() else "file"
+                out({"name": told(base.name), "type": kind, "path": told("/" + wanted.strip("/")), "size": base.stat().st_size if kind == "file" else None, "struct_type": "node"})
+            if base.is_dir():
+                for entry in sorted(base.rglob("*") if "recursive" in opts else base.iterdir()):
+                    inner = "/" + told(entry.relative_to(folder / "data" / snap["id"]))
+                    kind = "dir" if entry.is_dir() else "file"
+                    out({"name": told(entry.name), "type": kind, "path": inner, "size": entry.stat().st_size if kind == "file" else None, "struct_type": "node"})
     elif command == "diff":
         # The changes from the first snapshot to the second, then the statistics.
         first, second = find(data, pos[0]), find(data, pos[1])
