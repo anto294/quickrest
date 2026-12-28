@@ -3839,8 +3839,7 @@ test("what is inside the container is said: the configuration, a storage, the fi
   const seen = { add: 1, replace: 0, delete: 0, same: 0, bytes: 20, free: 5e9, changes: [], truncated: false, partial: false, spared: [] };
   await page.route("**/api/v1/repos/*/restore**", (route) => (route.request().postDataJSON().without_disk
     ? route.fulfill({ json: seen }) : route.fulfill({ status: 409, json: refused })));
-  await page.goto("/#/plans");
-  await page.getByRole("dialog").getByRole("button", { name: "Discard" }).click();
+  await leaveHalfWritten(page, "/#/plans");
   await openPlan(page);
   const { id } = (await (await page.request.get("/api/v1/config")).json()).plans.find((plan) => plan.name === "Documents");
   const [newest] = await (await page.request.get(`/api/v1/repos/${id}/snapshots`)).json();
