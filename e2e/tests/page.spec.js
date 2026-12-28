@@ -3802,6 +3802,33 @@ test("what is inside the container is said: the configuration, a storage, the fi
   expect(await overflows(page)).toEqual([]);
 });
 
+test("what is written while the page is still being drawn stays, when it was to be drawn once more", async ({ page }) => {
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  await expect(page.getByLabel("What to back up")).toBeVisible();
+  // As on a slow network: something changed elsewhere, the page is asked for again before it was all there.
+  const kept = await page.evaluate(async () => {
+    const field = () => [...document.querySelectorAll("#view textarea")].find((node) => node.labels.length && node.labels[0].textContent === "What to back up");
+    const both = [render(), render()];
+    field().value = "/srv/docs";
+    field().dispatchEvent(new Event("input", { bubbles: true }));
+    await Promise.all(both);
+    return field().value;
+  });
+  expect(kept).toBe("/srv/docs");
+  // With nothing written, and on another page, it is drawn as it is then.
+  await page.goto("/#/");
+  await page.locator("#dialog").getByRole("button", { name: "Discard" }).click();
+  await expect(page.locator("#title")).toHaveText("Dashboard");
+  const again = await page.evaluate(async () => {
+    const both = [render(), render()];
+    const before = drawn;
+    await Promise.all(both);
+    return drawn - before;
+  });
+  expect(again).toBe(1);
+});
+
 test("a storage in a folder that is not there yet is ready, and says who makes it", async ({ page }) => {
   await logIn(page);
   await page.goto("/#/storages/new");

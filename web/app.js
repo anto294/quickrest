@@ -407,7 +407,8 @@ let drawn = 0;
 const DRAW_WAIT_MS = 1500;
 
 // Draw the view of the route. One page is drawn at a time: asked for again while one is
-// being drawn, the route is drawn once more when that one is done (or late), as it is then.
+// being drawn, the route is drawn once more when that one is done (or late), as it is then. The
+// same page waits for that when somebody has begun to write in it meanwhile (redrawIfStale()).
 async function render() {
   if (drawing) {
     drawAgain = true;
@@ -416,7 +417,12 @@ async function render() {
   drawing = (async () => {
     do {
       drawAgain = false;
+      const page = location.hash;
       await Promise.race([draw(), new Promise((resolve) => setTimeout(resolve, DRAW_WAIT_MS))]);
+      if (drawAgain && location.hash === page && busy()) {
+        STATE.stale = true;
+        drawAgain = false;
+      }
     } while (drawAgain);
   })();
   try {
