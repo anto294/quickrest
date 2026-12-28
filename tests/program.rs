@@ -232,6 +232,33 @@ fn a_second_one_on_the_same_folder_does_not_start() {
     drop(started(dir.path(), other));
 }
 
+/// With its port taken by another program the log does not say that the web part listens: it says it once it does, and
+/// that is as soon as the port is free.
+#[test]
+fn the_log_says_that_it_listens_once_it_does() {
+    let dir = tempfile::tempdir().unwrap();
+    // For an instant a port is open too in what a test beside this one starts at that moment.
+    let take = |port: u16| Some((std::net::TcpListener::bind(("0.0.0.0", port)).ok()?, port));
+    let (other, port) = std::iter::repeat_with(free_port).find_map(take).unwrap();
+    let said = dir.path().join("said");
+    let file = std::fs::File::create(&said).unwrap();
+    let _core = Service(quickrest(dir.path(), port).stdout(file).spawn().unwrap());
+    let log = || std::fs::read_to_string(&said).unwrap();
+    let until = |words: &str| {
+        let limit = Instant::now() + Duration::from_secs(20);
+        while !log().contains(words) {
+            assert!(Instant::now() < limit, "it does not say \"{words}\": {}", log());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    until(&format!("cannot listen on 0.0.0.0:{port}: "));
+    until("Starting again in ");
+    assert!(!log().contains("listening on port"), "{}", log());
+    drop(other);
+    until(&format!("listening on port {port} (HTTP) "));
+    assert!(answers(port));
+}
+
 /// As an option of the container the same would keep QuickRest, with Podman where AppArmor is on, from stopping its own programs.
 #[test]
 fn a_container_is_not_given_the_option() {

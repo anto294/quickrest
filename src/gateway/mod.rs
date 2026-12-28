@@ -1711,6 +1711,8 @@ pub struct Built {
     pub port: u16,
     /// The TLS configuration, when HTTPS is on.
     pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// What the log says once it listens.
+    pub listening: String,
 }
 
 // ---------------------------
@@ -1848,11 +1850,11 @@ pub fn build(env: &Env, log: &Log) -> Result<Built, String> {
     }
     let scheme = if tls.is_some() { "HTTPS and HTTP" } else { "HTTP" };
     let moved = if force_https { ", HTTP moved to HTTPS" } else { "" };
-    log(&format!(
+    let listening = format!(
         "quickrest {}: listening on port {port} ({scheme}{moved}) as uid {}",
         *VERSION,
         nix::unistd::getuid()
-    ));
+    );
     let networks: Vec<String> = gateway.allow.iter().map(ToString::to_string).collect();
     log(&format!("Allowed networks: {}", networks.join(", ")));
     if !tls_error.is_empty() {
@@ -1869,6 +1871,7 @@ pub fn build(env: &Env, log: &Log) -> Result<Built, String> {
         host,
         port,
         tls,
+        listening,
     })
 }
 
@@ -1927,6 +1930,7 @@ pub async fn run(env: &Env, log: &Log, stop: tokio_util::sync::CancellationToken
     let listener = tokio::net::TcpListener::bind((built.host.as_str(), built.port))
         .await
         .map_err(|err| format!("cannot listen on {}:{}: {err}", built.host, built.port))?;
+    log(&built.listening);
     follow_terminal(env, &built.gateway, log, &stop);
     let admitting = Arc::clone(&built.gateway);
     let admit: crate::tls::Admit = Arc::new(move |addr| admitting.admit_connection(addr));

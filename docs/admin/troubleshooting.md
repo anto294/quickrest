@@ -19,6 +19,7 @@ space, time zone.
 | Symptom | Cause | Fix |
 |---|---|---|
 | The connection is refused or times out | the service is down, or a firewall | `systemctl status quickrest`; open port 28470 (`WEBUI_PORT`) |
+| The log says `cannot listen on …: Address in use` | another program has the port | `sudo ss -ltnp 'sport = :28470'` names it: stop it, or give QuickRest another port (`WEBUI_PORT`). When it is a `quickrest` too, see [below](#a-second-quickrest) |
 | The connection is closed at once | your address is outside `WEBUI_ALLOW` (private networks by default) | add your network to `WEBUI_ALLOW`; the log names refused addresses |
 | The page refuses the name you typed | the name is not a LAN name nor in `WEBUI_HOSTS` (DNS rebinding protection) | add it to `WEBUI_HOSTS`, or use the IP address |
 | The browser warns about the certificate | the self-signed certificate | accept it once, or set `TLS_CERT` and `TLS_KEY` ([how](network-and-https.md#https)) |
