@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 /// The words a true/false environment variable takes for true.
-const TRUE_WORDS: [&str; 4] = ["1", "true", "yes", "on"];
+const TRUE_WORDS: [&str; 8] = ["1", "true", "yes", "on", "t", "y", "enable", "enabled"];
+/// Those it takes for false.
+const FALSE_WORDS: [&str; 8] = ["0", "false", "no", "off", "f", "n", "disable", "disabled"];
 
 /// The environment of a process, read once (the core's or the gateway's).
 pub type Env = HashMap<String, String>;
@@ -12,13 +14,22 @@ pub type Env = HashMap<String, String>;
 // ---------------------------
 //   env_flag
 // ---------------------------
-/// Read a true/false variable of env: missing or empty is default.
+/// Read a true/false variable of env: missing or empty is default, and a word that is neither is the safer of the two,
+/// which the page says (environment::odd).
 pub fn env_flag(env: &Env, name: &str, default: bool) -> bool {
-    let value = env.get(name).map(|v| v.trim().to_lowercase()).unwrap_or_default();
-    if value.is_empty() {
-        return default;
+    match env_text(env, name) {
+        "" => default,
+        text => yes_or_no(text).unwrap_or_else(|| crate::environment::safer(name)),
     }
-    TRUE_WORDS.contains(&value.as_str())
+}
+
+// ---------------------------
+//   yes_or_no
+// ---------------------------
+/// A word for true or for false, in capitals or not; None for any other.
+pub fn yes_or_no(text: &str) -> Option<bool> {
+    let is = |words: &[&str]| words.iter().any(|word| text.eq_ignore_ascii_case(word));
+    is(&TRUE_WORDS).then_some(true).or_else(|| is(&FALSE_WORDS).then_some(false))
 }
 
 // ---------------------------

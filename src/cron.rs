@@ -419,12 +419,13 @@ fn parse_uncached(expression: &str) -> Result<Cron, CronError> {
 //   zone
 // ---------------------------
 /// The time zone the schedules run in, for the page to say so next to each time: its name
-/// (TZ, else the zone /etc/localtime points to, else /etc/timezone; null if none is known)
+/// (TZ, else the zone /etc/localtime points to, else /etc/timezone; null if none is known,
+/// or if the system does not know that one: they run in UTC then)
 /// and its offset from UTC now ("+01:00").
 pub fn zone() -> Value {
     let name = std::env::var("TZ")
         .ok()
-        .map(|tz| tz.trim_start_matches(':').to_string())
+        .map(|tz| crate::environment::unquoted(&tz).trim_start_matches(':').to_string())
         .filter(|tz| !tz.is_empty() && !tz.starts_with('/'))
         .or_else(|| {
             std::fs::read_link("/etc/localtime").ok().and_then(|target| {
@@ -437,7 +438,8 @@ pub fn zone() -> Value {
                 .ok()
                 .map(|text| text.trim().to_string())
                 .filter(|zone| !zone.is_empty())
-        });
+        })
+        .filter(|_| clock::known());
     json!({"name": name, "offset": clock::now().strftime("%:z").to_string()})
 }
 

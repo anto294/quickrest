@@ -1075,13 +1075,16 @@ fn checks(checks: &Value, all: bool) -> Vec<String> {
     list(checks)
         .iter()
         .filter(|check| all || check["quiet"] != true)
-        .map(|check| {
-            text_of(
-                &format!("check.{}", check["code"].as_str().unwrap_or_default()),
-                &check["params"],
-            )
-        })
+        .map(check_text)
         .collect()
+}
+
+/// A check in words, as the page says it.
+pub fn check_text(check: &Value) -> String {
+    text_of(
+        &format!("check.{}", check["code"].as_str().unwrap_or_default()),
+        &check["params"],
+    )
 }
 
 /// The health of the install, as the page's System tab: what is installed, the machine, the room

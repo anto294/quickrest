@@ -53,6 +53,8 @@ the service, not the page. When they do not answer either, the service is down.
 | *path* can be changed by others than root | QuickRest writes there as root, so that user could have it write anywhere | `chown root` and `chmod 755` the folder (and those above it) |
 | *path* cannot be written by the service | a restore over the files there fails: the disk is read-only, or it is `/etc`, `/usr` or `/boot`, which the packaged service keeps closed to itself | restore them [into a folder](../guide/restore.md#what-stays-closed) and move them by hand |
 | QuickRest does not run as root | it may not read everything it backs up | run the service as root (the packages do) |
+| *name* is neither true nor false; is not a setting of QuickRest; begins and ends with quotes | a slip in the environment ([how it is read](../reference/environment.md)) | write it as the message says, and restart |
+| The system knows no time zone of this name | the schedules go by UTC meanwhile | write `TZ` as the system does, `Europe/Rome` |
 | The configuration could not be read | `config.json` is broken: nothing can be changed until it is fixed | restore a copy of the state (Settings → Configuration) or fix the file |
 | N parts of the configuration were dropped | parts that do not pass the checks were set aside | the log lists them; fix and save them again |
 | `PROTECT_SNAPSHOTS` is on | no snapshot is ever deleted | intended; remove the line to allow deletions |

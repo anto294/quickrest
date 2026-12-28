@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 
 use crate::auth::{Identity, Kind};
 use crate::clock::SLACK;
-use crate::consts::Env;
+use crate::consts::{Env, env_flag, env_text};
 use crate::{random, storage, text};
 
 /// The setting made in the page.
@@ -256,15 +256,7 @@ impl Approvals {
     pub fn new(folder: &Path, env: &Env) -> Self {
         let path = folder.join(SETTINGS_FILE);
         let mut problem = String::new();
-        let forced = match env.get("FOUR_EYES").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-            None | Some("") => None,
-            Some("true" | "1" | "yes" | "on") => Some(true),
-            Some("false" | "0" | "no" | "off") => Some(false),
-            Some(other) => {
-                problem = format!("FOUR_EYES {other:?} is neither true nor false: four eyes are on");
-                Some(true)
-            }
-        };
+        let forced = (!env_text(env, "FOUR_EYES").is_empty()).then(|| env_flag(env, "FOUR_EYES", true));
         let enabled = match storage::read_small(&path, 4096) {
             Ok(None) => false,
             Ok(Some(data)) => serde_json::from_slice::<Value>(&data)
@@ -498,8 +490,9 @@ mod tests {
             forced.set_enabled(false),
             Err(ApprovalError::Code("four_eyes_from_env"))
         ));
+        // One that is neither is told by the core (environment::odd).
         let odd = Approvals::new(dir.path(), &env("maybe"));
-        assert!(odd.enabled() && !odd.problem.is_empty());
+        assert!(odd.enabled() && odd.forced() && odd.problem.is_empty());
         std::fs::write(dir.path().join(SETTINGS_FILE), "nope").unwrap();
         let broken = Approvals::new(dir.path(), &Env::new());
         assert!(

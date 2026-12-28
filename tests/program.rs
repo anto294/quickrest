@@ -95,7 +95,12 @@ fn quickrest(folder: &Path, port: u16) -> Command {
 
 /// That service, once its web part answers.
 fn started(folder: &Path, port: u16) -> Service {
-    let mut core = Service(quickrest(folder, port).spawn().unwrap());
+    started_as(&mut quickrest(folder, port), port)
+}
+
+/// A service started by a command, once its web part answers.
+fn started_as(command: &mut Command, port: u16) -> Service {
+    let mut core = Service(command.spawn().unwrap());
     let limit = Instant::now() + Duration::from_secs(20);
     while !answers(port) {
         assert!(
@@ -257,6 +262,52 @@ fn the_log_says_that_it_listens_once_it_does() {
     drop(other);
     until(&format!("listening on port {port} (HTTP) "));
     assert!(answers(port));
+}
+
+/// What in the environment is not as who wrote it meant it stops nothing, and is said, in the log and by the command that
+/// says how it goes: quotes that docker compose leaves around a value, a name and a word with a slip, letters that are
+/// no text.
+#[test]
+fn a_slip_in_the_environment_is_told() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let given = || {
+        let mut command = quickrest(dir.path(), port);
+        command
+            .env("TZ", "\"Asia/Tokyo\"")
+            .env("PROTECT_SNAPSHOTS", "'true'")
+            .env("UPDATE_FROM_UI", "ture")
+            .env("BACKUP_ROOT", "/srv")
+            .env("SOMEBODY", std::ffi::OsStr::from_bytes(b"Jos\xe9"));
+        command
+    };
+    let said = dir.path().join("said");
+    let _core = started_as(given().stdout(std::fs::File::create(&said).unwrap()), port);
+    let log = std::fs::read_to_string(&said).unwrap();
+    let asked = |command: &str| {
+        let done = given()
+            .arg(command)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let told = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+        assert!(done.status.success(), "{}", told(done.stderr));
+        told(done.stdout)
+    };
+    let status = asked("status");
+    for words in [
+        "UPDATE_FROM_UI is \"ture\", which is neither true nor false: it is taken for false.",
+        "BACKUP_ROOT is not a setting of QuickRest, and does nothing. Is it BACKUP_ROOTS?",
+        "PROTECT_SNAPSHOTS is on: no snapshot is ever deleted.",
+    ] {
+        assert!(log.contains(&format!("WARNING: {words}")), "{words}: {log}");
+        assert!(status.contains(words), "{words}: {status}");
+    }
+    assert!(!log.contains("time zone") && !log.contains("SOMEBODY"), "{log}");
+    let system = asked("system");
+    assert!(system.contains("Asia/Tokyo (UTC+09:00)"), "{system}");
 }
 
 /// As an option of the container the same would keep QuickRest, with Podman where AppArmor is on, from stopping its own programs.

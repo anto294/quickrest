@@ -73,6 +73,8 @@ pub struct Core {
     pub held: crate::single::Held,
     /// Whether it can stop its own programs (procs::signals_pass).
     pub signals: bool,
+    /// What in its environment is not as who wrote it meant it, as checks (environment::odd).
+    pub odd: Vec<Value>,
 }
 
 // ---------------------------
@@ -375,6 +377,7 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
         config_dir,
         held,
         signals: crate::procs::signals_pass(&engine_bin).await,
+        odd: crate::environment::odd(env, crate::clock::known()),
     })
 }
 
@@ -531,15 +534,13 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
             &format!("quickrest {}: core started, the gateway runs as {}", *VERSION, user.name),
         ),
     }
-    let mut checks = startup_checks(&core.parts).await;
+    let mut checks = std::mem::take(&mut core.odd);
+    checks.extend(startup_checks(&core.parts).await);
     if !core.signals {
         checks.insert(0, json!({"code": "signals_refused", "params": {}}));
     }
     for check in &checks {
-        logs.add(
-            SOURCE_QUICKREST,
-            &format!("WARNING: {} {}", check["code"].as_str().unwrap_or_default(), check["params"]),
-        );
+        logs.add(SOURCE_QUICKREST, &format!("WARNING: {}", crate::cli::check_text(check)));
     }
     if let Some(parts) = Arc::get_mut(&mut core.parts) {
         parts.checks = checks;
@@ -939,10 +940,10 @@ mod tests {
         stop.cancel();
         let ended = tokio::time::timeout(std::time::Duration::from_secs(10), task).await;
         ended.expect("it does not wait for the gateway").unwrap().unwrap();
-        let said = logs
-            .since(0)
-            .into_iter()
-            .any(|line| line.text == "WARNING: signals_refused {}");
+        let said = logs.since(0).into_iter().any(|line| {
+            line.text
+                .starts_with("WARNING: The system does not let QuickRest stop its own programs")
+        });
         assert!(said, "{:?}", logs.since(0));
         std::fs::remove_dir_all(folder.unwrap()).unwrap();
     }

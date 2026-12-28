@@ -52,7 +52,8 @@ fn main() -> ExitCode {
 async fn run() -> ExitCode {
     // Everything written (configuration, secrets, history, the gateway's credentials) is its owner's alone.
     nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
-    let env: Env = std::env::vars().collect();
+    let env = quickrest::environment::read(std::env::vars_os(), &mut |told| eprintln!("quickrest: {told}"));
+    quickrest::clock::settle(env_text(&env, "TZ"));
     let arguments = match std::env::args_os().skip(1).map(std::ffi::OsString::into_string).collect() {
         Ok(arguments) => arguments,
         Err(argument) => {

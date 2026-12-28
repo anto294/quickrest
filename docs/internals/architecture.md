@@ -26,6 +26,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `roles.rs` | The roles, and what each route of the core needs: the gateway says who, the core decides |
 | `api/` | The core's JSON API: the guard and the router in `mod.rs`, the routes in a file for each area (snapshots, storages, plans, activity, system, keyring, state, metrics) |
 | `config.rs` | The configuration and the only place its values are checked |
+| `environment.rs` | The settings of the environment: their names, the quotes around a value, and what is told of a slip |
 | `email.rs` | Email notifications: SMTP over TLS or with STARTTLS required |
 | `providers.rs` | The rclone backends and options a storage may use (`web/providers.json`, written by `engine/providers.py`) |
 | `vault.rs`, `keys.rs` | Secrets (write-only) and encryption keys |

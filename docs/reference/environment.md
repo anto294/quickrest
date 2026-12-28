@@ -8,6 +8,17 @@ environment sets and cannot change it.
 Values set here are **limits the page cannot widen**: a gateway taken over cannot change them
 either.
 
+How a value is read:
+
+- **Quotes** around it are not a part of it. They stay there in a list of docker compose (`- TZ="Europe/Rome"`)
+  and with `docker run --env-file`. Only in `WEBUI_PASSWORD`, `METRICS_TOKEN` and `OIDC_CLIENT_SECRET`,
+  that may have some of their own, they are.
+- **`true` and `false`** may be `yes` and `no`, `on` and `off`, `1` and `0` as well. A word that is neither is
+  taken for the safer of the two: `PROTECT_SNAPSHOTS=ture` protects.
+- **A slip is told:** a word that is neither true nor false, a name that is almost one of these
+  (`PROTECT_SNAPSHOT`), a time zone that the system does not know. The log, the dashboard and `quickrest status`
+  say so.
+
 Defaults differ between the packages, the container image and a bare binary: the table says
 which when they do. A sample file with comments: [packaging/env.example](../../packaging/env.example).
 
@@ -15,7 +26,7 @@ which when they do. A sample file with comments: [packaging/env.example](../../p
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `BACKUP_ROOTS` | none (packages: `/etc:/home:/root:/srv:/opt`; image: `/source`) | folders a plan may back up, separated by `:` or spaces. Unset: nothing |
+| `BACKUP_ROOTS` | none (packages: `/etc:/home:/root:/srv:/opt`; image: `/source`) | folders a plan may back up, separated by `:`, spaces or commas. Unset: nothing |
 | `RESTORE_ROOTS` | none (packages: `/srv/quickrest/restore`; image: `/restore`) | folders a restore may make a new folder in: nothing existing is written over there |
 | `RESTORE_INPLACE_ROOTS` | none | folders where a restore may write over existing files: into a folder of one's choice inside them, or back where the files were. Unset: only new folders. See [Restore](../guide/restore.md#restore) |
 | `REPO_ROOTS` | none (packages: `/srv/quickrest/repositories`; image: `/repositories`) | folders a local storage may be in |
