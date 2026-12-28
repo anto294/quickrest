@@ -346,6 +346,8 @@ function storageForm(kind, existing, onsaved) {
     }
     return documentToSend;
   };
+  // A folder of this machine where backups may not go: how to let them.
+  const letIn = el("div", { "aria-live": "polite" });
   const save = button(existing ? t("action.save") : t("action.save_and_test"), async () => {
     const documentToSend = documentNow();
     if (signs) {
@@ -357,10 +359,13 @@ function storageForm(kind, existing, onsaved) {
     }
     save.disabled = true;
     errorBox.textContent = "";
+    clear(letIn);
     const answer = await api(existing ? "PUT" : "POST", existing ? `/api/v1/storages/${existing.id}` : "/api/v1/storages", documentToSend);
     if (!answer.ok) {
       save.disabled = false;
       showProblems(root, answer.data, errorBox);
+      const outside = (answer.data.problems || []).some((problem) => problem.code === "repo_outside_roots");
+      clear(letIn).append(...(outside && documentToSend.location.startsWith("/") ? [letKeep(documentToSend.location.replace(/\/+$/, ""))] : []));
       if (answer.data.error === "changed_elsewhere") await loadConfig();
       return;
     }
@@ -368,7 +373,7 @@ function storageForm(kind, existing, onsaved) {
     // was saved, it would make a second storage.
     await onsaved(answer.data);
   }, "", "check");
-  root.append(errorBox, el("div", { class: "actions sticky" }, button(t("action.cancel"), leavePanel, "secondary"), save));
+  root.append(errorBox, letIn, el("div", { class: "actions sticky" }, button(t("action.cancel"), leavePanel, "secondary"), save));
   return root;
 }
 

@@ -358,6 +358,9 @@ function whatPart(draft, ctx) {
     if (from !== excludes) excludes.value = draft.excludes.join("\n");
     drawLeftOut();
     drawPresets();
+    // Not at each letter: half a path is outside of everything.
+    clearTimeout(letInAfter);
+    letInAfter = setTimeout(drawLetIn, COUNT_AFTER_MS);
     if (templates) templates.draw();
     filters.redraw();
     ctx.changed();
@@ -376,8 +379,15 @@ function whatPart(draft, ctx) {
   const pathsHelp = () => nothingThere() || t(!roots ? "check.roots_unset" : mode === "containers" ? "containers.paths_help" : "plan.paths_help", { roots, name: "BACKUP_ROOTS" });
   const pathsField = named("paths", field(t("plan.paths"), sources, " ", true));
   const pathsNote = pathsField.querySelector("small.muted");
+  // Folders that may not be backed up, once they are written: how to let them be.
+  const letIn = el("div", { "aria-live": "polite" });
+  let letInAfter = 0;
+  const drawLetIn = () => {
+    const outside = draft.paths.map((path) => path.replace(/\/+$/, "")).filter((path) => path.startsWith("/") && !allowedPath(path));
+    clear(letIn).append(...(roots && outside.length ? [letBackUp(outside)] : []));
+  };
   sources.after(el("div", { class: "actions start" }, browse), leftOut);
-  const localPart = el("div", { class: "stack" }, pathsField, templates && templates.node, ctx.count.node);
+  const localPart = el("div", { class: "stack" }, pathsField, letIn, templates && templates.node, ctx.count.node);
   // Filters choose among files: a dump has none. Basic mode keeps the patterns and the caches;
   // the rarer filters only once set. Folded, they say what is set.
   const filters = moreSet(t("plan.more_filters"), t(advancedMode() ? "plan.more_filters_help" : "plan.more_filters_help_basic"),
@@ -454,6 +464,7 @@ function whatPart(draft, ctx) {
   kinds.classList.add("fill");
   drawLeftOut();
   drawPresets();
+  drawLetIn();
   drawKind();
   const node = el("div", { class: "stack" },
     el("div", { class: "field wide" }, el("span", { text: t("source.title") }), kinds, kindHelp),

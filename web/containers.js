@@ -206,6 +206,26 @@ function rootsLine(paths) {
   return `BACKUP_ROOTS=${[...new Set([...STATE.config.roots.backup, ...more])].join(":")}`;
 }
 
+// Whether QuickRest runs in a container, which has of the machine only what it was given.
+function inContainer() {
+  return ((STATE.status || {}).update || {}).kind === "docker";
+}
+
+// How folders are let be backed up that may not be, as somebody wrote them: by a line for root's file, or, in a
+// container, by one for each under its volumes.
+function letBackUp(paths) {
+  if (!inContainer()) return containerStep(t("containers.outside", { paths: paths.join(", ") }), rootsLine(paths));
+  const inside = paths.map((path) => `/source${path}`);
+  return containerStep(t("plan.unseen", { paths: paths.join(", "), inside: inside.join(", ") }), paths.map((path, i) => `- ${path}:${inside[i]}:ro`).join("\n"));
+}
+
+// The same for a folder of this machine where backups are to go.
+function letKeep(folder) {
+  if (!inContainer()) return containerStep(t("storage.outside", { folder }), `REPO_ROOTS=${[...STATE.config.roots.repo, folder].join(":")}`);
+  const inside = `/repositories/${folder.split("/").pop()}`;
+  return containerStep(t("storage.unseen", { folder, inside }), `- ${folder}:${inside}`);
+}
+
 // ---------------------------
 //   The list
 // ---------------------------

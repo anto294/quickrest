@@ -3829,6 +3829,50 @@ test("what is written while the page is still being drawn stays, when it was to 
   expect(again).toBe(1);
 });
 
+test("a folder that may not be backed up, or have backups in it, comes with the line that allows it", async ({ page }) => {
+  let kind = "package";
+  await answerWith(page, "/api/v1/status", (status) => (status.update.kind = kind));
+  await answerWith(page, "/api/v1/config", (config) => (config.roots = { ...config.roots, backup: ["/etc", "/srv"], repo: ["/srv/repos"] }));
+  await logIn(page);
+  const line = page.locator(".source-how pre");
+  const inPlan = async (folders) => {
+    await page.goto("/#/plans/new");
+    await page.getByLabel("What to back up").fill(folders);
+  };
+  await inPlan("/srv/docs\n/mnt/photos/\n/etcetera");
+  await expect(line).toHaveText("BACKUP_ROOTS=/etc:/srv:/mnt/photos:/etcetera");
+  await expect(page.locator(".source-how")).toContainText("This server may not back up /mnt/photos, /etcetera.");
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".source-how")).toEqual([]);
+  // Nothing of it once every folder is one that may.
+  await page.getByLabel("What to back up").fill("/srv/docs");
+  await expect(line).toHaveCount(0);
+  const inStorage = async () => {
+    await page.goto("/#/storages/new");
+    await page.locator("#dialog").getByRole("button", { name: "Discard" }).click();
+    const panel = page.locator("#panel");
+    await panel.getByRole("button", { name: /^Local folder/ }).click();
+    await panel.getByLabel("Name", { exact: true }).fill("NAS");
+    await panel.getByLabel("Folder", { exact: true }).fill("/mnt/nas/backups");
+    await panel.getByRole("button", { name: "Save and test" }).click();
+    await expect(panel.locator(".field-error", { hasText: "Outside REPO_ROOTS." })).toBeVisible();
+    return panel;
+  };
+  const panel = await inStorage();
+  await expect(line).toHaveText("REPO_ROOTS=/srv/repos:/mnt/nas/backups");
+  expect(await overflows(page)).toEqual([]);
+  // In a container the folder is not there at all: it is to be given to it.
+  await panel.getByRole("button", { name: "Cancel" }).click();
+  await page.locator("#dialog").getByRole("button", { name: "Discard" }).click();
+  kind = "docker";
+  await page.evaluate(() => refresh());
+  await inPlan("/mnt/photos");
+  await expect(line).toHaveText("- /mnt/photos:/source/mnt/photos:ro");
+  await expect(page.locator(".source-how")).toContainText("and write /source/mnt/photos here.");
+  await inStorage();
+  await expect(line).toHaveText("- /mnt/nas/backups:/repositories/backups");
+});
+
 test("a storage in a folder that is not there yet is ready, and says who makes it", async ({ page }) => {
   await logIn(page);
   await page.goto("/#/storages/new");
