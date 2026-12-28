@@ -124,7 +124,7 @@ function sourceTree(draft, onchange) {
     const base = (name) => (path ? `${path.replace(/\/$/, "")}/${name}` : name);
     for (const name of answer.data.folders) into.append(row(base(name), path ? name : base(name), true, 0));
     for (const file of answer.data.files || []) into.append(row(base(file.name), file.name, false, file.size, file.to));
-    if (!answer.data.folders.length && !(answer.data.files || []).length) into.append(el("p", { class: "muted small", text: t("plan.folder_empty") }));
+    if (!answer.data.folders.length && !(answer.data.files || []).length) into.append(el("p", { class: "muted small", text: (!path && nothingThere()) || t("plan.folder_empty") }));
     if (answer.data.truncated) into.append(el("p", { class: "warning small", text: t("plan.folders_truncated") }));
     update();
   };
@@ -139,6 +139,12 @@ function sourceTree(draft, onchange) {
   }
   tree.update = update;
   return tree;
+}
+
+// None of the folders that may be backed up is there: in words, "" when one is.
+function nothingThere() {
+  const missing = ((STATE.status || {}).checks || []).find((check) => check.code === "roots_missing");
+  return missing ? t("check.roots_missing", missing.params) : "";
 }
 
 // ---------------------------

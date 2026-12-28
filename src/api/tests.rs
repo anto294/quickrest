@@ -5272,6 +5272,50 @@ async fn an_end_is_told_once_it_is_written() {
     idle(&core).await;
 }
 
+/// In a container where nothing was mounted there, the folders where a repository or a restore may go are told as
+/// inside it, and so is a storage in one of them; not one that has a disk of its own.
+#[tokio::test]
+async fn a_storage_inside_the_container_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("disks")).unwrap();
+    std::fs::write(dir.path().join("disks/contained"), "").unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let place = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let mountinfo = crate::disks::tests::paths_in(dir.path()).mountinfo;
+    let real = |name: &str| std::fs::canonicalize(dir.path().join(name)).unwrap();
+    std::fs::create_dir_all(dir.path().join("repos/given")).unwrap();
+    let mounted = format!(
+        "30 1 0:52 / / rw - overlay overlay rw\n31 30 8:1 /srv {} rw - ext4 /dev/sda1 rw\n",
+        real("repos/given").display()
+    );
+    std::fs::write(&mountinfo, &mounted).unwrap();
+    for name in ["given", "own"] {
+        let document = json!({"name": name, "kind": "local", "location": place(&format!("repos/{name}"))});
+        assert_eq!(
+            call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await.0,
+            201
+        );
+    }
+    let told = async || parsed(&call(socket, "GET", "/api/v1/config", &[], "").await.2);
+    let config = told().await;
+    let inside = |config: &Value| -> Vec<bool> {
+        let of = |storage: &Value| storage["inside"].as_bool().unwrap();
+        config["storages"].as_array().unwrap().iter().map(of).collect()
+    };
+    assert_eq!(inside(&config), [false, true]);
+    let roots = &config["roots"];
+    assert!(roots["inside"].as_array().unwrap().contains(&roots["repo"][0]), "{roots}");
+    // With all of them mounted nothing is said of it.
+    let whole = format!("{mounted}32 30 8:1 /all {} rw - ext4 /dev/sda1 rw\n", real(".").display());
+    std::fs::write(&mountinfo, whole).unwrap();
+    let config = told().await;
+    assert_eq!(
+        (inside(&config), &config["roots"]["inside"]),
+        (vec![false, false], &json!([]))
+    );
+}
+
 /// What the files of a plan being written have in common with each storage is told, with the
 /// folders that make it so, and what nobody can tell; asked by an admin only. The storages that
 /// are off this machine are told by the configuration and by the report.

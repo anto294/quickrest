@@ -3755,6 +3755,65 @@ test("notifications that do not get through are said on the dashboard", async ({
   await expect(said.getByRole("button", { name: "Open the settings" })).toHaveCount(0);
 });
 
+test("what is inside the container is said: the configuration, a storage, the files of a restore", async ({ page }) => {
+  // As the service tells it in a container that was given nothing of the machine.
+  await answerWith(page, "/api/v1/status", (status) => (status.checks = [{ code: "config_inside", params: { folder: "/config" } }]));
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.roots.inside = [...config.roots.repo, ...config.roots.restore];
+    config.storages[0].inside = true;
+  });
+  await logIn(page);
+  await expect(page.locator("#banners .banner", { hasText: "inside the container and goes away with it" })).toContainText("give /config a folder of the machine");
+  expect(await overflows(page)).toEqual([]);
+  // Beside the storage, in the form of a new one before it is chosen, and where a plan chooses it.
+  await page.goto("/#/storages");
+  const said = "what is backed up there is inside the container, and goes away with it at the next update of the image.";
+  await expect(page.locator(".card.storage").first().locator(".warning")).toContainText(said);
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".card.storage .warning")).toEqual([]);
+  await page.goto("/#/storages/new");
+  await page.getByRole("button", { name: /^Local folder/ }).click();
+  await expect(page.locator(".banner", { hasText: said })).toBeVisible();
+  await page.goto("/#/plans/new");
+  await page.getByLabel("What to back up").fill("/srv/docs");
+  await openPart(page.locator("#view"), "Where");
+  const badge = page.locator(".storage-option .badge.bad").first();
+  await expect(badge).toHaveText("inside the container");
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".storage-option .badge.bad")).toEqual([]);
+
+  // A restore there: refused, and written all the same by who says so.
+  const refused = { error: "restore_inside", problems: [{ field: "", code: "restore_inside", params: { text: "/restore is inside the container" } }] };
+  const seen = { add: 1, replace: 0, delete: 0, same: 0, bytes: 20, free: 5e9, changes: [], truncated: false, partial: false, spared: [] };
+  await page.route("**/api/v1/repos/*/restore**", (route) => (route.request().postDataJSON().without_disk
+    ? route.fulfill({ json: seen }) : route.fulfill({ status: 409, json: refused })));
+  await page.goto("/#/plans");
+  await page.getByRole("dialog").getByRole("button", { name: "Discard" }).click();
+  await openPlan(page);
+  const { id } = (await (await page.request.get("/api/v1/config")).json()).plans.find((plan) => plan.name === "Documents");
+  const [newest] = await (await page.request.get(`/api/v1/repos/${id}/snapshots`)).json();
+  await page.evaluate(([plan, snapshot, at]) => browseSnapshot(plan, planOf(plan), snapshot, at), [id, newest, path.join(root, "data", "docs")]);
+  const box = page.getByRole("dialog").locator(".restore-box");
+  await box.getByRole("radio", { name: "A new folder" }).click();
+  await box.getByRole("button", { name: "Restore", exact: true }).click();
+  await expect(box.locator(".banner")).toContainText("out of sight from the machine");
+  await box.getByRole("button", { name: "Write there all the same" }).click();
+  await expect(box.locator(".banner")).toHaveText("The files stay inside the container: copy them out of it before it is made again.");
+  expect(await overflows(page)).toEqual([]);
+});
+
+test("that nothing is there to be backed up is said, under the folders and in the tree of them", async ({ page }) => {
+  await answerWith(page, "/api/v1/status", (status) => (status.checks = [{ code: "roots_missing", params: { folders: "/source" } }]));
+  await page.route("**/api/v1/browse**", (route) => route.fulfill({ json: { path: "", folders: [], files: [], truncated: false } }));
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const said = "There is nothing to back up yet: /source is not there. In a container, mount the folders to back up in it, as /home:/source/home:ro.";
+  await expect(page.locator("#view").getByText(said)).toBeVisible();
+  await page.getByRole("button", { name: "Choose in the folders" }).click();
+  await expect(page.getByRole("dialog").getByText(said)).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+});
+
 test("the repositories among the folders of a plan are told, and those of others can be left out", async ({ page }) => {
   let held = [];
   await answerWith(page, "/api/v1/config", (config) => {

@@ -127,6 +127,12 @@ The core now locks a file of its folder (`quickrest.lock`, with flock) before it
 
 A second one ends at once, with an exit code of failure: nothing was started. To a person it says what the one that runs can be asked; to systemd, or as the first program of a container, one line. Where a package or the install script put it, `CONFIG_DIR` is in the unit alone, and `quickrest` typed there would take another folder, `/config`, and begin a configuration in it: there it prints the help, unless systemd starts it. `INVOCATION_ID` says so only without a terminal: a shell at the console of the machine has it as well, from the unit of its login (systemd up to 256).
 
+## What a container is not given is told, not refused
+
+The image declares `/config` a volume, so that a container started without one works; and it has `/repositories` and `/restore`, so that the page has something to offer. All three are gone with the container when nothing of the machine is mounted there, and the next update makes another. (Docker compose hands the volume of `/config` on to the container that takes the place of the old one, but not after `docker compose down`; what is in the container's own files goes away at each update.) Until 0.3.13 nobody said so: a plan could be green for months, with its backups in the layer of a container that the next `docker compose up` was about to throw away.
+
+The table of the mounts tells it: a folder on the root of the container, in memory, or in a volume whose name is an ID. The dashboard says it of the configuration, a warning ends each backup that goes there, and a restore there is refused until it is asked again. Nothing is refused to who tries QuickRest in a container that is to be thrown away: the first run should not begin with an error. A volume that somebody mounts by its ID looks the same as one without a name, and is told too.
+
 ## A setting with a slip in it does not stop the start
 
 The environment is written by hand, and `docker compose` hands over what is in a list with its quotes, `"true"` for `true`. What is not understood was taken for a no without a word: `PROTECT_SNAPSHOTS="true"` protected nothing. Refusing to start would be the strict way, and would stop the backups of installs that an update finds with such a line. So quotes are taken off (not of a secret, that may have some), a word that is neither yes nor no is taken for the safer of the two, and a name that is almost one of the settings is told. It is said where one looks: the log, the dashboard, `quickrest status`.

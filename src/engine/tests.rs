@@ -491,6 +491,62 @@ async fn looks_after_the_containers_of_a_plan() {
     assert!(!fake.socket.exists());
 }
 
+/// In a container where nothing was mounted for them, a repository and its copy go away with the next update: each
+/// backup says so. A restore there is refused, unless it was asked so.
+#[tokio::test]
+async fn what_stays_inside_the_container_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let mountinfo = paths.mountinfo.clone();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(crate::disks::Paths {
+        contained: true,
+        ..paths
+    })));
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let at = |name: &str| base.join(name).to_string_lossy().into_owned();
+    let mount = |mounts: &[(&str, &str, &str)]| std::fs::write(&mountinfo, mounted_now(mounts)).unwrap();
+    let place = engine.store.config().repo(&repo).unwrap().url.clone();
+    let (data, new) = (at("data"), at("restore"));
+    let given = [(data.as_str(), "ext4", "/dev/sda1"), (new.as_str(), "ext4", "/dev/sda1")];
+    let ran = async |kind: &str, plan: Option<&str>, params: Value| {
+        let told = run(&engine, kind, &repo, plan, params).await.with_log();
+        let text = |name: &str| told[name].as_str().unwrap_or_default().to_string();
+        (text("error_code"), text("error"), told["log"].to_string())
+    };
+    mount(&given);
+    let (code, error, log) = ran(BACKUP, Some(&plan), Value::Null).await;
+    let words = format!("Inside the container, to go away with it: {place}");
+    assert_eq!((code.as_str(), &error), ("repo_inside", &words), "{log}");
+    assert!(
+        log.contains(&words) && log.contains("Retention: "),
+        "its retention is applied: {log}"
+    );
+    // Mounted, and on a machine, it says nothing.
+    mount(&[given[0], given[1], (&place, "ext4", "/dev/sda1")]);
+    assert_eq!(ran(BACKUP, Some(&plan), Value::Null).await.0, "");
+    // Restored where nothing is mounted: out of sight, and gone with the container.
+    let back = json!({"snapshot": "latest", "paths": [at("data/docs")], "into": "new", "root": new, "name": "back"});
+    mount(&given[..1]);
+    let (code, error, _) = ran(RESTORE, None, back.clone()).await;
+    assert_eq!(
+        (code.as_str(), error),
+        ("restore_inside", format!("{new} is inside the container"))
+    );
+    assert!(!base.join("restore/back").exists(), "nothing is made");
+    let mut asked = back.clone();
+    asked["without_disk"] = json!(true);
+    let (code, _, log) = ran(RESTORE, None, asked).await;
+    assert!(
+        code.is_empty() && log.contains("is inside the container: written there all the same, as asked"),
+        "{log}"
+    );
+    let mut again = back;
+    again["name"] = json!("again");
+    mount(&given);
+    assert_eq!(ran(RESTORE, None, again).await.0, "");
+}
+
 /// The lines of a mountinfo: the root of the machine, and these (folder, kind, source).
 fn mounted_now(mounts: &[(&str, &str, &str)]) -> String {
     let line = |(folder, kind, source): &(&str, &str, &str)| format!("40 1 8:1 / {folder} rw - {kind} {source} rw\n");

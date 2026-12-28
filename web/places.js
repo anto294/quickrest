@@ -275,6 +275,7 @@ function storageChoice(draft, ground, onpick) {
       kind,
       diskState(storage),
       storage.append_only ? el("span", { class: "badge info", title: t("storage.append_only_badge_help"), text: t("storage.append_only_badge") }) : null,
+      storage.inside ? el("span", { class: "badge bad", title: t("storage.folder_inside", { folder: storage.location }), text: t("where.inside") }) : null,
       shared);
     const input = el("input", { type: "radio", name: group, value: storage.id, checked: storage.id === draft.storage, "aria-label": storage.name, "aria-describedby": `${works.id} ${facts.id}`, onchange: () => {
       draft.storage = storage.id;

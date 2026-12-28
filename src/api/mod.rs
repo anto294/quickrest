@@ -39,7 +39,7 @@ use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::alerts::Notifier;
-use crate::config::{CONFIG_TAG, PIN_TAG, PLAN_TAG_PREFIX, check_repo_path, clean_path, latest_filter};
+use crate::config::{CONFIG_TAG, PIN_TAG, PLAN_TAG_PREFIX, Storage, check_repo_path, clean_path, latest_filter};
 use crate::consts::{
     APPROVAL_NOTICE_PATH, COMMAND_CLIENT, HEADER_APPROVER, HEADER_CLIENT, HEADER_PLANS, HEADER_REAUTH, HEADER_ROLES,
     HEADER_USER, REAUTH_PATTERN, RECOVERY_PATH, SOURCE_ALERTS, SOURCE_AUDIT, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC,
@@ -911,6 +911,7 @@ fn checks_now(parts: &Parts) -> Vec<Value> {
         .filter(|check| match check["code"].as_str() {
             Some("config_broken") => broken,
             Some("config_problems") => problems,
+            Some("roots_missing") => crate::core::nothing_there(&parts.store.roots.backup),
             _ => true,
         })
         .cloned()
@@ -931,7 +932,20 @@ async fn get_config(State(app): State<App>) -> Response {
         for item in data["storages"].as_array_mut().into_iter().flatten() {
             let storage = config.storage(item["id"].as_str().unwrap_or_default());
             item["offsite"] = json!(storage.is_some_and(|storage| disks.offsite(storage)));
+            // And which goes away with the container, with all that is backed up there.
+            let inside = |storage: &Storage| storage.kind == "local" && disks.inside(&storage.location);
+            item["inside"] = json!(storage.is_some_and(inside));
         }
+        let of_roots = &store.roots;
+        let inside = of_roots
+            .restore
+            .iter()
+            .chain(&of_roots.repo)
+            .filter(|root| disks.inside(root));
+        data["roots"] = json!({
+            "backup": of_roots.backup, "restore": of_roots.restore, "inplace": of_roots.inplace, "repo": of_roots.repo,
+            "inside": inside.collect::<std::collections::BTreeSet<_>>(),
+        });
         // The repositories among the files of each plan: its own, which it leaves out, and others.
         let real = |path: &str| PathBuf::from(disks.real(path));
         let places = crate::held::Places::look(&config, &real);
@@ -946,7 +960,6 @@ async fn get_config(State(app): State<App>) -> Response {
     };
     let parts = &app.parts;
     let roots = &parts.store.roots;
-    data["roots"] = json!({"backup": roots.backup, "restore": roots.restore, "inplace": roots.inplace, "repo": roots.repo});
     // Whether a plan can read its folders from snapshots: some ZFS or btrfs in BACKUP_ROOTS;
     // and what this install lacks to take and use one (its sandbox), "" when nothing.
     let (store, backup) = (Arc::clone(&parts.store), roots.backup.clone());

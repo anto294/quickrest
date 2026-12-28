@@ -11,7 +11,9 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Storage;
@@ -29,6 +31,14 @@ const WAITS: &str = "autofs";
 /// changed. Linux makes both up when it reads a file from the disk: at each mount, and again once it has
 /// forgotten the file, they are others.
 const UNNUMBERED: [&str; 3] = ["vfat", "msdos", "exfat"];
+
+/// The filesystems in memory.
+const MEMORY: [&str; 2] = ["tmpfs", "ramfs"];
+/// The folder of a volume without a name, of Docker and of Podman: they call it by its ID.
+static UNNAMED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new("/volumes/[0-9a-f]{64}/_data(/|$)").expect("a valid expression"));
+/// What is in the path of a volume of Kubernetes that goes away with its pod.
+const EMPTY_DIR: &str = "/kubernetes.io~empty-dir/";
 
 // ---------------------------
 //   Ground
@@ -188,6 +198,23 @@ fn holding(mounted: Vec<Mount>, folder: &Path) -> Option<Mount> {
 pub fn told_by_path(paths: &Paths, folder: &Path) -> bool {
     let holds = holding(mounts(&read(&paths.mountinfo)), folder);
     holds.is_some_and(|mount| mount.fs_type == WAITS || SHARES.contains(&mount.fs_type.as_str()))
+}
+
+// ---------------------------
+//   inside
+// ---------------------------
+/// Whether a folder goes away with the container that QuickRest runs in: it is among the files of the container itself,
+/// in memory, or in a volume that nobody gave a name, as Docker makes one where nothing is mounted. The next container
+/// has none of it, but for such a volume, that docker compose hands on when it makes another at once. A folder that is
+/// not there yet is told by where it would be; one that is not in a container never is.
+pub fn inside(paths: &Paths, folder: &Path) -> bool {
+    let goes = |mount: Mount| {
+        mount.point == "/"
+            || MEMORY.contains(&mount.fs_type.as_str())
+            || UNNAMED.is_match(&mount.root)
+            || mount.root.contains(EMPTY_DIR)
+    };
+    paths.contained && holding(mounts(&read(&paths.mountinfo)), folder).is_some_and(goes)
 }
 
 // ---------------------------
@@ -647,6 +674,57 @@ mod tests {
             "elsewhere.lan" => of("192.0.2.20"),
             _ => Vec::new(),
         }
+    }
+
+    /// What goes away with the container: its own files, memory, a volume that nobody named. Not what it was given of
+    /// the machine, nor a volume with a name; and nothing of a machine.
+    #[test]
+    fn what_is_inside_the_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "4e78dd64088d59ad5bbf00b039dd6e8d79283d90f968e526dbb52bcd221a97e1";
+        let volumes = "/var/lib/docker/volumes";
+        let own = "/home/me/.local/share/containers/storage/volumes";
+        let pods = "/var/lib/kubelet/pods/1b7c/volumes";
+        let mounted = [
+            ("/", "/", "overlay overlay"),
+            (&format!("{volumes}/{id}/_data"), "/config", "ext4 /dev/sda1"),
+            (&format!("{own}/{id}/_data"), "/rootless", "btrfs /dev/sda1"),
+            (&format!("{volumes}/quickrest_config/_data"), "/named", "ext4 /dev/sda1"),
+            (&format!("{volumes}/quickrest_{id}/_data"), "/named-long", "ext4 /dev/sda1"),
+            ("/srv/quickrest/config", "/given", "ext4 /dev/sda1"),
+            ("/", "/disk", "ext4 /dev/sdb1"),
+            ("/", "/share", "nfs4 nas:/backups"),
+            ("/", "/memory", "tmpfs tmpfs"),
+            (&format!("{pods}/kubernetes.io~empty-dir/config"), "/pod", "ext4 /dev/sda1"),
+            (&format!("{pods}/kubernetes.io~csi/pvc-9/mount"), "/claim", "ext4 /dev/sda1"),
+        ];
+        let line = |(root, point, rest): &(&str, &str, &str)| format!("30 1 8:1 {root} {point} rw - {rest} rw\n");
+        let mut paths = paths_in(dir.path());
+        std::fs::write(&paths.mountinfo, mounted.iter().map(line).collect::<String>()).unwrap();
+        let goes = [
+            "/repositories/disk",
+            "/restore",
+            "/config",
+            "/config/cache",
+            "/rootless",
+            "/memory/x",
+            "/pod",
+            "/givens",
+            "/",
+        ];
+        let stays = ["/named", "/named-long/a", "/given/repositories", "/disk", "/share", "/claim"];
+        let all = |paths: &Paths, folders: &[&str], is: bool| {
+            for folder in folders {
+                assert_eq!(inside(paths, Path::new(folder)), is, "{folder}");
+            }
+        };
+        all(&paths, &goes, false);
+        paths.contained = true;
+        all(&paths, &goes, true);
+        all(&paths, &stays, false);
+        // Nobody can tell without the table of the mounts.
+        std::fs::write(&paths.mountinfo, "").unwrap();
+        all(&paths, &goes, false);
     }
 
     /// What is mounted where a folder is: the deepest point over it, with its UUID where udev knows it.

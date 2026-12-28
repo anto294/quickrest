@@ -430,10 +430,11 @@ impl Engine {
         all.any(|path| path.as_str().is_some_and(holds))
     }
 
-    /// A disk or a share that is not mounted, and in whose place a restore would write, in words: what
-    /// fstab mounts there, or, in place, what the files were on at the last good backup of their plan.
-    /// The files would go on the disk under it, fill it perhaps, and be out of sight once it is mounted.
-    pub async fn restore_away(&self, request: &Request, plan: Option<&Plan>) -> Option<String> {
+    /// What a restore would write in the place of, with its code and in words. A disk or a share that is not
+    /// mounted: what fstab mounts there, or, in place, what the files were on at the last good backup of their
+    /// plan; they would go on the disk under it, fill it perhaps, and be out of sight once it is mounted. Or
+    /// nothing at all: the files of the container that QuickRest runs in, which go away with it (ground::inside).
+    pub async fn restore_away(&self, request: &Request, plan: Option<&Plan>) -> Option<(&'static str, String)> {
         let (disks, history) = (self.disks.get().cloned()?, Arc::clone(&self.history));
         let (request, plan) = (request.clone(), plan.map(|plan| plan.id.clone()));
         let look = move || {
@@ -446,10 +447,16 @@ impl Engine {
                 }
             };
             let known: Vec<Stand> = known.on.into_values().collect();
-            disks.away(&folders, &known, request.in_place())
+            if let Some(away) = disks.away(&folders, &known, request.in_place()) {
+                return Some((
+                    "restore_unmounted",
+                    format!("{} is not mounted at {}", away.source, away.point),
+                ));
+            }
+            let inside = folders.into_iter().find(|folder| disks.inside(folder))?;
+            Some(("restore_inside", format!("{inside} is inside the container")))
         };
-        let away = tokio::task::spawn_blocking(look).await.ok().flatten()?;
-        Some(format!("{} is not mounted at {}", away.source, away.point))
+        tokio::task::spawn_blocking(look).await.ok().flatten()
     }
 
     /// Whether the retention of a plan waits: its last backup lacks something that the older ones may

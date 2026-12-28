@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 use crate::api::Parts;
 use crate::config::{Config, Storage, within};
 use crate::consts::SOURCE_QUICKREST;
+use crate::containers::Here;
 use crate::engine::{BACKUP, SubmitError};
 use crate::ground::{self, Ground, Stand};
 use crate::paths::realpath;
@@ -118,6 +119,8 @@ pub struct Paths {
     pub fstab: PathBuf,
     /// /sys/fs/btrfs.
     pub btrfs: PathBuf,
+    /// Whether they are those of a container (containers::Here).
+    pub contained: bool,
 }
 
 // ---------------------------
@@ -132,6 +135,7 @@ impl Paths {
             mountinfo: PathBuf::from("/proc/self/mountinfo"),
             fstab: PathBuf::from("/etc/fstab"),
             btrfs: PathBuf::from("/sys/fs/btrfs"),
+            contained: matches!(Here::look(Path::new("/"), ""), Here::Container(_)),
         }
     }
 }
@@ -168,6 +172,8 @@ pub struct Disk {
 pub struct Mount {
     /// The device's number ("8:17"), one of no device ("0:36") for btrfs and the like.
     pub number: String,
+    /// The folder of the filesystem that is mounted, "/" for the whole of it.
+    pub root: String,
     /// The mount point.
     pub point: String,
     /// The filesystem type.
@@ -250,12 +256,13 @@ pub fn mounts(text: &str) -> Vec<Mount> {
             let (before, after) = line.split_once(" - ")?;
             let mut before = before.split(' ');
             let number = before.nth(2)?;
-            let point = before.nth(1)?;
+            let (root, point) = (before.next()?, before.next()?);
             let mut after = after.split(' ');
             let fs_type = after.next()?;
             let source = after.next().unwrap_or_default();
             Some(Mount {
                 number: number.to_string(),
+                root: unescape(root),
                 point: unescape(point),
                 fs_type: fs_type.to_string(),
                 source: unescape(source),
@@ -629,6 +636,13 @@ impl Watch {
         ground::offsite(&self.paths, storage)
     }
 
+    /// Whether a folder goes away with the container that QuickRest runs in (ground::inside), its links followed
+    /// where it is not told by its path already that it does not: a share that is off is not looked into.
+    pub fn inside(&self, folder: &str) -> bool {
+        let inside = |folder: &str| ground::inside(&self.paths, Path::new(folder));
+        inside(folder) && inside(&self.real(folder))
+    }
+
     /// Whether the storage can be reached: always, unless it is on a disk that is not plugged in.
     pub fn present(&self, storage: &Storage) -> bool {
         if storage.disk_uuid.is_empty() {
@@ -896,6 +910,8 @@ pub mod tests {
             mountinfo: root.join("mountinfo"),
             fstab: root.join("fstab"),
             btrfs: root.join("btrfs"),
+            // A test in a container makes this file first.
+            contained: root.join("contained").exists(),
         }
     }
 
@@ -1072,6 +1088,7 @@ pub mod tests {
             found[3],
             Mount {
                 number: "8:33".into(),
+                root: "/".into(),
                 point: "/media/My disk".into(),
                 fs_type: "vfat".into(),
                 source: "/dev/sdc1".into()

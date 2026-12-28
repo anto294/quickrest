@@ -162,6 +162,8 @@ function restoreBox(repo, snap, paths, done = closeDialog, preset = {}) {
     keepCurrent: preset.keepCurrent !== false,
     // Asked for where the disk is not mounted, once the page said so.
     withoutDisk: false,
+    // Which of the two it was: restore_unmounted, or restore_inside for the files of the container.
+    refused: "",
     previewed: null,
     understood: false,
   };
@@ -270,15 +272,16 @@ function restoreBox(repo, snap, paths, done = closeDialog, preset = {}) {
       return;
     }
     state.previewed = answer.data;
-    if (state.withoutDisk) result.append(banner("warning", t("restore.without_disk_note")));
+    if (state.withoutDisk) result.append(banner("warning", t(state.refused === "restore_inside" ? "restore.inside_note" : "restore.without_disk_note")));
     result.append(restorePreviewNode(answer.data, writesOver()));
     drawActions();
   };
 
-  // Say why the server refused. Where the disk is not mounted one may go on all the same, after a
-  // preview that says how much room there is on the disk under it.
+  // Say why the server refused. Where the disk is not mounted, or nothing is and the files would stay inside the
+  // container, one may go on all the same, after a preview that says how much room there is on the disk under it.
   const refused = (data) => {
-    if (data.error !== "restore_unmounted") {
+    state.refused = data.error;
+    if (!["restore_unmounted", "restore_inside"].includes(data.error)) {
       error.textContent = errorText(data);
       return;
     }

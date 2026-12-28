@@ -279,6 +279,7 @@ fn a_slip_in_the_environment_is_told() {
             .env("PROTECT_SNAPSHOTS", "'true'")
             .env("UPDATE_FROM_UI", "ture")
             .env("BACKUP_ROOT", "/srv")
+            .env("BACKUP_ROOTS", "/nonexistent/a,/nonexistent/b")
             .env("SOMEBODY", std::ffi::OsStr::from_bytes(b"Jos\xe9"));
         command
     };
@@ -300,6 +301,7 @@ fn a_slip_in_the_environment_is_told() {
     for words in [
         "UPDATE_FROM_UI is \"ture\", which is neither true nor false: it is taken for false.",
         "BACKUP_ROOT is not a setting of QuickRest, and does nothing. Is it BACKUP_ROOTS?",
+        "There is nothing to back up yet: /nonexistent/a, /nonexistent/b is not there.",
         "PROTECT_SNAPSHOTS is on: no snapshot is ever deleted.",
     ] {
         assert!(log.contains(&format!("WARNING: {words}")), "{words}: {log}");

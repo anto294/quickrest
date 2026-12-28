@@ -162,6 +162,9 @@ function storageForm(kind, existing, onsaved) {
     }
     root.append(named("location", field(t(disk ? "disk.folder" : "storage.folder"), location, STATE.config.roots.repo.length ? t(disk ? "disk.folder_help" : "storage.folder_help", { roots: STATE.config.roots.repo.join(", ") }) : t("check.roots_unset", { name: "REPO_ROOTS" }), true)));
     if (disk) root.append(disk.onPlug);
+    // Nothing of the machine is mounted where it may be: said before it is chosen.
+    const { repo, inside } = STATE.config.roots;
+    if (repo.length && repo.every((folder) => inside.includes(folder))) root.append(banner("warning", t("storage.folder_inside", { folder: repo.join(", ") })));
   } else if (storage.kind === "rest") {
     location = textInput(storage.location, { class: "mono", placeholder: "https://backup.example.com:8000/" });
     root.append(named("location", field(t("storage.rest_url"), location, t("storage.rest_url_help"), true)));
@@ -809,6 +812,7 @@ VIEWS.storages = async (view) => {
           fromFile("storages", storage.name) ? fromFileBadge() : null) : null,
         el("p", { class: "mono small muted ellipsis", title: storageWhere(storage), text: storageWhere(storage) }),
         storage.disk_uuid ? el("p", {}, diskState(storage)) : null,
+        storage.inside ? el("p", { class: "small warning" }, icon("warning"), " ", t("storage.folder_inside", { folder: storage.location })) : null,
         // The system does not mount the disk yet: the steps, one click away.
         storage.disk_uuid && can("admin") && STATE.status.disks && STATE.status.disks[storage.id] && STATE.status.disks[storage.id].fstab === false
           ? el("div", { class: "stack-tight" },

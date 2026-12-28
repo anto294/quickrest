@@ -170,6 +170,7 @@ impl Engine {
             if !gaps.is_empty() {
                 op.warn("containers_uncovered", &gaps.join("; "));
             }
+            self.tell_inside(op, &plan).await;
             if let Some(whom) = left {
                 let text = format!("Its retention and its copies are left to {whom}");
                 self.log(op, &text, SOURCE_QUICKREST);
@@ -208,6 +209,25 @@ impl Engine {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Say that the repository of a plan, or that of a copy, goes away with the container that QuickRest runs in
+    /// (ground::inside): the next update takes these backups too, and nobody would know.
+    async fn tell_inside(&self, op: &Operation, plan: &Plan) {
+        let Some(disks) = self.disks.get().cloned() else { return };
+        let config = self.store.config();
+        let of_it = config.repos.iter().filter(|repo| repo.plan == plan.id);
+        let places: Vec<String> = of_it
+            .map(|repo| repo.url.clone())
+            .filter(|url| url.starts_with('/'))
+            .collect();
+        let look = move || places.into_iter().filter(|place| disks.inside(place)).collect::<Vec<_>>();
+        let inside = tokio::task::spawn_blocking(look).await.unwrap_or_default();
+        if !inside.is_empty() {
+            let words = format!("Inside the container, to go away with it: {}", inside.join(", "));
+            self.log(op, &words, SOURCE_QUICKREST);
+            op.warn("repo_inside", &words);
+        }
     }
 
     /// What comes after a backup, and once more when another one, made meanwhile, left its own to this (Stage).

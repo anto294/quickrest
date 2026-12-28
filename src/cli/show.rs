@@ -153,7 +153,7 @@ fn here(code: &str) -> Option<String> {
     let how = match code {
         "repo_locked" => "Here: quickrest unlock PLAN",
         "setup_required" => "Open the page and enter the setup code: quickrest log --source gateway shows it",
-        "restore_unmounted" => "To write there all the same: --without-disk",
+        "restore_unmounted" | "restore_inside" => "To write there all the same: --without-disk",
         "own_key_missing" => "Here: quickrest change-key PLAN --new @FILE",
         "no_snapshot" => "Those that another plan made there: quickrest snapshots PLAN, then --snapshot ID",
         "config_not_empty" => {

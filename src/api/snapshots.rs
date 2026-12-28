@@ -485,10 +485,10 @@ async fn restore_asked(parts: &Parts, id: &str, body: &Bytes) -> Result<Request,
     let hooked = request.in_place() && plan.is_some_and(|plan| !plan.hooks.restore_before.is_empty());
     if !hooked
         && !request.without_disk
-        && let Some(words) = parts.engine.restore_away(&request, plan).await
+        && let Some((code, words)) = parts.engine.restore_away(&request, plan).await
     {
-        let problem = json!([{"field": "", "code": "restore_unmounted", "params": {"text": words}}]);
-        return Err(error_with(409, "restore_unmounted", &problem));
+        let problem = json!([{"field": "", "code": code, "params": {"text": words}}]);
+        return Err(error_with(409, code, &problem));
     }
     Ok(request)
 }

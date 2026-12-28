@@ -503,14 +503,14 @@ impl Engine {
             && self.store.config().repo(&op.repo).is_some_and(|repo| repo.plan == plan)
     }
 
-    /// Refuse a restore that would write in the place of a disk or a share that is not mounted, unless it
-    /// was asked so: then its log says it.
+    /// Refuse a restore that would write in the place of a disk or a share that is not mounted, or in the
+    /// container itself, unless it was asked so: then its log says it.
     async fn refuse_away(&self, op: &Operation, request: &Request, plan: Option<&Plan>) -> OpResult<()> {
-        let Some(words) = self.restore_away(request, plan).await else {
+        let Some((code, words)) = self.restore_away(request, plan).await else {
             return Ok(());
         };
         if !request.without_disk {
-            return Err(OpError::failed("restore_unmounted", &words));
+            return Err(OpError::failed(code, &words));
         }
         self.log(
             op,

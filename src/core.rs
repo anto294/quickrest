@@ -422,12 +422,24 @@ async fn follow_declared(parts: Arc<Parts>, stop: CancellationToken) {
 }
 
 // ---------------------------
+//   nothing_there
+// ---------------------------
+/// Whether there are folders to back up, by name, and not one of them is there: in a container, nothing was mounted.
+pub fn nothing_there(roots: &[String]) -> bool {
+    !roots.is_empty() && !roots.iter().any(|folder| Path::new(folder).exists())
+}
+
+// ---------------------------
 //   startup_checks
 // ---------------------------
 /// What the host lacks, as banners of the page: each {code, params}, translated as
 /// check.<code>; one with quiet is listed in the settings and the log only.
 pub async fn startup_checks(parts: &Parts) -> Vec<Value> {
     let mut found = Vec::new();
+    let folder = parts.config_dir.to_string_lossy().into_owned();
+    if parts.disks.inside(&folder) {
+        found.push(json!({"code": "config_inside", "params": {"folder": folder}}));
+    }
     if !nix::unistd::geteuid().is_root() {
         found.push(json!({"code": "not_root", "params": {}}));
     }
@@ -451,6 +463,9 @@ pub async fn startup_checks(parts: &Parts) -> Vec<Value> {
         if value.is_empty() {
             found.push(json!({"code": "roots_unset", "params": {"name": name}}));
         }
+    }
+    if nothing_there(&roots.backup) {
+        found.push(json!({"code": "roots_missing", "params": {"folders": roots.backup.join(", ")}}));
     }
     // Root writes a restore and a local repository: a folder on the way there that another
     // user can change lets that user have root write elsewhere. Said in the log and in the

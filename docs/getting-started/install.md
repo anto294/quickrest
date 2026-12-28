@@ -187,6 +187,42 @@ safest for a backup, they can only be restored into `/restore`.
   no mount namespace), updating from the page, listing USB disks (type the disk's UUID
   instead).
 
+### Out of the container
+
+**What is not mounted is inside the container, and goes away with it:** an update makes another one. Three
+folders are concerned, when nothing of the machine is mounted there:
+
+- `/repositories`: the backups themselves, when a storage is there;
+- `/restore`: the files that were restored;
+- `/config`: the plans, the storages, the keys and the history. Docker keeps it in a volume without a name.
+  `docker compose up -d` hands it on to the next container; after `docker compose down`, or with a new
+  `docker run`, QuickRest starts empty.
+
+QuickRest says so: on the dashboard and in `quickrest status`, beside such a storage, and with a warning at the
+end of each backup that goes to one. To take them out, before the next update:
+
+```bash
+docker stop quickrest
+sudo docker cp -a quickrest:/config ./config
+sudo docker cp -a quickrest:/repositories ./repositories    # when there are backups in it
+```
+
+Then add the two folders under `volumes:`, as in the file above, and make the container again:
+`docker compose up -d`. With `docker run`, take the old one away (`docker rm quickrest`) and add
+`-v "$PWD/config:/config" -v "$PWD/repositories:/repositories"` to the command. The dashboard no longer says
+it, and the plans are all there.
+
+**The configuration is gone already?** Docker may still have the volume, until somebody deletes
+those that nothing uses (`docker volume prune`). This names it:
+
+```bash
+sudo sh -c 'ls -t /var/lib/docker/volumes/*/_data/config.json'
+```
+
+Copy the folder that has it, `_data`, to `./config` with `sudo cp -a`, and mount that. Without the volume, the
+[recovery kit](../admin/keys-and-recovery.md#bring-a-configuration-back) brings the configuration back from a
+backup, when these were not inside the container too.
+
 ### The other containers of the machine
 
 A container sees nothing of the others. To [choose them in a plan](../guide/plans.md#containers), and

@@ -373,7 +373,7 @@ function whatPart(draft, ctx) {
   if (snapshotToggle && snapshotProblem && !draft.fs_snapshot) snapshotToggle.input.disabled = true;
   // The list labeled as a field, the button and the line of what is left out under it.
   const roots = STATE.config.roots.backup.join(", ");
-  const pathsHelp = () => t(!roots ? "check.roots_unset" : mode === "containers" ? "containers.paths_help" : "plan.paths_help", { roots, name: "BACKUP_ROOTS" });
+  const pathsHelp = () => nothingThere() || t(!roots ? "check.roots_unset" : mode === "containers" ? "containers.paths_help" : "plan.paths_help", { roots, name: "BACKUP_ROOTS" });
   const pathsField = named("paths", field(t("plan.paths"), sources, " ", true));
   const pathsNote = pathsField.querySelector("small.muted");
   sources.after(el("div", { class: "actions start" }, browse), leftOut);
