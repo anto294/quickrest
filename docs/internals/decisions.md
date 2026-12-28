@@ -125,7 +125,7 @@ What is in history.db as running, when QuickRest starts, was interrupted: nobody
 
 The core now locks a file of its folder (`quickrest.lock`, with flock) before it reads or writes anything there, and keeps it for as long as it runs. A file with the number of the process would outlive a crash, and in a container the numbers begin again at each start; the kernel lets a lock go with the process that has it, however it ends, and the lock is seen from another container on the same folder, and over NFS from another machine. A core of before has no lock, and is known by its socket. Where the disk takes no locks the socket is all there is, the log says so, and QuickRest starts: a protection that keeps backups from being made is none.
 
-A second one ends at once, with an exit code of failure: nothing was started. To a person it says what the one that runs can be asked; to systemd, or as the first program of a container, one line.
+A second one ends at once, with an exit code of failure: nothing was started. To a person it says what the one that runs can be asked; to systemd, or as the first program of a container, one line. Where a package or the install script put it, `CONFIG_DIR` is in the unit alone, and `quickrest` typed there would take another folder, `/config`, and begin a configuration in it: there it prints the help, unless systemd starts it. `INVOCATION_ID` says so only without a terminal: a shell at the console of the machine has it as well, from the unit of its login (systemd up to 256).
 
 ## A new machine asks the repository how many files there were
 

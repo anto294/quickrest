@@ -448,14 +448,15 @@ fn by_systemd(env: &Env, terminals: Terminals) -> bool {
 //   typed_alone
 // ---------------------------
 /// Whether `quickrest` without a command was typed by a person who wants to know what it does,
-/// and not started as the service: from a terminal, not by systemd, with no CONFIG_DIR given and
-/// no folder at the default place (the container's). It would else start a second QuickRest,
+/// and not started as the service: not by systemd, with no CONFIG_DIR given; where a unit of systemd starts it (has_unit),
+/// or from a terminal with no folder at the default place (the container's). It would else start a second QuickRest,
 /// with a configuration of its own in that folder, beside the one that runs.
-pub fn typed_alone(env: &Env, terminal: bool, default_dir: &Path) -> bool {
-    let started = ["CONFIG_DIR", "INVOCATION_ID"]
-        .iter()
-        .any(|name| !env_text(env, name).is_empty());
-    terminal && !started && !default_dir.exists()
+///
+/// In a container CONFIG_DIR is always given: there, and wherever it is, single::taken tells.
+pub fn typed_alone(env: &Env, terminals: Terminals, default_dir: &Path, has_unit: bool) -> bool {
+    let started = !env_text(env, "CONFIG_DIR").is_empty() || by_systemd(env, terminals);
+    let [input, output, _] = terminals;
+    !started && (has_unit || (input && output && !default_dir.exists()))
 }
 
 // ---------------------------

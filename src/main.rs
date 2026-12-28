@@ -75,8 +75,10 @@ async fn run() -> ExitCode {
                 std::io::stdout().is_terminal(),
                 std::io::stderr().is_terminal(),
             ];
+            let program = std::env::current_exe().unwrap_or_default();
+            let has_unit = quickrest::updates::has_unit(std::path::Path::new("/"), &program);
             let help = ["help".to_string()];
-            if cli::typed_alone(&env, terminals[0] && terminals[1], std::path::Path::new(DEFAULT_CONFIG_DIR)) {
+            if cli::typed_alone(&env, terminals, std::path::Path::new(DEFAULT_CONFIG_DIR), has_unit) {
                 return ExitCode::from(command(&env, &help, &stop).await);
             }
             // Beside one that runs it is a second service, never what somebody wants: told before anything else.

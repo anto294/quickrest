@@ -1430,12 +1430,22 @@ fn typed_alone_or_started() {
     let dir = tempfile::tempdir().unwrap();
     let env = |name: &str| -> Env { std::iter::once((name.to_string(), "x".to_string())).collect() };
     let none = dir.path().join("config");
-    assert!(typed_alone(&env("HOME"), true, &none));
-    assert!(!typed_alone(&env("HOME"), false, &none));
-    assert!(!typed_alone(&env("CONFIG_DIR"), true, &none));
-    assert!(!typed_alone(&env("INVOCATION_ID"), true, &none));
-    assert!(!typed_alone(&env("HOME"), true, dir.path()));
     let (screen, nowhere, to_a_pager) = ([true; 3], [false; 3], [true, false, true]);
+    assert!(typed_alone(&env("HOME"), screen, &none, false));
+    assert!(!typed_alone(&env("HOME"), nowhere, &none, false));
+    assert!(!typed_alone(&env("HOME"), to_a_pager, &none, false));
+    assert!(!typed_alone(&env("HOME"), screen, dir.path(), false));
+    // Where it is systemd that starts it: not a line of ssh, that has no terminal, nor with the folder that such a
+    // line left up to 0.3.13.
+    for terminals in [screen, to_a_pager, nowhere] {
+        for folder in [none.as_path(), dir.path()] {
+            assert!(typed_alone(&env("HOME"), terminals, folder, true));
+            assert!(!typed_alone(&env("CONFIG_DIR"), terminals, folder, true));
+            // A shell at the console has the variable of the service that its login is.
+            let typed = typed_alone(&env("INVOCATION_ID"), terminals, folder, true);
+            assert_eq!(typed, terminals != nowhere, "{terminals:?}");
+        }
+    }
     assert!(by_hand(&env("CONFIG_DIR"), nowhere, 7) && by_hand(&env("INVOCATION_ID"), to_a_pager, 7));
     assert!(!by_hand(&env("INVOCATION_ID"), nowhere, 7));
     // The first program of a container, with a terminal or without.

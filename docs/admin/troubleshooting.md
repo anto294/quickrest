@@ -36,6 +36,7 @@ the service, not the page. When they do not answer either, the service is down.
 | Symptom | Fix |
 |---|---|
 | The setup page asks for a code | it is in the log on the line `FIRST SETUP` (`sudo journalctl -u quickrest` shows it); a new one at every start |
+| The setup page shows up again, on an install that has its plans | another QuickRest, that has none, answers at the port: [how to end it](#a-second-quickrest) |
 | "Too many attempts: wait a few minutes" | 10 wrong passwords within 15 minutes from one address; wait, or log in from another address. Without wrong passwords, many logins at the same moment from one address: a program that sends many requests together does better with an [API token](people-and-sign-in.md#api-tokens) |
 | One-time codes are refused | the clock of the phone or the server is off (check `timedatectl`); after 5 wrong codes, codes are refused for a while: use a recovery code |
 | Forgot the password, lost the phone | see [Locked out?](people-and-sign-in.md#locked-out) |
@@ -76,6 +77,12 @@ Up to 0.3.13 it started, and one that was started then may still be running:
 - **In a container** it makes every scheduled backup once more, and removes snapshots by the retention that
   the plans had when it started. To see whether there is one, `docker top quickrest`: it shows `quickrest`
   more than once, not counting `quickrest gateway`. `docker restart quickrest` ends it.
+- **Where a package or the install script put it**, `quickrest` typed at the console of the machine, or sent
+  to it by `ssh`, started one with an empty configuration of its own, in `/config`. It makes no backup, but it
+  takes the port when the service stops for a moment: the page then asks for a setup code, as if QuickRest
+  were new. In `pgrep -a quickrest` the service has its whole path, as `/usr/bin/quickrest`, and that one is
+  `quickrest` alone. End it with `sudo kill` and its number: the page is back within a minute. Then delete
+  `/config`, if nothing else of yours is there.
 
 ## Backups and other operations
 
