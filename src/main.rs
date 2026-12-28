@@ -5,7 +5,7 @@ use std::io::{IsTerminal as _, Write as _};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use quickrest::consts::{DEFAULT_CONFIG_DIR, Env, SOURCE_QUICKREST, VERSION, env_text};
+use quickrest::consts::{DEFAULT_CONFIG_DIR, Env, SOURCE_QUICKREST, VERSION, env_flag, env_text};
 use quickrest::procs::LogBuffer;
 use quickrest::{cli, core, gateway, single};
 use tokio::signal::unix::{SignalKind, signal};
@@ -69,13 +69,13 @@ async fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let terminals = [
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+        std::io::stderr().is_terminal(),
+    ];
     let result = match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] => {
-            let terminals = [
-                std::io::stdin().is_terminal(),
-                std::io::stdout().is_terminal(),
-                std::io::stderr().is_terminal(),
-            ];
             let program = std::env::current_exe().unwrap_or_default();
             let has_unit = quickrest::updates::has_unit(std::path::Path::new("/"), &program);
             let help = ["help".to_string()];
@@ -105,6 +105,11 @@ async fn run() -> ExitCode {
             // The kind of install: how quickrest is updated, if at all.
             let program = std::env::current_exe().unwrap_or_default();
             let kind = quickrest::updates::install_kind(std::path::Path::new("/"), &program);
+            // Typed by a person it has not the settings of the service, and would only say so.
+            if cli::by_hand(&env, terminals, std::process::id()) && !env_flag(&env, "UPDATE_FROM_UI", false) {
+                eprint!("{}", quickrest::updates::how_by_hand(kind));
+                return ExitCode::from(cli::EXIT_FAILED);
+            }
             quickrest::updates::run_update(&env, kind, &quickrest::updates::Programs::system()).await
         }
         ["config", "check", file] => config_check(&env, file).await,

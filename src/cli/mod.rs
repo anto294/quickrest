@@ -45,6 +45,7 @@ use crate::consts::{
     COMMAND_SOCKET, CONFIG_FILE, DEFAULT_CONFIG_DIR, Env, HEADER_USER, SOURCE_ALERTS, SOURCE_AUDIT, SOURCE_GATEWAY,
     SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, SOURCE_SCHEDULER, WEB_DIR, env_text,
 };
+use crate::containers::Here;
 use crate::engine::ahead::is_ahead;
 use crate::gateway;
 use crate::history::{DONE, SUCCESS, WARNING};
@@ -391,10 +392,18 @@ impl Service {
     fn not_there(&self, err: &std::io::Error) -> String {
         match err.kind() {
             std::io::ErrorKind::PermissionDenied => "only root may do this: sudo quickrest ...".into(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => format!(
-                "the service does not run here (nothing answers on {}). To start it: systemctl start quickrest",
-                self.socket.display()
-            ),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
+                let contained = matches!(Here::look(Path::new("/"), ""), Here::Container(_));
+                let how = if contained {
+                    "Ask in the container that runs it: docker exec NAME quickrest ..."
+                } else {
+                    "To start it: systemctl start quickrest"
+                };
+                format!(
+                    "the service does not run here (nothing answers on {}). {how}",
+                    self.socket.display()
+                )
+            }
             _ => format!("cannot reach the service on {}: {err}", self.socket.display()),
         }
     }

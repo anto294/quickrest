@@ -358,7 +358,7 @@ the user who gave it (with `sudo`, the one who used it) and `the command line` f
 | `quickrest config apply [FILE]` | you, as root | has the service apply the configuration as code now, and says what came of it |
 | `quickrest config check FILE` | you, as root | checks a file of [configuration as code](../admin/config-as-code.md) and prints what it would change |
 | `quickrest config export` | you, as root | prints the configuration in force as such a file, without any secret |
-| `quickrest update` | `quickrest-update.service` | installs the newest release from the package repository (apt, dnf or pacman), when the page asked for it ([details](../admin/updates.md#from-the-page)) |
+| `quickrest update` | `quickrest-update.service` | installs the newest release from the package repository (apt, dnf or pacman), when the page asked for it ([details](../admin/updates.md#from-the-page)). Typed by hand, it says how this install is updated |
 | `quickrest --version` | anyone | prints `quickrest <version>` |
 | `quickrest` | systemd or the container, as root | runs the **core**: loads the configuration and secrets, starts the scheduler and the gateway, serves until SIGTERM or SIGINT. Typed where a package or the install script put it, or in a terminal with no `CONFIG_DIR` set and no `/config` folder, it prints the help instead |
 | `quickrest gateway` | the core, as `WEBUI_USER` | runs the **gateway** (the port, HTTPS, the login). Started by the core with the environment it needs; not meant to be run by hand |

@@ -475,6 +475,34 @@ impl Programs {
     }
 }
 
+/// The command that updates each kind of install (install_kind) by hand, as the page gives it.
+const BY_HAND: [(&str, &str); 7] = [
+    ("apt", "sudo apt update && sudo apt install --only-upgrade quickrest"),
+    ("dnf", "sudo dnf upgrade --refresh quickrest"),
+    ("pacman", "sudo pacman -Syu"),
+    (
+        "package",
+        "sudo apt install ./quickrest_*.deb   # or: dnf install ./quickrest-*.rpm, pacman -U quickrest-*.pkg.tar.zst",
+    ),
+    (
+        "tarball",
+        "curl -fsSLO https://raw.githubusercontent.com/anto294/quickrest/main/packaging/get.sh\nsudo sh get.sh",
+    ),
+    ("docker", "docker compose pull && docker compose up -d"),
+    ("other", "git pull && cargo build --release --locked"),
+];
+
+// ---------------------------
+//   how_by_hand
+// ---------------------------
+/// How a kind of install is updated by hand, for who types `quickrest update`: that is what the page starts, with
+/// the settings of the service, and does nothing without.
+pub fn how_by_hand(kind: &str) -> String {
+    let command = BY_HAND.iter().find(|(of, _)| *of == kind).map_or("", |(_, command)| command);
+    let words = crate::cli::text(&format!("update.how_{kind}"), &[]);
+    format!("{words}\n\n  {}\n", command.replace('\n', "\n  "))
+}
+
 /// `quickrest update` (quickrest-update.service): take the request away, then, if
 /// UPDATE_FROM_UI allows it and this install is from the package repository (kind, as
 /// install_kind says), update quickrest alone with the system's package manager; how it
@@ -942,6 +970,24 @@ mod tests {
             &format!("[core]\n\n[quickrest]\nServer = {address}/arch\n"),
             false
         ));
+    }
+
+    /// The page and the terminal give the same command for each kind of install, with words for each.
+    #[test]
+    fn updated_by_hand_as_the_page_says() {
+        let page = include_str!("../web/updates.js");
+        let page = page.split("const UPDATE_COMMANDS = {").nth(1).unwrap();
+        let page = page.split("\n};").next().unwrap();
+        for (kind, command) in BY_HAND {
+            let told = format!("\n  {kind}: {},", serde_json::to_string(command).unwrap());
+            assert!(page.contains(&told), "{told}");
+            let said = how_by_hand(kind);
+            assert!(
+                said.contains(command.lines().next().unwrap()) && !said.contains("update.how_"),
+                "{said}"
+            );
+        }
+        assert_eq!(page.trim().lines().count(), BY_HAND.len(), "every one of the page");
     }
 
     /// The program that a unit starts: a package's or install.sh's, where systemd runs the machine.

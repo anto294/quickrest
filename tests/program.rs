@@ -310,6 +310,28 @@ fn a_slip_in_the_environment_is_told() {
     assert!(system.contains("Asia/Tokyo (UTC+09:00)"), "{system}");
 }
 
+/// `quickrest update` as a person types it, without the settings of the service: how this copy is updated, and no record
+/// of an update that failed.
+#[test]
+fn an_update_typed_by_hand_says_how() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("config")).unwrap();
+    let ran = |by_systemd: bool| {
+        let mut command = quickrest(dir.path(), 1);
+        if by_systemd {
+            command.env("INVOCATION_ID", "1234");
+        }
+        let done = command.arg("update").stderr(Stdio::piped()).output().unwrap();
+        assert_eq!(done.status.code(), Some(1));
+        let recorded = dir.path().join("config/update-result.json").exists();
+        (String::from_utf8(done.stderr).unwrap(), recorded)
+    };
+    let (said, recorded) = ran(false);
+    assert!(said.contains("cargo build --release") && !recorded, "{said}");
+    let (said, recorded) = ran(true);
+    assert!(said.contains("UPDATE_FROM_UI is not true") && recorded, "{said}");
+}
+
 /// As an option of the container the same would keep QuickRest, with Podman where AppArmor is on, from stopping its own programs.
 #[test]
 fn a_container_is_not_given_the_option() {
