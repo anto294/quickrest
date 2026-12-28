@@ -124,12 +124,17 @@ function folderCount(draft, auto, onchange, onproblems, onfollow, onleave) {
     const chosen = presetsOf(draft);
     const words = (key, item) => t(key, { count: item.files, n: number(item.files), size: bytes(item.bytes) });
     const row = (label, value, cls = "") => el("div", { class: `count-row ${cls}`.trim() }, label, el("span", { text: value }));
+    // A folder with nothing in it may be there for want of the disk, or of what a container was to be given.
+    // One that is a link has a notice of its own.
+    const linked = (data.links || []).map(({ path }) => path);
+    const hollow = data.truncated ? [] : data.folders.filter((folder) => !folder.files && !folder.inside && !linked.includes(folder.path.replace(/\/+$/, ""))).map((folder) => folder.path);
     const each = (folder) => [words("dry_run.counted", countLeft(folder, chosen)), folder.inside ? t("dry_run.inside", { folder: folder.inside }) : null].filter(Boolean).join(", ");
     return [
       data.folders.length > 1 ? data.folders.map((folder) => row(el("span", { class: "mono", text: folder.path }), each(folder))) : null,
       row(el("strong", { text: t("dry_run.takes") }), words(data.truncated ? "dry_run.total_cut" : "dry_run.total", countTotal(data, chosen)), "total"),
       data.truncated ? banner("warning", t("dry_run.cut")) : null,
       data.missing.length ? banner("warning", t("dry_run.missing", { paths: data.missing.join(", ") })) : null,
+      hollow.length ? banner("warning", t("dry_run.no_files", { paths: hollow.join(", ") })) : null,
       (data.links || []).map(({ path, to }) => banner("warning", t("dry_run.link", { path, to }), button(t("dry_run.follow"), () => onfollow(path, to), "secondary small"))),
       repositoriesTold(data.repositories || [], onleave),
       data.errors ? banner("warning", t("dry_run.unreadable", { count: data.errors, n: number(data.errors) })) : null,

@@ -3802,10 +3802,27 @@ test("what is inside the container is said: the configuration, a storage, the fi
   expect(await overflows(page)).toEqual([]);
 });
 
-test("that nothing is there to be backed up is said, under the folders and in the tree of them", async ({ page }) => {
+test("a folder without files is said when it is counted, and so is that none is there to be backed up", async ({ page }) => {
+  const folder = (at, files, more = {}) => ({ path: at, files, dirs: 1, others: 0, bytes: files, apart: [], ...more });
+  let truncated = false;
+  await page.route("**/api/v1/plans/dry-run", (route) => route.fulfill({ json: { files: 3, dirs: 2, others: 0, bytes: 3, missing: [], errors: 0, unreadable: [], truncated,
+    folders: [folder("/srv/a", 3), folder("/srv/hmoe", 0), folder("/srv/a/in", 0, { inside: "/srv/a" })] } }));
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const folders = page.getByLabel("What to back up");
+  const box = page.locator(".folder-count");
+  await folders.fill("/srv/a\n/srv/hmoe\n/srv/a/in");
+  await expect(box.locator(".banner")).toHaveText("There is no file in /srv/hmoe. Is it the right folder, and is what should be there mounted?");
+  // One that the count did not come to is not without files.
+  truncated = true;
+  await folders.fill("/srv/a\n/srv/hmoe");
+  await expect(box.locator(".banner")).toContainText("The count was stopped");
+  await expect(box.locator(".banner")).toHaveCount(1);
+  // Nothing was mounted: under the folders, and in the tree of them.
   await answerWith(page, "/api/v1/status", (status) => (status.checks = [{ code: "roots_missing", params: { folders: "/source" } }]));
   await page.route("**/api/v1/browse**", (route) => route.fulfill({ json: { path: "", folders: [], files: [], truncated: false } }));
-  await logIn(page);
+  await page.goto("/#/");
+  await page.reload();
   await page.goto("/#/plans/new");
   const said = "There is nothing to back up yet: /source is not there. In a container, mount the folders to back up in it, as /home:/source/home:ro.";
   await expect(page.locator("#view").getByText(said)).toBeVisible();

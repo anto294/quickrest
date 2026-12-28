@@ -1985,6 +1985,14 @@ pub fn dry_run(plan: &str, counted: &Value, keep: Option<&str>, names: &Names) -
     if !missing.is_empty() {
         let _ = writeln!(shown, "! {}", text("dry_run.missing", &[("paths", missing.join(", "))]));
     }
+    // As in the page: it may be empty for want of what should be mounted there. A link is told by itself.
+    let linked: Vec<&Value> = list(&counted["links"]).iter().map(|link| &link["path"]).collect();
+    let empty = |folder: &&Value| folder["files"] == 0 && !folder["inside"].is_string() && !linked.contains(&&folder["path"]);
+    let hollow = folders.iter().filter(empty).map(|folder| clean(&plain(&folder["path"])));
+    let hollow: Vec<String> = hollow.collect();
+    if !cut && !hollow.is_empty() {
+        let _ = writeln!(shown, "! {}", text("dry_run.no_files", &[("paths", hollow.join(", "))]));
+    }
     shown.push_str(&links(counted));
     shown.push_str(&repositories(counted, names));
     if counted["errors"].as_u64().is_some_and(|errors| errors > 0) {

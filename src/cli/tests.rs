@@ -3255,6 +3255,7 @@ async fn a_dry_run_from_the_terminal() {
         out.contains(&format!("  {docs}: ")) && out.contains(&format!("  {photos}: ")),
         "{out}"
     );
+    assert!(out.contains(&format!("\n! There is no file in {photos}. ")), "{out}");
     // A folder that is a link: a backup would have the link alone.
     let pictures = bench.path("data/pictures");
     std::os::unix::fs::symlink(&photos, &pictures).unwrap();
@@ -3264,6 +3265,7 @@ async fn a_dry_run_from_the_terminal() {
         out.contains(&format!("\n! {pictures} is a link: ")) && out.contains(&format!("leads to, {photos}.\n")),
         "{out}"
     );
+    assert!(!out.contains("There is no file"), "a link is told once: {out}");
     let json = bench.json(&["dry-run", "Data", "--json"]).await;
     assert_eq!((&json["files"], &json["truncated"]), (&json!(2), &json!(false)));
     for (words, code, says) in [

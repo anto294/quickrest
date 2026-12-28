@@ -338,8 +338,9 @@ reads `/etc/fstab`:
 - a folder that is not empty, though its disk is not mounted, is backed up with a warning: something
   may have written there meanwhile, or an older copy of the files may be under the disk. So is one
   that is on another disk than before, with fewer than half of the files;
-- a plan that had files and has none, wherever its folders are, is backed up with a warning too:
-  emptied by a mistake, or by an exclusion that takes all;
+- a plan without a single file, wherever its folders are, is backed up with a warning too: emptied by a mistake,
+  or by an exclusion that takes all; or, when it never had one, a folder that was mounted by a name with a slip
+  in it, for which Docker makes an empty one. When it is meant to be so, save the plan as it is;
 - where QuickRest remembers nothing, as on a new machine where the
   [configuration was brought back](../admin/keys-and-recovery.md#bring-a-configuration-back), the
   repository says how many files the last backup had, of the plan or of the same folders: one with fewer

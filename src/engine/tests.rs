@@ -726,9 +726,25 @@ async fn a_plan_left_without_files_is_told() {
         let told = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
         (told["error_code"].as_str().unwrap_or_default().to_string(), told)
     };
-    // One that never had any is as it is.
+    // One that never had any, as where a folder was mounted by a name with a slip: until it has, or somebody saves
+    // the plan so; with other folders it is told anew.
     std::fs::remove_file(&file).unwrap();
-    assert_eq!(backup().await.0, "");
+    for others in [false, true] {
+        for _ in 0..2 {
+            let (code, told) = backup().await;
+            assert_eq!((code.as_str(), &told["status"]), ("never_files", &json!(WARNING)), "{told}");
+            assert_eq!(told["error"], "there is no file to back up, and there never was one");
+        }
+        engine.accept_stands(&plan).await;
+        if others {
+            engine.other_files(&plan).await;
+        }
+        let expected = if others { "never_files" } else { "" };
+        for _ in 0..2 {
+            assert_eq!(backup().await.0, expected);
+        }
+        engine.other_files(&plan).await;
+    }
     std::fs::write(&file, "hello").unwrap();
     assert_eq!(backup().await.0, "");
     std::fs::remove_file(&file).unwrap();
@@ -902,7 +918,7 @@ async fn a_backup_made_before_the_files_are_back_takes_no_place() {
     assert_eq!(backup().await.0, "");
     of_another_plan(Some(json!(["/srv/elsewhere"])));
     fill(0);
-    assert_eq!(backup().await.0, "");
+    assert_eq!(backup().await.0, "never_files");
 }
 
 /// Files, and a folder, that cannot be read: each is named in the log once, in words, and the first with

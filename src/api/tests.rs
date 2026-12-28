@@ -5223,6 +5223,7 @@ async fn an_end_is_told_once_it_is_written() {
     let location = dir.path().join("repos/disk");
     std::fs::create_dir_all(&location).unwrap();
     std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    std::fs::write(dir.path().join("data/a.txt"), "a").unwrap();
     let storage = json!({"name": "Disk", "kind": "local", "location": location.to_string_lossy()});
     let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &storage.to_string()).await;
     let storage = parsed(&body)["storage"]["id"].clone();
@@ -5541,6 +5542,7 @@ async fn a_backup_that_ends_is_the_last_one_in_the_same_status() {
     let location = dir.path().join("repos/disk");
     std::fs::create_dir_all(&location).unwrap();
     std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    std::fs::write(dir.path().join("data/a.txt"), "a").unwrap();
     let storage = json!({"name": "Disk", "kind": "local", "location": location.to_string_lossy()});
     let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &storage.to_string()).await;
     let storage = parsed(&body)["storage"]["id"].clone();
@@ -5581,6 +5583,7 @@ async fn what_changed_elsewhere_is_not_undone() {
     let location = dir.path().join("repos/disk");
     std::fs::create_dir_all(&location).unwrap();
     std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    std::fs::write(dir.path().join("data/a.txt"), "a").unwrap();
     let storage = json!({"name": "Disk", "kind": "local", "location": location.to_string_lossy()});
     let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &storage.to_string()).await;
     assert_eq!(status, 201);
