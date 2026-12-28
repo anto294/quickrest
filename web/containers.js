@@ -200,10 +200,11 @@ function runtimeProblems(told) {
 }
 
 // What root writes so that folders outside BACKUP_ROOTS can be backed up: the volumes all
-// together, each other folder by itself.
+// together, each other folder by itself; none that is inside another one.
 function rootsLine(paths) {
   const more = paths.map((path) => path.replace(/^(.*\/volumes)\/[^/]+(\/_data)?$/, "$1"));
-  return `BACKUP_ROOTS=${[...new Set([...STATE.config.roots.backup, ...more])].join(":")}`;
+  const all = [...new Set([...STATE.config.roots.backup, ...more])];
+  return `BACKUP_ROOTS=${all.filter((one) => !all.some((other) => other !== one && pathWithin(one, other))).join(":")}`;
 }
 
 // Whether QuickRest runs in a container, which has of the machine only what it was given.
@@ -215,7 +216,7 @@ function inContainer() {
 // container, by one for each under its volumes.
 function letBackUp(paths) {
   if (!inContainer()) return containerStep(t("containers.outside", { paths: paths.join(", ") }), rootsLine(paths));
-  const inside = paths.map((path) => `/source${path}`);
+  const inside = paths.map((path) => (path === "/" ? "/source" : `/source${path}`));
   return containerStep(t("plan.unseen", { paths: paths.join(", "), inside: inside.join(", ") }), paths.map((path, i) => `- ${path}:${inside[i]}:ro`).join("\n"));
 }
 

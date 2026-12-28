@@ -3896,6 +3896,9 @@ test("a folder that may not be backed up, or have backups in it, comes with the 
   await expect(page.locator(".source-how")).toContainText("This server may not back up /mnt/photos, /etcetera.");
   expect(await overflows(page)).toEqual([]);
   expect(await faintWords(page, ".source-how")).toEqual([]);
+  // All of the machine, that holds the others.
+  await page.getByLabel("What to back up").fill("/");
+  await expect(line).toHaveText("BACKUP_ROOTS=/");
   // Nothing of it once every folder is one that may.
   await page.getByLabel("What to back up").fill("/srv/docs");
   await expect(line).toHaveCount(0);
@@ -3921,6 +3924,9 @@ test("a folder that may not be backed up, or have backups in it, comes with the 
   await inPlan("/mnt/photos");
   await expect(line).toHaveText("- /mnt/photos:/source/mnt/photos:ro");
   await expect(page.locator(".source-how")).toContainText("and write /source/mnt/photos here.");
+  await page.getByLabel("What to back up").fill("/");
+  await expect(line).toHaveText("- /:/source:ro");
+  await expect(page.locator(".source-how")).toContainText("and write /source here.");
   await inStorage();
   await expect(line).toHaveText("- /mnt/nas/backups:/repositories/backups");
 });

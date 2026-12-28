@@ -384,7 +384,7 @@ function whatPart(draft, ctx) {
   const letIn = el("div", { class: "stack", "aria-live": "polite" });
   let letInAfter = 0;
   const drawLetIn = () => {
-    const plain = (path) => path.replace(/\/+$/, "");
+    const plain = (path) => path.replace(/^(.+?)\/+$/, "$1");
     const outside = roots ? draft.paths.map(plain).filter((path) => path.startsWith("/") && !allowedPath(path)) : [];
     const [given, others] = [outside.filter(givenAt), outside.filter((path) => !givenAt(path))];
     clear(letIn).append(...[
