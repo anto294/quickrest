@@ -944,7 +944,7 @@ async fn get_config(State(app): State<App>) -> Response {
             .filter(|root| disks.inside(root));
         data["roots"] = json!({
             "backup": of_roots.backup, "restore": of_roots.restore, "inplace": of_roots.inplace, "repo": of_roots.repo,
-            "inside": inside.collect::<std::collections::BTreeSet<_>>(),
+            "inside": inside.collect::<std::collections::BTreeSet<_>>(), "usual": disks.usual(&of_roots.backup),
         });
         // The repositories among the files of each plan: its own, which it leaves out, and others.
         let real = |path: &str| PathBuf::from(disks.real(path));

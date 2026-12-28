@@ -2303,6 +2303,7 @@
   "template.home": "Home folders",
   "template.home_help": "/home, without caches, trash and node_modules; every night, 7 daily, 4 weekly, 12 monthly.",
   "template.not_allowed": "Needs {paths} in BACKUP_ROOTS.",
+  "template.not_given": "This container was not given {paths}: they go among its volumes, as {line}.",
   "template.services": "Services and apps",
   "template.services_help": "/srv and /opt, without caches; every night.",
   "template.settings": "Server settings",

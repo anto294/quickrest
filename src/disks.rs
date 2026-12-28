@@ -100,6 +100,8 @@ const SYSTEM_POINTS: [&str; 9] = [
     "/var/spool",
     "/var/home",
 ];
+/// The folders of a machine that the page offers to start a plan from (PLAN_TEMPLATES in web/views/editor.js).
+const USUAL: [&str; 6] = ["/etc", "/home", "/opt", "/root", "/srv", "/var/lib/docker/volumes"];
 /// Everything mounted under these is the system's too (the boot partitions, parts of /usr).
 const SYSTEM_TREES: [&str; 3] = ["/boot", "/efi", "/usr"];
 
@@ -641,6 +643,23 @@ impl Watch {
     pub fn inside(&self, folder: &str) -> bool {
         let inside = |folder: &str| ground::inside(&self.paths, Path::new(folder));
         inside(folder) && inside(&self.real(folder))
+    }
+
+    /// Where a container has the folders of the machine that most plans are made of (USUAL), under the ones that may
+    /// be backed up: those that it was given. None on a machine, which has them in their place. Blocking.
+    pub fn usual(&self, roots: &[String]) -> Option<BTreeMap<&'static str, String>> {
+        let there = |folder: &String| !self.inside(folder) && (self.told_by_path(folder) || Path::new(folder).is_dir());
+        let given = |usual: &'static str| {
+            let under = |root: &String| {
+                if root.ends_with(usual) {
+                    root.clone()
+                } else {
+                    format!("{}{usual}", root.trim_end_matches('/'))
+                }
+            };
+            Some((usual, roots.iter().map(under).find(there)?))
+        };
+        self.paths.contained.then(|| USUAL.into_iter().filter_map(given).collect())
     }
 
     /// What in a folder, as it really is, no backup should read (ground::made_up); blocking.
@@ -1281,5 +1300,59 @@ pub mod tests {
         )
         .unwrap();
         assert!(watch.present(&plain) && !plain.on_plug);
+    }
+
+    /// A container has the folders of a machine that most plans are made of where it was given them; a machine, in their
+    /// place. The page asks for no other.
+    #[test]
+    fn where_the_usual_folders_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        for name in [
+            "source/home",
+            "source/etc",
+            "own/opt",
+            "given/srv",
+            "source/var/lib/docker/volumes",
+        ] {
+            std::fs::create_dir_all(at(name)).unwrap();
+        }
+        let mut paths = paths_in(dir.path());
+        let line = |(root, point, kind): (&str, &str, &str)| format!("30 1 8:1 {root} {point} rw - {kind} {kind} rw\n");
+        let mounted = [
+            ("/", "/", "overlay"),
+            ("/home", &at("source/home"), "ext4"),
+            ("/etc", &at("source/etc"), "ext4"),
+            ("/volumes", &at("source/var/lib/docker/volumes"), "ext4"),
+            ("/", &at("source/srv"), "nfs4"),
+            ("/srv", &at("given/srv"), "ext4"),
+        ];
+        std::fs::write(&paths.mountinfo, mounted.map(line).concat()).unwrap();
+        assert_eq!(Watch::new(paths.clone()).usual(&[at("source")]), None);
+        paths.contained = true;
+        let watch = Watch::new(paths);
+        // A share is not looked into; what is in the container itself is not of the machine.
+        let found = watch.usual(&[at("own"), at("source"), at("given/srv")]).unwrap();
+        let expected = [
+            ("/etc", "source/etc"),
+            ("/home", "source/home"),
+            ("/srv", "source/srv"),
+            ("/var/lib/docker/volumes", "source/var/lib/docker/volumes"),
+        ];
+        assert_eq!(found, expected.map(|(usual, here)| (usual, at(here))).into());
+        assert_eq!(watch.usual(&[at("given/srv")]).unwrap(), [("/srv", at("given/srv"))].into());
+        let page = include_str!("../web/views/editor.js");
+        let templates = page
+            .split("const PLAN_TEMPLATES = [")
+            .nth(1)
+            .unwrap()
+            .split("\n];")
+            .next()
+            .unwrap();
+        let folders = templates.split("paths: [").skip(1).flat_map(|one| {
+            let list = one.split(']').next().unwrap();
+            list.split('"').skip(1).step_by(2)
+        });
+        assert_eq!(folders.collect::<std::collections::BTreeSet<_>>(), USUAL.into());
     }
 }

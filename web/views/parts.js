@@ -249,8 +249,8 @@ function restDepthNote(place) {
 // ---------------------------
 
 // Whether a draft backs up every folder of a template that this machine may back up.
-function templateOn(draft, [, , values]) {
-  const allowed = values.paths.filter(allowedPath);
+function templateOn(draft, template) {
+  const allowed = foldersOf(template).filter(allowedPath);
   return allowed.length > 0 && allowed.every((path) => draft.paths.includes(path));
 }
 
@@ -259,7 +259,7 @@ function templateOn(draft, [, , values]) {
 // again; its schedule and retention are proposed, while nobody chose others.
 function toggleTemplate(draft, template) {
   const [key, , values] = template;
-  const allowed = values.paths.filter(allowedPath);
+  const allowed = foldersOf(template).filter(allowedPath);
   if (templateOn(draft, template)) {
     const brought = draft.brought[key] || [];
     draft.paths = draft.paths.filter((path) => !allowed.includes(path));
@@ -287,9 +287,9 @@ function templateChips(draft, onpick) {
   const draw = () => {
     clear(box).append(...PLAN_TEMPLATES.map((template) => {
       const [key, iconName, values] = template;
-      const allowed = values.paths.some(allowedPath);
+      const allowed = foldersOf(template).some(allowedPath);
       const on = templateOn(draft, template);
-      const needs = t("template.not_allowed", { paths: values.paths.join(", ") });
+      const needs = t(STATE.config.roots.usual ? "template.not_given" : "template.not_allowed", { paths: values.paths.join(", "), line: `${values.paths[0]}:/source${values.paths[0]}:ro` });
       return el("button", { type: "button", class: `chip${on ? " on" : ""}`, "aria-pressed": String(on), "aria-disabled": allowed ? null : "true", title: allowed ? t(`template.${key}_help`) : needs, onclick: () => {
         if (allowed) toggleTemplate(draft, template);
         said.textContent = !allowed ? `${t(`template.${key}`)}: ${needs}` : templateOn(draft, template) ? t(`template.${key}_help`) : "";
@@ -347,7 +347,7 @@ function whatPart(draft, ctx) {
   };
   // The list of the containers, once it was opened.
   let containers = null;
-  const templates = ctx.fresh && !draft.like && PLAN_TEMPLATES.some(([, , values]) => values.paths.some(allowedPath)) ? templateChips(draft, () => {
+  const templates = ctx.fresh && !draft.like && PLAN_TEMPLATES.some((template) => foldersOf(template).some(allowedPath)) ? templateChips(draft, () => {
     synced();
     ctx.remake("when", "retention");
   }) : null;

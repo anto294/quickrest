@@ -3925,6 +3925,32 @@ test("a folder that may not be backed up, or have backups in it, comes with the 
   await expect(line).toHaveText("- /mnt/nas/backups:/repositories/backups");
 });
 
+test("in a container a plan starts from the folders that it was given", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.roots = { ...config.roots, backup: ["/source"], usual: { "/etc": "/source/etc", "/home": "/source/home" } };
+  });
+  await page.route("**/api/v1/plans/dry-run", (route) => route.fulfill({ status: 409, json: { error: "dry_run_unavailable" } }));
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const start = page.getByRole("group", { name: "Start from" });
+  const [folders, name] = [page.getByLabel("What to back up"), page.locator('[data-field="name"] input')];
+  await start.getByRole("button", { name: "Home folders" }).click();
+  await expect(folders).toHaveValue("/source/home");
+  await expect(name).toHaveValue("Home folders");
+  // Of the two folders of a template it has one.
+  await start.getByRole("button", { name: "Server settings" }).click();
+  await expect(folders).toHaveValue("/source/home\n/source/etc");
+  await start.getByRole("button", { name: "Home folders" }).click();
+  await expect(folders).toHaveValue("/source/etc");
+  await expect(name).toHaveValue("Server settings");
+  await start.getByRole("button", { name: "Services and apps" }).click({ force: true });
+  await expect(page.locator("#view")).toContainText("Services and apps: This container was not given /srv, /opt: they go among its volumes, as /srv:/source/srv:ro.");
+  await expect(folders).toHaveValue("/source/etc");
+  expect(await overflows(page)).toEqual([]);
+  await folders.fill("/source");
+  await expect(name).toHaveValue("Everything");
+});
+
 test("a storage in a folder that is not there yet is ready, and says who makes it", async ({ page }) => {
   await logIn(page);
   await page.goto("/#/storages/new");

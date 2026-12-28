@@ -45,7 +45,8 @@ this table, when you took more):
 
 A template keeps only the folders that `BACKUP_ROOTS` allows; one whose folders are all
 outside it is grayed out, and says which root it needs when you click it. When none is allowed,
-they are not shown.
+they are not shown. In a container a template takes the folders that it was given, `/home` as
+`/source/home`, and one with none of its own says which volume is missing.
 
 **Save** or **Save and back up now**. Saving creates the repository (or opens the one there)
 and tests it; if the test fails the plan is still saved and the page says why. When something is

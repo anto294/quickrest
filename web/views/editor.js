@@ -69,6 +69,13 @@ function allowedPath(path) {
   return STATE.config.roots.backup.some((root) => path === root || path.startsWith(root.endsWith("/") ? root : `${root}/`));
 }
 
+// The folders of a template, as this machine has them. A container has the ones that it was given, under
+// another path: "/home" at "/source/home".
+function foldersOf([, , values]) {
+  const { usual } = STATE.config.roots;
+  return usual ? values.paths.map((path) => usual[path]).filter(Boolean) : values.paths;
+}
+
 // What is often left out, one chip each: [key, patterns]. A chip is on when the plan leaves
 // out every pattern of it; restic matches a pattern at any depth.
 const EXCLUDE_PRESETS = [
@@ -147,8 +154,10 @@ function proposedName(draft) {
   } else if (draft.from_storage) {
     name = capital(lastFolder(draft.source_path || "") || (storageOf(draft.source) || {}).name || "");
   } else if (draft.paths.length) {
-    const template = PLAN_TEMPLATES.find((one) => templateOn(draft, one) && draft.paths.every((path) => one[2].paths.includes(path)));
-    const [first, second] = draft.paths.map((path) => lastFolder(path) || t("plan.name_everything"));
+    const template = PLAN_TEMPLATES.find((one) => templateOn(draft, one) && draft.paths.every((path) => foldersOf(one).includes(path)));
+    // All of the machine, that a container was given at /source.
+    const whole = (path) => !lastFolder(path) || (STATE.config.roots.usual && path === "/source");
+    const [first, second] = draft.paths.map((path) => (whole(path) ? t("plan.name_everything") : lastFolder(path)));
     if (template) name = t(`template.${template[0]}`);
     else if (draft.paths.length > 2) name = t("plan.name_and_more", { name: capital(first), count: draft.paths.length - 1 });
     else name = second ? t("plan.name_and", { name: capital(first), other: second }) : capital(first);
