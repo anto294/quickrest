@@ -219,6 +219,14 @@ function letBackUp(paths) {
   return containerStep(t("plan.unseen", { paths: paths.join(", "), inside: inside.join(", ") }), paths.map((path, i) => `- ${path}:${inside[i]}:ro`).join("\n"));
 }
 
+// Where a container has a folder of the machine that somebody wrote as it is called there; "" when it was not
+// given it, as far as one can tell.
+function givenAt(path) {
+  const usual = STATE.config.roots.usual || {};
+  const over = Object.keys(usual).find((folder) => path === folder || path.startsWith(`${folder}/`));
+  return over ? usual[over] + path.slice(over.length) : "";
+}
+
 // The same for a folder of this machine where backups are to go.
 function letKeep(folder) {
   if (!inContainer()) return containerStep(t("storage.outside", { folder }), `REPO_ROOTS=${[...STATE.config.roots.repo, folder].join(":")}`);

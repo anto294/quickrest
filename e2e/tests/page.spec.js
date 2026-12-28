@@ -3949,6 +3949,15 @@ test("in a container a plan starts from the folders that it was given", async ({
   expect(await overflows(page)).toEqual([]);
   await folders.fill("/source");
   await expect(name).toHaveValue("Everything");
+  // One written as the machine calls it: the container has it already, under its own path.
+  await folders.fill("/home/ann/photos/\n/source/etc\n/home\n/homes");
+  const notice = page.locator(".banner", { hasText: "QuickRest runs in a container, which has /home/ann/photos, /home at /source/home/ann/photos, /source/home." });
+  await expect(notice).toBeVisible();
+  await expect(page.locator(".source-how pre")).toHaveText(/\/homes$/);
+  expect(await overflows(page)).toEqual([]);
+  await notice.getByRole("button", { name: "Write it so" }).click();
+  await expect(folders).toHaveValue("/source/home/ann/photos\n/source/etc\n/source/home\n/homes");
+  await expect(notice).toHaveCount(0);
 });
 
 test("a storage in a folder that is not there yet is ready, and says who makes it", async ({ page }) => {

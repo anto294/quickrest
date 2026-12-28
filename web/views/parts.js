@@ -379,12 +379,22 @@ function whatPart(draft, ctx) {
   const pathsHelp = () => nothingThere() || t(!roots ? "check.roots_unset" : mode === "containers" ? "containers.paths_help" : "plan.paths_help", { roots, name: "BACKUP_ROOTS" });
   const pathsField = named("paths", field(t("plan.paths"), sources, " ", true));
   const pathsNote = pathsField.querySelector("small.muted");
-  // Folders that may not be backed up, once they are written: how to let them be.
-  const letIn = el("div", { "aria-live": "polite" });
+  // Folders that may not be backed up, once they are written: how to let them be. One that a container was
+  // given under another path is to be written so.
+  const letIn = el("div", { class: "stack", "aria-live": "polite" });
   let letInAfter = 0;
   const drawLetIn = () => {
-    const outside = draft.paths.map((path) => path.replace(/\/+$/, "")).filter((path) => path.startsWith("/") && !allowedPath(path));
-    clear(letIn).append(...(roots && outside.length ? [letBackUp(outside)] : []));
+    const plain = (path) => path.replace(/\/+$/, "");
+    const outside = roots ? draft.paths.map(plain).filter((path) => path.startsWith("/") && !allowedPath(path)) : [];
+    const [given, others] = [outside.filter(givenAt), outside.filter((path) => !givenAt(path))];
+    clear(letIn).append(...[
+      given.length ? banner("info", t("plan.given_at", { paths: given.join(", "), inside: given.map(givenAt).join(", ") }), button(t("plan.write_so"), () => {
+        draft.paths = [...new Set(draft.paths.map((path) => (given.includes(plain(path)) ? givenAt(plain(path)) : path)))];
+        synced();
+        drawLetIn();
+      }, "secondary small")) : null,
+      others.length ? letBackUp(others) : null,
+    ].filter(Boolean));
   };
   sources.after(el("div", { class: "actions start" }, browse), leftOut);
   const localPart = el("div", { class: "stack" }, pathsField, letIn, templates && templates.node, ctx.count.node);
