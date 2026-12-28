@@ -326,6 +326,8 @@ test("the first date of a chart is under its first bar, and the last one under t
 
 test("a notice keeps a long setting inside its box", async ({ page }) => {
   // A server where a restore over files is closed, but for a folder with a long name.
+  let kind = "package";
+  await answerWith(page, "/api/v1/status", (status) => (status.update.kind = kind));
   await answerWith(page, "/api/v1/config", (config) => {
     config.roots.inplace = [LONG_ROOT];
   });
@@ -340,7 +342,17 @@ test("a notice keeps a long setting inside its box", async ({ page }) => {
     await expect(snapshot.locator(".path-crumbs button")).toHaveCount(depth + 2);
   }
   await snapshot.getByRole("radio", { name: "Where they were" }).click();
-  await expect(snapshot.locator(".banner")).toContainText(`RESTORE_INPLACE_ROOTS=${LONG_ROOT}`);
+  const notice = snapshot.locator(".banner");
+  await expect(notice).toContainText(`RESTORE_INPLACE_ROOTS=${LONG_ROOT}`);
+  await expect(notice).toContainText("/etc/quickrest/env");
+  expect(await overflows(page)).toEqual([]);
+  // In a container the folders are read only as well, as its compose file has them.
+  kind = "docker";
+  await page.evaluate(() => refresh());
+  await snapshot.getByRole("radio", { name: "A new folder" }).click();
+  await snapshot.getByRole("radio", { name: "Where they were" }).click();
+  await expect(notice).toContainText("take :ro away from the volumes that hold them");
+  await expect(notice).toContainText(`RESTORE_INPLACE_ROOTS=${LONG_ROOT}`);
   expect(await overflows(page)).toEqual([]);
 });
 

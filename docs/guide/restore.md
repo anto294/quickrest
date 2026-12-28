@@ -127,7 +127,8 @@ then restarts the service:
 RESTORE_INPLACE_ROOTS=/srv/documents:/home
 ```
 
-A choice that is closed is still shown, with the exact line to add.
+A choice that is closed is still shown, with the exact line to add. In a container the folders must be mounted
+without `:ro` too.
 
 > [!IMPORTANT]
 > QuickRest writes a restore as root. Open `RESTORE_INPLACE_ROOTS` only on folders whose

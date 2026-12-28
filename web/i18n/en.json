@@ -1665,6 +1665,7 @@
   "restore.full_paths_help": "On: under the folder with every folder above it, as in {path}. Off: right in the folder, by its name alone.",
   "restore.help": "A name is proposed: change it if you like. Nothing existing is overwritten.",
   "restore.in_place_closed": "Restoring over the files where they were is closed on this server. To open it for these folders, root adds this line to /etc/quickrest/env (or the container's environment) and restarts the service: {line}",
+  "restore.in_place_closed_container": "Restoring over the files where they were is closed on this server. To open it for these folders, add this line to the environment of the container, take :ro away from the volumes that hold them, and make the container again: {line}",
   "restore.in_place_folders_only": "Only a plan that backs up folders of this machine can be restored where the files were: a database or a storage is restored into a folder.",
   "restore.in_place_help": "The files go back to the paths they were backed up from, on this machine.",
   "restore.in_place_outside_plan": "Some of what is chosen is not in the folders the plan backs up now: restore it into a folder instead.",
