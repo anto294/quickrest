@@ -210,3 +210,32 @@ is empty: it is not backed up so, and the backup [says it](plans.md#when-a-disk-
 `docker pause` and `docker unpause` in the place of `docker stop` and `docker start` the containers
 stand still and keep their volumes. One that is another folder of the machine (`o: bind`) is backed up
 from that folder, and needs nothing.
+
+### With QuickRest in a container
+
+A hook runs in the container of QuickRest. It finds there what the image has, the shell and the usual small
+programs (BusyBox), and nothing of the machine: no `docker`, no `systemctl`, no `sqlite3`. The folder is
+`/config/hooks`, which is `./config/hooks` on the machine with the compose file of the guide.
+
+To stop other containers it takes [Docker's socket](../getting-started/install.md#the-other-containers-of-the-machine)
+among the volumes, and a client. Docker's own is one file that needs nothing else: `docker`, in the archive of its
+[static binaries](https://docs.docker.com/engine/install/binaries/).
+
+```bash
+sudo install -d -o root -g root -m 0755 ./config/hooks ./config/bin
+sudo install -o root -g root -m 0755 docker/docker ./config/bin/docker
+sudo install -o root -g root -m 0755 cloud.sh ./config/hooks/cloud
+```
+
+```sh
+#!/bin/sh
+# ./config/hooks/cloud: stop two containers before the backup, start them after.
+set -eu
+case "$QUICKREST_EVENT" in
+  before) /config/bin/docker stop cloud-app-1 cloud-cron-1 ;;
+  *) /config/bin/docker start cloud-app-1 cloud-cron-1 ;;
+esac
+```
+
+Choose it before the backup, after a backup and after a failure, as above; and never stop the container of
+QuickRest itself.
