@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+
+- **`quickrest` typed alone in its container started a second QuickRest beside the first**, on the same configuration: so did `docker exec quickrest quickrest`, and any other start on a configuration folder that was in use. It said that the port was taken, which looked like a fault, and was a whole service all the same: it made every scheduled backup once more, began again a backup that was under way, and went by the plans as they were when it started. With a retention made longer since, it went on removing the snapshots that the new one keeps. And it stayed there after Ctrl+C. Now a second one never starts: it says that QuickRest is running already, and lists the commands. **If you have typed it, start the container again**: `docker restart quickrest`. It was so in every version. See [A second QuickRest](docs/admin/troubleshooting.md#a-second-quickrest).
+
 ## [0.3.13] - 2026-12-28
 
 ### Added

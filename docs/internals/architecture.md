@@ -34,6 +34,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `store.rs`, `storage.rs` | Atomic, private files |
 | `engine/` | Operations: locks per repository, concurrency limits (global and per storage), cancellation, progress saved and interrupted backups resumed (`mod.rs`); backups (`backup.rs`), what their folders stand on from one to the next (`stands.rs`), snapshots dated later than now (`ahead.rs`), who uses a repository before whom (`turns.rs`), removing and pinning snapshots (`snapshots.rs`), the other operations (`upkeep.rs`) |
 | `archives.rs` | The files prepared for download: their folder, how long each is kept, what a stop left halfway |
+| `single.rs` | One QuickRest for each configuration folder: the lock that the core holds while it runs |
 | `signin.rs` | Signing in to a cloud from the page: rclone's `authorize`, the address that the browser comes back to, the token until its storage is saved |
 | `restic.rs`, `rclone.rs`, `procs.rs` | Programs started without a shell, their output and their stop |
 | `console.rs` | The restic console of a plan: the commands and flags that may run, a closed list |

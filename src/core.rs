@@ -69,6 +69,8 @@ pub struct Core {
     pub gateway: Option<Daemon>,
     /// The configuration folder.
     pub config_dir: PathBuf,
+    /// That folder, this core's alone for as long as it is.
+    pub held: crate::single::Held,
     /// Whether it can stop its own programs (procs::signals_pass).
     pub signals: bool,
 }
@@ -113,6 +115,14 @@ fn path_of(env: &Env, name: &str, default: PathBuf) -> PathBuf {
         "" => default,
         text => PathBuf::from(text),
     }
+}
+
+// ---------------------------
+//   config_dir
+// ---------------------------
+/// The configuration folder of the core that starts: CONFIG_DIR, else the container's.
+pub fn config_dir(env: &Env) -> PathBuf {
+    path_of(env, "CONFIG_DIR", PathBuf::from(DEFAULT_CONFIG_DIR))
 }
 
 // ---------------------------
@@ -167,27 +177,26 @@ fn forced_delay(env: &Env, logs: &LogBuffer) -> Option<i64> {
 /// Build the core and its gateway from the environment; program runs the gateway (the binary itself).
 ///
 /// The secrets at rest are opened (and sealed, or unsealed, as SECRETS_KEY asks) before
-/// anything reads them: without their key the core does not start.
+/// anything reads them: without their key the core does not start. Nor does it where another one
+/// runs on the same configuration folder (single.rs).
 pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, String> {
     let proxies = crate::proxy::Proxies::from_env(env)?;
-    let config_dir = path_of(env, "CONFIG_DIR", PathBuf::from(DEFAULT_CONFIG_DIR));
-    let config_dir = folder(config_dir, logs);
+    let config_dir = folder(config_dir(env), logs);
     can_write(&config_dir, crate::updates::install_kind(Path::new("/"), program) == "docker")?;
     let log = |text: &str| logs.add(SOURCE_QUICKREST, text);
+    // Before anything is written, and for as long as the core is.
+    let held = crate::single::hold(&config_dir, &log)?;
     if let Some(told) = proxies.words() {
         log(&told);
     }
     privsep::tighten_config(&config_dir, &log);
-    // Before anything is written: what a stop left halfway is of nobody.
-    let alone = privsep::is_alone(&config_dir);
-    if alone {
-        let left: usize = WRITTEN.iter().map(|name| crate::storage::tidy(&config_dir.join(name))).sum();
-        if left > 0 {
-            log(&format!(
-                "Removed {left} files of a moment that a stop left in {}",
-                config_dir.display()
-            ));
-        }
+    // What a stop left halfway is of nobody.
+    let left: usize = WRITTEN.iter().map(|name| crate::storage::tidy(&config_dir.join(name))).sum();
+    if left > 0 {
+        log(&format!(
+            "Removed {left} files of a moment that a stop left in {}",
+            config_dir.display()
+        ));
     }
     let roots = Roots::from_env(env);
     let protect = env_flag(env, "PROTECT_SNAPSHOTS", false);
@@ -208,21 +217,19 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
         "DOWNLOADS_DIR",
         downloads.clone(),
     )));
-    if alone {
-        let left = archives.load();
-        if left > 0 {
-            log(&format!(
-                "Removed {left} files prepared for download that a stop left halfway"
-            ));
-        }
-        // They are kept elsewhere now.
-        let left = archives.leave(&downloads);
-        if left > 0 {
-            log(&format!(
-                "Removed {left} files prepared for download from {}: DOWNLOADS_DIR is another folder now",
-                downloads.display()
-            ));
-        }
+    let left = archives.load();
+    if left > 0 {
+        log(&format!(
+            "Removed {left} files prepared for download that a stop left halfway"
+        ));
+    }
+    // They are kept elsewhere now.
+    let left = archives.leave(&downloads);
+    if left > 0 {
+        log(&format!(
+            "Removed {left} files prepared for download from {}: DOWNLOADS_DIR is another folder now",
+            downloads.display()
+        ));
     }
     let host = match env_text(env, "BACKUP_HOST") {
         "" => nix::unistd::gethostname()
@@ -366,6 +373,7 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
         user,
         gateway,
         config_dir,
+        held,
         signals: crate::procs::signals_pass(&engine_bin).await,
     })
 }
@@ -758,7 +766,7 @@ mod tests {
             json!({"storages": [{"id": "rrrr0000", "name": "Rest", "kind": "rest", "location": "https://me:its-pw@b.lan/"}]});
         std::fs::write(config.join(CONFIG_FILE), older.to_string()).unwrap();
         let logs = LogBuffer::new(500, false);
-        // Files that a stop left halfway: not removed while another core answers there, then so.
+        // Files that a stop left halfway: removed by a core that starts, never by one that finds another there.
         let halves =
             [".secrets.json.2Yz3pQ.tmp", "tmp/.key-t9l9Vm", "backups/.restore-a1B2c3.db"].map(|name| config.join(name));
         for path in &halves {
@@ -770,11 +778,9 @@ mod tests {
         std::mem::forget(before.begin().unwrap());
         assert!(before.folder().is_dir());
         let other = std::os::unix::net::UnixListener::bind(config.join(COMMAND_SOCKET)).unwrap();
-        // One that never serves does not take its socket's folder away.
-        let early = build(&env, &logs, Path::new("/bin/true")).await.unwrap();
-        std::fs::remove_dir_all(early.socket.as_ref().unwrap().parent().unwrap()).unwrap();
-        drop(early);
-        assert!(halves.iter().all(|path| path.exists()) && before.folder().is_dir());
+        let refused = build(&env, &logs, Path::new("/bin/true")).await.err().unwrap();
+        assert_eq!(refused, crate::single::refusal(&config));
+        assert!(halves.iter().all(|path| path.exists()) && before.folder().is_dir() && !config.join(HISTORY_DB).exists());
         drop(other);
         // For an instant more it is open in what a test beside this one starts at that moment.
         while std::os::unix::net::UnixStream::connect(config.join(COMMAND_SOCKET)).is_ok() {
@@ -784,6 +790,9 @@ mod tests {
         let core = build(&env, &logs, Path::new("/bin/true")).await.unwrap();
         assert!(!halves.iter().any(|path| path.exists()) && !before.folder().exists());
         assert_eq!(core.parts.host, "box");
+        // Another one on the same folder does not start, though this one answers nobody yet.
+        let refused = build(&env, &logs, Path::new("/bin/true")).await.err().unwrap();
+        assert_eq!(refused, crate::single::refusal(&config));
         // restic and rclone go through the proxy; the log says so, without its login. One that is none stops the start.
         let given = core.parts.restic.base_env.get("HTTPS_PROXY").map(String::as_str);
         assert_eq!(given, Some("http://me:hunter2@proxy.example:3128/"));

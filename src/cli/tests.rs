@@ -1435,6 +1435,11 @@ fn typed_alone_or_started() {
     assert!(!typed_alone(&env("CONFIG_DIR"), true, &none));
     assert!(!typed_alone(&env("INVOCATION_ID"), true, &none));
     assert!(!typed_alone(&env("HOME"), true, dir.path()));
+    let (screen, nowhere, to_a_pager) = ([true; 3], [false; 3], [true, false, true]);
+    assert!(by_hand(&env("CONFIG_DIR"), nowhere, 7) && by_hand(&env("INVOCATION_ID"), to_a_pager, 7));
+    assert!(!by_hand(&env("INVOCATION_ID"), nowhere, 7));
+    // The first program of a container, with a terminal or without.
+    assert!(!by_hand(&env("CONFIG_DIR"), nowhere, 1) && !by_hand(&env("CONFIG_DIR"), screen, 1));
 }
 
 #[test]

@@ -5,9 +5,9 @@ use std::io::{IsTerminal as _, Write as _};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use quickrest::consts::{Env, SOURCE_QUICKREST, VERSION, env_text};
+use quickrest::consts::{DEFAULT_CONFIG_DIR, Env, SOURCE_QUICKREST, VERSION, env_text};
 use quickrest::procs::LogBuffer;
-use quickrest::{cli, core, gateway};
+use quickrest::{cli, core, gateway, single};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 
@@ -70,9 +70,24 @@ async fn run() -> ExitCode {
     };
     let result = match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] => {
-            let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-            if cli::typed_alone(&env, terminal, std::path::Path::new(quickrest::consts::DEFAULT_CONFIG_DIR)) {
-                return ExitCode::from(command(&env, &["help".to_string()], &stop).await);
+            let terminals = [
+                std::io::stdin().is_terminal(),
+                std::io::stdout().is_terminal(),
+                std::io::stderr().is_terminal(),
+            ];
+            let help = ["help".to_string()];
+            if cli::typed_alone(&env, terminals[0] && terminals[1], std::path::Path::new(DEFAULT_CONFIG_DIR)) {
+                return ExitCode::from(command(&env, &help, &stop).await);
+            }
+            // Beside one that runs it is a second service, never what somebody wants: told before anything else.
+            let config_dir = core::config_dir(&env);
+            if single::taken(&config_dir) {
+                eprintln!("quickrest: {}.", shown(&single::refusal(&config_dir)));
+                if cli::by_hand(&env, terminals, std::process::id()) {
+                    eprintln!("To ask something of the one that runs, write a command after its name:\n");
+                    command(&env, &help, &stop).await;
+                }
+                return ExitCode::from(cli::EXIT_FAILED);
             }
             run_core(&env, stop).await
         }

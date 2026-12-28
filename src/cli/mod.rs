@@ -432,6 +432,18 @@ pub fn config_dir(env: &Env) -> PathBuf {
     }
 }
 
+/// Which of the standard input, output and error are a terminal, in this order.
+pub type Terminals = [bool; 3];
+
+// ---------------------------
+//   by_systemd
+// ---------------------------
+/// Whether systemd started this program, as a service. INVOCATION_ID alone does not say it: up to systemd 256 (Debian 12,
+/// Ubuntu 24.04) a shell at the console of the machine has it too, from the unit of its login. A service has no terminal.
+fn by_systemd(env: &Env, terminals: Terminals) -> bool {
+    !env_text(env, "INVOCATION_ID").is_empty() && !terminals.contains(&true)
+}
+
 // ---------------------------
 //   typed_alone
 // ---------------------------
@@ -444,6 +456,14 @@ pub fn typed_alone(env: &Env, terminal: bool, default_dir: &Path) -> bool {
         .iter()
         .any(|name| !env_text(env, name).is_empty());
     terminal && !started && !default_dir.exists()
+}
+
+// ---------------------------
+//   by_hand
+// ---------------------------
+/// Whether a person started this program, and reads what it says: not systemd, nor a container whose first program it is.
+pub fn by_hand(env: &Env, terminals: Terminals, pid: u32) -> bool {
+    pid != 1 && !by_systemd(env, terminals)
 }
 
 // ---------------------------

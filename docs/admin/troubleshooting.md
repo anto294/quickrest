@@ -59,6 +59,24 @@ If QuickRest does not start at all: with `SECRETS_KEY=vault`, Vault must answer 
 with `systemd-creds`, the credential must be there; a `WEBUI_PORT` that is not a number stops
 it. The journal says which.
 
+### A second QuickRest
+
+`QuickRest is running already, on the configuration in …` is the answer to a second one on the same
+folder, which does not start. The first goes on as before.
+
+- **You typed `quickrest` alone**, or `docker exec quickrest quickrest`: that is the service itself. Write
+  what you want to know after it, as in `quickrest status`. `quickrest --help` lists the commands.
+- **Two containers have the same folder in `/config`**, or a container and a service of the machine, or two
+  machines over NFS: give each its own, or stop one. When it is a machine that died, its NFS 4 server holds
+  the folder for it a minute or two more: QuickRest, which systemd or Docker starts again, then goes on by
+  itself.
+
+Up to 0.3.13 it started, and one that was started then may still be running:
+
+- **In a container** it makes every scheduled backup once more, and removes snapshots by the retention that
+  the plans had when it started. To see whether there is one, `docker top quickrest`: it shows `quickrest`
+  more than once, not counting `quickrest gateway`. `docker restart quickrest` ends it.
+
 ## Backups and other operations
 
 Each failed operation shows its error, and a hint when QuickRest knows the cause:

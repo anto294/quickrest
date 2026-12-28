@@ -5,6 +5,7 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 /// `config export` when what it writes cannot be written: said, with an exit code of failure, on a
@@ -63,11 +64,47 @@ fn a_file_does_not_move_the_terminal() {
 struct Service(Child);
 
 impl Drop for Service {
-    /// Killed, if it did not end.
+    /// Asked to end, so that its web part ends too: of one that is killed that may stay. Killed, if it does not.
     fn drop(&mut self) {
+        let _ = Command::new("kill").args(["-TERM", &self.0.id().to_string()]).status();
+        let limit = Instant::now() + Duration::from_secs(10);
+        while matches!(self.0.try_wait(), Ok(None)) && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// The service on a folder and a port of a test, with nothing of the environment of this one.
+fn quickrest(folder: &Path, port: u16) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_quickrest"));
+    command
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("CONFIG_DIR", folder.join("config"))
+        .env("ENGINE_BIN", "/nonexistent/quickrest-engine")
+        .env("WEBUI_PORT", port.to_string())
+        .env("ENABLE_TLS", "false")
+        .env("UPDATE_CHECK", "false")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+/// That service, once its web part answers.
+fn started(folder: &Path, port: u16) -> Service {
+    let mut core = Service(quickrest(folder, port).spawn().unwrap());
+    let limit = Instant::now() + Duration::from_secs(20);
+    while !answers(port) {
+        assert!(
+            Instant::now() < limit && core.0.try_wait().unwrap().is_none(),
+            "it did not start"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    core
 }
 
 /// What /proc says of every thread of a process under a name.
@@ -83,11 +120,13 @@ fn threads(pid: &str, name: &str) -> Vec<String> {
 }
 
 /// A port that nobody listens at, below those that the system gives to who asks for any: one of those may be
-/// another program's by the time it is used.
+/// another program's by the time it is used. Never the same twice: the tests run beside each other.
 fn free_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
     let from = 20_000 + u16::try_from(std::process::id() % 10_000).unwrap();
+    let mut ports = std::iter::repeat_with(|| from + NEXT.fetch_add(1, Ordering::Relaxed)).take(1_000);
     let free = |port: &u16| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok();
-    (from..32_000).find(free).expect("a free port")
+    ports.find(free).expect("a free port")
 }
 
 /// Whether QuickRest answers at a port: a connection alone may be to another program.
@@ -115,31 +154,9 @@ fn gateway_of(pid: &str) -> Option<String> {
 #[test]
 fn the_service_gives_up_new_privileges() {
     let dir = tempfile::tempdir().unwrap();
-    let free = free_port();
-    let core = Command::new(env!("CARGO_BIN_EXE_quickrest"))
-        .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .env("CONFIG_DIR", dir.path().join("config"))
-        .env("ENGINE_BIN", "/nonexistent/quickrest-engine")
-        .env("WEBUI_PORT", free.to_string())
-        .env("ENABLE_TLS", "false")
-        .env("UPDATE_CHECK", "false")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut core = Service(core);
+    let mut core = started(dir.path(), free_port());
     let pid = core.0.id().to_string();
     let limit = Instant::now() + Duration::from_secs(20);
-    // The web part answers: it is there, and it is itself.
-    while !answers(free) {
-        assert!(
-            Instant::now() < limit && core.0.try_wait().unwrap().is_none(),
-            "it did not start"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
     let gateway = gateway_of(&pid).expect("the web part is a process of its own");
     for one in [&pid, &gateway] {
         let given_up = threads(one, "NoNewPrivs");
@@ -151,6 +168,68 @@ fn the_service_gives_up_new_privileges() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(!Path::new("/proc").join(&gateway).exists());
+}
+
+/// Its name alone, where it runs already, as `docker exec quickrest quickrest`: a second service would make every backup
+/// twice. It says so at once, with what the one that runs can be asked, and leaves that one as it is. Started by systemd,
+/// or as another container on the same folder, it says it in a line.
+#[test]
+fn a_second_one_on_the_same_folder_does_not_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (port, other) = (free_port(), free_port());
+    let mut first = started(dir.path(), port);
+    let second = |by_systemd: bool| {
+        let mut command = quickrest(dir.path(), other);
+        if by_systemd {
+            command.env("INVOCATION_ID", "1234");
+        }
+        let began = Instant::now();
+        let done = command.stdout(Stdio::piped()).stderr(Stdio::piped()).output().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+        (done.status.code(), text(done.stdout), text(done.stderr))
+    };
+    let folder = dir.path().join("config");
+    let said = format!(
+        "quickrest: QuickRest is running already, on the configuration in {}: ",
+        folder.display()
+    );
+    let written = || {
+        let mut files: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        files.sort();
+        files
+    };
+    let before = written();
+    let (code, out, err) = second(false);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.starts_with(&said) && err.contains("write a command after its name"),
+        "{err}"
+    );
+    assert!(
+        out.contains("usage: quickrest COMMAND") && out.contains("\n  status "),
+        "{out}"
+    );
+    let (code, out, err) = second(true);
+    assert_eq!((code, out.as_str(), err.lines().count()), (Some(1), "", 1), "{err}");
+    // So it is where the one that runs answers no command: it has the folder.
+    std::fs::remove_file(folder.join("cli.sock")).unwrap();
+    let (code, _, err) = second(false);
+    assert!(code == Some(1) && err.starts_with(&said), "{err}");
+    std::fs::File::create(folder.join("cli.sock")).unwrap();
+    assert_eq!(written(), before);
+    assert!(answers(port) && !answers(other));
+    // Once it has ended another one starts, also when it was killed; its web part is not left there by this test.
+    let web = gateway_of(&first.0.id().to_string()).expect("its web part");
+    first.0.kill().unwrap();
+    first.0.wait().unwrap();
+    let _ = Command::new("kill").args(["-KILL", &web]).status();
+    std::fs::remove_file(folder.join("cli.sock")).unwrap();
+    drop(started(dir.path(), other));
 }
 
 /// As an option of the container the same would keep QuickRest, with Podman where AppArmor is on, from stopping its own programs.

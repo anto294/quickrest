@@ -59,6 +59,7 @@ pub mod scheduler;
 pub mod sealing;
 pub mod selfbackup;
 pub mod signin;
+pub mod single;
 pub mod storage;
 pub mod store;
 pub mod syslog;

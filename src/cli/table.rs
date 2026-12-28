@@ -1272,7 +1272,7 @@ pub fn help() -> String {
     }
     text.push_str(
         "\nPLAN is the name of a plan, or its ID. The commands ask the service that runs on this machine: use\n\
-         them as root. quickrest alone, without a command, is the service itself: systemctl starts it.\n",
+         them as root. quickrest alone, without a command, is that service: systemd or the container starts it.\n",
     );
     text
 }

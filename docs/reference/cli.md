@@ -13,6 +13,10 @@ sudo quickrest --help                 # every command; quickrest COMMAND --help 
 
 In a container: `docker exec quickrest quickrest status`.
 
+`quickrest` alone, without a command, is the service itself, and systemd or the container starts it. Typed
+where it runs already, it says so and lists the commands: two never run on
+[the same configuration](../admin/troubleshooting.md#a-second-quickrest).
+
 ## Commands
 
 The commands ask the service that runs on the machine, so they need it running, and root.

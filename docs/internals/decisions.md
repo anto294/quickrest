@@ -119,6 +119,14 @@ A long first backup can take days, and a host restarts in the meantime. The prog
 
 While restic scans, it does not know the totals yet: the page shows the totals of the last backup, or of the interrupted run's scan, as an estimate.
 
+## One QuickRest for each configuration folder
+
+What is in history.db as running, when QuickRest starts, was interrupted: nobody else can be running it. That holds only as long as nobody else is there, and until 0.3.13 nothing made sure of it. `docker exec quickrest quickrest`, typed to see what it does, starts the program with the environment of the container, so with its `CONFIG_DIR`: a second core on the folder of the first. It took the first one's backups for interrupted and began them again, ran the schedules of all the plans beside it, and went by the configuration that it had read as it started, retentions included. It could only fail to open the port, and its gateway tried again for ever.
+
+The core now locks a file of its folder (`quickrest.lock`, with flock) before it reads or writes anything there, and keeps it for as long as it runs. A file with the number of the process would outlive a crash, and in a container the numbers begin again at each start; the kernel lets a lock go with the process that has it, however it ends, and the lock is seen from another container on the same folder, and over NFS from another machine. A core of before has no lock, and is known by its socket. Where the disk takes no locks the socket is all there is, the log says so, and QuickRest starts: a protection that keeps backups from being made is none.
+
+A second one ends at once, with an exit code of failure: nothing was started. To a person it says what the one that runs can be asked; to systemd, or as the first program of a container, one line.
+
 ## A new machine asks the repository how many files there were
 
 What a backup is compared with, to tell an empty folder from a plan with nothing in it, is remembered in the history. On the day that it matters most there is no history: the machine is lost, the configuration was brought back on another one, its folders are still empty, and the schedules run. Before this, that first backup of nothing was a success, one a night, and a retention of seven days had put seven of them in the place of the last good ones by the time the files were looked for. So where nothing is remembered of a plan, the newest snapshot of the plan in its repository is asked for how many files it had (restic keeps the count in each). A plan made again by its file, or for a repository that was imported, has another ID and no snapshot of its own there: the newest of the same folders says it. No file where there were some, or fewer than half of ten or more, is a warning, and the retention waits; so it is night after night, until the files are back or somebody saves the plan as it is. The question costs one reading of the snapshots, once for each plan.
