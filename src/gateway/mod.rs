@@ -1711,8 +1711,8 @@ pub struct Built {
     pub port: u16,
     /// The TLS configuration, when HTTPS is on.
     pub tls: Option<Arc<rustls::ServerConfig>>,
-    /// What the log says once it listens.
-    pub listening: String,
+    /// How: over HTTP alone or HTTPS too, for the log.
+    pub scheme: String,
 }
 
 // ---------------------------
@@ -1751,7 +1751,14 @@ pub fn build(env: &Env, log: &Log) -> Result<Built, String> {
     };
     let host = match env_text(env, "WEBUI_HOST") {
         "" => "0.0.0.0".to_string(),
-        text => text.to_string(),
+        // Most systems have that of IPv6 first, and a proxy asks for the other one.
+        "localhost" => "127.0.0.1".to_string(),
+        // An address of IPv6 is often written as a URL has it.
+        text => text
+            .strip_prefix('[')
+            .and_then(|text| text.strip_suffix(']'))
+            .unwrap_or(text)
+            .to_string(),
     };
     let allow = parse_allow(env_text(env, "WEBUI_ALLOW")).unwrap_or_else(|err| {
         log(&format!(
@@ -1850,11 +1857,6 @@ pub fn build(env: &Env, log: &Log) -> Result<Built, String> {
     }
     let scheme = if tls.is_some() { "HTTPS and HTTP" } else { "HTTP" };
     let moved = if force_https { ", HTTP moved to HTTPS" } else { "" };
-    let listening = format!(
-        "quickrest {}: listening on port {port} ({scheme}{moved}) as uid {}",
-        *VERSION,
-        nix::unistd::getuid()
-    );
     let networks: Vec<String> = gateway.allow.iter().map(ToString::to_string).collect();
     log(&format!("Allowed networks: {}", networks.join(", ")));
     if !tls_error.is_empty() {
@@ -1871,7 +1873,7 @@ pub fn build(env: &Env, log: &Log) -> Result<Built, String> {
         host,
         port,
         tls,
-        listening,
+        scheme: format!("{scheme}{moved}"),
     })
 }
 
@@ -1930,7 +1932,16 @@ pub async fn run(env: &Env, log: &Log, stop: tokio_util::sync::CancellationToken
     let listener = tokio::net::TcpListener::bind((built.host.as_str(), built.port))
         .await
         .map_err(|err| format!("cannot listen on {}:{}: {err}", built.host, built.port))?;
-    log(&built.listening);
+    // Of one address alone it says which: nobody else gets an answer.
+    let one = listener.local_addr().ok().filter(|at| !at.ip().is_unspecified());
+    log(&format!(
+        "quickrest {}: listening on port {}{} ({}) as uid {}",
+        *VERSION,
+        built.port,
+        one.map_or_else(String::new, |at| format!(" of {}", at.ip())),
+        built.scheme,
+        nix::unistd::getuid()
+    ));
     follow_terminal(env, &built.gateway, log, &stop);
     let admitting = Arc::clone(&built.gateway);
     let admit: crate::tls::Admit = Arc::new(move |addr| admitting.admit_connection(addr));

@@ -754,7 +754,9 @@ async fn https_only_and_bad_settings() {
     assert_eq!(send(&router, "GET", "/healthz", &[], "", LAN).await.0, 200);
     core.stop.cancel();
     // Missing environment, bad port, a half TLS pair.
-    let log: Log = Arc::new(|_: &str| {});
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&lines);
+    let log: Log = Arc::new(move |text: &str| kept.lock().unwrap().push(text.to_string()));
     assert!(build(&Env::new(), &log).is_err());
     let mut env: Env = [
         (CORE_SOCKET_ENV, "/s"),
@@ -776,7 +778,18 @@ async fn https_only_and_bad_settings() {
     env.insert("WEBUI_PORT".into(), "0".into());
     let stop = tokio_util::sync::CancellationToken::new();
     stop.cancel();
+    run(&env, &log, stop.clone()).await.unwrap();
+    // It says on which address, when it is one alone; that of IPv6 may be written as in a URL.
+    let said = |words: &str| lines.lock().unwrap().iter().any(|line| line.contains(words));
+    assert!(said("listening on port 0 of 127.0.0.1 (HTTP) as uid "));
+    for (written, host) in [("[::]", "::"), ("::1", "::1"), ("localhost", "127.0.0.1")] {
+        env.insert("WEBUI_HOST".into(), written.into());
+        assert_eq!(build(&env, &log).unwrap().host, host);
+    }
+    env.insert("WEBUI_HOST".into(), "0.0.0.0".into());
     run(&env, &log, stop).await.unwrap();
+    assert!(said("listening on port 0 (HTTP) as uid "));
+    env.insert("WEBUI_HOST".into(), "127.0.0.1".into());
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     env.insert("WEBUI_PORT".into(), taken.local_addr().unwrap().port().to_string());
     assert!(run(&env, &log, tokio_util::sync::CancellationToken::new()).await.is_err());

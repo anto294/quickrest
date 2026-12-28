@@ -52,7 +52,7 @@ at the start, in the log and in Settings → System. It also names a folder of
 | Variable | Default | Meaning |
 |---|---|---|
 | `WEBUI_PORT` | `28470` | port of the page and the API |
-| `WEBUI_HOST` | `0.0.0.0` | address to listen on (`127.0.0.1` behind a local reverse proxy) |
+| `WEBUI_HOST` | `0.0.0.0` | address to listen on (`127.0.0.1` behind a local reverse proxy; `::` for IPv6 as well) |
 | `WEBUI_USER` | `quickrest` | the unprivileged user the gateway runs as |
 | `WEBUI_ALLOW` | private networks | networks allowed to connect; `private` stands for the default ones, `all` for any ([details](../admin/network-and-https.md#who-may-connect-webui_allow)) |
 | `WEBUI_HOSTS` | LAN names | other host names accepted, by commas or spaces; `*.example.com` for its subdomains |
