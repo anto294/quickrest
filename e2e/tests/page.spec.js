@@ -3853,6 +3853,20 @@ test("what is inside the container is said: the configuration, a storage, the fi
   expect(await overflows(page)).toEqual([]);
 });
 
+test("a folder with a long name stays inside its dialog, in the path over its files and in the words of a restore", async ({ page }) => {
+  // One word of it is wider than a phone, and has no place where to break.
+  const folder = `/srv/${"a_folder_with_a_long_name_".repeat(4)}/inside`;
+  await page.route("**/api/v1/repos/*/ls?**", (route) => route.fulfill({ json: { entries: [{ name: "note.txt", path: `${folder}/note.txt`, type: "file", size: 5 }], truncated: false } }));
+  await logIn(page);
+  await openPlan(page);
+  await page.evaluate((at) => {
+    const plan = STATE.config.plans.find((one) => one.name === "Documents");
+    return browseSnapshot(plan.id, plan, { id: "a".repeat(64), short_id: "aaaaaaaa", time: new Date().toISOString() }, at);
+  }, folder);
+  await expect(page.getByRole("dialog").locator(".toggle-text small")).toContainText(folder);
+  expect(await overflows(page)).toEqual([]);
+});
+
 test("what is written while the page is still being drawn stays, when it was to be drawn once more", async ({ page }) => {
   await logIn(page);
   await page.goto("/#/plans/new");
