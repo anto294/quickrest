@@ -4967,6 +4967,49 @@ async fn a_backup_without_its_own_repository_lacks_nothing() {
     assert_eq!(told["summary"]["total_files_processed"], 12, "{told}");
 }
 
+/// A container that was given the folder of its repositories, and the home of who keeps it there, sees it twice: a
+/// plan of that home leaves its own repository out there too, or each backup would hold what the one before it wrote;
+/// and the files prepared for download. No restore goes over them, nor over QuickRest's own state.
+#[tokio::test]
+async fn a_repository_that_is_seen_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let home = at("data/docs");
+    let mounted = [
+        format!("30 1 8:1 /home/me/quickrest/config {} rw - ext4 /dev/sda1 rw\n", at("")),
+        format!("31 1 8:1 /home/me/quickrest/repos {} rw - ext4 /dev/sda1 rw\n", at("repos")),
+        format!("32 1 8:1 /home/me {home} rw - ext4 /dev/sda1 rw\n"),
+    ];
+    let paths = crate::disks::tests::paths_in(dir.path());
+    std::fs::write(&paths.mountinfo, mounted.concat()).unwrap();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    engine.set_archives(Arc::new(crate::archives::Archives::new(dir.path().join("downloads"))));
+    let told = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+    let again = format!("{home}/quickrest/repos/disk/main");
+    let log = told["log"].to_string();
+    assert!(
+        log.contains(&format!("Left out, the repository of this plan: {again}\"")),
+        "{told}"
+    );
+    let its = engine.store.config().plan(&plan).unwrap().clone();
+    let downloads = format!("{home}/quickrest/config/downloads");
+    let left_out = engine.downloads_in((&its).into()).await;
+    assert_eq!(left_out, std::slice::from_ref(&downloads));
+    let in_use = engine.in_use().await.unwrap();
+    let state = format!("{home}/quickrest/config/secrets.json");
+    for one in [
+        again,
+        at("repos/disk/main"),
+        downloads,
+        at("downloads"),
+        state,
+        at("secrets.json"),
+    ] {
+        assert!(in_use.contains(&one), "{one}: {in_use:?}");
+    }
+}
+
 /// What the system makes up in the folders of a plan is told by the names that they have there, the outer ones first;
 /// what the plan leaves out by itself is not told.
 #[tokio::test]

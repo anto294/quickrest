@@ -217,9 +217,14 @@ fn is_here(host: &str) -> bool {
 // ---------------------------
 /// The mount that holds folder: the one of the longest point; of two at the same point the last
 /// one hides the other (an automount, and what it mounted there).
-fn holding(mounted: Vec<Mount>, folder: &Path) -> Option<Mount> {
-    let holds = mounted.into_iter().filter(|mount| folder.starts_with(&mount.point));
+fn holding<'a>(mounted: &'a [Mount], folder: &Path) -> Option<&'a Mount> {
+    let holds = mounted.iter().filter(|mount| folder.starts_with(&mount.point));
     holds.max_by_key(|mount| mount.point.len())
+}
+
+/// The same of a table of the mounts.
+fn holding_now(paths: &Paths, folder: &Path) -> Option<Mount> {
+    holding(&mounts(&read(&paths.mountinfo)), folder).cloned()
 }
 
 // ---------------------------
@@ -228,7 +233,7 @@ fn holding(mounted: Vec<Mount>, folder: &Path) -> Option<Mount> {
 /// Whether the path of a folder alone tells what it stands on: it is on a share, or on an
 /// automount that waits. To look into it would wait for a server that is off, or mount a disk.
 pub fn told_by_path(paths: &Paths, folder: &Path) -> bool {
-    let holds = holding(mounts(&read(&paths.mountinfo)), folder);
+    let holds = holding_now(paths, folder);
     holds.is_some_and(|mount| mount.fs_type == WAITS || SHARES.contains(&mount.fs_type.as_str()))
 }
 
@@ -246,7 +251,36 @@ pub fn inside(paths: &Paths, folder: &Path) -> bool {
             || UNNAMED.is_match(&mount.root)
             || mount.root.contains(EMPTY_DIR)
     };
-    paths.contained && holding(mounts(&read(&paths.mountinfo)), folder).is_some_and(goes)
+    paths.contained && holding_now(paths, folder).is_some_and(goes)
+}
+
+// ---------------------------
+//   seen_at
+// ---------------------------
+/// Every path at which a folder, that it really is, is seen: its own first, then each other one where the same part of its
+/// filesystem is mounted. A container may be given a folder of the machine twice, alone and inside another one: the
+/// repositories at /repositories, and again in the home of who keeps the files of QuickRest there. mounted are the mounts
+/// of this machine, that tell it: nothing of the folder is read.
+pub fn seen_at(mounted: &[Mount], folder: &Path) -> Vec<PathBuf> {
+    let joined = |over: &str, inner: &Path| Path::new(over).join(inner).components().collect::<PathBuf>();
+    let mut found = vec![folder.to_path_buf()];
+    let Some(mount) = holding(mounted, folder) else {
+        return found;
+    };
+    let inner = folder.strip_prefix(&mount.point).unwrap_or(folder);
+    let place = joined(&mount.root, inner);
+    for other in mounted.iter().filter(|other| other.number == mount.number) {
+        let Ok(inner) = place.strip_prefix(&other.root) else {
+            continue;
+        };
+        let path = joined(&other.point, inner);
+        // Another mount over it, or over a folder above it, hides it.
+        let shown = holding(mounted, &path) == Some(other);
+        if shown && !found.contains(&path) {
+            found.push(path);
+        }
+    }
+    found
 }
 
 // ---------------------------
@@ -289,7 +323,7 @@ pub fn made_up(mountinfo: &str, folder: &Path) -> Vec<MadeUp> {
         closed: CLOSED.contains(&mount.fs_type.as_str()),
     };
     let mounted = mounts(mountinfo);
-    if let Some(mount) = holding(mounted.clone(), folder).as_ref().filter(is) {
+    if let Some(mount) = holding(&mounted, folder).filter(is) {
         return vec![of(mount, folder)];
     }
     // Of two at the same point the last one hides the other.
@@ -347,7 +381,7 @@ impl Stand {
 // ---------------------------
 /// What folder stands on now; None for an automount that waits, of which nobody can tell.
 pub fn stands(paths: &Paths, folder: &Path) -> Option<Stand> {
-    let mount = holding(mounts(&read(&paths.mountinfo)), folder).filter(|mount| mount.fs_type != WAITS)?;
+    let mount = holding_now(paths, folder).filter(|mount| mount.fs_type != WAITS)?;
     let uuid = device_of(paths, &mount).and_then(|name| record(paths, &name).remove("ID_FS_UUID"));
     Some(Stand {
         point: mount.point,
@@ -362,13 +396,13 @@ pub fn stands(paths: &Paths, folder: &Path) -> Option<Stand> {
 /// Whether all that folder holds is on filesystems that do not number their files (UNNUMBERED): the one it
 /// is on, and those mounted inside it.
 pub fn unnumbered(paths: &Paths, folder: &Path) -> bool {
-    let table = read(&paths.mountinfo);
     let numbered = |mount: &Mount| !UNNUMBERED.contains(&mount.fs_type.as_str());
-    let Some(own) = holding(mounts(&table), folder).filter(|own| !numbered(own)) else {
+    let mounted = mounts(&read(&paths.mountinfo));
+    let Some(own) = holding(&mounted, folder).filter(|own| !numbered(own)) else {
         return false;
     };
     let inside = |mount: &Mount| mount.point != own.point && Path::new(&mount.point).starts_with(folder);
-    !mounts(&table).iter().any(|mount| inside(mount) && numbered(mount))
+    !mounted.iter().any(|mount| inside(mount) && numbered(mount))
 }
 
 // ---------------------------
@@ -380,7 +414,7 @@ pub fn unnumbered(paths: &Paths, folder: &Path) -> bool {
 pub fn filesystem_of(paths: &Paths, folder: &Path) -> PathBuf {
     use std::os::unix::fs::MetadataExt as _;
     if told_by_path(paths, folder) {
-        let holds = holding(mounts(&read(&paths.mountinfo)), folder);
+        let holds = holding_now(paths, folder);
         return holds.map_or_else(|| folder.to_path_buf(), |mount| PathBuf::from(mount.point));
     }
     let device = |path: &Path| std::fs::metadata(path).ok().map(|found| found.dev());
@@ -394,7 +428,7 @@ pub fn filesystem_of(paths: &Paths, folder: &Path) -> PathBuf {
 // ---------------------------
 /// The mount that holds folder; for an automount that waits, what fstab mounts there.
 fn mount_of(paths: &Paths, folder: &Path) -> Option<Mount> {
-    let holds = holding(mounts(&read(&paths.mountinfo)), folder)?;
+    let holds = holding_now(paths, folder)?;
     if holds.fs_type != WAITS {
         return Some(holds);
     }
@@ -863,6 +897,45 @@ mod tests {
         }
         assert!(MADE_UP.is_sorted() && CLOSED.iter().all(|kind| MADE_UP.contains(kind)));
         assert!(made_up("", Path::new("/")).is_empty());
+    }
+
+    /// A folder that is mounted at two places is seen at both, by what is mounted there and not by its name; not where
+    /// another mount hides it, nor in another filesystem that has a folder of the same name.
+    #[test]
+    fn where_a_folder_is_seen() {
+        let mounted = [
+            ("0:40", "/", "/", "overlay"),
+            ("8:1", "/home/me/quickrest/repositories", "/repositories", "ext4"),
+            ("8:1", "/home", "/source/home", "ext4"),
+            ("8:1", "/home/me/quickrest", "/source/again", "ext4"),
+            ("8:2", "/", "/source/again/repositories", "ext4"),
+            ("8:2", "/home", "/other/home", "ext4"),
+            ("0:51", "/@data/backups", "/srv/backups", "btrfs"),
+            ("0:51", "/@data", "/source/data", "btrfs"),
+        ];
+        let line = |(number, root, point, kind): &(&str, &str, &str, &str)| {
+            format!("30 1 {number} {root} {point} rw - {kind} /dev/x rw\n")
+        };
+        let mounted = mounts(&mounted.iter().map(line).collect::<String>());
+        let seen = |folder: &str| {
+            let found = seen_at(&mounted, Path::new(folder));
+            found
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let inside = "/source/home/me/quickrest/repositories";
+        assert_eq!(
+            seen("/repositories/docs"),
+            ["/repositories/docs".to_string(), format!("{inside}/docs")]
+        );
+        assert_eq!(seen("/repositories"), ["/repositories", inside]);
+        assert_eq!(seen(inside), [inside, "/repositories"]);
+        assert_eq!(seen("/srv/backups/a"), ["/srv/backups/a", "/source/data/backups/a"]);
+        // What holds the folder is seen elsewhere, it is not.
+        assert_eq!(seen("/source/home/you"), ["/source/home/you"]);
+        assert_eq!(seen("/config"), ["/config"]);
+        assert_eq!(seen_at(&[], Path::new("/repositories")), [PathBuf::from("/repositories")]);
     }
 
     /// What is mounted where a folder is: the deepest point over it, with its UUID where udev knows it.

@@ -1610,16 +1610,27 @@ impl Engine {
         )
     }
 
-    /// What no restore goes over, as it really is: the folders of all the repositories of this machine
-    /// (held::repositories), and the files of QuickRest's own state, which it has open (OWN).
+    /// What says every place where a path of this machine, as it really is, is seen (Watch::seen).
+    fn seen(disks: Option<&crate::disks::Watch>) -> Box<dyn Fn(PathBuf) -> Vec<PathBuf>> {
+        match disks {
+            Some(disks) => Box::new(disks.seen()),
+            None => Box::new(|path| vec![path]),
+        }
+    }
+
+    /// What no restore goes over, as it really is and wherever it is seen: the folders of all the repositories of
+    /// this machine (held::repositories), and the files of QuickRest's own state, which it has open (OWN).
     pub async fn in_use(&self) -> OpResult<Vec<String>> {
         let (config, disks, own) = (self.store.config(), self.disks.get().cloned(), self.store.dir());
         let downloads = self.archives().map(|all| all.folder().to_path_buf());
         let look = move || {
-            let mut found = crate::held::repositories(&config, &|path| Self::real(disks.as_deref(), path));
-            let own = paths::realpath(&own);
-            found.extend(OWN.iter().map(|name| own.join(name).to_string_lossy().into_owned()));
-            found.extend(downloads.map(|folder| paths::realpath(&folder).to_string_lossy().into_owned()));
+            let seen = Self::seen(disks.as_deref());
+            let mut found = crate::held::repositories(&config, &|path| Self::real(disks.as_deref(), path), &seen);
+            let own = seen(paths::realpath(&own));
+            let state = own.iter().flat_map(|folder| OWN.iter().map(|name| folder.join(name)));
+            let downloads = downloads.map(|folder| seen(paths::realpath(&folder)));
+            let more = state.chain(downloads.into_iter().flatten());
+            found.extend(more.map(|path| path.to_string_lossy().into_owned()));
             found
         };
         let looked = tokio::task::spawn_blocking(look).await;
@@ -1634,7 +1645,9 @@ impl Engine {
         let disks = self.disks.get().cloned();
         let look = move || {
             let real = |path: &str| Self::real(disks.as_deref(), path);
-            crate::held::met(&files, &paths::realpath(&folder), &real)
+            let places = Self::seen(disks.as_deref())(paths::realpath(&folder));
+            let met = places.iter().flat_map(|place| crate::held::met(&files, place, &real));
+            met.collect()
         };
         tokio::task::spawn_blocking(look).await.unwrap_or_default()
     }
@@ -1692,7 +1705,10 @@ impl Engine {
     /// The repositories of this machine among the files of a plan (held::Places).
     pub async fn repositories_in(&self, files: crate::held::Files) -> Vec<crate::held::Held> {
         let (config, disks) = (self.store.config(), self.disks.get().cloned());
-        let look = move || crate::held::Places::look(&config, &|path| Self::real(disks.as_deref(), path)).among(&files);
+        let look = move || {
+            let real = |path: &str| Self::real(disks.as_deref(), path);
+            crate::held::Places::look(&config, &real, &*Self::seen(disks.as_deref())).among(&files)
+        };
         tokio::task::spawn_blocking(look).await.unwrap_or_default()
     }
 

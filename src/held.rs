@@ -10,7 +10,9 @@
 //! of the snapshots made since, not even that being restored.
 //!
 //! A path is compared as it really is, links followed; but for one on a share or on a disk that waits to
-//! be mounted, which is taken as it is written, since looking into it may wait for ever (Watch::real).
+//! be mounted, which is taken as it is written, since looking into it may wait for ever (Watch::real). And
+//! at every place where it is seen (Watch::seen): a container that was given the home of a person, with
+//! the folder that it keeps its repositories in there, has these at two paths.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,6 +39,8 @@ pub struct Held {
 
 /// How a path really is (Watch::real).
 pub type Real<'a> = &'a dyn Fn(&str) -> PathBuf;
+/// Every place where a path, as it really is, is seen (Watch::seen).
+pub type Seen<'a> = &'a dyn Fn(PathBuf) -> Vec<PathBuf>;
 
 // ---------------------------
 //   Files
@@ -89,7 +93,7 @@ pub struct Places<'a> {
     real: Real<'a>,
     /// The paths looked at.
     known: RefCell<BTreeMap<String, PathBuf>>,
-    /// The repositories: the plan each is of, and its folder.
+    /// The repositories: the plan each is of, and its folder, once for each place where it is seen.
     repos: Vec<(&'a str, PathBuf)>,
     /// The plans that back up some of them, with whose they are.
     holds: BTreeMap<&'a str, BTreeSet<&'a str>>,
@@ -100,7 +104,7 @@ pub struct Places<'a> {
 // ---------------------------
 impl<'a> Places<'a> {
     /// Those of a configuration.
-    pub fn look(config: &'a Config, real: Real<'a>) -> Self {
+    pub fn look(config: &'a Config, real: Real<'a>, seen: Seen<'_>) -> Self {
         let mut places = Self {
             real,
             known: RefCell::default(),
@@ -111,7 +115,8 @@ impl<'a> Places<'a> {
             .repos
             .iter()
             .filter_map(|repo| Some((repo.plan.as_str(), local(config, repo)?)));
-        places.repos = repos.map(|(plan, folder)| (plan, places.real(folder))).collect();
+        let everywhere = |(plan, folder)| seen(places.real(folder)).into_iter().map(move |place| (plan, place));
+        places.repos = repos.flat_map(everywhere).collect();
         for plan in &config.plans {
             for folder in Files::from(plan).folders {
                 let folder = places.real(&folder);
@@ -201,10 +206,11 @@ pub fn met(files: &Files, folder: &Path, real: Real<'_>) -> Vec<String> {
 // ---------------------------
 //   repositories
 // ---------------------------
-/// The folders of all the repositories of this machine, as they really are.
-pub fn repositories(config: &Config, real: Real<'_>) -> Vec<String> {
+/// The folders of all the repositories of this machine, as they really are, at every place where they are seen.
+pub fn repositories(config: &Config, real: Real<'_>, seen: Seen<'_>) -> Vec<String> {
     let local = config.repos.iter().filter_map(|repo| local(config, repo));
-    local.map(|repo| real(repo).to_string_lossy().into_owned()).collect()
+    let places = local.flat_map(|repo| seen(real(repo)));
+    places.map(|place| place.to_string_lossy().into_owned()).collect()
 }
 
 #[cfg(test)]
@@ -218,9 +224,14 @@ mod tests {
         PathBuf::from(path)
     }
 
+    /// A path that is seen at one place alone.
+    fn once(path: PathBuf) -> Vec<PathBuf> {
+        vec![path]
+    }
+
     /// The repositories in a plan as (path, left out), without what is before "/repos".
     fn told(config: &Config, id: &str, real: Real<'_>) -> Vec<(String, bool)> {
-        let found = Places::look(config, real).among(&config.plan(id).unwrap().into());
+        let found = Places::look(config, real, &once).among(&config.plan(id).unwrap().into());
         let short = |path: &str| path[path.find("/repos").unwrap()..].to_string();
         found.iter().map(|held| (short(&held.path), held.left_out)).collect()
     }
@@ -285,13 +296,34 @@ mod tests {
             ..Files::default()
         };
         let config = store.config();
-        let found = Places::look(&config, &real).among(&new);
+        let found = Places::look(&config, &real, &once).among(&new);
         assert!(found.len() == 3 && found.iter().all(|held| !held.left_out), "{found:?}");
         // The folder of a storage, or a dump, is no folder of this machine.
         store.edit_config(|config| config.plans.iter_mut().find(|p| p.id == whole).unwrap().source = away.clone());
         assert_eq!(told(&store.config(), &whole, &real), []);
-        let all = repositories(&store.config(), &real);
+        let all = repositories(&store.config(), &real, &once);
         assert!(all.len() == 3 && all[0].ends_with(own), "{all:?}");
+        // Seen at another place too, it is left out there, and no restore goes over it.
+        have(&store, &home, &[at("home/me")]);
+        let again = |path: PathBuf| {
+            let inside = path
+                .strip_prefix(dir.path().join("repos/srv"))
+                .map(|inner| dir.path().join("home/me/x/repos").join(inner));
+            std::iter::once(path.clone()).chain(inside).collect::<Vec<_>>()
+        };
+        let config = store.config();
+        let found = Places::look(&config, &real, &again).among(&config.plan(&home).unwrap().into());
+        let left_out: Vec<&str> = found
+            .iter()
+            .filter(|held| held.left_out)
+            .map(|held| held.path.as_str())
+            .collect();
+        assert_eq!(
+            (found.len(), left_out),
+            (2, vec![at("home/me/x/repos/disk/home").as_str()]),
+            "{found:?}"
+        );
+        assert!(repositories(&config, &real, &again).contains(&at("home/me/x/repos/disk/home")));
     }
 
     /// Three plans in a ring, each holding the repository of the next: none of them grows by the others.

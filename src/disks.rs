@@ -525,6 +525,12 @@ impl Watch {
         }
     }
 
+    /// What says every path at which a folder, that it really is, is seen here now (ground::seen_at); blocking.
+    pub fn seen(&self) -> impl Fn(PathBuf) -> Vec<PathBuf> + use<> {
+        let mounted = mounts(&read(&self.paths.mountinfo));
+        move |folder| ground::seen_at(&mounted, &folder)
+    }
+
     /// What folder stands on now (ground::stands); blocking.
     pub fn stands(&self, folder: &str) -> Option<Stand> {
         ground::stands(&self.paths, Path::new(&self.real(folder)))

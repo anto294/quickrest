@@ -272,6 +272,16 @@ plan's own repository is among its folders. It is left out by itself: each backu
 before it wrote, all the data once more every night. So is the repository of a plan that in turn backs up
 this one's. The plan's page and the log of each backup say it.
 
+In a container the same folder may have two names. With the file of docker compose and `./repositories` in your
+home, and `/home:/source/home:ro` among the volumes, the repositories are in `/repositories` and in
+`/source/home/you/quickrest/repositories` too: they are left out there as well. Up to 0.3.13 they were not, and such
+a repository grew by all it had at each backup. What the older snapshots have of it goes with the
+[retention](schedules-and-retention.md#retention) and the next prune. To have the room sooner, make a new backup,
+delete the snapshots of before, then prune.
+
+One that is reached through a server is not known as a folder. When the server is this very machine, as with a
+REST server that runs here, leave out by hand the folder where it keeps the backups.
+
 The repositories of **other** plans there are backed up like any other file: somebody may take them off
 this machine so. The count under the folders names those plans, and **Leave them out** adds their
 repositories to what is left out.
