@@ -51,6 +51,7 @@ Everything is written with mode 0600 and folders 0700 (the core runs with umask 
 | `downloads/` | root | files prepared for download (`DOWNLOADS_DIR`), in clear: each goes by itself, after 24 hours unless the settings say otherwise |
 | `tmp/` | root | temporary files |
 | `update-request`, `update-result.json` | root | an update asked from the page, and how it went |
+| `quickrest.lock` | root | empty, and it stays: QuickRest holds it for as long as it runs, so that a [second one](../admin/troubleshooting.md#a-second-quickrest) does not start on this folder |
 | `cli.sock` | root | the core's Unix socket for the [command line](cli.md), there while QuickRest runs |
 | `web/` | quickrest | the gateway's own folder: root never writes in it |
 | `web/cli.sock` | quickrest | the gateway's Unix socket for the commands that need [a password](cli.md#with-the-password-of-an-admin): only root is answered there |

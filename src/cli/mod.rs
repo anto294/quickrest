@@ -33,8 +33,8 @@ use tokio_util::sync::CancellationToken;
 
 use self::fields::Kind;
 use self::person::Person;
-pub use self::show::clean;
-use self::show::{Names, text};
+use self::show::Names;
+pub use self::show::{check_text, clean, text};
 use self::table::{
     ALL, Asked, BACKUP_FIRST, COMMANDS, CONFIG_APPLY, CONFIG_RECOVER, COPY, CREATE, Choice, DAYS_AHEAD, DAYS_BACK, EXISTING,
     FOLLOW, IN_PLACE, JSON, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT, SOURCE, TO, WITHOUT_DISK, YES, ZIP, command_help, help,
@@ -45,6 +45,7 @@ use crate::consts::{
     COMMAND_SOCKET, CONFIG_FILE, DEFAULT_CONFIG_DIR, Env, HEADER_USER, SOURCE_ALERTS, SOURCE_AUDIT, SOURCE_GATEWAY,
     SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, SOURCE_SCHEDULER, WEB_DIR, env_text,
 };
+use crate::containers::Here;
 use crate::engine::ahead::is_ahead;
 use crate::gateway;
 use crate::history::{DONE, SUCCESS, WARNING};
@@ -391,10 +392,18 @@ impl Service {
     fn not_there(&self, err: &std::io::Error) -> String {
         match err.kind() {
             std::io::ErrorKind::PermissionDenied => "only root may do this: sudo quickrest ...".into(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => format!(
-                "the service does not run here (nothing answers on {}). To start it: systemctl start quickrest",
-                self.socket.display()
-            ),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
+                let contained = matches!(Here::look(Path::new("/"), ""), Here::Container(_));
+                let how = if contained {
+                    "Ask in the container that runs it: docker exec NAME quickrest ..."
+                } else {
+                    "To start it: systemctl start quickrest"
+                };
+                format!(
+                    "the service does not run here (nothing answers on {}). {how}",
+                    self.socket.display()
+                )
+            }
             _ => format!("cannot reach the service on {}: {err}", self.socket.display()),
         }
     }
@@ -432,18 +441,39 @@ pub fn config_dir(env: &Env) -> PathBuf {
     }
 }
 
+/// Which of the standard input, output and error are a terminal, in this order.
+pub type Terminals = [bool; 3];
+
+// ---------------------------
+//   by_systemd
+// ---------------------------
+/// Whether systemd started this program, as a service. INVOCATION_ID alone does not say it: up to systemd 256 (Debian 12,
+/// Ubuntu 24.04) a shell at the console of the machine has it too, from the unit of its login. A service has no terminal.
+fn by_systemd(env: &Env, terminals: Terminals) -> bool {
+    !env_text(env, "INVOCATION_ID").is_empty() && !terminals.contains(&true)
+}
+
 // ---------------------------
 //   typed_alone
 // ---------------------------
 /// Whether `quickrest` without a command was typed by a person who wants to know what it does,
-/// and not started as the service: from a terminal, not by systemd, with no CONFIG_DIR given and
-/// no folder at the default place (the container's). It would else start a second QuickRest,
+/// and not started as the service: not by systemd, with no CONFIG_DIR given; where a unit of systemd starts it (has_unit),
+/// or from a terminal with no folder at the default place (the container's). It would else start a second QuickRest,
 /// with a configuration of its own in that folder, beside the one that runs.
-pub fn typed_alone(env: &Env, terminal: bool, default_dir: &Path) -> bool {
-    let started = ["CONFIG_DIR", "INVOCATION_ID"]
-        .iter()
-        .any(|name| !env_text(env, name).is_empty());
-    terminal && !started && !default_dir.exists()
+///
+/// In a container CONFIG_DIR is always given: there, and wherever it is, single::taken tells.
+pub fn typed_alone(env: &Env, terminals: Terminals, default_dir: &Path, has_unit: bool) -> bool {
+    let started = !env_text(env, "CONFIG_DIR").is_empty() || by_systemd(env, terminals);
+    let [input, output, _] = terminals;
+    !started && (has_unit || (input && output && !default_dir.exists()))
+}
+
+// ---------------------------
+//   by_hand
+// ---------------------------
+/// Whether a person started this program, and reads what it says: not systemd, nor a container whose first program it is.
+pub fn by_hand(env: &Env, terminals: Terminals, pid: u32) -> bool {
+    pid != 1 && !by_systemd(env, terminals)
 }
 
 // ---------------------------
@@ -1015,6 +1045,11 @@ async fn test(asked: &Asked, service: &Service, console: &mut Console<'_>) -> St
     let create = asked.has(&CREATE).then(|| json!({"create": true}));
     let tested = service.ask("POST", &path, create.as_ref()).await?;
     let why = show::test_failure(&tested);
+    let fine = if tested["code"] == crate::api::IS_NEW {
+        "storage.test_new"
+    } else {
+        fine
+    };
     if asked.has(&JSON) {
         console.say_json(&tested);
         return Ok(if why.is_none() { EXIT_OK } else { EXIT_FAILED });

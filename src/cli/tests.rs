@@ -178,7 +178,19 @@ fn commands_are_read() {
         (&["-", "--json", "--"].map(String::from)[..], Some("two"))
     );
     for (wrong, says) in [
-        (&["bakcup", "Data"][..], "there is no command \"bakcup\""),
+        (
+            &["bakcup", "Data"][..],
+            "there is no command \"bakcup\". Is it quickrest backup? All of them: quickrest --help",
+        ),
+        (&["staus"], "there is no command \"staus\". Is it quickrest status?"),
+        (&["logs"], "there is no command \"logs\". Is it quickrest log?"),
+        (&["run", "Data"], "there is no command \"run\". Is it quickrest backup?"),
+        (
+            &["restart"],
+            "there is no command \"restart\". The system does it: systemctl restart quickrest",
+        ),
+        (&["nonsense"], "there is no command \"nonsense\": quickrest --help lists them"),
+        (&["sh"], "there is no command \"sh\""),
         (&["backup"], "usage: quickrest backup [--no-wait] [--json] PLAN"),
         (&["backup", "Data", "more"], "usage: quickrest backup"),
         (
@@ -1430,11 +1442,26 @@ fn typed_alone_or_started() {
     let dir = tempfile::tempdir().unwrap();
     let env = |name: &str| -> Env { std::iter::once((name.to_string(), "x".to_string())).collect() };
     let none = dir.path().join("config");
-    assert!(typed_alone(&env("HOME"), true, &none));
-    assert!(!typed_alone(&env("HOME"), false, &none));
-    assert!(!typed_alone(&env("CONFIG_DIR"), true, &none));
-    assert!(!typed_alone(&env("INVOCATION_ID"), true, &none));
-    assert!(!typed_alone(&env("HOME"), true, dir.path()));
+    let (screen, nowhere, to_a_pager) = ([true; 3], [false; 3], [true, false, true]);
+    assert!(typed_alone(&env("HOME"), screen, &none, false));
+    assert!(!typed_alone(&env("HOME"), nowhere, &none, false));
+    assert!(!typed_alone(&env("HOME"), to_a_pager, &none, false));
+    assert!(!typed_alone(&env("HOME"), screen, dir.path(), false));
+    // Where it is systemd that starts it: not a line of ssh, that has no terminal, nor with the folder that such a
+    // line left up to 0.3.13.
+    for terminals in [screen, to_a_pager, nowhere] {
+        for folder in [none.as_path(), dir.path()] {
+            assert!(typed_alone(&env("HOME"), terminals, folder, true));
+            assert!(!typed_alone(&env("CONFIG_DIR"), terminals, folder, true));
+            // A shell at the console has the variable of the service that its login is.
+            let typed = typed_alone(&env("INVOCATION_ID"), terminals, folder, true);
+            assert_eq!(typed, terminals != nowhere, "{terminals:?}");
+        }
+    }
+    assert!(by_hand(&env("CONFIG_DIR"), nowhere, 7) && by_hand(&env("INVOCATION_ID"), to_a_pager, 7));
+    assert!(!by_hand(&env("INVOCATION_ID"), nowhere, 7));
+    // The first program of a container, with a terminal or without.
+    assert!(!by_hand(&env("CONFIG_DIR"), nowhere, 1) && !by_hand(&env("CONFIG_DIR"), screen, 1));
 }
 
 #[test]
@@ -3240,6 +3267,7 @@ async fn a_dry_run_from_the_terminal() {
         out.contains(&format!("  {docs}: ")) && out.contains(&format!("  {photos}: ")),
         "{out}"
     );
+    assert!(out.contains(&format!("\n! There is no file in {photos}. ")), "{out}");
     // A folder that is a link: a backup would have the link alone.
     let pictures = bench.path("data/pictures");
     std::os::unix::fs::symlink(&photos, &pictures).unwrap();
@@ -3249,6 +3277,7 @@ async fn a_dry_run_from_the_terminal() {
         out.contains(&format!("\n! {pictures} is a link: ")) && out.contains(&format!("leads to, {photos}.\n")),
         "{out}"
     );
+    assert!(!out.contains("There is no file"), "a link is told once: {out}");
     let json = bench.json(&["dry-run", "Data", "--json"]).await;
     assert_eq!((&json["files"], &json["truncated"]), (&json!(2), &json!(false)));
     for (words, code, says) in [
@@ -3287,13 +3316,20 @@ async fn a_dry_run_from_the_terminal() {
     assert!(told.ends_with(": permission denied\n") && !told.contains('\u{1b}'), "{told}");
     // The repositories in the folders: its own, left out, and that of another plan.
     let held = json!([{"path": "/srv/r/data", "plan": "data0000", "left_out": true}, {"path": "/srv/r/photos", "plan": "photos00", "left_out": false}]);
-    let counted =
-        json!({"files": 1, "bytes": 5, "folders": [], "missing": [], "truncated": false, "errors": 0, "repositories": held});
+    let counted = json!({"files": 1, "bytes": 5, "folders": [], "missing": [], "truncated": false, "errors": 0,
+        "repositories": held, "made_up": ["/srv/p\u{1b}roc", "/srv/sys"]});
     assert_eq!(
         show::dry_run("Data", &counted, None, &names),
         "A backup of Data: 1 file, 5 B\n  Not backed up, since it would grow by itself at each backup: /srv/r/data, the repository of \
          the backups themselves.\n! The backups of other plans are in these folders, and are backed up once more: Photos \
-         (/srv/r/photos)\n"
+         (/srv/r/photos)\n  Left out by itself: /srv/p\\u{1b}roc, /srv/sys. The system makes up what is there as one looks, and \
+         nothing of it is on a disk.\n"
+    );
+    let many = json!({"files": 1, "bytes": 5, "folders": [], "made_up": ["/a", "/b", "/c", "/d", "/e", "/f", "/g"]});
+    let told = show::dry_run("Data", &many, None, &names);
+    assert!(
+        told.contains("Left out by itself: /a, /b, /c, /d, /e, and 2 more. The system"),
+        "{told}"
     );
 }
 

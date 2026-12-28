@@ -137,6 +137,20 @@ fn uses_repository(text: &str, stanzas: bool) -> bool {
     named && !off
 }
 
+/// The program, where a package puts it.
+const PACKAGED: &str = "/usr/bin/quickrest";
+/// The folder of install.sh, with the program in it.
+const EXTRACTED: &str = "/opt/quickrest";
+
+// ---------------------------
+//   has_unit
+// ---------------------------
+/// Whether a unit of systemd starts exe, this program: it is the one of a package or of install.sh, which bring that unit,
+/// and systemd runs the machine. root is "/" but in tests.
+pub fn has_unit(root: &Path, exe: &Path) -> bool {
+    (exe == Path::new(PACKAGED) || exe.starts_with(EXTRACTED)) && root.join("run/systemd/system").is_dir()
+}
+
 // ---------------------------
 //   install_kind
 // ---------------------------
@@ -150,10 +164,10 @@ pub fn install_kind(root: &Path, exe: &Path) -> &'static str {
     if root.join(".dockerenv").exists() || root.join("run/.containerenv").exists() {
         return "docker";
     }
-    if exe.starts_with("/opt/quickrest") {
+    if exe.starts_with(EXTRACTED) {
         return "tarball";
     }
-    if exe != Path::new("/usr/bin/quickrest") {
+    if exe != Path::new(PACKAGED) {
         return "other";
     }
     let names_it = |path: &Path| {
@@ -459,6 +473,34 @@ impl Programs {
             scratch: PathBuf::from(PACMAN_SCRATCH),
         }
     }
+}
+
+/// The command that updates each kind of install (install_kind) by hand, as the page gives it.
+const BY_HAND: [(&str, &str); 7] = [
+    ("apt", "sudo apt update && sudo apt install --only-upgrade quickrest"),
+    ("dnf", "sudo dnf upgrade --refresh quickrest"),
+    ("pacman", "sudo pacman -Syu"),
+    (
+        "package",
+        "sudo apt install ./quickrest_*.deb   # or: dnf install ./quickrest-*.rpm, pacman -U quickrest-*.pkg.tar.zst",
+    ),
+    (
+        "tarball",
+        "curl -fsSLO https://raw.githubusercontent.com/anto294/quickrest/main/packaging/get.sh\nsudo sh get.sh",
+    ),
+    ("docker", "docker compose pull && docker compose up -d"),
+    ("other", "git pull && cargo build --release --locked"),
+];
+
+// ---------------------------
+//   how_by_hand
+// ---------------------------
+/// How a kind of install is updated by hand, for who types `quickrest update`: that is what the page starts, with
+/// the settings of the service, and does nothing without.
+pub fn how_by_hand(kind: &str) -> String {
+    let command = BY_HAND.iter().find(|(of, _)| *of == kind).map_or("", |(_, command)| command);
+    let words = crate::cli::text(&format!("update.how_{kind}"), &[]);
+    format!("{words}\n\n  {}\n", command.replace('\n', "\n  "))
 }
 
 /// `quickrest update` (quickrest-update.service): take the request away, then, if
@@ -928,6 +970,37 @@ mod tests {
             &format!("[core]\n\n[quickrest]\nServer = {address}/arch\n"),
             false
         ));
+    }
+
+    /// The page and the terminal give the same command for each kind of install, with words for each.
+    #[test]
+    fn updated_by_hand_as_the_page_says() {
+        let page = include_str!("../web/updates.js");
+        let page = page.split("const UPDATE_COMMANDS = {").nth(1).unwrap();
+        let page = page.split("\n};").next().unwrap();
+        for (kind, command) in BY_HAND {
+            let told = format!("\n  {kind}: {},", serde_json::to_string(command).unwrap());
+            assert!(page.contains(&told), "{told}");
+            let said = how_by_hand(kind);
+            assert!(
+                said.contains(command.lines().next().unwrap()) && !said.contains("update.how_"),
+                "{said}"
+            );
+        }
+        assert_eq!(page.trim().lines().count(), BY_HAND.len(), "every one of the page");
+    }
+
+    /// The program that a unit starts: a package's or install.sh's, where systemd runs the machine.
+    #[test]
+    fn the_program_of_a_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let installed = ["/usr/bin/quickrest", "/opt/quickrest/bin/quickrest"].map(Path::new);
+        assert!(!installed.iter().any(|exe| has_unit(root, exe)));
+        std::fs::create_dir_all(root.join("run/systemd/system")).unwrap();
+        assert!(installed.iter().all(|exe| has_unit(root, exe)));
+        let built = ["/home/x/target/debug/quickrest", "/usr/local/bin/quickrest"].map(Path::new);
+        assert!(!built.iter().any(|exe| has_unit(root, exe)));
     }
 
     #[test]

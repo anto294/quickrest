@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 use crate::api::Parts;
 use crate::config::{Config, Storage, within};
 use crate::consts::SOURCE_QUICKREST;
+use crate::containers::Here;
 use crate::engine::{BACKUP, SubmitError};
 use crate::ground::{self, Ground, Stand};
 use crate::paths::realpath;
@@ -99,6 +100,8 @@ const SYSTEM_POINTS: [&str; 9] = [
     "/var/spool",
     "/var/home",
 ];
+/// The folders of a machine that the page offers to start a plan from (PLAN_TEMPLATES in web/views/editor.js).
+const USUAL: [&str; 6] = ["/etc", "/home", "/opt", "/root", "/srv", "/var/lib/docker/volumes"];
 /// Everything mounted under these is the system's too (the boot partitions, parts of /usr).
 const SYSTEM_TREES: [&str; 3] = ["/boot", "/efi", "/usr"];
 
@@ -118,6 +121,8 @@ pub struct Paths {
     pub fstab: PathBuf,
     /// /sys/fs/btrfs.
     pub btrfs: PathBuf,
+    /// Whether they are those of a container (containers::Here).
+    pub contained: bool,
 }
 
 // ---------------------------
@@ -132,6 +137,7 @@ impl Paths {
             mountinfo: PathBuf::from("/proc/self/mountinfo"),
             fstab: PathBuf::from("/etc/fstab"),
             btrfs: PathBuf::from("/sys/fs/btrfs"),
+            contained: matches!(Here::look(Path::new("/"), ""), Here::Container(_)),
         }
     }
 }
@@ -168,6 +174,8 @@ pub struct Disk {
 pub struct Mount {
     /// The device's number ("8:17"), one of no device ("0:36") for btrfs and the like.
     pub number: String,
+    /// The folder of the filesystem that is mounted, "/" for the whole of it.
+    pub root: String,
     /// The mount point.
     pub point: String,
     /// The filesystem type.
@@ -250,12 +258,13 @@ pub fn mounts(text: &str) -> Vec<Mount> {
             let (before, after) = line.split_once(" - ")?;
             let mut before = before.split(' ');
             let number = before.nth(2)?;
-            let point = before.nth(1)?;
+            let (root, point) = (before.next()?, before.next()?);
             let mut after = after.split(' ');
             let fs_type = after.next()?;
             let source = after.next().unwrap_or_default();
             Some(Mount {
                 number: number.to_string(),
+                root: unescape(root),
                 point: unescape(point),
                 fs_type: fs_type.to_string(),
                 source: unescape(source),
@@ -516,6 +525,12 @@ impl Watch {
         }
     }
 
+    /// What says every path at which a folder, that it really is, is seen here now (ground::seen_at); blocking.
+    pub fn seen(&self) -> impl Fn(PathBuf) -> Vec<PathBuf> + use<> {
+        let mounted = mounts(&read(&self.paths.mountinfo));
+        move |folder| ground::seen_at(&mounted, &folder)
+    }
+
     /// What folder stands on now (ground::stands); blocking.
     pub fn stands(&self, folder: &str) -> Option<Stand> {
         ground::stands(&self.paths, Path::new(&self.real(folder)))
@@ -627,6 +642,35 @@ impl Watch {
     /// Whether a storage is off this machine. Neither its folder nor the network is looked at.
     pub fn offsite(&self, storage: &Storage) -> bool {
         ground::offsite(&self.paths, storage)
+    }
+
+    /// Whether a folder goes away with the container that QuickRest runs in (ground::inside), its links followed
+    /// where it is not told by its path already that it does not: a share that is off is not looked into.
+    pub fn inside(&self, folder: &str) -> bool {
+        let inside = |folder: &str| ground::inside(&self.paths, Path::new(folder));
+        inside(folder) && inside(&self.real(folder))
+    }
+
+    /// Where a container has the folders of the machine that most plans are made of (USUAL), under the ones that may
+    /// be backed up: those that it was given. None on a machine, which has them in their place. Blocking.
+    pub fn usual(&self, roots: &[String]) -> Option<BTreeMap<&'static str, String>> {
+        let there = |folder: &String| !self.inside(folder) && (self.told_by_path(folder) || Path::new(folder).is_dir());
+        let given = |usual: &'static str| {
+            let under = |root: &String| {
+                if root.ends_with(usual) {
+                    root.clone()
+                } else {
+                    format!("{}{usual}", root.trim_end_matches('/'))
+                }
+            };
+            Some((usual, roots.iter().map(under).find(there)?))
+        };
+        self.paths.contained.then(|| USUAL.into_iter().filter_map(given).collect())
+    }
+
+    /// What in a folder, as it really is, no backup should read (ground::made_up); blocking.
+    pub fn made_up(&self, folder: &Path) -> Vec<ground::MadeUp> {
+        ground::made_up(&read(&self.paths.mountinfo), folder)
     }
 
     /// Whether the storage can be reached: always, unless it is on a disk that is not plugged in.
@@ -896,6 +940,8 @@ pub mod tests {
             mountinfo: root.join("mountinfo"),
             fstab: root.join("fstab"),
             btrfs: root.join("btrfs"),
+            // A test in a container makes this file first.
+            contained: root.join("contained").exists(),
         }
     }
 
@@ -1072,6 +1118,7 @@ pub mod tests {
             found[3],
             Mount {
                 number: "8:33".into(),
+                root: "/".into(),
                 point: "/media/My disk".into(),
                 fs_type: "vfat".into(),
                 source: "/dev/sdc1".into()
@@ -1259,5 +1306,59 @@ pub mod tests {
         )
         .unwrap();
         assert!(watch.present(&plain) && !plain.on_plug);
+    }
+
+    /// A container has the folders of a machine that most plans are made of where it was given them; a machine, in their
+    /// place. The page asks for no other.
+    #[test]
+    fn where_the_usual_folders_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        for name in [
+            "source/home",
+            "source/etc",
+            "own/opt",
+            "given/srv",
+            "source/var/lib/docker/volumes",
+        ] {
+            std::fs::create_dir_all(at(name)).unwrap();
+        }
+        let mut paths = paths_in(dir.path());
+        let line = |(root, point, kind): (&str, &str, &str)| format!("30 1 8:1 {root} {point} rw - {kind} {kind} rw\n");
+        let mounted = [
+            ("/", "/", "overlay"),
+            ("/home", &at("source/home"), "ext4"),
+            ("/etc", &at("source/etc"), "ext4"),
+            ("/volumes", &at("source/var/lib/docker/volumes"), "ext4"),
+            ("/", &at("source/srv"), "nfs4"),
+            ("/srv", &at("given/srv"), "ext4"),
+        ];
+        std::fs::write(&paths.mountinfo, mounted.map(line).concat()).unwrap();
+        assert_eq!(Watch::new(paths.clone()).usual(&[at("source")]), None);
+        paths.contained = true;
+        let watch = Watch::new(paths);
+        // A share is not looked into; what is in the container itself is not of the machine.
+        let found = watch.usual(&[at("own"), at("source"), at("given/srv")]).unwrap();
+        let expected = [
+            ("/etc", "source/etc"),
+            ("/home", "source/home"),
+            ("/srv", "source/srv"),
+            ("/var/lib/docker/volumes", "source/var/lib/docker/volumes"),
+        ];
+        assert_eq!(found, expected.map(|(usual, here)| (usual, at(here))).into());
+        assert_eq!(watch.usual(&[at("given/srv")]).unwrap(), [("/srv", at("given/srv"))].into());
+        let page = include_str!("../web/views/editor.js");
+        let templates = page
+            .split("const PLAN_TEMPLATES = [")
+            .nth(1)
+            .unwrap()
+            .split("\n];")
+            .next()
+            .unwrap();
+        let folders = templates.split("paths: [").skip(1).flat_map(|one| {
+            let list = one.split(']').next().unwrap();
+            list.split('"').skip(1).step_by(2)
+        });
+        assert_eq!(folders.collect::<std::collections::BTreeSet<_>>(), USUAL.into());
     }
 }

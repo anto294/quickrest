@@ -275,8 +275,11 @@ pub(super) async fn post_state_copy_restore(State(app): State<App>, Path(name): 
     if let Some(taken) = taken {
         let history = Arc::clone(&parts.history);
         match blocking(move || history.restore_from(taken.path())).await {
-            // The history brought back holds the lists kept on its day.
-            Ok(Ok(())) => parts.engine.drop_all_snapshot_lists().await,
+            // The history brought back holds the lists kept on its day, and nothing of what was done since.
+            Ok(Ok(())) => {
+                parts.engine.history_replaced().await;
+                parts.engine.drop_all_snapshot_lists().await;
+            }
             Ok(Err(err)) => {
                 // The state is the copy's already: say so, with what failed.
                 parts.logs.add(

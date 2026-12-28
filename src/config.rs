@@ -263,14 +263,18 @@ fn normalize(path: &str) -> String {
 // ---------------------------
 //   parse_roots
 // ---------------------------
-/// The folders of a roots variable (BACKUP_ROOTS, RESTORE_ROOTS...), by ":" or spaces: absolute, cleaned, without repeats.
+/// The folders of a roots variable (BACKUP_ROOTS, RESTORE_ROOTS...), by ":", spaces or commas: absolute, cleaned, without
+/// repeats. A comma that no "/" follows is of the name.
 ///
 /// "/" stands for every path: allowed, since the administrator sets it in the
 /// environment, but never a default.
 pub fn parse_roots(text: Option<&str>) -> Vec<String> {
     let mut roots: Vec<String> = Vec::new();
-    for item in text.unwrap_or_default().replace(':', " ").split_whitespace() {
-        let Some(clean) = clean_path(item) else { continue };
+    let text = text.unwrap_or_default().replace(':', " ").replace(",/", " /");
+    for item in text.split_whitespace() {
+        let Some(clean) = clean_path(item.trim_end_matches(',')) else {
+            continue;
+        };
         if !roots.contains(&clean) {
             roots.push(clean);
         }
@@ -2788,6 +2792,9 @@ mod tests {
     #[test]
     fn paths_and_roots() {
         assert_eq!(parse_roots(Some("/data:/srv  /data relative /x/../y")), vec!["/data", "/srv"]);
+        // By commas too, and one that no folder follows is of the name.
+        let by_commas = parse_roots(Some("/srv,/home, /mnt/a,b,"));
+        assert_eq!(by_commas, vec!["/srv", "/home", "/mnt/a,b"]);
         assert_eq!(clean_path("//a//b/"), Some("/a/b".into()));
         assert_eq!(clean_path("/"), Some("/".into()));
         assert_eq!(clean_path("/a/./b"), None);

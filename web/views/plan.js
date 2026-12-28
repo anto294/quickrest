@@ -169,7 +169,8 @@ function planFacts(plan) {
   // Out of it is said in amber, as the plans' list says it.
   const objective = plan.rpo_hours ? [t("plan.rpo_is", { rpo: rpoText(plan.rpo_hours) }),
     board.rpo_met === false ? el("span", { class: "warn-text", text: t("plan.rpo_missed") }) : board.rpo_met ? t("plan.rpo_met") : null] : [];
-  const noteParts = [info.next ? t("plan.next_is", { time: when(info.next), relative: relative(info.next) }) : null, ...objective, plan.low_priority ? t("plan.low_priority") : null, zoneText()].filter(Boolean);
+  const noteParts = [info.next ? t("plan.next_is", { time: when(info.next), relative: relative(info.next) }) : null, ...objective, plan.low_priority ? t("plan.low_priority") : null,
+    otherZone() ? t("plan.zone_other", { zone: zoneText() }) : zoneText()].filter(Boolean);
   const whenNote = el("span", {}, ...noteParts.flatMap((part, i) => (i ? [" · ", part] : [part])));
   // A storage that refuses deletions keeps every snapshot: neither retention nor prune run here.
   const keptAll = appendOnlyRepo(plan.id);
@@ -380,8 +381,9 @@ async function snapshotsPane(pane, plan) {
         return el("tr", {},
           choosing ? el("td", { class: "pick" }, box) : null,
           el("td", { title: snap.time }, new Date(snap.time).toLocaleString(I18N.locale, { dateStyle: "medium", timeStyle: "short" }),
-            snap.pinned ? el("div", { class: "small" }, el("span", { class: "state ok", title: t("snapshot.pinned_help") }, icon("pin"), t("snapshot.pinned"))) : null,
-            deletion ? el("div", { class: "small" }, deletionState(deletion)) : null),
+            snap.pinned ? el("div", { class: "small block" }, el("span", { class: "state ok", title: t("snapshot.pinned_help") }, icon("pin"), t("snapshot.pinned"))) : null,
+            snap.elsewhere ? el("div", { class: "small block" }, el("span", { class: "state warn", title: t("snapshot.elsewhere_help") }, icon("warning"), t("snapshot.elsewhere"))) : null,
+            deletion ? el("div", { class: "small block" }, deletionState(deletion)) : null),
           el("td", { class: "mono", text: snap.short_id }),
           el("td", {}, changes),
           el("td", { text: bytes(s.data_added) }),
@@ -401,6 +403,15 @@ async function snapshotsPane(pane, plan) {
       place.first = 0;
       drawRows();
     });
+    // Those of a copy of this machine, for which the retention waits: one for each night, perhaps for weeks.
+    const others = snaps.filter((snap) => snap.elsewhere);
+    if (others.length) {
+      const choose = () => {
+        for (const snap of others) if (!snap.pinned) chosen.add(snap.id);
+        drawRows();
+      };
+      body.append(banner("warning", t("snapshot.elsewhere_count", { count: others.length, n: number(others.length) }), ...(canForget ? [button(t("snapshot.elsewhere_choose", { count: others.length }), choose, "secondary small")] : [])));
+    }
     body.append(rows, foot);
     // What to do with the snapshots chosen shows once one is: before, a line says how.
     const hint = el("p", { class: "muted small", text: t(canCompare && canForget ? "snapshot.choose_hint" : canForget ? "snapshot.choose_hint_delete" : "snapshot.choose_hint_compare") });

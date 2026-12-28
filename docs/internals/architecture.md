@@ -26,14 +26,16 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `roles.rs` | The roles, and what each route of the core needs: the gateway says who, the core decides |
 | `api/` | The core's JSON API: the guard and the router in `mod.rs`, the routes in a file for each area (snapshots, storages, plans, activity, system, keyring, state, metrics) |
 | `config.rs` | The configuration and the only place its values are checked |
+| `environment.rs` | The settings of the environment: their names, the quotes around a value, and what is told of a slip |
 | `email.rs` | Email notifications: SMTP over TLS or with STARTTLS required |
 | `providers.rs` | The rclone backends and options a storage may use (`web/providers.json`, written by `engine/providers.py`) |
 | `vault.rs`, `keys.rs` | Secrets (write-only) and encryption keys |
 | `recovery.rs` | The recovery kit, and the sealed configuration bundle saved in the repositories |
 | `selfbackup.rs` | QuickRest's own state: copies in `backups/`, and a file sealed with a passphrase to export or import |
 | `store.rs`, `storage.rs` | Atomic, private files |
-| `engine/` | Operations: locks per repository, concurrency limits (global and per storage), cancellation, progress saved and interrupted backups resumed (`mod.rs`); backups (`backup.rs`), what their folders stand on from one to the next (`stands.rs`), snapshots dated later than now (`ahead.rs`), who uses a repository before whom (`turns.rs`), removing and pinning snapshots (`snapshots.rs`), the other operations (`upkeep.rs`) |
+| `engine/` | Operations: locks per repository, concurrency limits (global and per storage), cancellation, progress saved and interrupted backups resumed (`mod.rs`); backups (`backup.rs`), what their folders stand on from one to the next (`stands.rs`), snapshots dated later than now (`ahead.rs`), those that another QuickRest made (`elsewhere.rs`), who uses a repository before whom (`turns.rs`), removing and pinning snapshots (`snapshots.rs`), the other operations (`upkeep.rs`) |
 | `archives.rs` | The files prepared for download: their folder, how long each is kept, what a stop left halfway |
+| `single.rs` | One QuickRest for each configuration folder: the lock that the core holds while it runs |
 | `signin.rs` | Signing in to a cloud from the page: rclone's `authorize`, the address that the browser comes back to, the token until its storage is saved |
 | `restic.rs`, `rclone.rs`, `procs.rs` | Programs started without a shell, their output and their stop |
 | `console.rs` | The restic console of a plan: the commands and flags that may run, a closed list |

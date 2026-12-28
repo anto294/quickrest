@@ -14,6 +14,9 @@
 //! brought back remembers nothing, and its folders may be empty still: there the repository is asked how
 //! many files its newest snapshot of the plan has, and far fewer of them are told, night after night,
 //! until they are back or somebody saves the plan as it is.
+//!
+//! A plan that never had a file is told as well: it may be a folder mounted by a name with a slip in it, for which
+//! Docker makes an empty one, and each night would be a success of nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,6 +43,8 @@ const UNMOUNTED: &str = "part_unmounted";
 const OTHER: &str = "other_disk";
 /// That of a plan that has no file any more.
 const NONE: &str = "no_files";
+/// That of a plan that never had one.
+const NEVER: &str = "never_files";
 /// That of one with far fewer than its newest snapshot, where nothing is remembered of its backups.
 const FEWER: &str = "fewer_files";
 /// That of what could not be read, or was not there.
@@ -68,6 +73,10 @@ pub(super) struct Stood {
     /// backup made here that lacks nothing (Engine::compared_with).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     there: bool,
+    /// Whether the last backup had no file at all. Once somebody saved the plan after it (doubt is None then), it is
+    /// meant to have none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    none: bool,
 }
 
 // ---------------------------
@@ -227,6 +236,10 @@ impl Looked {
         if fewer && self.before.there {
             return count(FEWER, format!("{where_there_were} {then}"));
         }
+        let meant = self.before.none && self.before.doubt.is_none();
+        if files == 0 && !meant {
+            return count(NEVER, "there is no file to back up, and there never was one".into());
+        }
         None
     }
 
@@ -239,6 +252,7 @@ impl Looked {
             Some(lack) => Stood {
                 doubt: lack.doubt.clone(),
                 waits,
+                none: files == 0,
                 ..before
             },
             None if whole => Stood {
@@ -247,6 +261,7 @@ impl Looked {
                 doubt: None,
                 waits,
                 there: false,
+                none: before.none && files == 0,
             },
             // What is not there, or could not be read, may still be: of a plan with a file that
             // nobody can read no backup is ever whole.
@@ -256,6 +271,7 @@ impl Looked {
                 doubt: None,
                 waits,
                 there: false,
+                none: before.none && files == 0,
             },
         }
     }
@@ -356,7 +372,7 @@ impl Engine {
             }
         }
         let files = match &last {
-            Some((files, id)) => files.saturating_sub(self.of_repositories(op, plan, target, id).await),
+            Some((files, id)) => files.saturating_sub(self.left_out_now(op, plan, target, id).await),
             None => 0,
         };
         Stood {
@@ -366,12 +382,13 @@ impl Engine {
         }
     }
 
-    /// How many files of a snapshot of a plan are of the repositories that its backups leave out (held.rs). Until
-    /// 0.3.12 they were in it, when they were among its folders: without them there are far fewer files,
-    /// and nothing is missing.
-    async fn of_repositories(&self, op: &Operation, plan: &Plan, target: &Target, snapshot: &str) -> u64 {
+    /// How many files of a snapshot of a plan are of what its backups leave out by themselves: the repositories (held.rs)
+    /// and what the system makes up (ground::made_up). Until 0.3.12 the first were in it, when they were among its folders,
+    /// and until 0.3.13 the others: without them there are far fewer files, and nothing is missing.
+    async fn left_out_now(&self, op: &Operation, plan: &Plan, target: &Target, snapshot: &str) -> u64 {
         let held = self.repositories_in(plan.into()).await;
-        let held: Vec<String> = held.into_iter().filter(|held| held.left_out).map(|held| held.path).collect();
+        let mut held: Vec<String> = held.into_iter().filter(|held| held.left_out).map(|held| held.path).collect();
+        held.extend(self.made_up_in(plan.into()).await.into_iter().map(|place| place.path));
         if held.is_empty() {
             return 0;
         }
@@ -430,10 +447,11 @@ impl Engine {
         all.any(|path| path.as_str().is_some_and(holds))
     }
 
-    /// A disk or a share that is not mounted, and in whose place a restore would write, in words: what
-    /// fstab mounts there, or, in place, what the files were on at the last good backup of their plan.
-    /// The files would go on the disk under it, fill it perhaps, and be out of sight once it is mounted.
-    pub async fn restore_away(&self, request: &Request, plan: Option<&Plan>) -> Option<String> {
+    /// What a restore would write in the place of, with its code and in words. A disk or a share that is not
+    /// mounted: what fstab mounts there, or, in place, what the files were on at the last good backup of their
+    /// plan; they would go on the disk under it, fill it perhaps, and be out of sight once it is mounted. Or
+    /// nothing at all: the files of the container that QuickRest runs in, which go away with it (ground::inside).
+    pub async fn restore_away(&self, request: &Request, plan: Option<&Plan>) -> Option<(&'static str, String)> {
         let (disks, history) = (self.disks.get().cloned()?, Arc::clone(&self.history));
         let (request, plan) = (request.clone(), plan.map(|plan| plan.id.clone()));
         let look = move || {
@@ -446,10 +464,16 @@ impl Engine {
                 }
             };
             let known: Vec<Stand> = known.on.into_values().collect();
-            disks.away(&folders, &known, request.in_place())
+            if let Some(away) = disks.away(&folders, &known, request.in_place()) {
+                return Some((
+                    "restore_unmounted",
+                    format!("{} is not mounted at {}", away.source, away.point),
+                ));
+            }
+            let inside = folders.into_iter().find(|folder| disks.inside(folder))?;
+            Some(("restore_inside", format!("{inside} is inside the container")))
         };
-        let away = tokio::task::spawn_blocking(look).await.ok().flatten()?;
-        Some(format!("{} is not mounted at {}", away.source, away.point))
+        tokio::task::spawn_blocking(look).await.ok().flatten()
     }
 
     /// Whether the retention of a plan waits: its last backup lacks something that the older ones may
@@ -462,12 +486,17 @@ impl Engine {
     }
 
     /// A plan was saved with other folders, or other filters, than it had. Where nothing is remembered of its
-    /// backups, how many files the repository has says nothing of the next one: it is as it is.
+    /// backups, how many files the repository has says nothing of the next one: it is as it is. Nor does that
+    /// the ones before were meant to have none.
     pub async fn other_files(&self, plan: &str) {
         let (history, plan) = (Arc::clone(&self.history), plan.to_string());
-        let keep = move || match remembered(&history, &plan) {
-            Some(_) => Ok(()),
-            None => history.set_meta(&format!("{STOOD}{plan}"), &json!(Stood::default()).to_string()),
+        let keep = move || {
+            let mut stood = match remembered(&history, &plan) {
+                Some(stood) if !stood.none => return Ok(()),
+                stood => stood.unwrap_or_default(),
+            };
+            stood.none = false;
+            history.set_meta(&format!("{STOOD}{plan}"), &json!(stood).to_string())
         };
         let _ = tokio::task::spawn_blocking(keep).await;
     }

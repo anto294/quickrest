@@ -19,6 +19,7 @@ space, time zone.
 | Symptom | Cause | Fix |
 |---|---|---|
 | The connection is refused or times out | the service is down, or a firewall | `systemctl status quickrest`; open port 28470 (`WEBUI_PORT`) |
+| The log says `cannot listen on …: Address in use` | another program has the port | `sudo ss -ltnp 'sport = :28470'` names it: stop it, or give QuickRest another port (`WEBUI_PORT`). When it is a `quickrest` too, see [below](#a-second-quickrest) |
 | The connection is closed at once | your address is outside `WEBUI_ALLOW` (private networks by default) | add your network to `WEBUI_ALLOW`; the log names refused addresses |
 | The page refuses the name you typed | the name is not a LAN name nor in `WEBUI_HOSTS` (DNS rebinding protection) | add it to `WEBUI_HOSTS`, or use the IP address |
 | The browser warns about the certificate | the self-signed certificate | accept it once, or set `TLS_CERT` and `TLS_KEY` ([how](network-and-https.md#https)) |
@@ -36,6 +37,7 @@ the service, not the page. When they do not answer either, the service is down.
 | Symptom | Fix |
 |---|---|
 | The setup page asks for a code | it is in the log on the line `FIRST SETUP` (`sudo journalctl -u quickrest` shows it); a new one at every start |
+| The setup page shows up again, on an install that has its plans | another QuickRest, that has none, answers at the port: [how to end it](#a-second-quickrest) |
 | "Too many attempts: wait a few minutes" | 10 wrong passwords within 15 minutes from one address; wait, or log in from another address. Without wrong passwords, many logins at the same moment from one address: a program that sends many requests together does better with an [API token](people-and-sign-in.md#api-tokens) |
 | One-time codes are refused | the clock of the phone or the server is off (check `timedatectl`); after 5 wrong codes, codes are refused for a while: use a recovery code |
 | Forgot the password, lost the phone | see [Locked out?](people-and-sign-in.md#locked-out) |
@@ -51,6 +53,10 @@ the service, not the page. When they do not answer either, the service is down.
 | *path* can be changed by others than root | QuickRest writes there as root, so that user could have it write anywhere | `chown root` and `chmod 755` the folder (and those above it) |
 | *path* cannot be written by the service | a restore over the files there fails: the disk is read-only, or it is `/etc`, `/usr` or `/boot`, which the packaged service keeps closed to itself | restore them [into a folder](../guide/restore.md#what-stays-closed) and move them by hand |
 | QuickRest does not run as root | it may not read everything it backs up | run the service as root (the packages do) |
+| The configuration of QuickRest is inside the container, and goes away with it | nothing of the machine is mounted at `/config`: after `docker compose down`, or an update with `docker run`, QuickRest would start empty | save the recovery kit, then [take it out](../getting-started/install.md#out-of-the-container) |
+| There is nothing to back up yet: `/source` is not there | nothing is mounted where the folders to back up are looked for | mount them there, as `/home:/source/home:ro` |
+| *name* is neither true nor false; is not a setting of QuickRest; begins and ends with quotes | a slip in the environment ([how it is read](../reference/environment.md)) | write it as the message says, and restart |
+| The system knows no time zone of this name | the schedules go by UTC meanwhile | write `TZ` as the system does, `Europe/Rome` |
 | The configuration could not be read | `config.json` is broken: nothing can be changed until it is fixed | restore a copy of the state (Settings → Configuration) or fix the file |
 | N parts of the configuration were dropped | parts that do not pass the checks were set aside | the log lists them; fix and save them again |
 | `PROTECT_SNAPSHOTS` is on | no snapshot is ever deleted | intended; remove the line to allow deletions |
@@ -58,6 +64,30 @@ the service, not the page. When they do not answer either, the service is down.
 If QuickRest does not start at all: with `SECRETS_KEY=vault`, Vault must answer at the start;
 with `systemd-creds`, the credential must be there; a `WEBUI_PORT` that is not a number stops
 it. The journal says which.
+
+### A second QuickRest
+
+`QuickRest is running already, on the configuration in …` is the answer to a second one on the same
+folder, which does not start. The first goes on as before.
+
+- **You typed `quickrest` alone**, or `docker exec quickrest quickrest`: that is the service itself. Write
+  what you want to know after it, as in `quickrest status`. `quickrest --help` lists the commands.
+- **Two containers have the same folder in `/config`**, or a container and a service of the machine, or two
+  machines over NFS: give each its own, or stop one. When it is a machine that died, its NFS 4 server holds
+  the folder for it a minute or two more: QuickRest, which systemd or Docker starts again, then goes on by
+  itself.
+
+Up to 0.3.13 it started, and one that was started then may still be running:
+
+- **In a container** it makes every scheduled backup once more, and removes snapshots by the retention that
+  the plans had when it started. To see whether there is one, `docker top quickrest`: it shows `quickrest`
+  more than once, not counting `quickrest gateway`. `docker restart quickrest` ends it.
+- **Where a package or the install script put it**, `quickrest` typed at the console of the machine, or sent
+  to it by `ssh`, started one with an empty configuration of its own, in `/config`. It makes no backup, but it
+  takes the port when the service stops for a moment: the page then asks for a setup code, as if QuickRest
+  were new. In `pgrep -a quickrest` the service has its whole path, as `/usr/bin/quickrest`, and that one is
+  `quickrest` alone. End it with `sudo kill` and its number: the page is back within a minute. Then delete
+  `/config`, if nothing else of yours is there.
 
 ## Backups and other operations
 
@@ -95,6 +125,10 @@ Other common cases:
 | A disk of this machine is full | the one with QuickRest's working files, `/var/lib/quickrest`, the copy of a storage (`STAGING_DIR`) or a file prepared for download (`DOWNLOADS_DIR`): free some room there; the log says which folder |
 | Something of another kind stands in the way | a restore, or its preview, found a file or a link where the backup has a folder (one moved to another disk since, with a link in its place), or a folder where it has a file: the reason names it. Move it away and ask again |
 | The disk or the share where the files go is not mounted | mount it, then restore ([what happens](../guide/restore.md#when-the-disk-is-not-mounted)) |
+| The files would be inside the container | nothing of the machine is mounted at the folder of the restore: mount one there, or have them written all the same and copy them out of it (`docker cp`) before it is made again |
+| Backed up, but inside the container | nothing of the machine is mounted where the storage is: the next update of the image takes the backups away. [Take them out of it](../getting-started/install.md#out-of-the-container) |
+| Backed up, but another QuickRest backs up this plan too, in the same place | a copy of this machine still runs, or the old one after a move: [find it and stop it](#two-machines-with-the-same-plans). Nothing is removed meanwhile |
+| Backed up, but there is no file in it, and there never was one | the folder of the plan is empty: is it the right one, and is what should be there mounted? If it is meant to be so, open the plan and save it |
 | The disk is plugged in but not mounted | add the `/etc/fstab` line the page gives and start its automount ([how](../guide/storages.md#usb-disks)) |
 | QuickRest cannot write its history | the disk that holds its configuration (`/var/lib/quickrest`) is full or read-only: no operation starts, and a notification says so once. Free some room: the scheduled backups missed meanwhile start by themselves within a minute (with **Make up a missed run** on, as it is unless changed) |
 | The history of the operations was damaged | `history.db` could not be read, as after a power cut or on a disk that is failing. QuickRest keeps it as `history.db.broken` and goes on with a new one: what is lost is the list of what ran, never a backup. Look at the health of that disk (`smartctl -a /dev/sda`), and at the plans once each has run |
@@ -116,6 +150,29 @@ Other common cases:
 | `/config cannot be written by uid 0`, and the container does not start | where SELinux is on (Fedora, RHEL), add `label=disable` to its options ([why](../getting-started/install.md#container-docker-podman)). With another number, `user:` is in its options: give the folder to that user |
 | The system does not let QuickRest stop its own programs | a Podman container where AppArmor is on: take `no-new-privileges` out of its options and make it again; if it says so all the same, add `apparmor=unconfined` ([why](../getting-started/install.md#container-docker-podman)) |
 | A plan is late | its last scheduled run did not happen: QuickRest was stopped (a missed run is made when it starts again, with **Make up a missed run** on), the plan waited behind limits, or its disk was away |
+
+### Two machines with the same plans
+
+"Backed up, but another QuickRest backs up this plan too, in the same place": the repository has snapshots of
+the plan that this QuickRest did not make. It happens when a machine is copied with its configuration, and both
+go on: a container or a virtual machine that was cloned to try something, the old server left on after a move.
+The two make each backup once each, at the same hours, and the retention counts them together: with an empty or
+an old folder on one of them, its snapshots would take the place of the good ones. So nothing is removed while it
+lasts, on either side.
+
+1. **Find the other one.** The log of the backup names the last snapshots that were not made here, with the
+   machine and the number of files. The name may be the same one, on a copy.
+2. **Stop it**, or pause its plans: **Pause** in the list of its plans, or `sudo quickrest pause PLAN`.
+3. **Delete its snapshots**: on the plan's page, **Choose them** in the notice over the list takes all of them,
+   then **Delete**. There, and in `quickrest snapshots PLAN`, each says *Not made here*. To keep them instead,
+   open the plan and save it: from then on they count as its own.
+
+The next backup applies the retention again. A machine that was brought back to an earlier day, from a backup or
+a snapshot of the whole machine, is another matter: it has made the snapshots of the days in between itself,
+and nothing is said of them.
+
+Up to 0.3.13 nobody said it. If you have cloned or moved a machine with QuickRest, look once at the latest
+snapshots of its plans: they should have the files that you expect.
 
 ### A damaged repository
 

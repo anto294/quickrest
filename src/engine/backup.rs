@@ -12,10 +12,10 @@ use super::{
     Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CUTS, CancellationToken, Duration, EXIT_INCOMPLETE,
     EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, FileErrors, HOOK_TIMEOUT, MISSING_NAMED, OpError,
     OpResult, Operation, OwnedSemaphorePermit, PathBuf, Plan, QUEUED, RETENTION_WAITS, Redactor, Repo, SOURCE_QUICKREST,
-    SOURCE_RCLONE, SOURCE_RESTIC, SUCCESS, SUMMARY_KEYS, Shared, Stage, Target, Value, WARNING, config, config_mark,
-    download_progress, estimate_of_summary, history, json, lock, paths, pick, progress_of, recovery,
+    SOURCE_RCLONE, SOURCE_RESTIC, SUCCESS, Shared, Stage, Target, Value, WARNING, config, config_mark, download_progress,
+    estimate_of_summary, history, json, lock, paths, pick, progress_of, recovery,
 };
-use crate::ground::Stand;
+use crate::ground::{MadeUp, Stand};
 use crate::history::LACKS;
 use crate::restic::{FileError, is_full};
 
@@ -27,6 +27,16 @@ const SETS_KEPT: usize = 8;
 /// What look_at_sources gives: the folders that are there, those that are links with where they
 /// lead, and what they stand on, where that can be told.
 type Sources = (Vec<String>, Vec<(String, String)>, Option<Looked>);
+
+/// What a backup leaves out for no file of it is on a disk, in words; None when there is nothing of it.
+fn told_made_up(places: &[MadeUp]) -> Option<String> {
+    let named: Vec<&str> = places.iter().take(MISSING_NAMED).map(|place| place.path.as_str()).collect();
+    let more = match places.len().saturating_sub(MISSING_NAMED) {
+        0 => String::new(),
+        more => format!(" (and {more} more)"),
+    };
+    (!named.is_empty()).then(|| format!("Left out, made up by the system: {}{more}", named.join(", ")))
+}
 
 /// Why a backup is not whole, in words: the folders of the plan that were not there, and what could
 /// not be read.
@@ -170,6 +180,7 @@ impl Engine {
             if !gaps.is_empty() {
                 op.warn("containers_uncovered", &gaps.join("; "));
             }
+            self.tell_inside(op, &plan).await;
             if let Some(whom) = left {
                 let text = format!("Its retention and its copies are left to {whom}");
                 self.log(op, &text, SOURCE_QUICKREST);
@@ -208,6 +219,25 @@ impl Engine {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Say that the repository of a plan, or that of a copy, goes away with the container that QuickRest runs in
+    /// (ground::inside): the next update takes these backups too, and nobody would know.
+    async fn tell_inside(&self, op: &Operation, plan: &Plan) {
+        let Some(disks) = self.disks.get().cloned() else { return };
+        let config = self.store.config();
+        let of_it = config.repos.iter().filter(|repo| repo.plan == plan.id);
+        let places: Vec<String> = of_it
+            .map(|repo| repo.url.clone())
+            .filter(|url| url.starts_with('/'))
+            .collect();
+        let look = move || places.into_iter().filter(|place| disks.inside(place)).collect::<Vec<_>>();
+        let inside = tokio::task::spawn_blocking(look).await.unwrap_or_default();
+        if !inside.is_empty() {
+            let words = format!("Inside the container, to go away with it: {}", inside.join(", "));
+            self.log(op, &words, SOURCE_QUICKREST);
+            op.warn("repo_inside", &words);
+        }
     }
 
     /// What comes after a backup, and once more when another one, made meanwhile, left its own to this (Stage).
@@ -338,7 +368,9 @@ impl Engine {
                 let target = self.with_key_now(target, &repo.id);
                 self.start(op);
                 op.phase("backup");
-                self.backup_once(op, plan, repo, &target, copy, stands).await
+                let backed = self.backup_once(op, plan, repo, &target, copy, stands).await;
+                self.remember_made(op, plan, backed.is_ok()).await;
+                backed
             }
             .await;
             match attempt {
@@ -565,6 +597,11 @@ impl Engine {
             };
             self.log(op, &format!("Left out, {whose}: {}", held.path), SOURCE_QUICKREST);
         }
+        let made_up = self.made_up_in(plan.into()).await;
+        args.extend(made_up.iter().map(|place| format!("--exclude={}", place.pattern())));
+        if let Some(words) = told_made_up(&made_up) {
+            self.log(op, &words, SOURCE_QUICKREST);
+        }
         // The folders read from snapshots of their filesystems, taken now (not for a local copy).
         let taken = if plan.fs_snapshot && copy.is_none() {
             op.phase("snapshot");
@@ -591,7 +628,7 @@ impl Engine {
         let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
             Some("status") => op.progress(progress_of(data)),
             Some("error") => closed.extend(unread.add(self, op, "read", data).filter(had).map(|error| error.item)),
-            Some("summary") => op.summary(|summary| summary.extend(pick(data, SUMMARY_KEYS))),
+            Some("summary") => op.backed_up(data),
             _ => {}
         };
         let exit_code = match taken {
@@ -753,7 +790,7 @@ impl Engine {
             Some("error") => {
                 unread.add(self, op, "read", data);
             }
-            Some("summary") => op.summary(|summary| summary.extend(pick(data, SUMMARY_KEYS))),
+            Some("summary") => op.backed_up(data),
             _ => {}
         };
         let mut on_text = self.heard(op);
@@ -873,9 +910,12 @@ impl Engine {
                     // A repository that lets nothing go has every snapshot there was: those that the
                     // copy has forgotten would go there again each night, to be forgotten again. With one
                     // dated later than now the retention would keep that, and the one just made would not
-                    // be copied; it waits in the copy too.
+                    // be copied; it waits in the copy too. So it does with some that were not made here.
                     let chosen = forget && self.keeps_all(repo).is_some() && self.keeps_all(&replica).is_none();
-                    let args = if chosen && self.ahead(op, plan, repo, &source).await.is_none() {
+                    let args = if chosen
+                        && self.ahead(op, plan, repo, &source).await.is_none()
+                        && self.made_elsewhere(op, plan, &source).await.is_none()
+                    {
                         let kept = self.kept_by_retention(op, plan, &source).await?;
                         ["copy", "--"].map(str::to_string).into_iter().chain(kept).collect()
                     } else {

@@ -491,6 +491,236 @@ async fn looks_after_the_containers_of_a_plan() {
     assert!(!fake.socket.exists());
 }
 
+/// In a container where nothing was mounted for them, a repository and its copy go away with the next update: each
+/// backup says so. A restore there is refused, unless it was asked so.
+#[tokio::test]
+async fn what_stays_inside_the_container_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let mountinfo = paths.mountinfo.clone();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(crate::disks::Paths {
+        contained: true,
+        ..paths
+    })));
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let at = |name: &str| base.join(name).to_string_lossy().into_owned();
+    let mount = |mounts: &[(&str, &str, &str)]| std::fs::write(&mountinfo, mounted_now(mounts)).unwrap();
+    let place = engine.store.config().repo(&repo).unwrap().url.clone();
+    let (data, new) = (at("data"), at("restore"));
+    let given = [(data.as_str(), "ext4", "/dev/sda1"), (new.as_str(), "ext4", "/dev/sda1")];
+    let ran = async |kind: &str, plan: Option<&str>, params: Value| {
+        let told = run(&engine, kind, &repo, plan, params).await.with_log();
+        let text = |name: &str| told[name].as_str().unwrap_or_default().to_string();
+        (text("error_code"), text("error"), told["log"].to_string())
+    };
+    mount(&given);
+    let (code, error, log) = ran(BACKUP, Some(&plan), Value::Null).await;
+    let words = format!("Inside the container, to go away with it: {place}");
+    assert_eq!((code.as_str(), &error), ("repo_inside", &words), "{log}");
+    assert!(
+        log.contains(&words) && log.contains("Retention: "),
+        "its retention is applied: {log}"
+    );
+    // Mounted, and on a machine, it says nothing.
+    mount(&[given[0], given[1], (&place, "ext4", "/dev/sda1")]);
+    assert_eq!(ran(BACKUP, Some(&plan), Value::Null).await.0, "");
+    // Restored where nothing is mounted: out of sight, and gone with the container.
+    let back = json!({"snapshot": "latest", "paths": [at("data/docs")], "into": "new", "root": new, "name": "back"});
+    mount(&given[..1]);
+    let (code, error, _) = ran(RESTORE, None, back.clone()).await;
+    assert_eq!(
+        (code.as_str(), error),
+        ("restore_inside", format!("{new} is inside the container"))
+    );
+    assert!(!base.join("restore/back").exists(), "nothing is made");
+    let mut asked = back.clone();
+    asked["without_disk"] = json!(true);
+    let (code, _, log) = ran(RESTORE, None, asked).await;
+    assert!(
+        code.is_empty() && log.contains("is inside the container: written there all the same, as asked"),
+        "{log}"
+    );
+    let mut again = back;
+    again["name"] = json!("again");
+    mount(&given);
+    assert_eq!(ran(RESTORE, None, again).await.0, "");
+}
+
+/// A copy of the machine that goes on beside it backs up the same plan in the same repository, and in its copy: with files
+/// of long ago, or none, its snapshots would take the place of the good ones. The retention waits, in both, until
+/// they are deleted or somebody saves the plan; and nothing is said of what was there before the plan was.
+#[tokio::test]
+async fn a_copy_of_the_machine_takes_no_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let file = dir.path().join("data/docs/a.txt");
+    let place = PathBuf::from(engine.store.config().repo(&repo).unwrap().url.clone()).join("repo.json");
+    // Without those of the configuration, that QuickRest keeps there too.
+    let held = || {
+        let told: Value = serde_json::from_str(&std::fs::read_to_string(&place).unwrap()).unwrap();
+        let of_it = |one: &&Value| one["tags"].to_string().contains(&format!("qr-plan-{plan}"));
+        let hosts = told["snapshots"].as_array().unwrap().iter().filter(of_it);
+        hosts
+            .map(|one| one["hostname"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let backup = async |engine: &Arc<Engine>| {
+        let told = run(engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+        let text = |name: &str| told[name].as_str().unwrap_or_default().to_string();
+        (text("error_code"), text("error"), told["log"].to_string())
+    };
+    for _ in 0..3 {
+        assert_eq!(backup(&engine).await.0, "");
+    }
+    assert_eq!(held(), ["testhost", "testhost"], "as many as the retention keeps");
+    // The copy: its configuration and its keys, and a history of its own from now on.
+    let copy = tempfile::tempdir().unwrap();
+    for name in ["config.json", "secrets.json"] {
+        std::fs::copy(engine.store.dir().join(name), copy.path().join(name)).unwrap();
+    }
+    let store = crate::store::tests::store_with(copy.path(), engine.store.roots.clone());
+    let (restic, _) = fake_restic(copy.path());
+    let logs = LogBuffer::new(100, false);
+    let clone = Engine::new(
+        Arc::new(store),
+        Arc::new(restic),
+        logs,
+        "clone",
+        copy.path().join("tmp"),
+        false,
+    );
+    std::fs::write(&file, "older").unwrap();
+    assert_eq!(backup(&clone).await.0, "", "it has no snapshot of its own to compare with");
+    std::fs::write(&file, "hello").unwrap();
+    let good = held().iter().filter(|host| *host == "testhost").count();
+    for more in 1..=2 {
+        let (code, error, log) = backup(&engine).await;
+        assert_eq!(code, "made_elsewhere", "{log}");
+        assert!(
+            error.contains(" not made here, the last one on ") && error.ends_with(" by clone"),
+            "{error}"
+        );
+        assert!(
+            log.contains("Not made here: ") && log.contains("Retention not applied: "),
+            "{log}"
+        );
+        assert_eq!(held().iter().filter(|host| *host == "testhost").count(), good + more);
+        assert_eq!(backup(&clone).await.0, "made_elsewhere", "the copy is told too");
+    }
+    // Also when somebody asks for the retention.
+    let asked = run(&engine, FORGET, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(asked.error_code().as_deref(), Some("made_elsewhere"));
+    // Deleted, they are no more in the way.
+    let mut told: Value = serde_json::from_str(&std::fs::read_to_string(&place).unwrap()).unwrap();
+    let all = told["snapshots"].as_array().unwrap().clone();
+    let own: Vec<Value> = all.iter().filter(|one| one["hostname"] == "testhost").cloned().collect();
+    told["snapshots"] = json!(own);
+    std::fs::write(&place, told.to_string()).unwrap();
+    assert_eq!(backup(&engine).await.0, "");
+    assert_eq!(held().len(), 2);
+    // Or they stay, once somebody saves the plan: from then on one more is told again.
+    assert_eq!(backup(&clone).await.0, "made_elsewhere");
+    assert_eq!(backup(&engine).await.0, "made_elsewhere");
+    engine.accept_elsewhere(&plan).await;
+    assert_eq!(backup(&engine).await.0, "");
+    assert_eq!(held().len(), 2);
+    assert_eq!(backup(&clone).await.0, "made_elsewhere");
+    // Saved for something else, before the retention has seen it: nobody has said that it may stay.
+    engine.accept_elsewhere(&plan).await;
+    assert_eq!(backup(&engine).await.0, "made_elsewhere");
+}
+
+/// What a plan made here is its own, also when it does not know it by its ID, or has forgotten it: snapshots that were
+/// repaired, those made by another program and taken for the plan's, the one of a backup whose end was lost on the way,
+/// and all that was made since the day that the history, or the whole machine, is brought back to.
+#[tokio::test]
+async fn what_was_made_here_is_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let place = PathBuf::from(engine.store.config().repo(&repo).unwrap().url.clone()).join("repo.json");
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["retries"] = json!(0);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let of_it = |one: &Value| one["tags"].to_string().contains(&format!("qr-plan-{plan}"));
+    // Change the snapshots in the repository, as somebody does beside QuickRest; how many the plan has now.
+    let change = |how: &dyn Fn(&mut Vec<Value>)| {
+        let mut told: Value = serde_json::from_str(&std::fs::read_to_string(&place).unwrap()).unwrap();
+        how(told["snapshots"].as_array_mut().unwrap());
+        std::fs::write(&place, told.to_string()).unwrap();
+        told["snapshots"].as_array().unwrap().iter().filter(|one| of_it(one)).count()
+    };
+    let backup = async |engine: &Arc<Engine>| {
+        let told = run(engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+        told["error_code"].as_str().unwrap_or_default().to_string()
+    };
+    // Two are kept: none is lost, and none too many is there, when nobody else is thought of.
+    let goes_on = async |engine: &Arc<Engine>, what: &str| {
+        assert_eq!((backup(engine).await.as_str(), change(&|_| ())), ("", 2), "{what}");
+    };
+    for _ in 0..3 {
+        assert_eq!(backup(&engine).await, "");
+    }
+    // Repaired after it was pinned: another ID, and that of the pinned one, which nobody wrote down.
+    change(&|all| {
+        for one in all.iter_mut().filter(|one| of_it(one)) {
+            one["original"] = json!("b".repeat(64));
+            one["id"] = json!(crate::random::choice(b"0123456789abcdef", 64));
+        }
+    });
+    goes_on(&engine, "repaired").await;
+    // By a script that went on beside the plan.
+    change(&|all| {
+        let mut one = all.last().unwrap().clone();
+        one["id"] = json!(crate::random::choice(b"0123456789abcdef", 64));
+        one["time"] = json!(jiff::Timestamp::now().to_string());
+        one["tags"] = json!(["mine"]);
+        all.push(one);
+    });
+    let taken = run(&engine, ADOPT, &repo, None, Value::Null).await;
+    assert_eq!(taken.row().summary.unwrap()["adopted"], json!(1));
+    goes_on(&engine, "adopted").await;
+    // It is there, and the answer that said so was lost.
+    std::fs::write(dir.path().join("answer-lost"), "").unwrap();
+    assert_eq!(backup(&engine).await, "restic_failed");
+    std::fs::remove_file(dir.path().join("answer-lost")).unwrap();
+    assert_eq!(change(&|_| ()), 3);
+    goes_on(&engine, "the answer was lost").await;
+    // The history of an earlier hour is brought back.
+    let (old, history) = (dir.path().join("old.db"), Arc::clone(&engine.history));
+    let pause = || tokio::time::sleep(Duration::from_millis(400));
+    engine.ran_here().await;
+    history.copy_to(&old).unwrap();
+    pause().await;
+    for _ in 0..2 {
+        assert_eq!(backup(&engine).await, "");
+    }
+    pause().await;
+    history.restore_from(&old).unwrap();
+    engine.history_replaced().await;
+    goes_on(&engine, "an earlier history").await;
+    // And the whole machine, as a snapshot of its disk has it.
+    let machine = tempfile::tempdir().unwrap();
+    engine.ran_here().await;
+    for name in ["config.json", "secrets.json"] {
+        std::fs::copy(engine.store.dir().join(name), machine.path().join(name)).unwrap();
+    }
+    history.copy_to(&machine.path().join(crate::consts::HISTORY_DB)).unwrap();
+    pause().await;
+    for _ in 0..2 {
+        assert_eq!(backup(&engine).await, "");
+    }
+    pause().await;
+    let store = crate::store::tests::store_with(machine.path(), engine.store.roots.clone());
+    let (restic, _) = fake_restic(machine.path());
+    let (logs, tmp) = (LogBuffer::new(100, false), machine.path().join("tmp"));
+    let again = Engine::new(Arc::new(store), Arc::new(restic), logs, "testhost", tmp, false);
+    goes_on(&again, "the machine of an earlier hour").await;
+    // The other one goes on, and is somebody else from here on.
+    assert_eq!(backup(&engine).await, "made_elsewhere");
+    assert_eq!(backup(&again).await, "made_elsewhere");
+}
+
 /// The lines of a mountinfo: the root of the machine, and these (folder, kind, source).
 fn mounted_now(mounts: &[(&str, &str, &str)]) -> String {
     let line = |(folder, kind, source): &(&str, &str, &str)| format!("40 1 8:1 / {folder} rw - {kind} {source} rw\n");
@@ -670,9 +900,25 @@ async fn a_plan_left_without_files_is_told() {
         let told = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
         (told["error_code"].as_str().unwrap_or_default().to_string(), told)
     };
-    // One that never had any is as it is.
+    // One that never had any, as where a folder was mounted by a name with a slip: until it has, or somebody saves
+    // the plan so; with other folders it is told anew.
     std::fs::remove_file(&file).unwrap();
-    assert_eq!(backup().await.0, "");
+    for others in [false, true] {
+        for _ in 0..2 {
+            let (code, told) = backup().await;
+            assert_eq!((code.as_str(), &told["status"]), ("never_files", &json!(WARNING)), "{told}");
+            assert_eq!(told["error"], "there is no file to back up, and there never was one");
+        }
+        engine.accept_stands(&plan).await;
+        if others {
+            engine.other_files(&plan).await;
+        }
+        let expected = if others { "never_files" } else { "" };
+        for _ in 0..2 {
+            assert_eq!(backup().await.0, expected);
+        }
+        engine.other_files(&plan).await;
+    }
     std::fs::write(&file, "hello").unwrap();
     assert_eq!(backup().await.0, "");
     std::fs::remove_file(&file).unwrap();
@@ -846,7 +1092,7 @@ async fn a_backup_made_before_the_files_are_back_takes_no_place() {
     assert_eq!(backup().await.0, "");
     of_another_plan(Some(json!(["/srv/elsewhere"])));
     fill(0);
-    assert_eq!(backup().await.0, "");
+    assert_eq!(backup().await.0, "never_files");
 }
 
 /// Files, and a folder, that cannot be read: each is named in the log once, in words, and the first with
@@ -3149,6 +3395,11 @@ async fn a_backup_that_read_nothing_gives_way_to_a_restore() {
     // Another operation has the repository for itself.
     let held = engine.repo_lock(&repo).write_owned().await;
     let op = night().await;
+    // It has the files from here on; before, it would only come after the restore.
+    let files = Arc::clone(lock(&engine.files).entry(repo.clone()).or_default());
+    while files.try_write().is_ok() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let again = after(op, &copy, &from_copy).await;
     drop(held);
     assert_eq!(soon(&again).await.0, SUCCESS);
@@ -4668,26 +4919,37 @@ async fn plan_over_its_repository(dir: &std::path::Path) -> (Arc<Engine>, String
     (engine, plan, commands)
 }
 
-/// The first backup of a version that leaves out the plan's own repository, after one of a version that took it:
-/// there are far fewer files, and none is missing. Those that are missing are told all the same.
+/// The first backup of a version that leaves out the plan's own repository, and what the system makes up in its folder,
+/// after one of a version that took them: there are far fewer files, and none is missing. Those that are missing are
+/// told all the same.
 #[tokio::test]
 async fn a_backup_without_its_own_repository_lacks_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let (engine, plan, _) = plan_over_its_repository(dir.path()).await;
-    engine.set_disks(Arc::new(crate::disks::Watch::new(crate::disks::tests::paths_in(dir.path()))));
+    let (engine, plan, commands) = plan_over_its_repository(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
     let (docs, packs) = (dir.path().join("srv/docs"), dir.path().join("srv/backups/own/packs"));
+    let made_up = dir.path().join("srv/proc");
+    let line = format!("30 1 0:5 / {} rw - proc proc rw\n", made_up.display());
+    std::fs::write(&paths.mountinfo, line).unwrap();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
     std::fs::create_dir(&packs).unwrap();
+    std::fs::create_dir(&made_up).unwrap();
     let fill = |folder: &std::path::Path, files: std::ops::Range<usize>| {
         for n in files {
             std::fs::write(folder.join(format!("f{n}")), "x").unwrap();
         }
     };
     fill(&packs, 0..40);
+    fill(&made_up, 0..70);
     fill(&docs, 0..11);
     let backup = async || run(&engine, BACKUP, &plan, Some(&plan), Value::Null).await.with_log();
     let told = backup().await;
     assert_eq!(told["status"], SUCCESS, "{told}");
-    assert!(told["summary"]["total_files_processed"].as_u64().unwrap() > 50, "{told}");
+    assert!(told["summary"]["total_files_processed"].as_u64().unwrap() > 120, "{told}");
+    let said = format!("Left out, made up by the system: {}\"", made_up.display());
+    assert!(told["log"].to_string().contains(&said), "{told}");
+    let given = commands.lock().unwrap().join("\n");
+    assert!(given.contains(&format!(" --exclude={}/* ", made_up.display())), "{given}");
     // From here on it is left out, by a version that remembers what it finds: nothing is, as yet.
     std::fs::write(dir.path().join("leaves-out"), "").unwrap();
     let updated = || engine.history.delete_meta(&format!("stood:{plan}")).unwrap();
@@ -4708,6 +4970,78 @@ async fn a_backup_without_its_own_repository_lacks_nothing() {
     let told = backup().await;
     assert_eq!((&told["status"], &told["error"]), (&json!(SUCCESS), &Value::Null), "{told}");
     assert_eq!(told["summary"]["total_files_processed"], 12, "{told}");
+}
+
+/// A container that was given the folder of its repositories, and the home of who keeps it there, sees it twice: a
+/// plan of that home leaves its own repository out there too, or each backup would hold what the one before it wrote;
+/// and the files prepared for download. No restore goes over them, nor over QuickRest's own state.
+#[tokio::test]
+async fn a_repository_that_is_seen_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let home = at("data/docs");
+    let mounted = [
+        format!("30 1 8:1 /home/me/quickrest/config {} rw - ext4 /dev/sda1 rw\n", at("")),
+        format!("31 1 8:1 /home/me/quickrest/repos {} rw - ext4 /dev/sda1 rw\n", at("repos")),
+        format!("32 1 8:1 /home/me {home} rw - ext4 /dev/sda1 rw\n"),
+    ];
+    let paths = crate::disks::tests::paths_in(dir.path());
+    std::fs::write(&paths.mountinfo, mounted.concat()).unwrap();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    engine.set_archives(Arc::new(crate::archives::Archives::new(dir.path().join("downloads"))));
+    let told = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+    let again = format!("{home}/quickrest/repos/disk/main");
+    let log = told["log"].to_string();
+    assert!(
+        log.contains(&format!("Left out, the repository of this plan: {again}\"")),
+        "{told}"
+    );
+    let its = engine.store.config().plan(&plan).unwrap().clone();
+    let downloads = format!("{home}/quickrest/config/downloads");
+    let left_out = engine.downloads_in((&its).into()).await;
+    assert_eq!(left_out, std::slice::from_ref(&downloads));
+    let in_use = engine.in_use().await.unwrap();
+    let state = format!("{home}/quickrest/config/secrets.json");
+    for one in [
+        again,
+        at("repos/disk/main"),
+        downloads,
+        at("downloads"),
+        state,
+        at("secrets.json"),
+    ] {
+        assert!(in_use.contains(&one), "{one}: {in_use:?}");
+    }
+}
+
+/// What the system makes up in the folders of a plan is told by the names that they have there, the outer ones first;
+/// what the plan leaves out by itself is not told.
+#[tokio::test]
+async fn what_the_system_makes_up_in_a_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _, plan) = setup(dir.path()).await;
+    let docs = dir.path().join("data/docs").to_string_lossy().into_owned();
+    let link = dir.path().join("data/link").to_string_lossy().into_owned();
+    std::os::unix::fs::symlink(&docs, &link).unwrap();
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let line = |(place, kind): (&str, &str)| format!("30 1 0:5 / {docs}/{place} rw - {kind} {kind} rw\n");
+    let mounted = [
+        ("a/b/proc", "proc"),
+        ("sys", "sysfs"),
+        ("skip/proc", "proc"),
+        ("run", "tmpfs"),
+    ];
+    std::fs::write(&paths.mountinfo, mounted.map(line).concat()).unwrap();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    let mut plan = engine.store.config().plan(&plan).unwrap().clone();
+    plan.excludes = vec![format!("{link}/skip")];
+    plan.paths = vec![link.clone()];
+    let found = engine.made_up_in((&plan).into()).await;
+    let found: Vec<String> = found.into_iter().map(|place| place.path).collect();
+    assert_eq!(found, [format!("{link}/sys"), format!("{link}/a/b/proc")]);
+    plan.source = "elsewhere".into();
+    assert!(engine.made_up_in((&plan).into()).await.is_empty());
 }
 
 /// A plan of a folder that holds its own repository leaves it out, and no restore goes over it: not even

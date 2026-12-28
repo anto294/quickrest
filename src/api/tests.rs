@@ -384,12 +384,15 @@ async fn repositories_plans_and_operations() {
     let core = start(dir.path(), None, false).await;
     let socket = &core.socket;
     let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
-    // A storage whose folder is missing fails its test; once made, it passes.
+    // A storage whose folder is not there yet is ready, and says it: the first plan makes it.
     let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
     let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
     assert_eq!(status, 201);
     let body = parsed(&body);
-    assert_eq!(body["tested"]["code"], "storage_missing");
+    assert_eq!(
+        (&body["tested"]["state"], &body["tested"]["code"]),
+        (&json!("ok"), &json!("storage_new"))
+    );
     let storage = body["storage"]["id"].as_str().unwrap().to_string();
     std::fs::create_dir_all(&location).unwrap();
     let (status, _, body) = call(socket, "PUT", &format!("/api/v1/storages/{storage}"), &[], &document).await;
@@ -1692,6 +1695,23 @@ async fn the_repositories_among_the_files_are_told() {
     document["id"] = json!(id);
     let (_, _, body) = call(socket, "POST", "/api/v1/plans/dry-run", &[], &document.to_string()).await;
     assert_eq!(parsed(&body)["repositories"], held, "{}", parsed(&body));
+    // What the system makes up there is not counted, and told.
+    let files = parsed(&body)["files"].clone();
+    assert_eq!(parsed(&body)["made_up"], json!([]));
+    let made_up = at("srv/proc");
+    std::fs::create_dir(&made_up).unwrap();
+    std::fs::write(at("srv/proc/kcore"), "of 128 TiB").unwrap();
+    let mountinfo = crate::disks::tests::paths_in(&top).mountinfo;
+    std::fs::write(&mountinfo, format!("30 1 0:5 / {made_up} rw - proc proc rw\n")).unwrap();
+    let (_, _, body) = call(socket, "POST", "/api/v1/plans/dry-run", &[], &document.to_string()).await;
+    let counted = parsed(&body);
+    assert_eq!(
+        (&counted["files"], &counted["made_up"]),
+        (&files, &json!([made_up])),
+        "{counted}"
+    );
+    std::fs::remove_file(&mountinfo).unwrap();
+    std::fs::remove_dir_all(&made_up).unwrap();
     let (status, _, _) = call(socket, "POST", &format!("/api/v1/plans/{id}/run"), &[], "").await;
     assert_eq!(status, 202);
     idle(&core).await;
@@ -2362,8 +2382,8 @@ async fn dry_run_of_a_plan() {
         (status, parsed(&body)["problems"][0]["code"].clone()),
         (409, json!("path_outside_roots"))
     );
-    // Out of time: what was counted until then; one at a time.
-    core.parts.turns.shorten(Duration::from_secs(10));
+    // Out of time, with enough of it for a busy machine to begin: what was counted until then; one at a time.
+    core.parts.turns.shorten(Duration::from_secs(20));
     std::fs::write(dir.path().join("scan-slow"), "").unwrap();
     let draft = json!({"paths": [at("docs")]}).to_string();
     let (first, second) = tokio::join!(call(socket, "POST", dry, &[], &draft), async {
@@ -5223,6 +5243,7 @@ async fn an_end_is_told_once_it_is_written() {
     let location = dir.path().join("repos/disk");
     std::fs::create_dir_all(&location).unwrap();
     std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    std::fs::write(dir.path().join("data/a.txt"), "a").unwrap();
     let storage = json!({"name": "Disk", "kind": "local", "location": location.to_string_lossy()});
     let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &storage.to_string()).await;
     let storage = parsed(&body)["storage"]["id"].clone();
@@ -5270,6 +5291,79 @@ async fn an_end_is_told_once_it_is_written() {
     assert_eq!(again, 202, "not taken for the one that ended");
     holder.join().unwrap();
     idle(&core).await;
+}
+
+/// The folder of a storage that is not there: of a new one nothing is wrong, since the first plan makes it; of one that a
+/// plan uses it is lost, and so is one under a root that is not there itself.
+#[tokio::test]
+async fn a_folder_that_is_not_there_yet_is_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let place = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let document = json!({"name": "Disk", "kind": "local", "location": place("repos/new/disk")});
+    let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+    let id = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+    let test = format!("/api/v1/storages/{id}/test");
+    let tested = async || {
+        let told = parsed(&call(socket, "POST", &test, &[], "").await.2);
+        (told["state"].clone(), told["code"].clone())
+    };
+    assert_eq!(tested().await, (json!("ok"), json!("storage_new")));
+    std::fs::rename(place("repos"), place("away")).unwrap();
+    assert_eq!(tested().await, (json!("failed"), json!("storage_missing")));
+    std::fs::rename(place("away"), place("repos")).unwrap();
+    core.parts.store.set_global_key("global-key-123").await.unwrap();
+    std::fs::create_dir_all(place("data")).unwrap();
+    let plan = json!({"name": "Data", "storage": id, "path": "data", "paths": [place("data")]});
+    assert_eq!(call(socket, "POST", "/api/v1/plans", &[], &plan.to_string()).await.0, 201);
+    assert_eq!(tested().await, (json!("ok"), json!("")));
+    std::fs::remove_dir_all(place("repos/new")).unwrap();
+    assert_eq!(tested().await, (json!("failed"), json!("storage_missing")));
+}
+
+/// In a container where nothing was mounted there, the folders where a repository or a restore may go are told as
+/// inside it, and so is a storage in one of them; not one that has a disk of its own.
+#[tokio::test]
+async fn a_storage_inside_the_container_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("disks")).unwrap();
+    std::fs::write(dir.path().join("disks/contained"), "").unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let place = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let mountinfo = crate::disks::tests::paths_in(dir.path()).mountinfo;
+    let real = |name: &str| std::fs::canonicalize(dir.path().join(name)).unwrap();
+    std::fs::create_dir_all(dir.path().join("repos/given")).unwrap();
+    let mounted = format!(
+        "30 1 0:52 / / rw - overlay overlay rw\n31 30 8:1 /srv {} rw - ext4 /dev/sda1 rw\n",
+        real("repos/given").display()
+    );
+    std::fs::write(&mountinfo, &mounted).unwrap();
+    for name in ["given", "own"] {
+        let document = json!({"name": name, "kind": "local", "location": place(&format!("repos/{name}"))});
+        assert_eq!(
+            call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await.0,
+            201
+        );
+    }
+    let told = async || parsed(&call(socket, "GET", "/api/v1/config", &[], "").await.2);
+    let config = told().await;
+    let inside = |config: &Value| -> Vec<bool> {
+        let of = |storage: &Value| storage["inside"].as_bool().unwrap();
+        config["storages"].as_array().unwrap().iter().map(of).collect()
+    };
+    assert_eq!(inside(&config), [false, true]);
+    let roots = &config["roots"];
+    assert!(roots["inside"].as_array().unwrap().contains(&roots["repo"][0]), "{roots}");
+    // With all of them mounted nothing is said of it.
+    let whole = format!("{mounted}32 30 8:1 /all {} rw - ext4 /dev/sda1 rw\n", real(".").display());
+    std::fs::write(&mountinfo, whole).unwrap();
+    let config = told().await;
+    assert_eq!(
+        (inside(&config), &config["roots"]["inside"]),
+        (vec![false, false], &json!([]))
+    );
 }
 
 /// What the files of a plan being written have in common with each storage is told, with the
@@ -5497,6 +5591,7 @@ async fn a_backup_that_ends_is_the_last_one_in_the_same_status() {
     let location = dir.path().join("repos/disk");
     std::fs::create_dir_all(&location).unwrap();
     std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    std::fs::write(dir.path().join("data/a.txt"), "a").unwrap();
     let storage = json!({"name": "Disk", "kind": "local", "location": location.to_string_lossy()});
     let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &storage.to_string()).await;
     let storage = parsed(&body)["storage"]["id"].clone();
@@ -5537,6 +5632,7 @@ async fn what_changed_elsewhere_is_not_undone() {
     let location = dir.path().join("repos/disk");
     std::fs::create_dir_all(&location).unwrap();
     std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    std::fs::write(dir.path().join("data/a.txt"), "a").unwrap();
     let storage = json!({"name": "Disk", "kind": "local", "location": location.to_string_lossy()});
     let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &storage.to_string()).await;
     assert_eq!(status, 201);

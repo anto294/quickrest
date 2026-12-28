@@ -32,7 +32,8 @@ The first page. From top to bottom:
   once a week has been measured.
 - **Storages**, each with how fast it grows and the room it has, and **Latest events**.
 
-The dashboard shows the server's time zone ("Server time · Europe/Rome").
+The dashboard shows the server's time zone ("Server time · Europe/Rome"), or, in a browser of another one, that
+the times are yours ([more](schedules-and-retention.md#time-zone)).
 
 ## Activity
 

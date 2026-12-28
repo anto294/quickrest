@@ -5,6 +5,8 @@
 //! when it changes. A local time skipped when daylight saving time starts has no timestamp; one
 //! that happens twice when it ends is the earlier.
 
+use std::sync::OnceLock;
+
 use jiff::civil::{Date, DateTime};
 use jiff::tz::{AmbiguousOffset, TimeZone};
 use jiff::{Timestamp, ZonedDateTime};
@@ -35,9 +37,41 @@ pub fn younger(at: f64, now: f64, span: f64) -> bool {
 // ---------------------------
 //   zone
 // ---------------------------
+/// The zone of TZ, when it was not written as the library reads it.
+static GIVEN: OnceLock<TimeZone> = OnceLock::new();
+
 /// The host's time zone (UTC when none can be read).
 pub fn zone() -> TimeZone {
-    TimeZone::system()
+    GIVEN.get().cloned().unwrap_or_else(TimeZone::system)
+}
+
+// ---------------------------
+//   settle
+// ---------------------------
+/// Take the time zone from TZ as the environment was read (environment.rs), where the library finds quotes around it.
+pub fn settle(given: &str) {
+    if std::env::var("TZ").is_ok_and(|raw| raw != given) {
+        let name = given.trim_start_matches(':');
+        if let Ok(zone) = TimeZone::get(name).or_else(|_| TimeZone::posix(name)) {
+            let _ = GIVEN.set(zone);
+        }
+    }
+}
+
+// ---------------------------
+//   known
+// ---------------------------
+/// Whether the host's time zone is one that the system knows: else it is UTC for want of it.
+pub fn known() -> bool {
+    !zone().is_unknown()
+}
+
+// ---------------------------
+//   names
+// ---------------------------
+/// The names of the time zones that the system knows.
+pub fn names() -> Vec<String> {
+    jiff::tz::db().available().map(|name| name.to_string()).collect()
 }
 
 // ---------------------------
@@ -61,7 +95,7 @@ pub fn local_in(zone: &TimeZone, at: i64) -> Option<ZonedDateTime> {
 // ---------------------------
 /// Now, in the host's time zone.
 pub fn now() -> ZonedDateTime {
-    ZonedDateTime::now()
+    Timestamp::now().to_zoned_datetime(zone())
 }
 
 // ---------------------------

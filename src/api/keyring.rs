@@ -11,7 +11,7 @@ use crate::engine::ahead::newest_first;
 use crate::recovery::{Keys, KitStorage, RepoKeys};
 use crate::store::KeyMissing;
 
-use super::storages::test_storage_now;
+use super::storages::{IS_NEW, test_storage_now};
 use super::{
     App, Arc, Bytes, CONFIG_TAG, CancellationToken, DUMP, Duration, EXIT_OK, IntoResponse, Json, KEY_ANSWER, KeyChangeError,
     Parts, Path, Response, ResticError, SOURCE_AUDIT, SOURCE_RESTIC, State, StatusCode, StoreError, Target, Value, blocking,
@@ -617,6 +617,8 @@ async fn why_not(parts: &Arc<Parts>, storage: &Storage, until: Instant) -> Optio
         (Value::String(waiting), _) => waiting,
         // The kit does not say that a storage refuses deletions: nothing is deleted here.
         (_, "append_only_unmarked") => "",
+        // Where a repository should be, a folder that is not there is not one to make.
+        (_, IS_NEW) => "storage_missing",
         (_, code) => code,
     };
     if code.is_empty() {

@@ -551,7 +551,8 @@ function daysCard(board) {
 function nextCard() {
   const span = 86400;
   const body = el("div", { class: "stack" }, loading(4));
-  const node = card(t("dashboard.next_title"), el("span", { class: "muted small", text: t("dashboard.zone", { zone: zoneText() }) }), body);
+  const [zone, mine] = [zoneText(), otherZone()];
+  const node = card(t("dashboard.next_title"), el("span", { class: "muted small", text: mine ? t("dashboard.zone_other", { mine, zone }) : t("dashboard.zone", { zone }) }), body);
   (async () => {
     const from = Math.floor(Date.now() / 1000);
     const answer = await api("GET", `/api/v1/calendar?from=${from}&to=${from + span}`);

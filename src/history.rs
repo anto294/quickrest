@@ -654,6 +654,17 @@ impl History {
             .query_row(sql, params![kind, plan, SUCCESS, WARNING, time], |row| row.get(0))
     }
 
+    /// From when to when each backup of a plan ran of which nobody can say what it made, for it did not end well or was
+    /// tried again; of those that ended after a time.
+    pub fn unsure_backups(&self, plan: &str, since: f64) -> rusqlite::Result<Vec<(f64, f64)>> {
+        let sql = "SELECT started, ended FROM operations WHERE kind = 'backup' AND plan = ?1 AND ended > ?2
+                   AND started IS NOT NULL AND (attempt > 1 OR status NOT IN (?3, ?4))";
+        let db = self.db();
+        let mut statement = db.prepare(sql)?;
+        let rows = statement.query_map(params![plan, since, SUCCESS, WARNING], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    }
+
     /// The newest good backup of a plan (GOOD).
     pub fn last_good(&self, kind: &str, plan: &str) -> rusqlite::Result<Option<Record>> {
         let sql =

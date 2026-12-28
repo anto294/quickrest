@@ -326,6 +326,8 @@ test("the first date of a chart is under its first bar, and the last one under t
 
 test("a notice keeps a long setting inside its box", async ({ page }) => {
   // A server where a restore over files is closed, but for a folder with a long name.
+  let kind = "package";
+  await answerWith(page, "/api/v1/status", (status) => (status.update.kind = kind));
   await answerWith(page, "/api/v1/config", (config) => {
     config.roots.inplace = [LONG_ROOT];
   });
@@ -340,7 +342,17 @@ test("a notice keeps a long setting inside its box", async ({ page }) => {
     await expect(snapshot.locator(".path-crumbs button")).toHaveCount(depth + 2);
   }
   await snapshot.getByRole("radio", { name: "Where they were" }).click();
-  await expect(snapshot.locator(".banner")).toContainText(`RESTORE_INPLACE_ROOTS=${LONG_ROOT}`);
+  const notice = snapshot.locator(".banner");
+  await expect(notice).toContainText(`RESTORE_INPLACE_ROOTS=${LONG_ROOT}`);
+  await expect(notice).toContainText("/etc/quickrest/env");
+  expect(await overflows(page)).toEqual([]);
+  // In a container the folders are read only as well, as its compose file has them.
+  kind = "docker";
+  await page.evaluate(() => refresh());
+  await snapshot.getByRole("radio", { name: "A new folder" }).click();
+  await snapshot.getByRole("radio", { name: "Where they were" }).click();
+  await expect(notice).toContainText("take :ro away from the volumes that hold them");
+  await expect(notice).toContainText(`RESTORE_INPLACE_ROOTS=${LONG_ROOT}`);
   expect(await overflows(page)).toEqual([]);
 });
 
@@ -1944,6 +1956,46 @@ test.describe("half past midnight in Rome, still the day before in UTC", () => {
     await page.goto("/#/report");
     const [list] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Export CSV" }).click()]);
     expect(list.suggestedFilename()).toMatch(/^quickrest-report-\d+d-2026-03-10\.csv$/);
+  });
+});
+
+test.describe("in Rome, with a server that keeps the time of another place", () => {
+  test.use({ timezoneId: "Europe/Rome" });
+
+  test("the times of the page say whose they are", async ({ page }) => {
+    let zone = { name: null, offset: "+00:00" };
+    let kind = "docker";
+    await answerWith(page, "/api/v1/status", (status) => Object.assign(status, { zone, update: { ...status.update, kind } }));
+    await page.route("**/api/v1/calendar?*", (route) => route.fulfill({ json: { runs: [{ at: Math.floor(Date.now() / 1000) + 3600, kind: "backup" }] } }));
+    await logIn(page);
+    const next = page.locator(".card", { hasText: "Next 24 hours" });
+    await expect(next).toContainText(/Your time · Europe\/Rome \(UTC\+0[12]:00\)\. The server is at UTC\+00:00/);
+    expect(await overflows(page)).toEqual([]);
+    const inEditor = async () => {
+      await page.goto("/#/plans/new");
+      await openPart(page.locator("#view"), "When");
+    };
+    const note = page.locator(".schedule-preview").first();
+    await inEditor();
+    await expect(note).toContainText(/The hour goes by the server's time, UTC\+00:00\. The runs above are in yours, Europe\/Rome \(UTC\+0[12]:00\)\./);
+    await expect(note).toContainText("set TZ=Europe/Rome in the environment of the container.");
+    expect(await overflows(page)).toEqual([]);
+    await openPlan(page);
+    await expect(page.locator("#view")).toContainText("· the schedule goes by UTC+00:00");
+    // Not in a container it is the time of the machine; and with the same one there is nothing to explain.
+    kind = "package";
+    await page.evaluate(() => refresh());
+    await page.goto("/#/");
+    await inEditor();
+    await expect(note).toContainText("The runs above are in yours");
+    await expect(note).not.toContainText("TZ=");
+    zone = { name: "Europe/Rome", offset: await page.evaluate(() => offsetHere()) };
+    await page.evaluate(() => refresh());
+    await page.goto("/#/");
+    await expect(next).toContainText("Server time · Europe/Rome (UTC+0");
+    await inEditor();
+    await expect(note).toContainText("Server time · Europe/Rome (UTC+0");
+    await expect(note).not.toContainText("in yours");
   });
 });
 
@@ -3755,6 +3807,269 @@ test("notifications that do not get through are said on the dashboard", async ({
   await expect(said.getByRole("button", { name: "Open the settings" })).toHaveCount(0);
 });
 
+test("what is inside the container is said: the configuration, a storage, the files of a restore", async ({ page }) => {
+  // As the service tells it in a container that was given nothing of the machine.
+  await answerWith(page, "/api/v1/status", (status) => (status.checks = [{ code: "config_inside", params: { folder: "/config" } }]));
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.roots.inside = [...config.roots.repo, ...config.roots.restore];
+    config.storages[0].inside = true;
+  });
+  await logIn(page);
+  await expect(page.locator("#banners .banner", { hasText: "inside the container and goes away with it" })).toContainText("give /config a folder of the machine");
+  expect(await overflows(page)).toEqual([]);
+  // Beside the storage, in the form of a new one before it is chosen, and where a plan chooses it.
+  await page.goto("/#/storages");
+  const said = "what is backed up there is inside the container, and goes away with it at the next update of the image.";
+  await expect(page.locator(".card.storage").first().locator(".warning")).toContainText(said);
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".card.storage .warning")).toEqual([]);
+  await page.goto("/#/storages/new");
+  await page.getByRole("button", { name: /^Local folder/ }).click();
+  await expect(page.locator(".banner", { hasText: said })).toBeVisible();
+  await page.goto("/#/plans/new");
+  await page.getByLabel("What to back up").fill("/srv/docs");
+  await openPart(page.locator("#view"), "Where");
+  const badge = page.locator(".storage-option .badge.bad").first();
+  await expect(badge).toHaveText("inside the container");
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".storage-option .badge.bad")).toEqual([]);
+
+  // A restore there: refused, and written all the same by who says so.
+  const refused = { error: "restore_inside", problems: [{ field: "", code: "restore_inside", params: { text: "/restore is inside the container" } }] };
+  const seen = { add: 1, replace: 0, delete: 0, same: 0, bytes: 20, free: 5e9, changes: [], truncated: false, partial: false, spared: [] };
+  await page.route("**/api/v1/repos/*/restore**", (route) => (route.request().postDataJSON().without_disk
+    ? route.fulfill({ json: seen }) : route.fulfill({ status: 409, json: refused })));
+  await leaveHalfWritten(page, "/#/plans");
+  await openPlan(page);
+  const { id } = (await (await page.request.get("/api/v1/config")).json()).plans.find((plan) => plan.name === "Documents");
+  const [newest] = await (await page.request.get(`/api/v1/repos/${id}/snapshots`)).json();
+  await page.evaluate(([plan, snapshot, at]) => browseSnapshot(plan, planOf(plan), snapshot, at), [id, newest, path.join(root, "data", "docs")]);
+  const box = page.getByRole("dialog").locator(".restore-box");
+  await box.getByRole("radio", { name: "A new folder" }).click();
+  await box.getByRole("button", { name: "Restore", exact: true }).click();
+  await expect(box.locator(".banner")).toContainText("out of sight from the machine");
+  await box.getByRole("button", { name: "Write there all the same" }).click();
+  await expect(box.locator(".banner")).toHaveText("The files stay inside the container: copy them out of it before it is made again.");
+  expect(await overflows(page)).toEqual([]);
+});
+
+test("a folder with a long name stays inside its dialog, in the path over its files and in the words of a restore", async ({ page }) => {
+  // One word of it is wider than a phone, and has no place where to break.
+  const folder = `/srv/${"a_folder_with_a_long_name_".repeat(4)}/inside`;
+  await page.route("**/api/v1/repos/*/ls?**", (route) => route.fulfill({ json: { entries: [{ name: "note.txt", path: `${folder}/note.txt`, type: "file", size: 5 }], truncated: false } }));
+  await logIn(page);
+  await openPlan(page);
+  await page.evaluate((at) => {
+    const plan = STATE.config.plans.find((one) => one.name === "Documents");
+    return browseSnapshot(plan.id, plan, { id: "a".repeat(64), short_id: "aaaaaaaa", time: new Date().toISOString() }, at);
+  }, folder);
+  await expect(page.getByRole("dialog").locator(".toggle-text small")).toContainText(folder);
+  expect(await overflows(page)).toEqual([]);
+});
+
+test("what is written while the page is still being drawn stays, when it was to be drawn once more", async ({ page }) => {
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  await expect(page.getByLabel("What to back up")).toBeVisible();
+  // As on a slow network: something changed elsewhere, the page is asked for again before it was all there.
+  const kept = await page.evaluate(async () => {
+    const field = () => [...document.querySelectorAll("#view textarea")].find((node) => node.labels.length && node.labels[0].textContent === "What to back up");
+    const both = [render(), render()];
+    field().value = "/srv/docs";
+    field().dispatchEvent(new Event("input", { bubbles: true }));
+    await Promise.all(both);
+    return field().value;
+  });
+  expect(kept).toBe("/srv/docs");
+  // With nothing written, and on another page, it is drawn as it is then.
+  await page.goto("/#/");
+  await page.locator("#dialog").getByRole("button", { name: "Discard" }).click();
+  await expect(page.locator("#title")).toHaveText("Dashboard");
+  const again = await page.evaluate(async () => {
+    const both = [render(), render()];
+    const before = drawn;
+    await Promise.all(both);
+    return drawn - before;
+  });
+  expect(again).toBe(1);
+});
+
+test("a folder that may not be backed up, or have backups in it, comes with the line that allows it", async ({ page }) => {
+  let kind = "package";
+  await answerWith(page, "/api/v1/status", (status) => (status.update.kind = kind));
+  await answerWith(page, "/api/v1/config", (config) => (config.roots = { ...config.roots, backup: ["/etc", "/srv"], repo: ["/srv/repos"] }));
+  await logIn(page);
+  const line = page.locator(".source-how pre");
+  const inPlan = async (folders) => {
+    await page.goto("/#/plans/new");
+    await page.getByLabel("What to back up").fill(folders);
+  };
+  await inPlan("/srv/docs\n/mnt/photos/\n/etcetera");
+  await expect(line).toHaveText("BACKUP_ROOTS=/etc:/srv:/mnt/photos:/etcetera");
+  await expect(page.locator(".source-how")).toContainText("This server may not back up /mnt/photos, /etcetera.");
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".source-how")).toEqual([]);
+  // All of the machine, that holds the others.
+  await page.getByLabel("What to back up").fill("/");
+  await expect(line).toHaveText("BACKUP_ROOTS=/");
+  // Nothing of it once every folder is one that may.
+  await page.getByLabel("What to back up").fill("/srv/docs");
+  await expect(line).toHaveCount(0);
+  const inStorage = async () => {
+    await page.goto("/#/storages/new");
+    await page.locator("#dialog").getByRole("button", { name: "Discard" }).click();
+    const panel = page.locator("#panel");
+    await panel.getByRole("button", { name: /^Local folder/ }).click();
+    await panel.getByLabel("Name", { exact: true }).fill("NAS");
+    await panel.getByLabel("Folder", { exact: true }).fill("/mnt/nas/backups");
+    await panel.getByRole("button", { name: "Save and test" }).click();
+    await expect(panel.locator(".field-error", { hasText: "Outside REPO_ROOTS." })).toBeVisible();
+    return panel;
+  };
+  const panel = await inStorage();
+  await expect(line).toHaveText("REPO_ROOTS=/srv/repos:/mnt/nas/backups");
+  expect(await overflows(page)).toEqual([]);
+  // In a container the folder is not there at all: it is to be given to it.
+  await panel.getByRole("button", { name: "Cancel" }).click();
+  await page.locator("#dialog").getByRole("button", { name: "Discard" }).click();
+  kind = "docker";
+  await page.evaluate(() => refresh());
+  await inPlan("/mnt/photos");
+  await expect(line).toHaveText("- /mnt/photos:/source/mnt/photos:ro");
+  await expect(page.locator(".source-how")).toContainText("and write /source/mnt/photos here.");
+  await page.getByLabel("What to back up").fill("/");
+  await expect(line).toHaveText("- /:/source:ro");
+  await expect(page.locator(".source-how")).toContainText("and write /source here.");
+  await inStorage();
+  await expect(line).toHaveText("- /mnt/nas/backups:/repositories/backups");
+});
+
+test("in a container a plan starts from the folders that it was given", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.roots = { ...config.roots, backup: ["/source"], usual: { "/etc": "/source/etc", "/home": "/source/home" } };
+  });
+  await page.route("**/api/v1/plans/dry-run", (route) => route.fulfill({ status: 409, json: { error: "dry_run_unavailable" } }));
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const start = page.getByRole("group", { name: "Start from" });
+  const [folders, name] = [page.getByLabel("What to back up"), page.locator('[data-field="name"] input')];
+  await start.getByRole("button", { name: "Home folders" }).click();
+  await expect(folders).toHaveValue("/source/home");
+  await expect(name).toHaveValue("Home folders");
+  // Of the two folders of a template it has one.
+  await start.getByRole("button", { name: "Server settings" }).click();
+  await expect(folders).toHaveValue("/source/home\n/source/etc");
+  await start.getByRole("button", { name: "Home folders" }).click();
+  await expect(folders).toHaveValue("/source/etc");
+  await expect(name).toHaveValue("Server settings");
+  await start.getByRole("button", { name: "Services and apps" }).click({ force: true });
+  await expect(page.locator("#view")).toContainText("Services and apps: This container was not given /srv, /opt: they go among its volumes, as /srv:/source/srv:ro.");
+  await expect(folders).toHaveValue("/source/etc");
+  expect(await overflows(page)).toEqual([]);
+  await folders.fill("/source");
+  await expect(name).toHaveValue("Everything");
+  // One written as the machine calls it: the container has it already, under its own path.
+  await folders.fill("/home/ann/photos/\n/source/etc\n/home\n/homes");
+  const notice = page.locator(".banner", { hasText: "QuickRest runs in a container, which has /home/ann/photos, /home at /source/home/ann/photos, /source/home." });
+  await expect(notice).toBeVisible();
+  await expect(page.locator(".source-how pre")).toHaveText(/\/homes$/);
+  expect(await overflows(page)).toEqual([]);
+  await notice.getByRole("button", { name: "Write it so" }).click();
+  await expect(folders).toHaveValue("/source/home/ann/photos\n/source/etc\n/source/home\n/homes");
+  await expect(notice).toHaveCount(0);
+});
+
+test("a storage in a folder that is not there yet is ready, and says who makes it", async ({ page }) => {
+  await logIn(page);
+  await page.goto("/#/storages/new");
+  const panel = page.locator("#panel");
+  await panel.getByRole("button", { name: /^Local folder/ }).click();
+  await panel.getByLabel("Name", { exact: true }).fill("Not there yet");
+  await panel.getByLabel("Folder", { exact: true }).fill(path.join(root, "repos", `new-${Date.now()}`, "deeper"));
+  await panel.getByRole("button", { name: "Save and test" }).click();
+  await expect(panel.locator(".banner")).toHaveText("Ready: the folder is not there yet, and the first plan makes it. If it is to be on another disk or on a share, mount that first.");
+  await expect(panel.locator(".banner.info")).toBeVisible();
+  await expect(panel.getByRole("button", { name: "New plan on it" })).toBeVisible();
+  // There is nothing to look at in it.
+  await expect(panel.getByRole("button", { name: "Browse the storage" })).toHaveCount(0);
+  expect(await overflows(page)).toEqual([]);
+  await panel.getByRole("button", { name: "Done" }).click();
+  const card = page.locator(".card.storage", { hasText: "Not there yet" });
+  await expect(card.locator(".tested-chip")).toHaveText("Works");
+  await card.getByRole("button", { name: "Delete" }).click();
+  await page.locator("#dialog").getByRole("button", { name: "Delete" }).click();
+  await expect(card).toHaveCount(0);
+});
+
+test("a snapshot that another machine made of the same plan says so in the list", async ({ page }) => {
+  let others = 1;
+  await answerWith(page, "/api/v1/repos/*/snapshots?*", (answer) => {
+    const [one] = answer.snapshots;
+    const more = Array.from({ length: others }, (_, i) => ({ ...one, id: `${i}`.padStart(64, "e"), short_id: `${i}`.padStart(8, "e"), elsewhere: true, pinned: i === 3 }));
+    answer.snapshots = [{ ...one, id: "f".repeat(64), short_id: "ffffffff" }, ...more, one];
+  });
+  await answerWith(page, "/api/v1/status", (status) => {
+    for (const plan of status.plans) if (plan.last && others) Object.assign(plan.last, { status: "warning", error_code: "made_elsewhere", error: "1 of the snapshots since 2026-12-28 02:00 was not made here, the last one on 2026-12-28 02:00 by a-server-with-a-long-name" });
+  });
+  await logIn(page);
+  await openPlan(page);
+  const mark = page.locator("tr").filter({ has: page.locator(".state", { hasText: "Not made here" }) });
+  await expect(mark).toHaveCount(1);
+  await expect(mark).toContainText("eeeeeee0");
+  // Whole on a phone too, where the row is a card.
+  const [row, badge] = [await mark.boundingBox(), await mark.locator(".state", { hasText: "Not made here" }).boundingBox()];
+  expect(badge.x + badge.width).toBeLessThanOrEqual(row.x + row.width);
+  await expect(page.locator("#view").getByText("Backed up, but another QuickRest backs up this plan too, in the same place")).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, "tr .state")).toEqual([]);
+  // A copy that went on for a month: all of its own are chosen at once, those of other pages too, but for a pinned one.
+  const notice = page.locator("#view .banner", { hasText: "made by another QuickRest with this plan" });
+  await notice.getByRole("button", { name: "Choose it" }).click();
+  await expect(page.locator(".chosen-actions")).toContainText("1 chosen");
+  others = 31;
+  await page.reload();
+  await expect(notice).toContainText("31 snapshots here were made by another QuickRest with this plan, and the retention waits");
+  await notice.getByRole("button", { name: "Choose them" }).click();
+  await expect(page.locator(".chosen-actions")).toContainText(/30 chosen · \d+ on other pages/);
+  await expect(page.getByRole("button", { name: "Delete the chosen snapshots" })).toBeEnabled();
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, "#view .banner")).toEqual([]);
+  others = 0;
+  await page.reload();
+  await expect(page.locator("tr", { hasText: "ffffffff" })).toBeVisible();
+  await expect(mark).toHaveCount(0);
+  await expect(notice).toHaveCount(0);
+});
+
+test("a folder without files is said when it is counted, and so is that none is there to be backed up", async ({ page }) => {
+  const folder = (at, files, more = {}) => ({ path: at, files, dirs: 1, others: 0, bytes: files, apart: [], ...more });
+  let truncated = false;
+  await page.route("**/api/v1/plans/dry-run", (route) => route.fulfill({ json: { files: 3, dirs: 2, others: 0, bytes: 3, missing: [], errors: 0, unreadable: [], truncated,
+    folders: [folder("/srv/a", 3), folder("/srv/hmoe", 0), folder("/srv/a/in", 0, { inside: "/srv/a" })] } }));
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const folders = page.getByLabel("What to back up");
+  const box = page.locator(".folder-count");
+  await folders.fill("/srv/a\n/srv/hmoe\n/srv/a/in");
+  await expect(box.locator(".banner")).toHaveText("There is no file in /srv/hmoe. Is it the right folder, and is what should be there mounted?");
+  // One that the count did not come to is not without files.
+  truncated = true;
+  await folders.fill("/srv/a\n/srv/hmoe");
+  await expect(box.locator(".banner")).toContainText("The count was stopped");
+  await expect(box.locator(".banner")).toHaveCount(1);
+  // Nothing was mounted: under the folders, and in the tree of them.
+  await answerWith(page, "/api/v1/status", (status) => (status.checks = [{ code: "roots_missing", params: { folders: "/source" } }]));
+  await page.route("**/api/v1/browse**", (route) => route.fulfill({ json: { path: "", folders: [], files: [], truncated: false } }));
+  await page.goto("/#/");
+  await page.reload();
+  await page.goto("/#/plans/new");
+  const said = "There is nothing to back up yet: /source is not there. In a container, mount the folders to back up in it, as /home:/source/home:ro.";
+  await expect(page.locator("#view").getByText(said)).toBeVisible();
+  await page.getByRole("button", { name: "Choose in the folders" }).click();
+  await expect(page.getByRole("dialog").getByText(said)).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+});
+
 test("the repositories among the folders of a plan are told, and those of others can be left out", async ({ page }) => {
   let held = [];
   await answerWith(page, "/api/v1/config", (config) => {
@@ -3768,7 +4083,7 @@ test("the repositories among the folders of a plan are told, and those of others
     const body = route.request().postDataJSON();
     asked.push(body);
     const left = held.filter((repo) => repo.left_out || !body.excludes.length);
-    return route.fulfill({ json: { files: 3, dirs: 1, others: 0, bytes: 9, folders: [{ path: "/srv", files: 3, dirs: 1, others: 0, bytes: 9, inside: "", apart: [] }], missing: [], links: [], repositories: left, errors: 0, unreadable: [], truncated: false } });
+    return route.fulfill({ json: { files: 3, dirs: 1, others: 0, bytes: 9, folders: [{ path: "/srv", files: 3, dirs: 1, others: 0, bytes: 9, inside: "", apart: [] }], missing: [], links: [], repositories: left, made_up: ["/srv/proc", "/srv/sys", "/srv/a/sys", "/srv/b/sys", "/srv/c/sys", "/srv/d/sys"], errors: 0, unreadable: [], truncated: false } });
   });
   await logIn(page);
   await openPlan(page);
@@ -3778,6 +4093,7 @@ test("the repositories among the folders of a plan are told, and those of others
   const panel = page.getByRole("dialog");
   await panel.getByRole("button", { name: "Count" }).click();
   await expect(panel).toContainText("Not backed up, since it would grow by itself at each backup: /srv/repos/documents");
+  await expect(panel).toContainText("Left out by itself: /srv/proc, /srv/sys, /srv/a/sys, /srv/b/sys, /srv/c/sys, and 1 more. The system makes up what is there");
   const others = panel.locator(".banner", { hasText: "The backups of other plans are in these folders, and are backed up once more: Photos" });
   expect(await faintWords(page, ".count-row, .banner")).toEqual([]);
   await others.getByRole("button", { name: "Leave them out" }).click();

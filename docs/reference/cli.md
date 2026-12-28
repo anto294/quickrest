@@ -13,6 +13,10 @@ sudo quickrest --help                 # every command; quickrest COMMAND --help 
 
 In a container: `docker exec quickrest quickrest status`.
 
+`quickrest` alone, without a command, is the service itself, and systemd or the container starts it. Typed
+where it runs already, it says so and lists the commands: two never run on
+[the same configuration](../admin/troubleshooting.md#a-second-quickrest).
+
 ## Commands
 
 The commands ask the service that runs on the machine, so they need it running, and root.
@@ -354,9 +358,9 @@ the user who gave it (with `sudo`, the one who used it) and `the command line` f
 | `quickrest config apply [FILE]` | you, as root | has the service apply the configuration as code now, and says what came of it |
 | `quickrest config check FILE` | you, as root | checks a file of [configuration as code](../admin/config-as-code.md) and prints what it would change |
 | `quickrest config export` | you, as root | prints the configuration in force as such a file, without any secret |
-| `quickrest update` | `quickrest-update.service` | installs the newest release from the package repository (apt, dnf or pacman), when the page asked for it ([details](../admin/updates.md#from-the-page)) |
+| `quickrest update` | `quickrest-update.service` | installs the newest release from the package repository (apt, dnf or pacman), when the page asked for it ([details](../admin/updates.md#from-the-page)). Typed by hand, it says how this install is updated |
 | `quickrest --version` | anyone | prints `quickrest <version>` |
-| `quickrest` | systemd, as root | runs the **core**: loads the configuration and secrets, starts the scheduler and the gateway, serves until SIGTERM or SIGINT. Typed in a terminal, with no `CONFIG_DIR` set and no `/config` folder, it prints the help instead |
+| `quickrest` | systemd or the container, as root | runs the **core**: loads the configuration and secrets, starts the scheduler and the gateway, serves until SIGTERM or SIGINT. Typed where a package or the install script put it, or in a terminal with no `CONFIG_DIR` set and no `/config` folder, it prints the help instead |
 | `quickrest gateway` | the core, as `WEBUI_USER` | runs the **gateway** (the port, HTTPS, the login). Started by the core with the environment it needs; not meant to be run by hand |
 
 All but `config apply` do without a service that runs, though `config check` says more with it.

@@ -37,12 +37,16 @@ const CLOSED: [&str; 5] = [
     "host_key_changed",
 ];
 
+/// The code of a test that went well of a folder that is not there yet.
+pub const IS_NEW: &str = "storage_new";
+
 // ---------------------------
 //   test_storage_now
 // ---------------------------
 /// Reach a storage; record and return the outcome.
 ///
-/// local: the folder exists, inside REPO_ROOTS as a real path. rest: the server answers a
+/// local: the folder exists, inside REPO_ROOTS as a real path; or does not yet, and the first plan
+/// there makes it (IS_NEW, which is no failure). rest: the server answers a
 /// TCP connection, and at an https address a TLS handshake (its certificate trusted, by the
 /// system or by the storage's own). rclone: rclone lists its top, or where the login is not shown
 /// it a folder that a plan uses there (list_storage).
@@ -62,17 +66,26 @@ pub(super) async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Va
     let fingerprint = parts.store.fingerprint("storage", storage_id);
     // The values of the failure's code (the address that did not answer), when it has some.
     let mut params = Value::Null;
+    let mut is_new = false;
     let result: Result<(), (String, String)> = match storage.kind.as_str() {
         // Plugged in but not mounted: the folder is not the disk.
         _ if parts.disks.not_mounted(&storage).await => Err(("disk_not_mounted".into(), storage.location.clone())),
         "local" => {
             let (location, roots) = (storage.location.clone(), parts.store.roots.repo.clone());
+            // A folder that a plan uses is lost when it is not there.
+            let used = config.repos.iter().any(|repo| repo.storage == storage.id);
             match blocking(move || {
                 check_local_repo(&location, &roots)
                     .map_err(|e| e.code.to_string())
                     .and_then(|()| {
-                        if std::path::Path::new(&location).is_dir() {
-                            Ok(())
+                        let there = |folder: &str| std::path::Path::new(folder).is_dir();
+                        let made = roots
+                            .iter()
+                            .any(|root| there(root) && crate::config::within(&location, &[root]));
+                        if there(&location) {
+                            Ok(false)
+                        } else if made && !used {
+                            Ok(true)
                         } else {
                             Err("storage_missing".to_string())
                         }
@@ -80,7 +93,10 @@ pub(super) async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Va
             })
             .await
             {
-                Ok(Ok(())) => Ok(()),
+                Ok(Ok(new)) => {
+                    is_new = new;
+                    Ok(())
+                }
                 Ok(Err(code)) => Err((code, storage.location.clone())),
                 Err(_) => Err(("internal_error".into(), String::new())),
             }
@@ -111,18 +127,18 @@ pub(super) async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Va
             None => Err(("not_found".into(), String::new())),
         },
     };
-    let code = match result {
-        Ok(()) => String::new(),
+    let (ok, code) = match result {
+        Ok(()) => (true, if is_new { IS_NEW.to_string() } else { String::new() }),
         Err((code, text)) => {
             parts
                 .logs
                 .add(SOURCE_RCLONE, &format!("Test of {} failed: {code} {text}", storage.name));
-            code
+            (false, code)
         }
     };
     let (store, id) = (Arc::clone(&parts.store), storage_id.to_string());
     blocking(move || {
-        store.record_test("storage", &id, code.is_empty(), &code, &params, Some(fingerprint));
+        store.record_test("storage", &id, ok, &code, &params, Some(fingerprint));
         store.tested("storage", &id)
     })
     .await

@@ -5,9 +5,9 @@ use std::io::{IsTerminal as _, Write as _};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use quickrest::consts::{Env, SOURCE_QUICKREST, VERSION, env_text};
+use quickrest::consts::{DEFAULT_CONFIG_DIR, Env, SOURCE_QUICKREST, VERSION, env_flag, env_text};
 use quickrest::procs::LogBuffer;
-use quickrest::{cli, core, gateway};
+use quickrest::{cli, core, gateway, single};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 
@@ -52,7 +52,8 @@ fn main() -> ExitCode {
 async fn run() -> ExitCode {
     // Everything written (configuration, secrets, history, the gateway's credentials) is its owner's alone.
     nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
-    let env: Env = std::env::vars().collect();
+    let env = quickrest::environment::read(std::env::vars_os(), &mut |told| eprintln!("quickrest: {told}"));
+    quickrest::clock::settle(env_text(&env, "TZ"));
     let arguments = match std::env::args_os().skip(1).map(std::ffi::OsString::into_string).collect() {
         Ok(arguments) => arguments,
         Err(argument) => {
@@ -68,11 +69,28 @@ async fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let terminals = [
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+        std::io::stderr().is_terminal(),
+    ];
     let result = match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] => {
-            let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-            if cli::typed_alone(&env, terminal, std::path::Path::new(quickrest::consts::DEFAULT_CONFIG_DIR)) {
-                return ExitCode::from(command(&env, &["help".to_string()], &stop).await);
+            let program = std::env::current_exe().unwrap_or_default();
+            let has_unit = quickrest::updates::has_unit(std::path::Path::new("/"), &program);
+            let help = ["help".to_string()];
+            if cli::typed_alone(&env, terminals, std::path::Path::new(DEFAULT_CONFIG_DIR), has_unit) {
+                return ExitCode::from(command(&env, &help, &stop).await);
+            }
+            // Beside one that runs it is a second service, never what somebody wants: told before anything else.
+            let config_dir = core::config_dir(&env);
+            if single::taken(&config_dir) {
+                eprintln!("quickrest: {}.", shown(&single::refusal(&config_dir)));
+                if cli::by_hand(&env, terminals, std::process::id()) {
+                    eprintln!("To ask something of the one that runs, write a command after its name:\n");
+                    command(&env, &help, &stop).await;
+                }
+                return ExitCode::from(cli::EXIT_FAILED);
             }
             run_core(&env, stop).await
         }
@@ -87,11 +105,16 @@ async fn run() -> ExitCode {
             // The kind of install: how quickrest is updated, if at all.
             let program = std::env::current_exe().unwrap_or_default();
             let kind = quickrest::updates::install_kind(std::path::Path::new("/"), &program);
+            // Typed by a person it has not the settings of the service, and would only say so.
+            if cli::by_hand(&env, terminals, std::process::id()) && !env_flag(&env, "UPDATE_FROM_UI", false) {
+                eprint!("{}", quickrest::updates::how_by_hand(kind));
+                return ExitCode::from(cli::EXIT_FAILED);
+            }
             quickrest::updates::run_update(&env, kind, &quickrest::updates::Programs::system()).await
         }
         ["config", "check", file] => config_check(&env, file).await,
         ["config", "export"] => config_export(&env),
-        ["--version"] => {
+        ["--version" | "-V" | "-v" | "version"] => {
             println!("quickrest {}", *VERSION);
             Ok(())
         }

@@ -72,7 +72,7 @@ The result stays next to the storage:
 
 | Dot | Meaning |
 |---|---|
-| Green, "Works" | Connected with these settings |
+| Green, "Works" | Connected with these settings; or a **Local folder** that is not there yet, inside one that is: the first plan makes it |
 | Red, "Fails" | The last test failed: the error says why, with a hint |
 | Gray, "Not checked" | Never tested with the settings saved now |
 

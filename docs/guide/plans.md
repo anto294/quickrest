@@ -45,7 +45,8 @@ this table, when you took more):
 
 A template keeps only the folders that `BACKUP_ROOTS` allows; one whose folders are all
 outside it is grayed out, and says which root it needs when you click it. When none is allowed,
-they are not shown.
+they are not shown. In a container a template takes the folders that it was given, `/home` as
+`/source/home`, and one with none of its own says which volume is missing.
 
 **Save** or **Save and back up now**. Saving creates the repository (or opens the one there)
 and tests it; if the test fails the plan is still saved and the page says why. When something is
@@ -271,9 +272,37 @@ plan's own repository is among its folders. It is left out by itself: each backu
 before it wrote, all the data once more every night. So is the repository of a plan that in turn backs up
 this one's. The plan's page and the log of each backup say it.
 
+In a container the same folder may have two names. With the file of docker compose and `./repositories` in your
+home, and `/home:/source/home:ro` among the volumes, the repositories are in `/repositories` and in
+`/source/home/you/quickrest/repositories` too: they are left out there as well. Up to 0.3.13 they were not, and such
+a repository grew by all it had at each backup. What the older snapshots have of it goes with the
+[retention](schedules-and-retention.md#retention) and the next prune. To have the room sooner, make a new backup,
+delete the snapshots of before, then prune.
+
+One that is reached through a server is not known as a folder. When the server is this very machine, as with a
+REST server that runs here, leave out by hand the folder where it keeps the backups.
+
 The repositories of **other** plans there are backed up like any other file: somebody may take them off
 this machine so. The count under the folders names those plans, and **Leave them out** adds their
 repositories to what is left out.
+
+### The whole machine
+
+A plan may take all of a machine: `/`, once `BACKUP_ROOTS=/` allows it, or, in a container, `/source` with
+the volume `- /:/source:ro`. What the system makes up is left out by itself: `/proc`, `/sys`, `/dev` and the
+like, where nothing is on a disk. Their folders stay in the backup, empty, for the machine that is restored to
+have them. The count, and the log of each backup, name them.
+
+Look at the count before you save it:
+
+- other disks and shares that are mounted there are in it too, that of the backups included (but for the plan's
+  own repository). **Stay on the same disk**, among the filters, leaves them out;
+- the images and the containers of Docker, in `/var/lib/docker/overlay2`, are large, and are made again from
+  their compose files: leave them out by that path (`/source/var/lib/docker/overlay2` in a container), and keep
+  the [volumes](#containers), where the data is;
+- the snapshots that the system keeps of its own disks, as those of Snapper in `/.snapshots` and
+  `/home/.snapshots`, or of Timeshift, are whole copies of it, each read from the first file to the last: leave
+  them out (`**/.snapshots`).
 
 ## When
 
@@ -338,8 +367,9 @@ reads `/etc/fstab`:
 - a folder that is not empty, though its disk is not mounted, is backed up with a warning: something
   may have written there meanwhile, or an older copy of the files may be under the disk. So is one
   that is on another disk than before, with fewer than half of the files;
-- a plan that had files and has none, wherever its folders are, is backed up with a warning too:
-  emptied by a mistake, or by an exclusion that takes all;
+- a plan without a single file, wherever its folders are, is backed up with a warning too: emptied by a mistake,
+  or by an exclusion that takes all; or, when it never had one, a folder that was mounted by a name with a slip
+  in it, for which Docker makes an empty one. When it is meant to be so, save the plan as it is;
 - where QuickRest remembers nothing, as on a new machine where the
   [configuration was brought back](../admin/keys-and-recovery.md#bring-a-configuration-back), the
   repository says how many files the last backup had, of the plan or of the same folders: one with fewer

@@ -71,6 +71,13 @@ pub(super) async fn get_snapshots(
         Ok(data) => data,
         Err(err) => return restic_error(&err.code, &err.text),
     };
+    let plan = parts
+        .store
+        .config()
+        .repo(&id)
+        .map(|repo| repo.plan.clone())
+        .unwrap_or_default();
+    let known = parts.engine.known(&plan, None).await;
     let mut snapshots: Vec<Value> = data
         .as_array()
         .into_iter()
@@ -83,7 +90,14 @@ pub(super) async fn get_snapshots(
                 .and_then(Value::as_array)
                 .is_some_and(|tags| tags.iter().any(|t| t == CONFIG_TAG))
         })
-        .map(snapshot_view)
+        .map(|item| {
+            let mut view = snapshot_view(item);
+            // One of the plan that another QuickRest made: what the retention waits for, and somebody looks for here.
+            if view["plan"] == plan && known.as_ref().is_some_and(|known| known.is_elsewhere(item)) {
+                view["elsewhere"] = json!(true);
+            }
+            view
+        })
         .collect();
     snapshots.sort_by_cached_key(|s| std::cmp::Reverse(made_at(s)));
     let list = json!({"snapshots": snapshots, "at": at});
@@ -485,10 +499,10 @@ async fn restore_asked(parts: &Parts, id: &str, body: &Bytes) -> Result<Request,
     let hooked = request.in_place() && plan.is_some_and(|plan| !plan.hooks.restore_before.is_empty());
     if !hooked
         && !request.without_disk
-        && let Some(words) = parts.engine.restore_away(&request, plan).await
+        && let Some((code, words)) = parts.engine.restore_away(&request, plan).await
     {
-        let problem = json!([{"field": "", "code": "restore_unmounted", "params": {"text": words}}]);
-        return Err(error_with(409, "restore_unmounted", &problem));
+        let problem = json!([{"field": "", "code": code, "params": {"text": words}}]);
+        return Err(error_with(409, code, &problem));
     }
     Ok(request)
 }

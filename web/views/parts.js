@@ -249,8 +249,8 @@ function restDepthNote(place) {
 // ---------------------------
 
 // Whether a draft backs up every folder of a template that this machine may back up.
-function templateOn(draft, [, , values]) {
-  const allowed = values.paths.filter(allowedPath);
+function templateOn(draft, template) {
+  const allowed = foldersOf(template).filter(allowedPath);
   return allowed.length > 0 && allowed.every((path) => draft.paths.includes(path));
 }
 
@@ -259,7 +259,7 @@ function templateOn(draft, [, , values]) {
 // again; its schedule and retention are proposed, while nobody chose others.
 function toggleTemplate(draft, template) {
   const [key, , values] = template;
-  const allowed = values.paths.filter(allowedPath);
+  const allowed = foldersOf(template).filter(allowedPath);
   if (templateOn(draft, template)) {
     const brought = draft.brought[key] || [];
     draft.paths = draft.paths.filter((path) => !allowed.includes(path));
@@ -287,9 +287,9 @@ function templateChips(draft, onpick) {
   const draw = () => {
     clear(box).append(...PLAN_TEMPLATES.map((template) => {
       const [key, iconName, values] = template;
-      const allowed = values.paths.some(allowedPath);
+      const allowed = foldersOf(template).some(allowedPath);
       const on = templateOn(draft, template);
-      const needs = t("template.not_allowed", { paths: values.paths.join(", ") });
+      const needs = t(STATE.config.roots.usual ? "template.not_given" : "template.not_allowed", { paths: values.paths.join(", "), line: `${values.paths[0]}:/source${values.paths[0]}:ro` });
       return el("button", { type: "button", class: `chip${on ? " on" : ""}`, "aria-pressed": String(on), "aria-disabled": allowed ? null : "true", title: allowed ? t(`template.${key}_help`) : needs, onclick: () => {
         if (allowed) toggleTemplate(draft, template);
         said.textContent = !allowed ? `${t(`template.${key}`)}: ${needs}` : templateOn(draft, template) ? t(`template.${key}_help`) : "";
@@ -347,7 +347,7 @@ function whatPart(draft, ctx) {
   };
   // The list of the containers, once it was opened.
   let containers = null;
-  const templates = ctx.fresh && !draft.like && PLAN_TEMPLATES.some(([, , values]) => values.paths.some(allowedPath)) ? templateChips(draft, () => {
+  const templates = ctx.fresh && !draft.like && PLAN_TEMPLATES.some((template) => foldersOf(template).some(allowedPath)) ? templateChips(draft, () => {
     synced();
     ctx.remake("when", "retention");
   }) : null;
@@ -358,6 +358,9 @@ function whatPart(draft, ctx) {
     if (from !== excludes) excludes.value = draft.excludes.join("\n");
     drawLeftOut();
     drawPresets();
+    // Not at each letter: half a path is outside of everything.
+    clearTimeout(letInAfter);
+    letInAfter = setTimeout(drawLetIn, COUNT_AFTER_MS);
     if (templates) templates.draw();
     filters.redraw();
     ctx.changed();
@@ -373,11 +376,28 @@ function whatPart(draft, ctx) {
   if (snapshotToggle && snapshotProblem && !draft.fs_snapshot) snapshotToggle.input.disabled = true;
   // The list labeled as a field, the button and the line of what is left out under it.
   const roots = STATE.config.roots.backup.join(", ");
-  const pathsHelp = () => t(!roots ? "check.roots_unset" : mode === "containers" ? "containers.paths_help" : "plan.paths_help", { roots, name: "BACKUP_ROOTS" });
+  const pathsHelp = () => nothingThere() || t(!roots ? "check.roots_unset" : mode === "containers" ? "containers.paths_help" : "plan.paths_help", { roots, name: "BACKUP_ROOTS" });
   const pathsField = named("paths", field(t("plan.paths"), sources, " ", true));
   const pathsNote = pathsField.querySelector("small.muted");
+  // Folders that may not be backed up, once they are written: how to let them be. One that a container was
+  // given under another path is to be written so.
+  const letIn = el("div", { class: "stack", "aria-live": "polite" });
+  let letInAfter = 0;
+  const drawLetIn = () => {
+    const plain = (path) => path.replace(/^(.+?)\/+$/, "$1");
+    const outside = roots ? draft.paths.map(plain).filter((path) => path.startsWith("/") && !allowedPath(path)) : [];
+    const [given, others] = [outside.filter(givenAt), outside.filter((path) => !givenAt(path))];
+    clear(letIn).append(...[
+      given.length ? banner("info", t("plan.given_at", { paths: given.join(", "), inside: given.map(givenAt).join(", ") }), button(t("plan.write_so"), () => {
+        draft.paths = [...new Set(draft.paths.map((path) => (given.includes(plain(path)) ? givenAt(plain(path)) : path)))];
+        synced();
+        drawLetIn();
+      }, "secondary small")) : null,
+      others.length ? letBackUp(others) : null,
+    ].filter(Boolean));
+  };
   sources.after(el("div", { class: "actions start" }, browse), leftOut);
-  const localPart = el("div", { class: "stack" }, pathsField, templates && templates.node, ctx.count.node);
+  const localPart = el("div", { class: "stack" }, pathsField, letIn, templates && templates.node, ctx.count.node);
   // Filters choose among files: a dump has none. Basic mode keeps the patterns and the caches;
   // the rarer filters only once set. Folded, they say what is set.
   const filters = moreSet(t("plan.more_filters"), t(advancedMode() ? "plan.more_filters_help" : "plan.more_filters_help_basic"),
@@ -454,6 +474,7 @@ function whatPart(draft, ctx) {
   kinds.classList.add("fill");
   drawLeftOut();
   drawPresets();
+  drawLetIn();
   drawKind();
   const node = el("div", { class: "stack" },
     el("div", { class: "field wide" }, el("span", { text: t("source.title") }), kinds, kindHelp),

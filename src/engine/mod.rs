@@ -75,8 +75,8 @@
 //! This file holds the queue, the slots and locks, and what every operation shares; the
 //! operations themselves are in backup.rs, snapshots.rs and upkeep.rs, each an `impl Engine`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -97,6 +97,7 @@ use crate::consts::{
     SOURCE_RESTIC, WEB_DIR,
 };
 use crate::deletions::{Deletions, MAX_DELAY_HOURS, local_time, now as now_seconds, same_snapshot};
+use crate::ground::MadeUp;
 use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, Record, SUCCESS, WARNING};
 use crate::keys;
 use crate::notify;
@@ -116,6 +117,7 @@ use self::turns::{Exclusive, Shared, Turns};
 pub mod ahead;
 mod archive;
 mod backup;
+pub mod elsewhere;
 mod snapshots;
 mod stands;
 #[cfg(test)]
@@ -421,6 +423,8 @@ struct OpState {
     extra: Map<String, Value>,
     /// What it did so far.
     summary: Map<String, Value>,
+    /// When the snapshot of a backup was made, once it is (elsewhere.rs).
+    made: Option<i64>,
     /// Its log.
     log: VecDeque<String>,
 }
@@ -558,6 +562,13 @@ impl Operation {
         change(&mut lock(&self.state).summary);
     }
 
+    /// What restic says of a backup at its end, once its snapshot is there.
+    fn backed_up(&self, told: &Value) {
+        let mut state = lock(&self.state);
+        state.made = elsewhere::made_by(told);
+        state.summary.extend(pick(told, SUMMARY_KEYS));
+    }
+
     /// A number of the summary, 0 when it is not there.
     fn counted(&self, key: &str) -> u64 {
         lock(&self.state).summary.get(key).and_then(Value::as_u64).unwrap_or(0)
@@ -661,6 +672,8 @@ pub struct Engine {
     containers: OnceLock<Arc<crate::containers::Containers>>,
     /// The files prepared for download; unset, none can be.
     archives: OnceLock<Arc<crate::archives::Archives>>,
+    /// When QuickRest ran here, for the snapshots that somebody else made.
+    here: Arc<Mutex<elsewhere::Here>>,
 }
 
 // ---------------------------
@@ -713,6 +726,7 @@ impl Engine {
                 &format!("ERROR: the list of deletions that wait cannot be read, it was set aside: {problem}"),
             );
         }
+        let here = elsewhere::Here::of(&store.history);
         Arc::new(Self {
             history: Arc::clone(&store.history),
             store,
@@ -741,6 +755,7 @@ impl Engine {
             disks: OnceLock::new(),
             containers: OnceLock::new(),
             archives: OnceLock::new(),
+            here: Arc::new(Mutex::new(here)),
         })
     }
 
@@ -1034,6 +1049,7 @@ impl Engine {
                 phase: String::new(),
                 extra: Map::new(),
                 summary: Map::new(),
+                made: None,
                 log: VecDeque::new(),
             }),
             cancel: CancellationToken::new(),
@@ -1206,6 +1222,7 @@ impl Engine {
         for op in all {
             op.finished().await;
         }
+        self.ran_here().await;
     }
 
     /// The queued and running operations, for the page.
@@ -1593,16 +1610,27 @@ impl Engine {
         )
     }
 
-    /// What no restore goes over, as it really is: the folders of all the repositories of this machine
-    /// (held::repositories), and the files of QuickRest's own state, which it has open (OWN).
+    /// What says every place where a path of this machine, as it really is, is seen (Watch::seen).
+    fn seen(disks: Option<&crate::disks::Watch>) -> Box<dyn Fn(PathBuf) -> Vec<PathBuf>> {
+        match disks {
+            Some(disks) => Box::new(disks.seen()),
+            None => Box::new(|path| vec![path]),
+        }
+    }
+
+    /// What no restore goes over, as it really is and wherever it is seen: the folders of all the repositories of
+    /// this machine (held::repositories), and the files of QuickRest's own state, which it has open (OWN).
     pub async fn in_use(&self) -> OpResult<Vec<String>> {
         let (config, disks, own) = (self.store.config(), self.disks.get().cloned(), self.store.dir());
         let downloads = self.archives().map(|all| all.folder().to_path_buf());
         let look = move || {
-            let mut found = crate::held::repositories(&config, &|path| Self::real(disks.as_deref(), path));
-            let own = paths::realpath(&own);
-            found.extend(OWN.iter().map(|name| own.join(name).to_string_lossy().into_owned()));
-            found.extend(downloads.map(|folder| paths::realpath(&folder).to_string_lossy().into_owned()));
+            let seen = Self::seen(disks.as_deref());
+            let mut found = crate::held::repositories(&config, &|path| Self::real(disks.as_deref(), path), &seen);
+            let own = seen(paths::realpath(&own));
+            let state = own.iter().flat_map(|folder| OWN.iter().map(|name| folder.join(name)));
+            let downloads = downloads.map(|folder| seen(paths::realpath(&folder)));
+            let more = state.chain(downloads.into_iter().flatten());
+            found.extend(more.map(|path| path.to_string_lossy().into_owned()));
             found
         };
         let looked = tokio::task::spawn_blocking(look).await;
@@ -1617,7 +1645,9 @@ impl Engine {
         let disks = self.disks.get().cloned();
         let look = move || {
             let real = |path: &str| Self::real(disks.as_deref(), path);
-            crate::held::met(&files, &paths::realpath(&folder), &real)
+            let places = Self::seen(disks.as_deref())(paths::realpath(&folder));
+            let met = places.iter().flat_map(|place| crate::held::met(&files, place, &real));
+            met.collect()
         };
         tokio::task::spawn_blocking(look).await.unwrap_or_default()
     }
@@ -1644,10 +1674,41 @@ impl Engine {
         }
     }
 
+    /// Where a backup of a plan meets what the system makes up, as /proc in the folder of a whole machine
+    /// (ground::made_up): no file of it is on a disk, and to read all of it takes for ever.
+    pub async fn made_up_in(&self, files: crate::held::Files) -> Vec<MadeUp> {
+        let Some(disks) = self.disks.get().cloned() else {
+            return Vec::new();
+        };
+        let look = move || {
+            let real = |path: &str| Self::real(Some(&disks), path);
+            let left_out = crate::held::left_out(&files);
+            let mut found = BTreeSet::new();
+            for folder in &files.folders {
+                let alone = crate::held::Files {
+                    folders: vec![folder.clone()],
+                    ..crate::held::Files::default()
+                };
+                for place in disks.made_up(&real(folder)) {
+                    let met = crate::held::met(&alone, Path::new(&place.path), &real);
+                    let met = met.into_iter().filter(|path| !left_out(path));
+                    // The first ones are named: those of the machine come before those of its containers.
+                    let depth = |path: &str| path.matches('/').count();
+                    found.extend(met.map(|path| (depth(&path), MadeUp { path, ..place.clone() })));
+                }
+            }
+            found.into_iter().map(|(_, place)| place).collect()
+        };
+        tokio::task::spawn_blocking(look).await.unwrap_or_default()
+    }
+
     /// The repositories of this machine among the files of a plan (held::Places).
     pub async fn repositories_in(&self, files: crate::held::Files) -> Vec<crate::held::Held> {
         let (config, disks) = (self.store.config(), self.disks.get().cloned());
-        let look = move || crate::held::Places::look(&config, &|path| Self::real(disks.as_deref(), path)).among(&files);
+        let look = move || {
+            let real = |path: &str| Self::real(disks.as_deref(), path);
+            crate::held::Places::look(&config, &real, &*Self::seen(disks.as_deref())).among(&files)
+        };
         tokio::task::spawn_blocking(look).await.unwrap_or_default()
     }
 

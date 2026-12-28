@@ -695,16 +695,34 @@ pub(crate) mod tests {
             }
         }
         // The core stops: the port is free again, for any other program.
-        let port = where_it_listens(&all);
-        assert!(TcpStream::connect(port.as_str()).await.is_ok());
+        let (port, state) = where_it_listens(&all);
+        assert!(it_answers(&port, &state).await);
         all.stop().await;
-        assert!(TcpStream::connect(port.as_str()).await.is_err());
+        assert!(!it_answers(&port, &state).await);
     }
 
-    /// Where the rclone of the sign-in under way listens.
-    fn where_it_listens(all: &SignIns) -> String {
-        let port = lock(&all.current).as_ref().and_then(|one| one.port.port());
-        format!("127.0.0.1:{}", port.unwrap())
+    /// Where the rclone of the sign-in under way listens, and what tells it from another.
+    fn where_it_listens(all: &SignIns) -> (String, String) {
+        let current = lock(&all.current);
+        let one = current.as_ref().unwrap();
+        (format!("127.0.0.1:{}", one.port.port().unwrap()), one.state.clone())
+    }
+
+    /// Whether that one answers there: once it has gone, another program may have its port.
+    async fn it_answers(port: &str, state: &str) -> bool {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let Ok(mut stream) = TcpStream::connect(port).await else {
+            return false;
+        };
+        let mut told = String::new();
+        let ask = async {
+            stream
+                .write_all(format!("GET /auth?state={state} HTTP/1.0\r\n\r\n").as_bytes())
+                .await?;
+            stream.read_to_string(&mut told).await
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), ask).await;
+        told.contains(state)
     }
 
     /// Stopped with one under way, nothing goes on listening for it.
@@ -713,10 +731,10 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (rclone, all) = (fake_rclone(dir.path()), SignIns::default());
         let one = all.begin(&rclone, "drive", &BTreeMap::new()).await.unwrap();
-        let port = where_it_listens(&all);
-        assert!(TcpStream::connect(port.as_str()).await.is_ok());
+        let (port, state) = where_it_listens(&all);
+        assert!(it_answers(&port, &state).await);
         all.stop().await;
-        assert!(TcpStream::connect(port.as_str()).await.is_err());
+        assert!(!it_answers(&port, &state).await);
         assert!(all.find(&one.id).is_none());
         // With none under way there is nothing to wait for.
         all.stop().await;

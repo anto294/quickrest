@@ -11,7 +11,9 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Storage;
@@ -29,6 +31,46 @@ const WAITS: &str = "autofs";
 /// changed. Linux makes both up when it reads a file from the disk: at each mount, and again once it has
 /// forgotten the file, they are others.
 const UNNUMBERED: [&str; 3] = ["vfat", "msdos", "exfat"];
+
+/// The filesystems in memory.
+const MEMORY: [&str; 2] = ["tmpfs", "ramfs"];
+/// The folder of a volume without a name, of Docker and of Podman: they call it by its ID.
+static UNNAMED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new("/volumes/[0-9a-f]{64}/_data(/|$)").expect("a valid expression"));
+/// What is in the path of a volume of Kubernetes that goes away with its pod.
+const EMPTY_DIR: &str = "/kubernetes.io~empty-dir/";
+/// The filesystems with no file of anybody: the kernel makes up what is in them as one looks, or a program shows there
+/// what is kept elsewhere. A file of /proc says that it has 128 TiB, and some of /sys never end.
+const MADE_UP: [&str; 25] = [
+    "binfmt_misc",
+    "bpf",
+    "cgroup",
+    "cgroup2",
+    "configfs",
+    "debugfs",
+    "devpts",
+    "devtmpfs",
+    "efivarfs",
+    "fuse.gvfsd-fuse",
+    "fuse.lxcfs",
+    "fuse.portal",
+    "fusectl",
+    "hugetlbfs",
+    "mqueue",
+    "nfsd",
+    "nsfs",
+    "proc",
+    "pstore",
+    "resctrl",
+    "rpc_pipefs",
+    "securityfs",
+    "selinuxfs",
+    "sysfs",
+    "tracefs",
+];
+/// Those of them that cannot be read at all: what the session of a user shows to nobody else, root included, and a
+/// namespace, which is mounted on a file, as Docker keeps those of its networks.
+const CLOSED: [&str; 3] = ["fuse.gvfsd-fuse", "fuse.portal", "nsfs"];
 
 // ---------------------------
 //   Ground
@@ -175,9 +217,14 @@ fn is_here(host: &str) -> bool {
 // ---------------------------
 /// The mount that holds folder: the one of the longest point; of two at the same point the last
 /// one hides the other (an automount, and what it mounted there).
-fn holding(mounted: Vec<Mount>, folder: &Path) -> Option<Mount> {
-    let holds = mounted.into_iter().filter(|mount| folder.starts_with(&mount.point));
+fn holding<'a>(mounted: &'a [Mount], folder: &Path) -> Option<&'a Mount> {
+    let holds = mounted.iter().filter(|mount| folder.starts_with(&mount.point));
     holds.max_by_key(|mount| mount.point.len())
+}
+
+/// The same of a table of the mounts.
+fn holding_now(paths: &Paths, folder: &Path) -> Option<Mount> {
+    holding(&mounts(&read(&paths.mountinfo)), folder).cloned()
 }
 
 // ---------------------------
@@ -186,8 +233,116 @@ fn holding(mounted: Vec<Mount>, folder: &Path) -> Option<Mount> {
 /// Whether the path of a folder alone tells what it stands on: it is on a share, or on an
 /// automount that waits. To look into it would wait for a server that is off, or mount a disk.
 pub fn told_by_path(paths: &Paths, folder: &Path) -> bool {
-    let holds = holding(mounts(&read(&paths.mountinfo)), folder);
+    let holds = holding_now(paths, folder);
     holds.is_some_and(|mount| mount.fs_type == WAITS || SHARES.contains(&mount.fs_type.as_str()))
+}
+
+// ---------------------------
+//   inside
+// ---------------------------
+/// Whether a folder goes away with the container that QuickRest runs in: it is among the files of the container itself,
+/// in memory, or in a volume that nobody gave a name, as Docker makes one where nothing is mounted. The next container
+/// has none of it, but for such a volume, that docker compose hands on when it makes another at once. A folder that is
+/// not there yet is told by where it would be; one that is not in a container never is.
+pub fn inside(paths: &Paths, folder: &Path) -> bool {
+    let goes = |mount: Mount| {
+        mount.point == "/"
+            || MEMORY.contains(&mount.fs_type.as_str())
+            || UNNAMED.is_match(&mount.root)
+            || mount.root.contains(EMPTY_DIR)
+    };
+    paths.contained && holding_now(paths, folder).is_some_and(goes)
+}
+
+// ---------------------------
+//   seen_at
+// ---------------------------
+/// Every path at which a folder, that it really is, is seen: its own first, then each other one where the same part of its
+/// filesystem is mounted. A container may be given a folder of the machine twice, alone and inside another one: the
+/// repositories at /repositories, and again in the home of who keeps the files of QuickRest there. mounted are the mounts
+/// of this machine, that tell it: nothing of the folder is read.
+pub fn seen_at(mounted: &[Mount], folder: &Path) -> Vec<PathBuf> {
+    let joined = |over: &str, inner: &Path| Path::new(over).join(inner).components().collect::<PathBuf>();
+    let mut found = vec![folder.to_path_buf()];
+    let Some(mount) = holding(mounted, folder) else {
+        return found;
+    };
+    let inner = folder.strip_prefix(&mount.point).unwrap_or(folder);
+    let place = joined(&mount.root, inner);
+    for other in mounted.iter().filter(|other| other.number == mount.number) {
+        let Ok(inner) = place.strip_prefix(&other.root) else {
+            continue;
+        };
+        let path = joined(&other.point, inner);
+        // Another mount over it, or over a folder above it, hides it.
+        let shown = holding(mounted, &path) == Some(other);
+        if shown && !found.contains(&path) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+// ---------------------------
+//   MadeUp
+// ---------------------------
+/// A place among folders where no file is anybody's (MADE_UP).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MadeUp {
+    /// Its path.
+    pub path: String,
+    /// Whether nothing of it can be read, not even that it is a folder (CLOSED).
+    pub closed: bool,
+}
+
+// ---------------------------
+//   MadeUp impl
+// ---------------------------
+impl MadeUp {
+    /// The pattern that leaves it out of a backup. The folder itself stays, with nothing in it: a machine that is
+    /// restored needs it, to mount the same there at its start.
+    pub fn pattern(&self) -> String {
+        let place = crate::restoring::literal(&self.path);
+        if self.closed {
+            place
+        } else {
+            format!("{}/*", place.trim_end_matches('/'))
+        }
+    }
+}
+
+// ---------------------------
+//   made_up
+// ---------------------------
+/// What in a folder, as it really is, no backup should read (MADE_UP): each place that holds such, but for those inside
+/// another one; or the folder itself, when it is in one of them. mountinfo is /proc/self/mountinfo.
+pub fn made_up(mountinfo: &str, folder: &Path) -> Vec<MadeUp> {
+    let is = |mount: &&Mount| MADE_UP.contains(&mount.fs_type.as_str());
+    let of = |mount: &Mount, path: &Path| MadeUp {
+        path: path.to_string_lossy().into_owned(),
+        closed: CLOSED.contains(&mount.fs_type.as_str()),
+    };
+    let mounted = mounts(mountinfo);
+    if let Some(mount) = holding(&mounted, folder).filter(is) {
+        return vec![of(mount, folder)];
+    }
+    // Of two at the same point the last one hides the other.
+    let shown = |mount: &&Mount| mounted.iter().rfind(|other| other.point == mount.point) == Some(*mount);
+    let inside = mounted.iter().filter(|mount| Path::new(&mount.point).starts_with(folder));
+    let mut found: Vec<MadeUp> = inside
+        .filter(is)
+        .filter(shown)
+        .map(|mount| of(mount, Path::new(&mount.point)))
+        .collect();
+    found.sort();
+    found.dedup();
+    let all = found.clone();
+    let outer = |one: &MadeUp| {
+        all.iter()
+            .any(|other| other != one && Path::new(&one.path).starts_with(&other.path))
+    };
+    found.retain(|one| !outer(one));
+    found
 }
 
 // ---------------------------
@@ -226,7 +381,7 @@ impl Stand {
 // ---------------------------
 /// What folder stands on now; None for an automount that waits, of which nobody can tell.
 pub fn stands(paths: &Paths, folder: &Path) -> Option<Stand> {
-    let mount = holding(mounts(&read(&paths.mountinfo)), folder).filter(|mount| mount.fs_type != WAITS)?;
+    let mount = holding_now(paths, folder).filter(|mount| mount.fs_type != WAITS)?;
     let uuid = device_of(paths, &mount).and_then(|name| record(paths, &name).remove("ID_FS_UUID"));
     Some(Stand {
         point: mount.point,
@@ -241,13 +396,13 @@ pub fn stands(paths: &Paths, folder: &Path) -> Option<Stand> {
 /// Whether all that folder holds is on filesystems that do not number their files (UNNUMBERED): the one it
 /// is on, and those mounted inside it.
 pub fn unnumbered(paths: &Paths, folder: &Path) -> bool {
-    let table = read(&paths.mountinfo);
     let numbered = |mount: &Mount| !UNNUMBERED.contains(&mount.fs_type.as_str());
-    let Some(own) = holding(mounts(&table), folder).filter(|own| !numbered(own)) else {
+    let mounted = mounts(&read(&paths.mountinfo));
+    let Some(own) = holding(&mounted, folder).filter(|own| !numbered(own)) else {
         return false;
     };
     let inside = |mount: &Mount| mount.point != own.point && Path::new(&mount.point).starts_with(folder);
-    !mounts(&table).iter().any(|mount| inside(mount) && numbered(mount))
+    !mounted.iter().any(|mount| inside(mount) && numbered(mount))
 }
 
 // ---------------------------
@@ -259,7 +414,7 @@ pub fn unnumbered(paths: &Paths, folder: &Path) -> bool {
 pub fn filesystem_of(paths: &Paths, folder: &Path) -> PathBuf {
     use std::os::unix::fs::MetadataExt as _;
     if told_by_path(paths, folder) {
-        let holds = holding(mounts(&read(&paths.mountinfo)), folder);
+        let holds = holding_now(paths, folder);
         return holds.map_or_else(|| folder.to_path_buf(), |mount| PathBuf::from(mount.point));
     }
     let device = |path: &Path| std::fs::metadata(path).ok().map(|found| found.dev());
@@ -273,7 +428,7 @@ pub fn filesystem_of(paths: &Paths, folder: &Path) -> PathBuf {
 // ---------------------------
 /// The mount that holds folder; for an automount that waits, what fstab mounts there.
 fn mount_of(paths: &Paths, folder: &Path) -> Option<Mount> {
-    let holds = holding(mounts(&read(&paths.mountinfo)), folder)?;
+    let holds = holding_now(paths, folder)?;
     if holds.fs_type != WAITS {
         return Some(holds);
     }
@@ -647,6 +802,140 @@ mod tests {
             "elsewhere.lan" => of("192.0.2.20"),
             _ => Vec::new(),
         }
+    }
+
+    /// What goes away with the container: its own files, memory, a volume that nobody named. Not what it was given of
+    /// the machine, nor a volume with a name; and nothing of a machine.
+    #[test]
+    fn what_is_inside_the_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "4e78dd64088d59ad5bbf00b039dd6e8d79283d90f968e526dbb52bcd221a97e1";
+        let volumes = "/var/lib/docker/volumes";
+        let own = "/home/me/.local/share/containers/storage/volumes";
+        let pods = "/var/lib/kubelet/pods/1b7c/volumes";
+        let mounted = [
+            ("/", "/", "overlay overlay"),
+            (&format!("{volumes}/{id}/_data"), "/config", "ext4 /dev/sda1"),
+            (&format!("{own}/{id}/_data"), "/rootless", "btrfs /dev/sda1"),
+            (&format!("{volumes}/quickrest_config/_data"), "/named", "ext4 /dev/sda1"),
+            (&format!("{volumes}/quickrest_{id}/_data"), "/named-long", "ext4 /dev/sda1"),
+            ("/srv/quickrest/config", "/given", "ext4 /dev/sda1"),
+            ("/", "/disk", "ext4 /dev/sdb1"),
+            ("/", "/share", "nfs4 nas:/backups"),
+            ("/", "/memory", "tmpfs tmpfs"),
+            (&format!("{pods}/kubernetes.io~empty-dir/config"), "/pod", "ext4 /dev/sda1"),
+            (&format!("{pods}/kubernetes.io~csi/pvc-9/mount"), "/claim", "ext4 /dev/sda1"),
+        ];
+        let line = |(root, point, rest): &(&str, &str, &str)| format!("30 1 8:1 {root} {point} rw - {rest} rw\n");
+        let mut paths = paths_in(dir.path());
+        std::fs::write(&paths.mountinfo, mounted.iter().map(line).collect::<String>()).unwrap();
+        let goes = [
+            "/repositories/disk",
+            "/restore",
+            "/config",
+            "/config/cache",
+            "/rootless",
+            "/memory/x",
+            "/pod",
+            "/givens",
+            "/",
+        ];
+        let stays = ["/named", "/named-long/a", "/given/repositories", "/disk", "/share", "/claim"];
+        let all = |paths: &Paths, folders: &[&str], is: bool| {
+            for folder in folders {
+                assert_eq!(inside(paths, Path::new(folder)), is, "{folder}");
+            }
+        };
+        all(&paths, &goes, false);
+        paths.contained = true;
+        all(&paths, &goes, true);
+        all(&paths, &stays, false);
+        // Nobody can tell without the table of the mounts.
+        std::fs::write(&paths.mountinfo, "").unwrap();
+        all(&paths, &goes, false);
+    }
+
+    /// What the system makes up among folders: each place by its own, but for those in another one. Not what another mount
+    /// hides, nor memory, where somebody may keep files. A folder in one of them is made up as well.
+    #[test]
+    fn what_the_system_makes_up() {
+        let mounted = [
+            ("/", "ext4"),
+            ("/proc", "proc"),
+            ("/source", "ext4"),
+            ("/source/dev", "devtmpfs"),
+            ("/source/dev/shm", "tmpfs"),
+            ("/source/old", "proc"),
+            ("/source/old", "ext4"),
+            ("/source/proc", "proc"),
+            ("/source/proc/sys/fs/binfmt_misc", "binfmt_misc"),
+            ("/source/processes", "xfs"),
+            ("/source/run", "tmpfs"),
+            ("/source/run/docker/netns/1-a", "nsfs"),
+            ("/source/run/user/1000/doc", "fuse.portal"),
+            ("/source/srv/a[1]/sys", "sysfs"),
+        ];
+        let line = |(point, kind): &(&str, &str)| format!("30 1 0:5 / {point} rw - {kind} {kind} rw\n");
+        let mountinfo: String = mounted.iter().map(line).collect();
+        let patterns = |folder: &str| {
+            let found = made_up(&mountinfo, Path::new(folder));
+            found.iter().map(MadeUp::pattern).collect::<Vec<_>>()
+        };
+        let of_source = [
+            "/source/dev/*",
+            "/source/proc/*",
+            "/source/run/docker/netns/1-a",
+            "/source/run/user/1000/doc",
+            "/source/srv/a\\[1\\]/sys/*",
+        ];
+        assert_eq!(patterns("/source"), of_source);
+        assert_eq!(patterns("/"), [&["/proc/*"], &of_source[..]].concat());
+        assert_eq!(patterns("/source/proc"), ["/source/proc/*"]);
+        assert_eq!(patterns("/source/proc/sys/net"), ["/source/proc/sys/net/*"]);
+        for none in ["/source/old", "/source/processes", "/source/etc", "/srv"] {
+            assert_eq!(patterns(none), [""; 0], "{none}");
+        }
+        assert!(MADE_UP.is_sorted() && CLOSED.iter().all(|kind| MADE_UP.contains(kind)));
+        assert!(made_up("", Path::new("/")).is_empty());
+    }
+
+    /// A folder that is mounted at two places is seen at both, by what is mounted there and not by its name; not where
+    /// another mount hides it, nor in another filesystem that has a folder of the same name.
+    #[test]
+    fn where_a_folder_is_seen() {
+        let mounted = [
+            ("0:40", "/", "/", "overlay"),
+            ("8:1", "/home/me/quickrest/repositories", "/repositories", "ext4"),
+            ("8:1", "/home", "/source/home", "ext4"),
+            ("8:1", "/home/me/quickrest", "/source/again", "ext4"),
+            ("8:2", "/", "/source/again/repositories", "ext4"),
+            ("8:2", "/home", "/other/home", "ext4"),
+            ("0:51", "/@data/backups", "/srv/backups", "btrfs"),
+            ("0:51", "/@data", "/source/data", "btrfs"),
+        ];
+        let line = |(number, root, point, kind): &(&str, &str, &str, &str)| {
+            format!("30 1 {number} {root} {point} rw - {kind} /dev/x rw\n")
+        };
+        let mounted = mounts(&mounted.iter().map(line).collect::<String>());
+        let seen = |folder: &str| {
+            let found = seen_at(&mounted, Path::new(folder));
+            found
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let inside = "/source/home/me/quickrest/repositories";
+        assert_eq!(
+            seen("/repositories/docs"),
+            ["/repositories/docs".to_string(), format!("{inside}/docs")]
+        );
+        assert_eq!(seen("/repositories"), ["/repositories", inside]);
+        assert_eq!(seen(inside), [inside, "/repositories"]);
+        assert_eq!(seen("/srv/backups/a"), ["/srv/backups/a", "/source/data/backups/a"]);
+        // What holds the folder is seen elsewhere, it is not.
+        assert_eq!(seen("/source/home/you"), ["/source/home/you"]);
+        assert_eq!(seen("/config"), ["/config"]);
+        assert_eq!(seen_at(&[], Path::new("/repositories")), [PathBuf::from("/repositories")]);
     }
 
     /// What is mounted where a folder is: the deepest point over it, with its UUID where udev knows it.

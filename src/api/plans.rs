@@ -31,7 +31,8 @@ pub(super) async fn save_new_plan(State(app): State<App>, body: Bytes) -> Respon
 /// repository is touched. {files, dirs, others, bytes, folders: [{path, files, dirs,
 /// others, bytes}], missing: the folders that are not there, links: [{path, to}], those that are
 /// links and would be backed up as such, with where they lead (paths::links_alone), repositories:
-/// [{path, plan, left_out}], those of this machine that are in the folders (held.rs), errors,
+/// [{path, plan, left_out}], those of this machine that are in the folders (held.rs), made_up: the folders
+/// in them that a backup leaves out, for the system makes up what they have (ground::made_up), errors,
 /// unreadable: [{item, error}], truncated}. A folder that is in another one of the plan says so
 /// (inside) and is not counted twice in the total.
 ///
@@ -80,9 +81,11 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
         excludes: sources.excludes.clone(),
         iexcludes: sources.iexcludes.clone(),
     };
+    let made_up = parts.engine.made_up_in(files.clone()).await;
     let held = parts.engine.repositories_in(files).await;
     let left_out = held.iter().filter(|held| held.left_out);
     args.extend(left_out.map(|held| format!("--exclude={}", restoring::literal(&held.path))));
+    args.extend(made_up.iter().map(|place| format!("--exclude={}", place.pattern())));
     args.extend(
         apart
             .iter()
@@ -113,6 +116,7 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
         "missing": missing,
         "links": links_told(&links),
         "repositories": held,
+        "made_up": made_up.iter().map(|place| &place.path).collect::<Vec<_>>(),
         "errors": scan.errors,
         "unreadable": scan.unreadable,
         "truncated": scan.truncated,
@@ -288,6 +292,7 @@ async fn links_now(parts: &Arc<Parts>, paths: &[String]) -> Vec<(String, String)
 pub async fn plan_saved(parts: &Arc<Parts>, plan: &crate::config::Plan, before: &crate::config::Config) -> Value {
     let old = before.plan(&plan.id);
     parts.engine.accept_stands(&plan.id).await;
+    parts.engine.accept_elsewhere(&plan.id).await;
     if old.is_some_and(|old| old.sources() != plan.sources()) {
         parts.engine.other_files(&plan.id).await;
     }

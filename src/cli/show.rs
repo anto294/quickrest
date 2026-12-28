@@ -153,7 +153,7 @@ fn here(code: &str) -> Option<String> {
     let how = match code {
         "repo_locked" => "Here: quickrest unlock PLAN",
         "setup_required" => "Open the page and enter the setup code: quickrest log --source gateway shows it",
-        "restore_unmounted" => "To write there all the same: --without-disk",
+        "restore_unmounted" | "restore_inside" => "To write there all the same: --without-disk",
         "own_key_missing" => "Here: quickrest change-key PLAN --new @FILE",
         "no_snapshot" => "Those that another plan made there: quickrest snapshots PLAN, then --snapshot ID",
         "config_not_empty" => {
@@ -1075,13 +1075,16 @@ fn checks(checks: &Value, all: bool) -> Vec<String> {
     list(checks)
         .iter()
         .filter(|check| all || check["quiet"] != true)
-        .map(|check| {
-            text_of(
-                &format!("check.{}", check["code"].as_str().unwrap_or_default()),
-                &check["params"],
-            )
-        })
+        .map(check_text)
         .collect()
+}
+
+/// A check in words, as the page says it.
+pub fn check_text(check: &Value) -> String {
+    text_of(
+        &format!("check.{}", check["code"].as_str().unwrap_or_default()),
+        &check["params"],
+    )
 }
 
 /// The health of the install, as the page's System tab: what is installed, the machine, the room
@@ -1222,6 +1225,12 @@ pub fn calendar(calendar: &Value, names: &Names, days: u32) -> String {
         let _ = writeln!(shown, "{}", text("calendar.truncated", &[]));
     }
     shown
+}
+
+/// A test of a storage that went well: also of a folder that is not there yet.
+pub fn test_went_well(tested: &Value) -> String {
+    let new = tested["code"] == crate::api::IS_NEW;
+    text(if new { "storage.test_new" } else { "storage.test_ok" }, &[])
 }
 
 /// Why a storage or a repository that was tested cannot be used now; None when it can.
@@ -1456,7 +1465,9 @@ pub fn snapshots(snapshots: &Value, plan: &str) -> String {
                     .map_or_else(|| NOTHING.into(), |n| n.to_string()),
                 size(&summary["total_bytes_processed"]),
                 snapshot["host"].as_str().unwrap_or(NOTHING).to_string(),
-                if snapshot["pinned"] == true {
+                if snapshot["elsewhere"] == true {
+                    text("snapshot.elsewhere", &[])
+                } else if snapshot["pinned"] == true {
                     "pinned".into()
                 } else {
                     String::new()
@@ -1687,7 +1698,7 @@ pub fn saved(kind: Kind, one: &Value, changes: Option<&[String]>, tested: &Value
             let _ = write!(told, " {}", text("disk.away_test", &[]));
         }
         Kind::Storage if tested["state"] == "ok" => {
-            let _ = write!(told, " {}", text("storage.test_ok", &[]));
+            let _ = write!(told, " {}", test_went_well(tested));
         }
         Kind::Storage | Kind::Settings => {}
     }
@@ -1960,6 +1971,9 @@ pub fn restore_name(plan: &str) -> String {
 // ---------------------------
 //   Dry run in words
 // ---------------------------
+/// How many of the folders that the system makes up are named, as in the page.
+const MADE_UP_NAMED: usize = 5;
+
 /// What a backup of a plan would hold. keep: the words of the command that would save the
 /// fields it was counted with, None when they are the plan's own.
 pub fn dry_run(plan: &str, counted: &Value, keep: Option<&str>, names: &Names) -> String {
@@ -1982,8 +1996,25 @@ pub fn dry_run(plan: &str, counted: &Value, keep: Option<&str>, names: &Names) -
     if !missing.is_empty() {
         let _ = writeln!(shown, "! {}", text("dry_run.missing", &[("paths", missing.join(", "))]));
     }
+    // As in the page: it may be empty for want of what should be mounted there. A link is told by itself.
+    let linked: Vec<&Value> = list(&counted["links"]).iter().map(|link| &link["path"]).collect();
+    let empty = |folder: &&Value| folder["files"] == 0 && !folder["inside"].is_string() && !linked.contains(&&folder["path"]);
+    let hollow = folders.iter().filter(empty).map(|folder| clean(&plain(&folder["path"])));
+    let hollow: Vec<String> = hollow.collect();
+    if !cut && !hollow.is_empty() {
+        let _ = writeln!(shown, "! {}", text("dry_run.no_files", &[("paths", hollow.join(", "))]));
+    }
     shown.push_str(&links(counted));
     shown.push_str(&repositories(counted, names));
+    let all = list(&counted["made_up"]);
+    let mut made_up: Vec<String> = all.iter().take(MADE_UP_NAMED).map(|path| clean(&plain(path))).collect();
+    if all.len() > MADE_UP_NAMED {
+        let more = all.len() - MADE_UP_NAMED;
+        made_up.push(text("plan.and_more", &[("count", more.to_string())]));
+    }
+    if !made_up.is_empty() {
+        let _ = writeln!(shown, "  {}", text("dry_run.made_up", &[("paths", made_up.join(", "))]));
+    }
     if counted["errors"].as_u64().is_some_and(|errors| errors > 0) {
         let errors = plain(&counted["errors"]);
         let _ = writeln!(

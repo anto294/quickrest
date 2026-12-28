@@ -317,13 +317,23 @@ function schedulePicker(expression, allowOff = true, onchange = null) {
     draw();
     changed();
   }));
-  const zone = zoneText();
-  box.append(modes, body, el("div", { class: "schedule-preview" }, words, runs,
-    zone ? el("small", { class: "muted", text: t("dashboard.zone", { zone }) }) : null));
+  box.append(modes, body, el("div", { class: "schedule-preview" }, words, runs, zoneNote()));
   draw();
   changed();
   box.value = () => scheduleCron(state);
   return box;
+}
+
+// Under the next runs of a schedule: whose time it goes by. In a browser of another time zone the runs are
+// in that one, and a container is often in none: how to give it one.
+function zoneNote() {
+  const [zone, mine] = [zoneText(), otherZone()];
+  if (!zone) return null;
+  const name = mine && inContainer() ? new Intl.DateTimeFormat().resolvedOptions().timeZone : "";
+  return el("small", { class: "muted", text: [
+    mine ? t("schedule.zone_other", { zone, mine }) : t("dashboard.zone", { zone }),
+    name ? t("schedule.zone_container", { name }) : "",
+  ].filter(Boolean).join(" ") });
 }
 
 // Fill list with the next runs of an expression, or its error. The answer for an expression

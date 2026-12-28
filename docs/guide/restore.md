@@ -15,6 +15,8 @@ chosen above the list), newest first, with its time, ID, size and what changed:
 
 - **New files**, **Changed files**: compared with the snapshot before.
 - **Pinned**: kept by every retention.
+- **Not made here**: another QuickRest has the same plan, and the retention waits
+  ([what to do](../admin/troubleshooting.md#two-machines-with-the-same-plans)).
 
 QuickRest keeps the list and reads it again after each operation that may change it. What is
 changed from outside (another machine, restic by hand) shows within 6 hours, or at once with
@@ -125,7 +127,8 @@ then restarts the service:
 RESTORE_INPLACE_ROOTS=/srv/documents:/home
 ```
 
-A choice that is closed is still shown, with the exact line to add.
+A choice that is closed is still shown, with the exact line to add. In a container the folders must be mounted
+without `:ro` too.
 
 > [!IMPORTANT]
 > QuickRest writes a restore as root. Open `RESTORE_INPLACE_ROOTS` only on folders whose
@@ -197,6 +200,11 @@ last good backup: the volume of a container too, when Docker mounts it only whil
 
 Mount it, and ask again. When the disk is gone for good and its files are to go where it was, **Write
 there all the same**, or `--without-disk` from a terminal: the preview then says how much room there is.
+
+So it is in a container too, where nothing of the machine is mounted at the folder of the restore: the files
+would be inside the container, out of sight, and
+[go away with it](../getting-started/install.md#out-of-the-container).
+
 A plan with a [command before a restore](databases-snapshots-hooks.md#hooks) is looked at after that
 command, which may mount it.
 

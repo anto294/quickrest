@@ -50,6 +50,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::config::{Plan, Roots, clean_path, latest_filter, within};
+use crate::ground;
 use crate::paths::{self, PathError};
 use crate::restic::snapshot_id;
 
@@ -902,12 +903,24 @@ fn rollback_of(folder: &str, plan: &Plan, mountinfo: &str, apart: Vec<String>) -
             guard.patterns.push(pattern);
         }
     }
-    // The filesystems mounted inside, which a plan that stays on one never read; and the
-    // repositories, kept the same way.
+    let refused = || PathError::new("restore_rollback_filters", folder);
+    // The filesystems mounted inside, which a plan that stays on one never read, and what the system
+    // makes up, which none does; and the repositories, kept the same way.
+    let real = paths::realpath(Path::new(folder));
+    let made_up = ground::made_up(mountinfo, &real);
+    // Of a folder that is made up itself the backups hold nothing.
+    if made_up.iter().any(|place| Path::new(&place.path) == real) {
+        return Err(refused());
+    }
     let mut mounted = if plan.one_file_system {
         paths::mounts_inside(folder, mountinfo)
     } else {
-        Vec::new()
+        let inner = made_up
+            .iter()
+            .filter_map(|place| Path::new(&place.path).strip_prefix(&real).ok());
+        inner
+            .map(|inner| Path::new(folder).join(inner).to_string_lossy().into_owned())
+            .collect()
     };
     mounted.extend(apart.iter().cloned());
     run.apart = apart;
@@ -915,7 +928,6 @@ fn rollback_of(folder: &str, plan: &Plan, mountinfo: &str, apart: Vec<String>) -
     run.excludes.extend(inner.map(|p| literal(&p)));
     // What the plan leaves out by a cache's mark or by size has no pattern: restic is told
     // each such folder and file that is on the disk now.
-    let refused = || PathError::new("restore_rollback_filters", folder);
     // A folder that is a cache itself, or in one: the backups hold its mark and no more.
     let marked = |path: &Path| within(&path.to_string_lossy(), &plan.paths) && paths::cache_marked(path);
     if plan.exclude_caches && Path::new(folder).ancestors().any(marked) {
@@ -1781,6 +1793,16 @@ mod tests {
             rollback_of(&shown(&docs), &plan, &mountinfo, Vec::new()).unwrap().excludes,
             ["*.tmp", "/a/cache"]
         );
+        // Nor did any read what the system makes up: of a folder of that there is nothing to go back to.
+        let mountinfo = format!("{mountinfo}39 36 0:5 / {0}/a/proc rw - proc proc rw\n", shown(&docs));
+        for (plan, mounted) in [(&plan, &["/a/proc"][..]), (&one, &["/a/mnt", "/a/proc"])] {
+            let run = rollback_of(&shown(&docs), plan, &mountinfo, Vec::new()).unwrap();
+            assert_eq!(run.excludes, [&["*.tmp", "/a/cache"], mounted].concat());
+            for made_up in ["a/proc", "a/proc/sys"] {
+                let refused = rollback_of(&shown(&docs.join(made_up)), plan, &mountinfo, Vec::new());
+                assert_eq!(refused.unwrap_err().code, "restore_rollback_filters", "{made_up}");
+            }
+        }
     }
 
     #[test]

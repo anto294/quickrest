@@ -627,6 +627,7 @@ impl Scheduler {
                 () = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
                 () = stop.cancelled() => return,
             }
+            self.engine.runs_here();
             let now_minute = self.now() / 60 * 60;
             if Self::set_back(last, now_minute) {
                 self.log("The clock was set back: the schedules follow it from this minute");

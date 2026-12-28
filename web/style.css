@@ -2080,6 +2080,14 @@ ul.folders {
   font-size: 0.85rem;
 }
 
+/* A folder with a long name goes on in the next line. */
+.path-crumbs button {
+  min-width: 0;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 /* ---------------------------
    Forms
    --------------------------- */
@@ -2203,9 +2211,11 @@ input[type="radio"] {
   opacity: 0.5;
 }
 
+/* No wider than the room there is, for a path in it to break. */
 .toggle-text {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   font-weight: 600;
   font-size: 0.9rem;
 }

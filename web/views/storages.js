@@ -162,6 +162,9 @@ function storageForm(kind, existing, onsaved) {
     }
     root.append(named("location", field(t(disk ? "disk.folder" : "storage.folder"), location, STATE.config.roots.repo.length ? t(disk ? "disk.folder_help" : "storage.folder_help", { roots: STATE.config.roots.repo.join(", ") }) : t("check.roots_unset", { name: "REPO_ROOTS" }), true)));
     if (disk) root.append(disk.onPlug);
+    // Nothing of the machine is mounted where it may be: said before it is chosen.
+    const { repo, inside } = STATE.config.roots;
+    if (repo.length && repo.every((folder) => inside.includes(folder))) root.append(banner("warning", t("storage.folder_inside", { folder: repo.join(", ") })));
   } else if (storage.kind === "rest") {
     location = textInput(storage.location, { class: "mono", placeholder: "https://backup.example.com:8000/" });
     root.append(named("location", field(t("storage.rest_url"), location, t("storage.rest_url_help"), true)));
@@ -343,6 +346,8 @@ function storageForm(kind, existing, onsaved) {
     }
     return documentToSend;
   };
+  // A folder of this machine where backups may not go: how to let them.
+  const letIn = el("div", { "aria-live": "polite" });
   const save = button(existing ? t("action.save") : t("action.save_and_test"), async () => {
     const documentToSend = documentNow();
     if (signs) {
@@ -354,10 +359,13 @@ function storageForm(kind, existing, onsaved) {
     }
     save.disabled = true;
     errorBox.textContent = "";
+    clear(letIn);
     const answer = await api(existing ? "PUT" : "POST", existing ? `/api/v1/storages/${existing.id}` : "/api/v1/storages", documentToSend);
     if (!answer.ok) {
       save.disabled = false;
       showProblems(root, answer.data, errorBox);
+      const outside = (answer.data.problems || []).some((problem) => problem.code === "repo_outside_roots");
+      clear(letIn).append(...(outside && documentToSend.location.startsWith("/") ? [letKeep(documentToSend.location.replace(/\/+$/, ""))] : []));
       if (answer.data.error === "changed_elsewhere") await loadConfig();
       return;
     }
@@ -365,7 +373,7 @@ function storageForm(kind, existing, onsaved) {
     // was saved, it would make a second storage.
     await onsaved(answer.data);
   }, "", "check");
-  root.append(errorBox, el("div", { class: "actions sticky" }, button(t("action.cancel"), leavePanel, "secondary"), save));
+  root.append(errorBox, letIn, el("div", { class: "actions sticky" }, button(t("action.cancel"), leavePanel, "secondary"), save));
   return root;
 }
 
@@ -706,6 +714,11 @@ function testFailed(tested) {
   return notShown(tested) ? testError(tested) : t("storage.test_failed", { error: testError(tested) });
 }
 
+// Of one that went well: ready, or a folder that is not there yet, which the first plan makes.
+function testWell(tested) {
+  return t(tested.code === "storage_new" ? "storage.test_new" : "storage.test_ok");
+}
+
 // After a save: the test's outcome, and the next steps.
 function savedStep(answer) {
   const storage = answer.storage;
@@ -717,11 +730,11 @@ function savedStep(answer) {
   const fstab = storage.disk_uuid && STATE.status && STATE.status.disks && STATE.status.disks[storage.id] && STATE.status.disks[storage.id].fstab;
   return el("div", { class: "stack" },
     el("div", { class: "kind-head" }, kindTile(kind, storage), el("div", {}, el("strong", { text: storage.name }), el("p", { class: "muted small mono", text: storageWhere(storage) }))),
-    away ? banner("info", t("disk.saved_away")) : ok ? banner("info", t("storage.test_ok")) : banner(notShown(tested) ? "warning" : "error", testFailed(tested)),
+    away ? banner("info", t("disk.saved_away")) : ok ? banner("info", testWell(tested)) : banner(notShown(tested) ? "warning" : "error", testFailed(tested)),
     storage.disk_uuid && fstab !== true ? diskSetup(storage) : null,
     el("div", { class: "actions" },
       ok || away ? null : button(t("action.edit"), () => editStoragePanel({ ...storage, secret_set: storage.secret_names }), "secondary", "edit"),
-      ok && storage.kind !== "rest" ? button(t("action.browse_storage"), () => pickStoragePath(storage.id, "", () => {}), "secondary", "folder") : null,
+      ok && storage.kind !== "rest" && tested.code !== "storage_new" ? button(t("action.browse_storage"), () => pickStoragePath(storage.id, "", () => {}), "secondary", "folder") : null,
       button(t("action.new_plan_here"), () => {
         closePanel();
         STATE.planStorage = storage.id;
@@ -771,7 +784,7 @@ async function testStorage(storage) {
     return;
   }
   const ok = answer.ok && answer.data.state === "ok";
-  toast(ok ? t("storage.test_ok") : testFailed(answer.data), ok ? "ok" : notShown(answer.data) ? "warning" : "error");
+  toast(ok ? testWell(answer.data) : testFailed(answer.data), ok ? "ok" : notShown(answer.data) ? "warning" : "error");
   await refresh();
 }
 
@@ -809,6 +822,7 @@ VIEWS.storages = async (view) => {
           fromFile("storages", storage.name) ? fromFileBadge() : null) : null,
         el("p", { class: "mono small muted ellipsis", title: storageWhere(storage), text: storageWhere(storage) }),
         storage.disk_uuid ? el("p", {}, diskState(storage)) : null,
+        storage.inside ? el("p", { class: "small warning" }, icon("warning"), " ", t("storage.folder_inside", { folder: storage.location })) : null,
         // The system does not mount the disk yet: the steps, one click away.
         storage.disk_uuid && can("admin") && STATE.status.disks && STATE.status.disks[storage.id] && STATE.status.disks[storage.id].fstab === false
           ? el("div", { class: "stack-tight" },
