@@ -56,7 +56,8 @@ A month without the day asked skips it (day 31 in April). In the
 
 Schedules use the server's local time: the host's time zone, or `TZ` in a container (UTC if
 unset, or if the system does not know that zone, which the dashboard says). The dashboard shows the zone
-("Server time · Europe/Rome"). A backup at 02:30 runs once in
+("Server time · Europe/Rome"). In a browser of another zone the page has every time in that one, the next runs
+too, and says so: an hour set in a schedule is always the server's. A backup at 02:30 runs once in
 the nights when the hour changes too: when daylight saving time starts, what is set for the skipped
 hour runs as the clocks go forward, at 03:00; when it ends, the hour that happens twice counts the
 first time only.

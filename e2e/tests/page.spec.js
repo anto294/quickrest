@@ -1959,6 +1959,46 @@ test.describe("half past midnight in Rome, still the day before in UTC", () => {
   });
 });
 
+test.describe("in Rome, with a server that keeps the time of another place", () => {
+  test.use({ timezoneId: "Europe/Rome" });
+
+  test("the times of the page say whose they are", async ({ page }) => {
+    let zone = { name: null, offset: "+00:00" };
+    let kind = "docker";
+    await answerWith(page, "/api/v1/status", (status) => Object.assign(status, { zone, update: { ...status.update, kind } }));
+    await page.route("**/api/v1/calendar?*", (route) => route.fulfill({ json: { runs: [{ at: Math.floor(Date.now() / 1000) + 3600, kind: "backup" }] } }));
+    await logIn(page);
+    const next = page.locator(".card", { hasText: "Next 24 hours" });
+    await expect(next).toContainText(/Your time · Europe\/Rome \(UTC\+0[12]:00\)\. The server is at UTC\+00:00/);
+    expect(await overflows(page)).toEqual([]);
+    const inEditor = async () => {
+      await page.goto("/#/plans/new");
+      await openPart(page.locator("#view"), "When");
+    };
+    const note = page.locator(".schedule-preview").first();
+    await inEditor();
+    await expect(note).toContainText(/The hour goes by the server's time, UTC\+00:00\. The runs above are in yours, Europe\/Rome \(UTC\+0[12]:00\)\./);
+    await expect(note).toContainText("set TZ=Europe/Rome in the environment of the container.");
+    expect(await overflows(page)).toEqual([]);
+    await openPlan(page);
+    await expect(page.locator("#view")).toContainText("· the schedule goes by UTC+00:00");
+    // Not in a container it is the time of the machine; and with the same one there is nothing to explain.
+    kind = "package";
+    await page.evaluate(() => refresh());
+    await page.goto("/#/");
+    await inEditor();
+    await expect(note).toContainText("The runs above are in yours");
+    await expect(note).not.toContainText("TZ=");
+    zone = { name: "Europe/Rome", offset: await page.evaluate(() => offsetHere()) };
+    await page.evaluate(() => refresh());
+    await page.goto("/#/");
+    await expect(next).toContainText("Server time · Europe/Rome (UTC+0");
+    await inEditor();
+    await expect(note).toContainText("Server time · Europe/Rome (UTC+0");
+    await expect(note).not.toContainText("in yours");
+  });
+});
+
 /** The configuration as the server has it, and a change made in it from elsewhere: another
  * page, another person. path: of the item; item: how it is found; change: its new fields. */
 async function changeElsewhere(page, path, item, change) {

@@ -228,6 +228,22 @@ function zoneText() {
   return zone.name ? `${zone.name} (UTC${zone.offset})` : `UTC${zone.offset}`;
 }
 
+// The offset of this browser's time zone from UTC now, written as the server does ("+01:00").
+function offsetHere() {
+  const minutes = -new Date().getTimezoneOffset();
+  const two = (n) => String(Math.trunc(Math.abs(n))).padStart(2, "0");
+  return `${minutes < 0 ? "-" : "+"}${two(minutes / 60)}:${two(minutes % 60)}`;
+}
+
+// The time zone of this browser, in which the page shows every time, as words; "" when the clocks
+// there are as the server's.
+function otherZone() {
+  const zone = (STATE.status && STATE.status.zone) || {};
+  if (!zone.offset || zone.offset === offsetHere()) return "";
+  const { timeZone } = new Intl.DateTimeFormat().resolvedOptions();
+  return timeZone ? `${timeZone} (UTC${offsetHere()})` : `UTC${offsetHere()}`;
+}
+
 // How long ago, or in how long, in words.
 function relative(seconds) {
   if (!seconds) return "—";
