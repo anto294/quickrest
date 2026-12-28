@@ -3395,6 +3395,11 @@ async fn a_backup_that_read_nothing_gives_way_to_a_restore() {
     // Another operation has the repository for itself.
     let held = engine.repo_lock(&repo).write_owned().await;
     let op = night().await;
+    // It has the files from here on; before, it would only come after the restore.
+    let files = Arc::clone(lock(&engine.files).entry(repo.clone()).or_default());
+    while files.try_write().is_ok() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let again = after(op, &copy, &from_copy).await;
     drop(held);
     assert_eq!(soon(&again).await.0, SUCCESS);

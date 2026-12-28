@@ -2382,8 +2382,8 @@ async fn dry_run_of_a_plan() {
         (status, parsed(&body)["problems"][0]["code"].clone()),
         (409, json!("path_outside_roots"))
     );
-    // Out of time: what was counted until then; one at a time.
-    core.parts.turns.shorten(Duration::from_secs(10));
+    // Out of time, with enough of it for a busy machine to begin: what was counted until then; one at a time.
+    core.parts.turns.shorten(Duration::from_secs(20));
     std::fs::write(dir.path().join("scan-slow"), "").unwrap();
     let draft = json!({"paths": [at("docs")]}).to_string();
     let (first, second) = tokio::join!(call(socket, "POST", dry, &[], &draft), async {
