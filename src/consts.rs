@@ -204,6 +204,34 @@ mod tests {
         assert!(names > 20, "only {names}");
     }
 
+    /// The page's tests run in parts on GitHub, and main asks for one check alone, by its name. It answers for all the
+    /// parts, also when they were stopped: there a check that was skipped counts as one that passed.
+    #[test]
+    fn the_end_to_end_check_answers_for_its_parts() {
+        let ci = yaml_rust2::YamlLoader::load_from_str(include_str!("../.github/workflows/ci.yml")).unwrap();
+        let (check, parts) = (&ci[0]["jobs"]["e2e"], &ci[0]["jobs"]["e2e-part"]);
+        assert_eq!(check["name"].as_str(), Some("End-to-end"));
+        assert_eq!(check["needs"].as_str(), Some("e2e-part"));
+        assert_eq!(check["if"].as_str(), Some("always()"));
+        let answer = &check["steps"][0];
+        assert_eq!(answer["env"]["PARTS"].as_str(), Some("${{ needs.e2e-part.result }}"));
+        assert!(
+            answer["run"]
+                .as_str()
+                .unwrap()
+                .trim_end()
+                .ends_with(r#"[ "$PARTS" = success ]"#)
+        );
+        // As many as the matrix has, whatever the numbers there: none of the tests is left out.
+        let run = |step: &yaml_rust2::Yaml| step["run"].as_str().unwrap_or_default().to_string();
+        let steps = parts["steps"].as_vec().unwrap();
+        let tests = steps.iter().find(|step| run(step).contains("playwright test")).unwrap();
+        assert!(run(tests).contains(r#"--shard="$((INDEX + 1))/$PARTS""#), "{}", run(tests));
+        assert_eq!(tests["env"]["INDEX"].as_str(), Some("${{ strategy.job-index }}"));
+        assert_eq!(tests["env"]["PARTS"].as_str(), Some("${{ strategy.job-total }}"));
+        assert!(parts["strategy"]["matrix"]["part"].as_vec().is_some_and(|all| all.len() > 1));
+    }
+
     /// A new install takes no login over plain HTTP: the env file of the packages and the
     /// compose file turn FORCE_HTTPS on, since the program's default stays off for the
     /// installs that are already behind a proxy speaking plain HTTP.

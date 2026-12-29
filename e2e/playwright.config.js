@@ -26,6 +26,8 @@ const sso = keycloak
 
 // Chrome: the runner's own on CI, elsewhere Playwright's Chromium.
 const chrome = { browserName: "chromium", channel: process.env.CI ? "chrome" : undefined };
+// The first steps on a new install.
+const FLOW = "backup-and-restore.spec.js";
 // The sizes the page is looked at in, each in one of the two themes.
 const phone = { viewport: { width: 390, height: 844 }, hasTouch: true };
 const desktop = { viewport: { width: 1440, height: 900 } };
@@ -34,16 +36,22 @@ module.exports = defineConfig({
   testDir: "tests",
   timeout: 120_000,
   expect: { timeout: 15_000 },
+  // One after the other, on one install.
   workers: 1,
+  // CI deals the tests out among several installs (--shard). For this they are taken one by one: else a file goes
+  // whole to one of them, and page.spec.js has nearly all of them.
+  fullyParallel: true,
   retries: 0,
   reporter: process.env.CI ? [["list"], ["html", { open: "never" }]] : "list",
   use: {
     baseURL: `http://localhost:${port}`,
     trace: "retain-on-failure",
   },
-  // "flow" uses a new install as a person does; then page.spec.js looks at what it left.
+  // "flow" uses a new install as a person does. All the others find what it left, and nothing more: page.spec.js
+  // looks at the page, "beside it" is every other file.
   projects: [
-    { name: "flow", testIgnore: "page.spec.js", use: chrome },
+    { name: "flow", testMatch: FLOW, use: chrome },
+    { name: "beside it", testIgnore: [FLOW, "page.spec.js"], use: chrome, dependencies: ["flow"] },
     ...[
       { name: "phone, Chrome", use: { ...chrome, ...phone, colorScheme: "light" } },
       { name: "phone, WebKit", use: { browserName: "webkit", ...phone, colorScheme: "dark" } },

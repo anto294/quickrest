@@ -75,7 +75,10 @@ npx playwright test
 
 Then `e2e/tests/page.spec.js` looks at the page the first steps left, on a phone and on a
 desktop, in Chrome and in WebKit: no page runs out of the screen, a notice keeps its words in
-its box, and what beats keeps its beat.
+its box, and what beats keeps its beat. One after the other they take the better part of an hour.
+CI deals them out among eight machines ([why](docs/internals/decisions.md#the-tests-of-the-page-in-parts-on-github-and-one-check-for-them-all));
+`npx playwright test --shard=1/8` is the first of its parts. So a test may ask for what the first
+steps left, and never for what another test did.
 
 The PNG icons of the page, for a browser or a phone that installs it as an app, are drawn from
 `web/logo.svg` by `e2e/icons.js`: run `node icons.js` in `e2e/` when the logo changes. The
