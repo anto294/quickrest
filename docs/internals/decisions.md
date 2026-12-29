@@ -757,7 +757,9 @@ A deployment to GitHub Pages made by the run of a `release` event (its ref is th
 
 ## The tests of the page: in parts on GitHub, and one check for them all
 
-Every test of the page is made on a phone and on a desktop, in Chrome and in WebKit. At 670 of them, one after the other, they took an hour of the 75 minutes that they had, at each push, and once more for the version of a release. They cannot run beside each other on one install, since they change its settings and count its operations. So GitHub has eight installs, each on a machine of its own: a newcomer's first steps are taken on every one, and the tests are dealt out among them (`--shard`). It takes a little over ten minutes, and when one fails that part alone is run again.
+Every test of the page is made on a phone and on a desktop, in Chrome and in WebKit. At 670 of them, one after the other, they took an hour of the 75 minutes that they had, at each push, and once more for the version of a release. They cannot run beside each other on one install, since they change its settings and count its operations. So GitHub has eight installs, each on a machine of its own: a newcomer's first steps are taken on every one, and the tests are dealt out among them (`--shard`). It takes about a quarter of an hour, and when one fails that part alone is run again.
+
+A test with the real engine has six minutes, though none takes more than one: each step of restic waits for the disk, and on a machine whose disk is busy one of them took more than the two minutes that it had. What it had made was left to the tests after it.
 
 A test of the page may then ask for what the first steps left (`backup-and-restore.spec.js`), never for what another test did: which ones ran before it, on the same install, changes with the number of the parts.
 
