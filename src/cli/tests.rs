@@ -879,6 +879,51 @@ async fn leaving_and_cancelling() {
     std::fs::remove_file(&hold).unwrap();
 }
 
+/// Whether QuickRest answers is asked of both its parts: the one that has the page, and through it the service. That is
+/// what the image tells docker ps.
+#[tokio::test]
+async fn whether_it_answers() {
+    let bench = Bench::new().await;
+    let (code, _, err) = bench.run(&["health"]).await;
+    assert_eq!(code, EXIT_FAILED);
+    assert!(
+        err.contains("the part of QuickRest that has the page does not answer"),
+        "{err}"
+    );
+    let _gateway = bench.gateway(&[]);
+    assert_eq!(bench.ok(&["health"]).await, "QuickRest answers.\n");
+    // The service behind it is gone.
+    std::fs::remove_file(&bench.core.socket).unwrap();
+    let (code, out, err) = bench.run(&["health"]).await;
+    assert_eq!((code, out.as_str()), (EXIT_FAILED, ""));
+    assert!(
+        err.contains("the service does not answer the part of QuickRest that has the page"),
+        "{err}"
+    );
+    // One that is there and says nothing is not waited for: neither the service nor the other one.
+    let silent = bench.path("silent.sock");
+    let _held = tokio::net::UnixListener::bind(&silent).unwrap();
+    let mut other = Bench::new().await;
+    let why = async |service: &Service, limit: u64| match answers(service, Duration::from_secs(limit)).await {
+        Err(Halt::Failed(why)) => why,
+        _ => String::new(),
+    };
+    let socket = std::mem::replace(&mut other.service.socket, silent.clone().into());
+    assert_eq!(why(&other.service, 1).await, "the service did not answer in 1 seconds");
+    (other.service.socket, other.service.gateway) = (socket, silent.into());
+    assert_eq!(
+        why(&other.service, 2).await,
+        "the part of QuickRest that has the page did not answer in 2 seconds"
+    );
+    // The one of a container is this command, by the path that the image has it at.
+    let image = include_str!("../../packaging/Dockerfile");
+    let check = image.lines().find(|line| line.starts_with("HEALTHCHECK")).unwrap();
+    let (_, words) = check.split_once("CMD ").unwrap();
+    let words: Vec<String> = serde_json::from_str(words).unwrap();
+    assert!(image.contains(&format!("ENTRYPOINT [\"{}\"]", words[0])));
+    assert!(COMMANDS.iter().any(|command| command.name == words[1] && words.len() == 2));
+}
+
 /// Ctrl+C says what goes on also while the service has not answered yet.
 #[tokio::test]
 async fn leaving_before_an_answer() {

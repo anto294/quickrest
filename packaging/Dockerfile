@@ -39,4 +39,6 @@ ENV CONFIG_DIR=/config \
 VOLUME ["/config"]
 EXPOSE 28470
 STOPSIGNAL SIGTERM
+# What docker ps says of it: healthy while both processes answer, whatever the port and the certificate.
+HEALTHCHECK --interval=1m --timeout=15s --start-period=1m CMD ["/usr/bin/quickrest", "health"]
 ENTRYPOINT ["/usr/bin/quickrest"]

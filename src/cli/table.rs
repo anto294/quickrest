@@ -400,6 +400,16 @@ pub const COMMANDS: &[Command] = &[
         more: "",
     },
     Command {
+        name: "health",
+        group: "",
+        takes: "",
+        words: (0, 0),
+        choices: &[],
+        does: "whether QuickRest answers, for a script or a container",
+        more: "The exit code is 0 when both of its parts do, the service and the one that has the page, and 1 when one of them\n\
+               does not, which is said. It says nothing of the backups: quickrest status does.",
+    },
+    Command {
         name: "backup",
         group: "Back up",
         takes: "PLAN",

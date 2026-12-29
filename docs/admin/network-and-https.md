@@ -204,4 +204,5 @@ these variables to every new container by itself, when a proxy is set for its cl
 ## Health check of the service
 
 `GET /healthz` answers `ok` without a login, over HTTP or HTTPS, for a load balancer or a
-container health check.
+container health check. The image has one of its own: `docker ps` says `healthy` while QuickRest answers, and
+`unhealthy` when for three minutes it did not. On the machine `sudo quickrest health` says the same.

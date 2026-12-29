@@ -73,6 +73,8 @@ const BODY_TIME: Duration = Duration::from_secs(120);
 /// How long the configuration as code may take to be applied: each storage and each repository it
 /// changes is tested, one plan after the other.
 const APPLY_TIME: Duration = Duration::from_secs(3600);
+/// How long each part of QuickRest has to say that it is well: both fit in the time that the image gives to its check.
+const HEALTH_TIME: Duration = Duration::from_secs(7);
 /// The operations listed unless --limit says otherwise.
 const OPERATIONS: u32 = 20;
 /// The most operations the core gives at once.
@@ -592,6 +594,31 @@ pub async fn run(arguments: &[String], service: &Service, console: &mut Console<
 }
 
 // ---------------------------
+//   answers
+// ---------------------------
+/// Whether both parts of QuickRest answer, each in so long; else which does not. The service first: without it nothing
+/// else is there either. Then the part that has the page, and through that the service again.
+async fn answers(service: &Service, limit: Duration) -> Step<()> {
+    let late = |part: &str| Halt::Failed(format!("{part} did not answer in {} seconds", limit.as_secs()));
+    tokio::time::timeout(limit, service.ask("GET", "/healthz", None))
+        .await
+        .map_err(|_| late("the service"))??;
+    let page = "the part of QuickRest that has the page";
+    let asked = async {
+        if tokio::net::UnixStream::connect(&service.gateway).await.is_err() {
+            return Err(Halt::Failed(format!(
+                "{page} does not answer: quickrest log --source gateway says why"
+            )));
+        }
+        service.send_to_gateway(None, "GET", "/healthz", None).await
+    };
+    match tokio::time::timeout(limit, asked).await.map_err(|_| late(page))?? {
+        (200, _) => Ok(()),
+        _ => Err(Halt::Failed(format!("the service does not answer {page}"))),
+    }
+}
+
+// ---------------------------
 //   command
 // ---------------------------
 /// Do what was asked.
@@ -741,6 +768,10 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
             } else {
                 console.say(&show::system(&system));
             }
+        }
+        "health" => {
+            answers(service, HEALTH_TIME).await?;
+            console.say("QuickRest answers.\n");
         }
         "deletions" => {
             let waiting = service.ask("GET", "/api/v1/deletions", None).await?;

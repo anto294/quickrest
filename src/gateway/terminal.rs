@@ -27,6 +27,8 @@ use crate::consts::{COMMAND_CLIENT, RECOVERY_PATH};
 pub const PERSON: &str = "x-person";
 /// Where the main account is let back in: on this socket only.
 pub const RECOVER_PATH: &str = "/api/v1/recover";
+/// Where it says that it answers, and the core behind it: to anybody who may use this socket.
+const HEALTH_PATH: &str = "/healthz";
 /// What root may look at without a password.
 const LOOK: [&str; 3] = ["/api/v1/users", "/api/v1/tokens", APPROVALS_PREFIX];
 
@@ -61,6 +63,7 @@ pub fn terminal_router(gateway: &Arc<Gateway>, users: Vec<u32>) -> Router {
         .route("/api/v1/approvals/{id}/approve", post(post_approve))
         .route("/api/v1/approvals/{id}/deny", post(post_deny))
         .route(RECOVER_PATH, post(post_recover))
+        .route(HEALTH_PATH, get(super::healthz))
         .route_layer(middleware::from_fn(finished))
         .fallback(any(forward))
         .layer(middleware::from_fn_with_state(Arc::clone(gateway), person))
@@ -84,7 +87,7 @@ pub fn terminal_router(gateway: &Arc<Gateway>, users: Vec<u32>) -> Router {
 async fn person(State(gateway): State<Arc<Gateway>>, mut request: Request, next: Next) -> Response {
     request.extensions_mut().insert(Terminal);
     let path = request.uri().path().to_string();
-    if path == RECOVER_PATH {
+    if path == RECOVER_PATH || path == HEALTH_PATH {
         return next.run(request).await;
     }
     let headers = request.headers();
