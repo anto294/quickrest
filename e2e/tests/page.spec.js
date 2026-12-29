@@ -376,6 +376,9 @@ test("a failed operation says which disk is full, once, and what to do", async (
   await expect(details.locator(".hint")).toContainText("What is in it can be restored. To back up there again, free some room in it, or keep fewer snapshots and prune.");
   await expect(details.locator(".hint").getByRole("button", { name: "Open the storage" })).toBeVisible();
   expect(await overflows(page)).toEqual([]);
+  // On a phone too the words are no column of some letters beside the button.
+  const [box, words] = await Promise.all([".hint", ".hint p"].map((one) => details.locator(one).boundingBox()));
+  expect(words.width).toBeGreaterThan(box.width / 2);
   code = "storage_read_only";
   await open();
   await expect(details.locator(".hint")).toContainText("restore what you need first, then look at the disk");
