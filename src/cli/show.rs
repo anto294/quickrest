@@ -539,12 +539,30 @@ pub fn progress(op: &Value, names: &Names) -> String {
     if progress["from_bytes"].as_f64().is_some_and(|n| n > 0.0) {
         parts.push(text("operation.from_bytes", &[("size", size(&progress["from_bytes"]))]));
     }
-    let speed = parts.len();
+    // How fast, and what restic counts where it tells no bytes: on a line that is too long the time that is left matters
+    // more.
+    let less = parts.len();
     if progress["bytes_per_second"].is_number() {
         parts.push(text("operation.speed", &[("size", size(&progress["bytes_per_second"]))]));
+    } else if progress["bytes_done"].is_null() && progress["count"]["total"].as_u64().is_some_and(|total| total > 0) {
+        let count = &progress["count"];
+        let key = format!("counted.{}", plain(&count["what"]));
+        let words = text(&key, &["done", "total"].map(|name| (name, number(&count[name]))));
+        // One that a newer restic counts: how much of it is done is said already.
+        if words != key {
+            parts.push(words);
+        }
     }
-    if let Some(left) = progress["seconds_remaining"].as_f64().filter(|left| *left > 0.0) {
-        parts.push(text("operation.remaining", &[("time", duration(left))]));
+    let more = parts.len();
+    let step = if progress["count"]["what"] == "packs_copied" {
+        "operation.remaining_snapshot"
+    } else {
+        "operation.remaining_step"
+    };
+    for (key, words) in [("seconds_remaining", "operation.remaining"), ("step_seconds_remaining", step)] {
+        if let Some(left) = progress[key].as_f64().filter(|left| *left > 0.0) {
+            parts.push(text(words, &[("time", duration(left))]));
+        }
     }
     for (key, words) in [("starts_at", "operation.starts_at"), ("retry_at", "operation.retry_at")] {
         if progress[key].is_number() {
@@ -552,9 +570,8 @@ pub fn progress(op: &Value, names: &Names) -> String {
         }
     }
     let mut line = format!("{}: {}", names.title(op), parts.join(", "));
-    // On a line that is too long the time that is left matters more than the speed.
-    if line.chars().count() > PROGRESS_WIDTH && progress["bytes_per_second"].is_number() {
-        parts.remove(speed);
+    if line.chars().count() > PROGRESS_WIDTH && more > less {
+        parts.remove(less);
         line = format!("{}: {}", names.title(op), parts.join(", "));
     }
     if line.chars().count() <= PROGRESS_WIDTH {

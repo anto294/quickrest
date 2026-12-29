@@ -38,6 +38,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `single.rs` | One QuickRest for each configuration folder: the lock that the core holds while it runs |
 | `signin.rs` | Signing in to a cloud from the page: rclone's `authorize`, the address that the browser comes back to, the token until its storage is saved |
 | `restic.rs`, `rclone.rs`, `procs.rs` | Programs started without a shell, their output and their stop |
+| `counts.rs` | How far a copy, a check and a prune are, from what restic says in words |
 | `console.rs` | The restic console of a plan: the commands and flags that may run, a closed list |
 | `restoring.rs` | Where a restore writes, and what it does with the files already there |
 | `deletions.rs` | Delayed deletions: the snapshots that wait to be deleted (deletions.json), who asked, when they are due, who kept them |

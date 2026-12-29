@@ -275,6 +275,25 @@ def refuse_to_write(folder):
     sys.exit(1)
 
 
+def stay(words):
+    """Stop here for as long as a file counts-wait in FAKE_RESTIC_STATE holds these words."""
+    waits, until = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "counts-wait", time.monotonic() + 120
+    while waits.exists() and waits.read_text() == words and time.monotonic() < until:
+        time.sleep(0.02)
+
+
+def count(what, total):
+    """As restic counts what it does where it writes no JSON: its last line alone, unless RESTIC_PROGRESS_FPS asks for
+    one each second. Made up here: a quarter of all after twenty seconds, where it may stay ("packs copied"), and
+    then all of them ("all packs copied")."""
+    if os.environ.get("RESTIC_PROGRESS_FPS"):
+        done = max(total // 4, 1)
+        print(f"[0:00]          0 {what}\n[0:20] {100 * done / total:.2f}%  {done} / {total} {what}", flush=True)
+        stay(what)
+    print(f"[0:21] 100.00%  {total} / {total} {what}", flush=True)
+    stay(f"all {what}")
+
+
 def find(data, ident, tags=()):
     if ident == "latest":
         # By its date, as restic: one of the future is the last.
@@ -824,12 +843,24 @@ def main():
         have = {first(s) for s in data["snapshots"]}
         # Those named, else those with the tags.
         chosen = lambda s: any(s["id"].startswith(p) for p in pos) if pos else all(t in s["tags"] for t in tags)
-        for snap in source["snapshots"]:
-            if chosen(snap) and first(snap) not in have:
-                data["snapshots"].append(snap)
-                shutil.copytree(source_folder / "data" / snap["id"], folder / "data" / snap["id"], dirs_exist_ok=True)
-                print(f"snapshot {snap['id'][:8]} copied")
+        copied = []
+        for snap in filter(chosen, source["snapshots"]):
+            named = f"\nsnapshot {snap['id'][:8]} of [{' '.join(snap['paths'])}] at {snap['time']} by root@{snap['hostname']}"
+            if first(snap) in have:
+                # It says it of each, with --verbose.
+                if "verbose" in opts:
+                    print(f"{named}\nskipping source snapshot {snap['id'][:8]}, was already copied to snapshot {snap['id'][:8]}")
+                continue
+            print(f"{named}\n  copy started, this may take a while...")
+            if "verbose" in opts:
+                print("  copy 9 blobs with disk size 8.000 MiB in 40 packfiles", flush=True)
+            count("packs copied", 40)
+            data["snapshots"].append(snap)
+            shutil.copytree(source_folder / "data" / snap["id"], folder / "data" / snap["id"], dirs_exist_ok=True)
+            copied.append(snap["id"][:8])
         save(folder, data)
+        for ident in copied:
+            print(f"snapshot {ident} saved, copied from source snapshot {ident}")
     elif command == "tag":
         # As restic: a snapshot whose tags change is written as a new one (a new ID, its
         # first ID kept as "original") and the old one removed; one that has the tag
@@ -861,8 +892,24 @@ def main():
         for ident in pos[1:]:
             Path(f"pack-{ident}").write_text("a pack")
         print(f"saved {len(list(Path().glob('pack-*')))} packs in {Path.cwd()}")
-    elif command in ("prune", "check"):
-        print(f"{command} done")
+    elif command == "check":
+        print("load indexes\ncheck all packs\ncheck snapshots, trees and blobs")
+        count("snapshots", 8)
+        if any(name.startswith("read-data") for name in opts):
+            print("read all data", flush=True)
+            stay("read all data")
+            count("packs", 40)
+        print("no errors were found")
+    elif command == "prune":
+        print("loading all snapshots...\nfinding data that is still in use for 8 snapshots")
+        count("snapshots", 8)
+        print("searching used packs...\ncollecting packs for deletion and repacking")
+        count("packs processed", 40)
+        print("\nto repack:             1 blobs / 1.000 KiB\n\nrepacking packs")
+        count("packs repacked", 48)
+        print("removing 12 old packs")
+        count("files deleted", 12)
+        print("done")
     else:
         print(f"Fatal: unknown command {command}", file=sys.stderr)
         sys.exit(1)

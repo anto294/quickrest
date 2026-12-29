@@ -25,6 +25,7 @@ pub mod consts;
 pub mod containers;
 pub mod copies;
 pub mod core;
+pub mod counts;
 pub mod cron;
 pub mod dashboard;
 pub mod dbdump;

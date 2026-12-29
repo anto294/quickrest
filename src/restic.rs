@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use nix::sys::signal::Signal;
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, Chain};
 use tokio::process::{ChildStderr, ChildStdout, Command};
 use tokio::sync::mpsc;
@@ -36,6 +36,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::REST_ENV;
+use crate::counts::{self, Counts, Told};
 use crate::paths::free_space;
 use crate::procs::{Line, Lines, Running, new_session, new_session_at};
 use crate::storage::read_small;
@@ -1015,6 +1016,9 @@ impl Restic {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .current_dir(dir);
+        if counts::is_asked(command_of(args)) {
+            command.env(counts::ASKED.0, counts::ASKED.1);
+        }
         new_session_at(&mut command, target.low_priority);
         if input {
             command.stdin(std::process::Stdio::piped());
@@ -1447,6 +1451,21 @@ impl Restic {
             kept.push_back(redact.apply(&text));
         };
         let mut output = Vec::new();
+        let mut counts = Counts::default();
+        // What restic writes on stdout: objects, words, and how far it is.
+        let told = |one: Told<'_>, on_json: Option<&mut OnJson<'_>>, on_text: Option<&mut OnText<'_>>| match one {
+            Told::Line(line) => dispatch(line, &redact, on_json, on_text),
+            Told::Count(count) => {
+                if let Some(on_json) = on_json {
+                    on_json(&count);
+                }
+            }
+            Told::Over => {
+                if let Some(on_json) = on_json {
+                    on_json(&json!({"message_type": "counted"}));
+                }
+            }
+        };
         let mut lines = Lines::new(stdout, LINE_LIMIT);
         let mut stdout_open = true;
         let mut stderr_open = true;
@@ -1476,7 +1495,7 @@ impl Restic {
                         // One that reads has its lock by now: what is said later is of the files.
                         refusal = refusal.filter(|refusal| !refusal.reads);
                         if let Line::Text(text) = line && !keep_stdout {
-                            dispatch(&text, &redact, on_json.as_mut(), on_text.as_mut());
+                            counts.hear(&text, &mut |one| told(one, on_json.as_mut(), on_text.as_mut()));
                         }
                     }
                     Ok(None) | Err(_) => stdout_open = false,
@@ -1487,6 +1506,7 @@ impl Restic {
                 break;
             }
         }
+        counts.end(&mut |one| told(one, on_json.as_mut(), on_text.as_mut()));
         if too_large {
             running.stop(Signal::SIGINT).await;
             errors.abort();
@@ -2802,8 +2822,6 @@ exit 3
         assert_eq!(FileError::of(&of_restore), error("/docs/a.txt", there));
     }
 
-    /// The real engine, when QUICKREST_TEST_ENGINE names one (engine/build.sh makes it): a
-    /// backup to a local repository and to one through the engine's own rclone. Skipped otherwise.
     #[tokio::test]
     async fn scans_what_a_backup_would_hold() {
         let dir = tempfile::tempdir().unwrap();
@@ -3162,6 +3180,94 @@ exit 3
         assert_eq!(backup(&["--ignore-inode"]).await, [0, 1, 0]);
     }
 
+    /// The real restic says how far a copy, a check and a prune are, once a second, in the words that crate::counts knows;
+    /// of what a copy has already it says nothing that is told. Skipped as real_engine is.
+    #[tokio::test]
+    async fn real_engine_says_how_far_it_is() {
+        let Ok(binary) = std::env::var("QUICKREST_TEST_ENGINE") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let folder = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let env = [
+            ("PATH", "/nonexistent".to_string()),
+            ("HOME", folder("home")),
+            ("RESTIC_CACHE_DIR", folder("cache")),
+        ];
+        let env = env.map(|(name, value)| (name.to_string(), value)).into_iter().collect();
+        let restic = Restic::new(&binary, env, Arc::new(|_: &str| {})).engine();
+        let never = CancellationToken::new();
+        let words = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
+        let (from, mut to) = (target(&folder("counts-from")), target(&folder("counts-to")));
+        for repo in [&from, &to] {
+            restic.json(repo, &["init"], &never).await.unwrap();
+        }
+        let big = dir.path().join("big");
+        std::fs::create_dir(&big).unwrap();
+        std::fs::write(big.join("random"), crate::random::bytes(4 << 20)).unwrap();
+        let backup = [words("backup --json --tag=x --"), vec![big.to_string_lossy().into_owned()]].concat();
+        let made = restic.run(&from, &backup, None, None, None, false, &never).await.unwrap();
+        assert_eq!(made.exit_code, EXIT_OK, "{}", made.error_text());
+        // It counts the packs that it reads: some seconds of that, for a line or two in the middle.
+        to.limit_download = 1024;
+        let run = async |repo: &Target, line: &str, source: Option<&Target>| {
+            let (mut counts, mut texts) = (Vec::new(), Vec::new());
+            let mut on_json = |count: &Value| counts.push(count.clone());
+            let mut on_text = |text: &str| texts.push(text.to_string());
+            let args = words(line);
+            let ran = restic.run(repo, &args, Some(&mut on_json), Some(&mut on_text), source, false, &never);
+            let ran = ran.await.unwrap();
+            assert_eq!(ran.exit_code, EXIT_OK, "{line}: {}", ran.error_text());
+            (counts, texts)
+        };
+        let (counts, texts) = run(&to, "copy --verbose --tag=x", Some(&from)).await;
+        to.limit_download = 0;
+        let packs: Vec<&Value> = counts.iter().filter(|count| count["what"] == "packs copied").collect();
+        let last = packs.last().expect("it counts packs");
+        assert!(last["done"] == last["total"] && last["done"].as_u64() > Some(0), "{counts:?}");
+        assert!(
+            last["bytes"]
+                .as_u64()
+                .is_some_and(|bytes| (4 << 20..5 << 20).contains(&bytes)),
+            "{counts:?}"
+        );
+        assert!(
+            packs.iter().any(|count| count["done"].as_u64() < count["total"].as_u64()),
+            "{counts:?}"
+        );
+        assert_eq!(counts.last().unwrap()["message_type"], "counted", "{counts:?}");
+        assert_eq!(
+            texts.iter().filter(|text| text.contains("packs copied")).count(),
+            1,
+            "{texts:?}"
+        );
+        let (counts, texts) = run(&to, "copy --verbose --tag=x", Some(&from)).await;
+        assert!(
+            counts.is_empty() && texts.is_empty(),
+            "it is there already: {counts:?} {texts:?}"
+        );
+        for (line, wanted) in [
+            ("check --read-data", &["snapshots", "packs"][..]),
+            ("prune", &["snapshots", "packs processed"]),
+            ("forget --tag=x --keep-last=1 --prune", &[]),
+        ] {
+            let (counts, texts) = run(&to, line, None).await;
+            for what in wanted {
+                let all = |count: &Value| count["what"] == *what && count["done"] == count["total"];
+                assert!(counts.iter().any(all), "{line}, {what}: {counts:?} {texts:?}");
+            }
+            // Every line that looks like a count is one, or this restic counts in other words.
+            let counted = texts.iter().filter(|text| text.starts_with('[')).count();
+            assert_eq!(
+                counted,
+                counts.iter().filter(|count| count["message_type"] == "counted").count(),
+                "{texts:?}"
+            );
+        }
+    }
+
+    /// The real engine, when QUICKREST_TEST_ENGINE names one (engine/build.sh makes it): a
+    /// backup to a local repository and to one through the engine's own rclone. Skipped otherwise.
     #[tokio::test]
     async fn real_engine() {
         let Ok(binary) = std::env::var("QUICKREST_TEST_ENGINE") else {

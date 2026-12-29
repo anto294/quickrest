@@ -5866,6 +5866,40 @@ test("how fast a running operation goes is said, beside the time that is left", 
   await expect(row.locator(".warn-text")).toHaveCount(0);
 });
 
+test("how far a copy, a check and a prune are is said, and of what the time that is left is", async ({ page }) => {
+  const MIB = 1024 ** 2;
+  let progress = { phase: "replicas", percent_done: 0.41, bytes_done: 1228.8 * MIB, estimate_bytes: 2969.6 * MIB, count: { what: "packs_copied", done: 75, total: 183 }, bytes_per_second: 12 * MIB, seconds_remaining: 140 };
+  await answerWith(page, "/api/v1/status", (status) => {
+    const { id } = status.plans[0];
+    status.operations = [{ id: 779, kind: "backup", plan: id, repo: id, status: "running", queued: 1, started: 1, progress }];
+  });
+  await logIn(page);
+  const row = page.locator(".op").first();
+  const told = row.locator("p").first();
+  // How large a copy is restic says, and the page how much of it is done, near enough: no packs beside that.
+  await expect(told).toHaveText("41% · 1.2 GiB / 2.9 GiB ≈ · 12 MiB/s · 2m 20s left");
+  // With other snapshots to come the time is that of this one.
+  progress = { ...progress, seconds_remaining: undefined, step_seconds_remaining: 140 };
+  await expect(told).toHaveText("41% · 1.2 GiB / 2.9 GiB ≈ · 12 MiB/s · 2m 20s left for this snapshot");
+  // All of it read, and the last packs being written still: it is not at its end, and the bar sweeps.
+  progress = { phase: "replicas", bytes_done: 2969.6 * MIB, estimate_bytes: 2969.6 * MIB, count: { what: "packs_copied", done: 183, total: 183 }, bytes_per_second: 12 * MIB };
+  await expect(told).toHaveText("2.9 GiB / 2.9 GiB ≈ · 12 MiB/s");
+  await expect(row.locator(".progress.unknown")).toHaveCount(1);
+  progress = { phase: "prune", percent_done: 0.5, count: { what: "packs_repacked", done: 6, total: 12 }, step_seconds_remaining: 60 };
+  await expect(told).toHaveText("50% · packs written again: 6 of 12 · 1m 0s left for this step");
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".op")).toEqual([]);
+  progress = { percent_done: 0.03, count: { what: "packs", done: 1200, total: 40000 }, seconds_remaining: 9000 };
+  await expect(told).toHaveText("3% · packs read: 1,200 of 40,000 · 2h 30m left");
+  await expect(row.locator(".progress i")).toHaveAttribute("style", /width: 3%/);
+  // What a newer restic counts has no words here: the share alone. And before it is known of how many, a bar that sweeps.
+  progress = { percent_done: 0.5, count: { what: "things_done", done: 1, total: 2 } };
+  await expect(told).toHaveText("50%");
+  progress = { count: { what: "packs_copied", done: 0, total: null } };
+  await expect(row.locator(".progress.unknown")).toHaveCount(1);
+  await expect(row.locator("p")).toHaveCount(0);
+});
+
 test("a file that could not be prepared is told to who waits for it, with why", async ({ page }) => {
   const op = (status, more = {}) => ({ id: 777, kind: "archive", plan: null, repo: "", status, queued: 1, started: 1, ended: 2, trigger: "manual", progress: {}, summary: { path: "/srv/photos", archive: "zip", snapshot_id: "abcd1234" }, log: [], ...more });
   let running = op("queued", { progress: { phase: "waits_archive" } });

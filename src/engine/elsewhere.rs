@@ -273,6 +273,13 @@ impl Engine {
         last.ok().flatten().unwrap_or(now_millis() * 1_000_000)
     }
 
+    /// Whether a copy lacks one snapshot of its plan and no more, the one made at a time (made_last).
+    pub(super) async fn lacks_one(&self, plan: &Plan, copy: &str, last: i64) -> bool {
+        let (history, plan, copy) = (Arc::clone(&self.history), plan.id.clone(), copy.to_string());
+        let lacks = move || crate::copies::lacks_one(&history, &plan, &copy, last);
+        tokio::task::spawn_blocking(lacks).await.unwrap_or(false)
+    }
+
     /// Remember that a copy has every snapshot of its plan, up to the one made at a time (made_last).
     pub(super) async fn remember_copied(&self, plan: &Plan, copy: &str, upto: i64) {
         let (history, plan, copy) = (Arc::clone(&self.history), plan.id.clone(), copy.to_string());
