@@ -148,7 +148,7 @@ async fn command(env: &Env, arguments: &[String], stop: &CancellationToken) -> u
     let mut console = cli::Console::new(&mut out, &mut err, live)
         .on_screen(screen)
         .reading(standard_input)
-        .asking(cli::keyboard::secret);
+        .asking(cli::keyboard::secret, cli::keyboard::restore);
     let code = cli::run(arguments, &cli::Service::of(env), &mut console, stop).await;
     cli::keyboard::restore();
     code

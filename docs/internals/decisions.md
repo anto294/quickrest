@@ -887,6 +887,8 @@ Pausing has a route of its own, that flips one flag, for the page too. Saving th
 
 **Restores only into a new folder.** Over files, the page shows first what would change and asks the password; a command has neither.
 
+**A sign-in to a cloud goes through the service, as from the page.** The command could have run rclone's own `authorize` and saved the token. There would be two ways to sign in, one of them with the token in the hands of a program that somebody started. So it asks the service for the address of the page, has the one that the browser ends on pasted, and never sees the token. What is pasted holds a code that is good for some minutes, and does not show, as a password does not. While it waits it also looks whether a browser of this machine brought it back by itself.
+
 **What is printed cannot act on the terminal.** The names of files come from the backups, and whoever makes a file chooses its name: an escape sequence in one would act on root's terminal. Control characters, line breaks and invisible formatting are written by escape, in the text and in the JSON (where the escape reads back as the same name). `quickrest cat` writes the bytes of a file as they are, which is what a pipe wants: so it refuses a terminal, and has no option to do it all the same (`| less` shows a text). Its exit code is the only sign that a file is not whole, since what was written cannot be taken back.
 
 **No library for the arguments.** The commands and their options are a table and sixty lines that read it: not enough for one more dependency in a program that runs as root.

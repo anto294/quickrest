@@ -295,6 +295,18 @@ pub const KEY: Choice = Choice {
     value: "@FILE",
     does: "take the key of the repository from this file (default: ask it)",
 };
+/// --sign-in.
+pub const SIGN_IN: Choice = Choice {
+    name: "sign-in",
+    value: "",
+    does: "sign in to the service with a browser, on any computer (Google Drive, Dropbox, Box, pCloud...)",
+};
+/// --access.
+pub const ACCESS: Choice = Choice {
+    name: "access",
+    value: "FILE",
+    does: "sign in to Google Drive with an access of your own: the file that Google gives, with its ID and its secret",
+};
 /// --all of the fields.
 pub const EVERY: Choice = Choice {
     name: "all",
@@ -711,7 +723,7 @@ pub const COMMANDS: &[Command] = &[
         group: "",
         takes: "NAME FIELD=VALUE...",
         words: (2, WORDS_MAX),
-        choices: &[&JSON],
+        choices: &[&SIGN_IN, &ACCESS, &JSON],
         does: "make a storage, and test it",
         more: "A folder of this machine, a REST server, or one of rclone's kinds with its options:\n\
                \n\
@@ -721,6 +733,7 @@ pub const COMMANDS: &[Command] = &[
                \u{20} quickrest add-storage Cloud kind=b2 options.account=0012ab secrets.key=@/root/b2-key\n\
                \u{20} quickrest add-storage NAS kind=sftp options.host=nas.example.com options.user=backup \\\n\
                \u{20}     options.host_keys=@nas.keys secrets.pass=@/root/nas-password\n\
+               \u{20} quickrest add-storage Drive kind=drive --access client_secret.json\n\
                \n\
                A secret is never written here, where every user of the machine can read it: @FILE takes it from a\n\
                file, and @- from another program (systemd-ask-password | quickrest add-storage ...).",
@@ -728,12 +741,13 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "change-storage",
         group: "",
-        takes: "STORAGE FIELD=VALUE...",
-        words: (2, WORDS_MAX),
-        choices: &[&JSON],
+        takes: "STORAGE [FIELD=VALUE...]",
+        words: (1, WORDS_MAX),
+        choices: &[&SIGN_IN, &ACCESS, &JSON],
         does: "change fields of a storage, and nothing else of it",
         more: "quickrest storage STORAGE --all shows its fields. A secret is taken from a file (secrets.key=@FILE), and is\n\
-               removed by secrets.key= alone. One for another server is asked again: it is not sent there.",
+               removed by secrets.key= alone. One for another server is asked again: it is not sent there. With --sign-in\n\
+               alone it signs in again, where the service does not let it in any more.",
     },
     Command {
         name: "delete-storage",

@@ -17,6 +17,7 @@ mod person;
 mod protected;
 mod settings;
 mod show;
+mod signin;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -75,6 +76,8 @@ const BODY_TIME: Duration = Duration::from_secs(120);
 const APPLY_TIME: Duration = Duration::from_secs(3600);
 /// How long each part of QuickRest has to say that it is well: both fit in the time that the image gives to its check.
 const HEALTH_TIME: Duration = Duration::from_secs(7);
+/// How long a command that is left waits for the service to give up what it had begun for it alone.
+const LEAVE_TIME: Duration = Duration::from_secs(5);
 /// The operations listed unless --limit says otherwise.
 const OPERATIONS: u32 = 20;
 /// The most operations the core gives at once.
@@ -139,6 +142,10 @@ pub struct Console<'a> {
     input: Input,
     /// Asks for a password where a person can answer; else why it cannot.
     secret: Secret,
+    /// Puts the terminal right when what was asked is left without an answer.
+    leave: fn(),
+    /// The path of what the service began for this command alone, to be given up when it ends without: Ctrl+C included.
+    begun: Option<String>,
 }
 
 /// What reads the standard input for a command that takes a value from there: at most so many bytes.
@@ -161,13 +168,16 @@ impl<'a> Console<'a> {
             reader: Reader::There,
             input: |_| Err("there is no standard input to read".into()),
             secret: |_| Err("there is no terminal to ask it on".into()),
+            leave: || {},
+            begun: None,
         }
     }
 
-    /// Say what asks for a password.
+    /// Say what asks for a password, and what puts the terminal right when the question is left.
     #[must_use]
-    pub fn asking(mut self, secret: Secret) -> Self {
+    pub fn asking(mut self, secret: Secret, leave: fn()) -> Self {
         self.secret = secret;
+        self.leave = leave;
         self
     }
 
@@ -569,6 +579,9 @@ pub async fn run(arguments: &[String], service: &Service, console: &mut Console<
         done = command(&asked, service, console, stop) => done,
         () = stop.cancelled() => Err(Halt::Left),
     };
+    if let Some(path) = console.begun.take() {
+        let _ = tokio::time::timeout(LEAVE_TIME, service.send("DELETE", &path, None)).await;
+    }
     if let Reader::Lost(err) = std::mem::replace(&mut console.reader, Reader::There) {
         console.complain(&format!("cannot write the answer: {err}"));
         // An answer cut short is no answer. A backup that was made stays one.

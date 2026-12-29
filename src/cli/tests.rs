@@ -2,10 +2,10 @@
 use super::table::{SETUP, usage};
 use super::*;
 use crate::api::tests::Core;
-
+use crate::procs::lock;
 use crate::store::tests::{local_storage, plan_on};
 use std::os::unix::fs::PermissionsExt as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// A core with a plan called Data that backs up data/ to a storage called disk, its repository
 /// made, and the command line's socket served beside it.
@@ -3710,7 +3710,7 @@ impl Bench {
     async fn run_with(&self, arguments: &[&str], answer: fn(&str) -> Result<String, String>) -> (u8, String, String) {
         let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let mut console = Console::new(&mut out, &mut err, false).asking(answer);
+        let mut console = Console::new(&mut out, &mut err, false).asking(answer, || {});
         let code = run(&arguments, &self.service, &mut console, &CancellationToken::new()).await;
         (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     }
@@ -4608,4 +4608,186 @@ async fn containers_from_the_terminal() {
     assert!(err.contains("Docker did not tell its containers: not today"), "{err}");
     let (_, _, err) = bench.run(&["add-plan", "Other", "containers=wiki"]).await;
     assert!(err.contains("there is no container wiki"), "{err}");
+}
+
+/// What a terminal shows, for who answers there to read it.
+static SHOWN: Mutex<String> = Mutex::new(String::new());
+
+/// How many times it asked for the address.
+static ASKED: Mutex<u8> = Mutex::new(0);
+
+/// The terminal that SHOWN is of.
+struct Screen;
+
+impl std::io::Write for Screen {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        lock(&SHOWN).push_str(&String::from_utf8_lossy(bytes));
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The address that a browser ends on, from what the terminal shows of the sign-in under way: the service said this.
+fn comes_back_with(said: &str) -> String {
+    let shown = lock(&SHOWN).clone();
+    let address = shown.lines().rfind(|line| line.starts_with("https://accounts.")).unwrap();
+    let back = shown.rsplit_once("begins with ").unwrap().1;
+    crate::signin::tests::back_with(address, back.split(',').next().unwrap(), said)
+}
+
+/// From the terminal somebody signs in to the service of a storage as from the page: in a browser that is elsewhere,
+/// whose last address is pasted, or on this machine, with nothing to paste. The access of one's own is the file that
+/// Google gives.
+#[tokio::test]
+async fn somebody_signs_in_from_the_terminal() {
+    let bench = Bench::new().await;
+    let run = async |arguments: &[&str], answer: fn(&str) -> Result<String, String>, stop: &CancellationToken| {
+        lock(&SHOWN).clear();
+        let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+        let (mut out, mut screen) = (Vec::new(), Screen);
+        let mut console = Console::new(&mut out, &mut screen, false).asking(answer, || {});
+        let code = run(&arguments, &bench.service, &mut console, stop).await;
+        (code, String::from_utf8(out).unwrap(), lock(&SHOWN).clone())
+    };
+    let never = CancellationToken::new();
+    let storage = || {
+        let config = bench.core.parts.store.config();
+        config.storages.iter().find(|one| one.name == "Drive").cloned()
+    };
+    let sees = || storage().unwrap().options.get("scope").cloned().unwrap_or_default();
+    let conf = || std::fs::read_to_string(&bench.core.parts.store.rclone.conf).unwrap_or_default();
+    let access = |name: &str, kind: &str, id: &str| {
+        let file = json!({kind: {"client_id": id, "client_secret": "s3cret", "project_id": "p"}});
+        std::fs::write(bench.path(name), file.to_string()).unwrap();
+        bench.path(name)
+    };
+    let mine = access("mine.json", "installed", "me");
+    let add = ["add-storage", "Drive", "kind=drive", "--access", &mine];
+
+    // Nobody can paste it, the file is of something else, or the storage has a password: nothing is saved.
+    let web = access("web.json", "web", "me");
+    let nas = ["add-storage", "NAS", "kind=sftp", "options.host=nas.lan"];
+    for (words, expected, says) in [
+        (
+            &add[..],
+            EXIT_FAILED,
+            "nothing was saved: the address is pasted by who signs in, and there is no terminal",
+        ),
+        (
+            &["add-storage", "Drive", "kind=drive", "--access", &web],
+            EXIT_FAILED,
+            "not the file of an access for a Desktop app",
+        ),
+        (
+            &[&nas[..], &["--sign-in"]].concat(),
+            EXIT_USAGE,
+            "not signed in to with a browser",
+        ),
+        (
+            &[&nas[..], &["--access", &mine]].concat(),
+            EXIT_USAGE,
+            "--access is for a storage of Google Drive",
+        ),
+        (
+            &["change-storage", "disk"],
+            EXIT_USAGE,
+            "what is to change? quickrest storage STORAGE --all shows its fields",
+        ),
+    ] {
+        let (code, out, err) = bench.run(words).await;
+        assert_eq!((code, out.as_str()), (expected, ""), "{err}");
+        assert!(err.contains(says), "{err}");
+    }
+    assert_eq!((storage(), conf().contains("s3cret")), (None, false));
+    // Not approved.
+    let (code, _, err) = run(&add, |_| Ok(comes_back_with("error=access_denied")), &never).await;
+    assert_eq!((code, storage()), (EXIT_FAILED, None));
+    assert!(
+        err.ends_with("quickrest: The access was not approved on the page of the service. (No code returned by remote server: access_denied)\n"),
+        "{err}"
+    );
+
+    // An address that is not the one, nothing at all, then the right one.
+    let (_, out, err) = run(
+        &add,
+        |question| {
+            assert_eq!(question, "The address (what you paste does not show): ");
+            let mut asked = lock(&ASKED);
+            *asked += 1;
+            Ok(match *asked {
+                1 => "http://127.0.0.1/".into(),
+                2 => " ".into(),
+                _ => comes_back_with("code=abc"),
+            })
+        },
+        &never,
+    )
+    .await;
+    assert!(out.starts_with("Drive is made. "), "{out}{err}");
+    for says in [
+        "\n\nhttps://accounts.example.com/auth?",
+        "This is not the address to bring back",
+        "\nSigned in.\n",
+    ] {
+        assert!(err.contains(says), "{says}: {err}");
+    }
+    assert!(
+        conf().contains("at-abc") && !format!("{out}{err}").contains("abc") && !err.contains("s3cret"),
+        "{err}"
+    );
+    assert_eq!(
+        (storage().unwrap().options["client_id"].as_str(), sees().as_str()),
+        ("me", "drive.file")
+    );
+
+    // Again, on this machine: the browser brings it back by itself, and the question is left there.
+    let (_, out, err) = run(
+        &["change-storage", "Drive", "--sign-in"],
+        |_| {
+            let there = url::Url::parse(&comes_back_with("code=second")).unwrap();
+            let mut port = std::net::TcpStream::connect(("127.0.0.1", there.port().unwrap())).unwrap();
+            let asks = format!("GET /?{} HTTP/1.0\r\n\r\n", there.query().unwrap());
+            std::io::Write::write_all(&mut port, asks.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+            Err("nobody".into())
+        },
+        &never,
+    )
+    .await;
+    assert!(out.starts_with("~ secrets.token: changed\nDrive is changed."), "{out}{err}");
+    assert!(conf().contains("at-second") && !conf().contains("at-abc"), "{}", conf());
+    // With another access the files made before are seen only with the whole Drive.
+    let other = access("other.json", "installed", "other");
+    let change = ["change-storage", "Drive", "--access", &other];
+    let (_, out, err) = run(&change, |_| Ok(comes_back_with("code=third")), &never).await;
+    assert!(out.contains("~ secrets.client_secret: changed\n"), "{out}{err}");
+    assert_eq!(
+        (storage().unwrap().options["client_id"].as_str(), sees().as_str()),
+        ("other", "drive")
+    );
+
+    // Ctrl+C gives it up: rclone listens no more.
+    let stop = CancellationToken::new();
+    let leaves = async {
+        while !lock(&SHOWN).contains("https://accounts.") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stop.cancel();
+    };
+    let waits = |_: &str| {
+        std::thread::sleep(Duration::from_secs(60));
+        Err("nobody".into())
+    };
+    let ((code, ..), ()) = tokio::join!(run(&["change-storage", "Drive", "--sign-in"], waits, &stop), leaves);
+    assert_eq!(code, EXIT_LEFT);
+    let there = url::Url::parse(&comes_back_with("code=late")).unwrap();
+    let since = std::time::Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", there.port().unwrap())).is_ok() {
+        assert!(since.elapsed() < Duration::from_secs(8), "it listens still");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!conf().contains("at-late"));
 }

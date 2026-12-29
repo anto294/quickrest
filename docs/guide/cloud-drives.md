@@ -67,7 +67,7 @@ A browser on the very machine where QuickRest runs needs no pasting: the page mo
   that is large goes on over some days.
 - **To withdraw the access**, remove it in your Google account, among the apps with access. The backups
   then stop, with "The service takes this sign-in no more". To give it back: **Edit** the storage, **Sign in
-  again**.
+  again**, or `sudo quickrest change-storage Drive --sign-in`.
 
 ### The access that rclone shares
 
@@ -105,6 +105,18 @@ These want to know more after the sign-in: which drive, which region. For now it
 1. Run `rclone config`, make a new remote of that kind, and answer its questions.
 2. Run `rclone config show NAME`, with the name that you gave it.
 3. Copy into QuickRest's form what it shows: `token`, and for OneDrive `drive_id` and `drive_type` too.
+
+## From the terminal
+
+The same is done on a machine reached by SSH, with the browser of your own computer:
+
+```bash
+sudo quickrest add-storage Drive kind=drive --access client_secret.json
+sudo quickrest add-storage Dropbox kind=dropbox --sign-in
+```
+
+Each prints the address to open, and asks for the one that the browser ends on. See
+[Sign in to a cloud drive](../reference/cli.md#sign-in-to-a-cloud-drive).
 
 ## When it does not work
 

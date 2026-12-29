@@ -394,7 +394,7 @@ pub(super) async fn write_storage(app: &App, id: Option<&str>, body: &Bytes) -> 
     };
     if let Some(one) = signed_in {
         app.parts.sign_ins.forget(&one);
-        let told = format!("{}: somebody signed in to it from the page", storage.name);
+        let told = format!("{}: somebody signed in to its service", storage.name);
         app.parts.logs.add(SOURCE_RCLONE, &told);
     }
     let tested = storage_saved(&app.parts, &storage).await;
@@ -474,7 +474,7 @@ pub(super) async fn sign_in(parts: &Parts, mut data: Value) -> Result<Value, Res
 // ---------------------------
 //   signed_in
 // ---------------------------
-/// A storage sent with the ID of a sign-in from the page (sign_in): with the token that waits for it, and
+/// A storage sent with the ID of a sign-in (sign_in): with the token that waits for it, and
 /// what goes with that; and the ID, to forget it once saved.
 fn signed_in(parts: &Parts, mut data: Value) -> Result<(Value, Option<String>), &'static str> {
     let Some(id) = data.as_object_mut().and_then(|storage| storage.remove("sign_in")) else {
@@ -574,10 +574,9 @@ pub(super) async fn post_sign_in_answer(State(app): State<App>, Path(id): Path<S
     match one.answer(pasted).await {
         Ok(outcome) => {
             if let Outcome::Failed(code, text) = &outcome {
-                app.parts.logs.add(
-                    SOURCE_RCLONE,
-                    &format!("ERROR: a sign-in from the page failed: {code} {text}"),
-                );
+                app.parts
+                    .logs
+                    .add(SOURCE_RCLONE, &format!("ERROR: a sign-in failed: {code} {text}"));
             }
             Json(outcome.shown()).into_response()
         }

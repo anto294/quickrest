@@ -6506,7 +6506,7 @@ async fn somebody_signs_in_to_a_storage() {
     // Taken once.
     assert_eq!(call(socket, "GET", &mine, &[], "").await.0, 404);
     let logged = |words: &str| core.parts.logs.since(0).iter().any(|line| line.text.contains(words));
-    assert!(logged("Drive: somebody signed in to it from the page"));
+    assert!(logged("Drive: somebody signed in to its service"));
     assert!(!logged("abc") && !logged("s3cret"));
 
     // Again, to the one that is there: its secret is not typed.

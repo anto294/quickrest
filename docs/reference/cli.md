@@ -96,9 +96,9 @@ link, when something cannot be read, and when the count was cut.
 |---|---|
 | `quickrest plan PLAN`, `quickrest storage STORAGE` | shows its fields, a `FIELD=VALUE` a line; with `--all` also those that are as in a new one. Of the secrets, only the names |
 | `quickrest plan PLAN --command`, `--yaml` | the plan to be made again, here or on another machine: the command that does it, or a file of [configuration as code](../admin/config-as-code.md). Its secrets are not in it, and which it has is said on the standard error |
-| `quickrest add-storage NAME FIELD=VALUE...` | makes a storage, and tests it |
+| `quickrest add-storage NAME FIELD=VALUE...` | makes a storage, and tests it. With `--sign-in` or `--access FILE` it [signs in](#sign-in-to-a-cloud-drive) to a service that wants a browser |
 | `quickrest add-plan NAME FIELD=VALUE...` | makes a plan, and its repository |
-| `quickrest change-plan PLAN FIELD=VALUE...`, `quickrest change-storage STORAGE FIELD=VALUE...` | changes the fields written, and nothing else |
+| `quickrest change-plan PLAN FIELD=VALUE...`, `quickrest change-storage STORAGE FIELD=VALUE...` | changes the fields written, and nothing else. `quickrest change-storage STORAGE --sign-in` signs in again |
 | `quickrest use-copy PLAN STORAGE` | lets the copy of a plan on that storage take the place of its repository, when [the storage of that one is lost](../admin/troubleshooting.md#a-storage-that-is-lost). The repository of before stays as a copy, or with `--no-copy` is left out of the plan. Nothing is deleted |
 | `quickrest allow [FOLDER...]` | lets QuickRest use [one more folder of this machine](#allow-a-folder); without one, says which it may use |
 | `quickrest folders STORAGE [PATH]` | the folders in a storage, and whether one is a repository |
@@ -168,6 +168,27 @@ and `options.port=2222`.
 Keeping fewer snapshots than a plan does now asks for [the password](#with-the-password-of-an-admin),
 as the page does. A plan or a storage that the file of `CONFIG_AS_CODE` names is changed in that
 file. A storage that plans use cannot be deleted.
+
+### Sign in to a cloud drive
+
+Google Drive, Dropbox, Box, pCloud and the [others of their kind](../guide/cloud-drives.md) want a person to approve in
+a browser. The browser may be on any computer:
+
+```bash
+sudo quickrest add-storage Drive kind=drive --access client_secret.json
+sudo quickrest add-storage Dropbox kind=dropbox --sign-in
+```
+
+The command prints the address of the service's page, and waits. Open it, sign in and approve: the browser ends on an
+address of `http://127.0.0.1:53682/` that does not open, as it should be. Copy it whole and paste it where the command asks
+for it; it does not show, for it holds a code that is worth your access for some minutes. Where the browser is on the machine of
+QuickRest there is nothing to paste.
+
+`--access` is for Google Drive alone: the file of [an access of your own](../guide/cloud-drives.md#1-make-the-access), as
+Google gives it. A new storage sees the files that it makes, and nothing else of the Drive
+(`options.scope=drive` lets it see the whole). Delete the file once the storage works: it holds a secret.
+
+When a service takes the sign-in no more, `sudo quickrest change-storage Drive --sign-in` gives it back.
 
 ### Allow a folder
 

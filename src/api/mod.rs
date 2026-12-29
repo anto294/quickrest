@@ -576,12 +576,10 @@ fn as_command(headers: &mut HeaderMap) {
 /// change and delete plans and storages, let a copy take the place of a repository, pause a plan and
 /// let it run again, count what a backup would hold, run a command of restic's that only reads, look
 /// into a storage, at a repository there and at the containers of the machine, tell a plan as the command that
-/// makes it, change the settings, send
-/// a test notification, list
-/// and make the copies of the state, note that the recovery kit was put away, look for an update,
-/// take operations out of the history, and check and apply the configuration as code. One by one,
-/// so that a command does what quickrest has a word for, and no more. What the page asks the
-/// password for is refused all the same: a command has none.
+/// makes it, sign in to the service of a storage, change the settings, send a test notification, list and make the
+/// copies of the state, note that the recovery kit was put away, look for an update, take operations out of the
+/// history, and check and apply the configuration as code. One by one, so that a command does what quickrest has a
+/// word for, and no more. What the page asks the password for is refused all the same: a command has none.
 fn command_may(method: &Method, template: &str, path: &str) -> bool {
     let last = path.rsplit('/').next().unwrap_or_default();
     match (method.as_str(), template) {
@@ -591,6 +589,7 @@ fn command_may(method: &Method, template: &str, path: &str) -> bool {
             | DECLARED_CHECK_PATH
             | "/api/v1/plans"
             | "/api/v1/storages"
+            | "/api/v1/storages/sign-in"
             | "/api/v1/plans/dry-run"
             | "/api/v1/notify/test"
             | "/api/v1/state/copies"
@@ -607,6 +606,7 @@ fn command_may(method: &Method, template: &str, path: &str) -> bool {
             | "/api/v1/containers"
             | "/api/v1/plans/{plan}/written",
         )
+        | ("GET" | "POST" | "DELETE", "/api/v1/storages/sign-in/{id}")
         | ("PUT", "/api/v1/settings")
         | ("PUT" | "DELETE", "/api/v1/plans/{plan}" | "/api/v1/storages/{storage}") => true,
         ("POST", "/api/v1/plans/{plan}/{op}") => matches!(last, "pause" | "resume" | "command"),
