@@ -405,12 +405,10 @@ pub(super) async fn get_download(
         Ok(shared) => shared.of_a_download(),
         Err(busy) => return busy,
     };
-    let Ok((running, redact)) = parts.restic.spawn(&target, &args, None) else {
+    let Ok(started) = parts.restic.read(&target, &args, &CancellationToken::new()).await else {
         return error(502, "restic_missing");
     };
-    let Some(mut dump) = Dump::new(running, redact, shared) else {
-        return error(500, "internal_error");
-    };
+    let mut dump = Dump::new(started, shared);
     let repo = parts.store.config().repo(&id).map(|r| r.name.clone()).unwrap_or_default();
     let (logs, asked) = (Arc::clone(&parts.logs), format!("{path:?} from {repo}"));
     let size = match dump.begins().await {

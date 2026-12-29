@@ -243,6 +243,38 @@ def refuse_if_locked(folder, command, opts):
             sys.exit(11)
 
 
+def refuse_to_write(folder):
+    """As restic where its lock cannot be written: a file nothing-written in the repository's folder says why.
+
+    "full" is a disk with no byte left, and restic gives up at once. On one that is "read-only" it tries again
+    and again, for a quarter of an hour (a minute here); so it does with a "cloud" that is full, where rclone says why on
+    a line of its own, and on an "sftp" server, which says no more than that it failed. Each try is a line of
+    the file tries beside it.
+    """
+    why = folder / "nothing-written"
+    if not why.exists():
+        return
+    kind, lock = why.read_text(), f"{folder}/locks/{'ab' * 32}-tmp-1913367480"
+    said = {
+        "full": f"write {lock}: no space left on device",
+        "read-only": f"open {lock}: read-only file system",
+        "cloud": "server response unexpected: 500 Internal Server Error (500)",
+        "sftp": f'OpenFile {lock}: sftp: "Failure" (SSH_FX_FAILURE)',
+    }[kind]
+    for wait in (0.2, 0.3, 0.4, 60) if kind != "full" else ():
+        with open(folder / "tries", "a") as tries:
+            tries.write(f"{kind}\n")
+        if kind == "cloud":
+            print("rclone: 2026/01/01 00:00:00 ERROR : locks/abab: Post request rcat error: googleapi: Error 403: The user's Drive storage quota has been exceeded., storageQuotaExceeded", file=sys.stderr)
+        print(f"Save(<lock/ababababab>) returned error, retrying after {wait}s: {said}", file=sys.stderr, flush=True)
+        time.sleep(wait)
+    # Who reads may see the end of its output before its words.
+    os.close(1)
+    time.sleep(0.05)
+    print(f"Save(<lock/ababababab>) failed: {said}\nunable to create lock in backend: {said}", file=sys.stderr)
+    sys.exit(1)
+
+
 def find(data, ident, tags=()):
     if ident == "latest":
         # By its date, as restic: one of the future is the last.
@@ -436,10 +468,13 @@ def main():
             (folder / "locks" / name).unlink()
         print(f"successfully removed {len(gone)} locks" if gone else "unlock done")
         return
-    if "no-lock" not in opts:
-        refuse_if_locked(folder, command, opts)
-        if command == "copy":
-            refuse_if_locked(Path(os.environ["RESTIC_FROM_REPOSITORY"]), command, opts)
+    # A copy writes a lock where it writes, whatever it is told of the repository that it reads.
+    locked = [folder] if "no-lock" not in opts or command == "copy" else []
+    if command == "copy" and "no-lock" not in opts:
+        locked.append(Path(os.environ["RESTIC_FROM_REPOSITORY"]))
+    for one in locked:
+        refuse_to_write(one)
+        refuse_if_locked(one, command, opts)
     if command == "cat":
         out({"version": 2, "id": "1234abcd"})
     elif command == "backup":
@@ -513,6 +548,9 @@ def main():
         snap["summary"] = {"total_files_processed": files, "total_bytes_processed": size}
         data["snapshots"].append(snap)
         save(folder, data)
+        # With a file backup-fills in FAKE_RESTIC_STATE it took the last bytes that there were (refuse_to_write).
+        if (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "backup-fills").exists():
+            (folder / "nothing-written").write_text("full")
         # With a file answer-lost there the snapshot is in the repository, and nobody hears of it.
         if (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "answer-lost").exists():
             print("Fatal: unable to save snapshot: connection reset by peer", file=sys.stderr)

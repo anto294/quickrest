@@ -9,8 +9,7 @@ use super::{
 };
 use crate::archives::{Archive, Archives, Part};
 use crate::config::latest_filter;
-use crate::procs::read_end;
-use crate::restic::{NOT_IN_SNAPSHOT, code_of};
+use crate::restic::{NOT_IN_SNAPSHOT, Reading, code_of};
 use crate::restoring;
 use crate::text::size as shown;
 
@@ -23,8 +22,6 @@ const EACH: u64 = 1024;
 const CHUNK: usize = 256 * 1024;
 /// How often the page is told how far it is, and the room is looked at.
 const LOOK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 500 });
-/// The end of what restic says on stderr that is kept, in bytes.
-const SAID_KEPT: usize = 64 * 1024;
 
 /// What is to be prepared.
 struct Asked {
@@ -293,18 +290,17 @@ impl Engine {
             std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => no_room(),
             _ => OpError::failed("downloads_invalid", &err.to_string()),
         };
-        let started = self.restic.spawn(target, &args, None);
-        let (mut running, redact) = started.map_err(|err| OpError::failed("restic_missing", &err.to_string()))?;
-        let (Some(mut stdout), Some(stderr)) = (running.child().stdout.take(), running.child().stderr.take()) else {
-            return Err(OpError::failed("internal_error", ""));
-        };
-        // Read to its end, so that restic never waits for it.
-        let said = tokio::spawn(read_end(stderr, SAID_KEPT));
+        let zip = asked.archive == "zip";
+        op.progress(told(0, bytes, zip, Duration::ZERO));
+        let Reading {
+            mut running,
+            mut stdout,
+            said,
+            redact,
+        } = self.restic.read(target, &args, &op.cancel).await?;
         let mut file = tokio::fs::File::from_std(part.file.take().ok_or_else(|| OpError::failed("internal_error", ""))?);
         let mut chunk = vec![0u8; CHUNK];
         let (mut written, began, mut looked) = (0u64, std::time::Instant::now(), std::time::Instant::now());
-        let zip = asked.archive == "zip";
-        op.progress(told(0, bytes, zip, Duration::ZERO));
         let ended = loop {
             let read = tokio::select! {
                 read = stdout.read(&mut chunk) => read,

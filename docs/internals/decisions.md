@@ -211,7 +211,17 @@ Nothing removed a cache, so that of a plan deleted stayed for good, as large as 
 
 restic has one exit code for whatever it did not expect, and a full disk is such a thing: the page said "Restic failed". What tells it is the text, and each storage has its own words for it, so `restic.rs` looks for those of the disks, the quotas, the servers and the clouds (`NO_ROOM`), and leaves alone the ones that a limit of requests uses too, such as "quota exceeded" with nothing else: "Restic failed" with the log is a smaller mistake than a full storage that is not.
 
-A disk that is full may be one of three, and each asks for something else of who reads. The storage's (`storage_full`); this machine's, with what restic writes here before it sends it, or in its cache (`machine_full`, told by the path); and in a restore the one where the files go (`restore_full`, when it is files that could not be written). With the storage full to the last byte restic does not even read, since it writes a lock first: the hint says it, because then neither a prune nor a restore can be the way out.
+A disk that is full may be one of three, and each asks for something else of who reads. The storage's (`storage_full`); this machine's, with what restic writes here before it sends it, or in its cache (`machine_full`, told by the path); and in a restore the one where the files go (`restore_full`, when it is files that could not be written). With the storage full to the last byte a prune cannot be the way out, since restic writes a lock first: the hint says it. A restore can, as follows.
+
+## Where no lock can be written, it is read without one
+
+A disk that is full to the last byte, one that the system made read-only because it found errors, a share or a key that lets one only read: there a restore is needed most, and there it was refused, because restic writes its lock before it reads. On the first it gave up at once. On the second it tried again for a quarter of an hour, and the page had no answer.
+
+What only reads (`READERS`: the snapshots, a folder, a search, a download, a restore and its test, the sizes) is run again with `--no-lock` when restic says that it cannot write its lock. At once when the words tell why; after the third try when they do not, for an SFTP server says "Failure" of a read-only disk and nothing else. What was seen is remembered by the address of the repository, two minutes when no lock could be written and ten when one could, so that what comes next does not try in vain. What is taken as restic gives it, as a download is, can begin again only as long as nothing of it has come: until then restic is listened to (`Restic::read`). A copy may be refused by either of its two repositories, and restic does not say by which: the one that it reads is asked for its snapshots first, when nothing is known of it. restic is listened to for this only in the first four minutes: it writes its lock anew every five, and a server that stumbles in the middle of a long search must not have it begin again.
+
+Little is given up. The lock is there for what removes. QuickRest's own prunes wait for who reads, with a lock or without (`turns.rs`); that of another machine can make a restore fail, which says so, and damages nothing. `check` is not among those that go without: it would take for damage what such a prune removes. A copy leaves out the lock of the repository that it reads, and never that of the one it writes in.
+
+What has to write is stopped at once on a disk that is read-only, by the words of the system, and says so (`storage_read_only`); where a disk is full restic gives up by itself. Anywhere else restic goes on trying, as before: a server that refuses now may accept in a minute.
 
 ## Restore tests read back, never write
 

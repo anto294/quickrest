@@ -158,8 +158,8 @@ function errorHint(op) {
     closeDialog();
     go(`storages/${storage.id}`);
   }, "secondary small", "storage") : null;
-  // Which disk is full the service says by itself: the storage, or one that is not in the hints.
-  const full = { storage_full: "hint.storage_full", restore_full: "", machine_full: "" }[op.error_code];
+  // Which disk is full, or read-only, the service says by itself: the storage, or one that is not in the hints.
+  const full = { storage_full: "hint.storage_full", storage_read_only: "hint.storage_read_only", restore_full: "", machine_full: "" }[op.error_code];
   if (op.error_code === "repo_damaged") return el("div", { class: "hint" }, icon("info"), el("p", { class: "grow", text: t("hint.repo_damaged") }));
   if (full !== undefined) return full ? el("div", { class: "hint" }, icon("info"), el("p", { class: "grow", text: t(full) }), openStorage) : null;
   if (op.error_code === "storage_auth") return el("div", { class: "hint" }, icon("info"), el("p", { class: "grow", text: t("hint.login") }), openStorage);

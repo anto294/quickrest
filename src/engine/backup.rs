@@ -924,6 +924,8 @@ impl Engine {
                     };
                     // Those that there are now: one that is made while these are copied may not be among them.
                     let upto = self.made_last(plan).await;
+                    // The backup may have filled the disk that is copied from.
+                    self.restic.settle_lock(&source, &op.cancel).await;
                     self.restic(op, &replica_target, &args, None, Some(&source)).await?;
                     self.remember_copied(plan, &replica.id, upto).await;
                 }

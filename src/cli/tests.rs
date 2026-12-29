@@ -611,7 +611,7 @@ async fn exit_codes() {
     assert_eq!(code, EXIT_FAILED);
     let words = [
         "The storage is full: nothing more can be written there.",
-        "Free some room in it, or keep fewer",
+        "What is in it can be restored. To back up there again, free some room in it, or keep fewer",
     ];
     assert!(words.iter().all(|one| err.contains(one)), "{err}");
     std::fs::remove_file(&says).unwrap();
@@ -1396,6 +1396,14 @@ fn answers_in_words() {
     let told = show::error_text(&json!({"error": "repo_locked", "problems": [{"field": "", "code": "repo_locked"}]}));
     assert_eq!(told.matches("locked by another run").count(), 1, "{told}");
     assert!(told.ends_with("quickrest unlock PLAN"), "{told}");
+    // What to do first where nothing can be written any more, as the page says it.
+    for (code, first) in [
+        ("storage_full", "What is in it can be restored"),
+        ("storage_read_only", "restore what you need first"),
+    ] {
+        let told = show::error_text(&json!({"error": code}));
+        assert!(told.starts_with("The storage is ") && told.contains(first), "{told}");
+    }
     assert_eq!(show::error_text(&Value::Null), "Something went wrong.");
     let names = Names {
         config: json!({"plans": [{"id": "p", "name": "Photos of a very long summer by the sea, with friends"}]}),

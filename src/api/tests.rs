@@ -4464,6 +4464,67 @@ async fn a_download_left_paused_ends() {
     assert!((rest.len() as u64) < whole && !rest.ends_with(b"0\r\n\r\n"), "{}", rest.len());
 }
 
+/// What is in a storage where nothing can be written any more is looked at, searched and downloaded: a download too that
+/// is the first thing asked of it, which cannot be made again halfway. Its test says why it takes no backup.
+#[tokio::test]
+async fn what_is_in_a_full_or_read_only_storage_is_downloaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let data = dir.path().join("data");
+    std::fs::write(data.join("letter"), "Dear all").unwrap();
+    let document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [data], "retries": 0}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    idle(&core).await;
+    call(socket, "POST", &format!("/api/v1/plans/{id}/run"), &[], "").await;
+    idle(&core).await;
+    let refused = dir.path().join("repos/disk/docs/nothing-written");
+    let letter = format!("download?snapshot=latest&path={}/letter", data.display());
+    for (kind, code) in [("full", "storage_full"), ("read-only", "storage_read_only")] {
+        // From one moment to the next, with somebody who was looking.
+        let _ = std::fs::remove_file(&refused);
+        call(socket, "POST", &format!("/api/v1/plans/{id}/run"), &[], "").await;
+        idle(&core).await;
+        std::fs::write(&refused, kind).unwrap();
+        let (status, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/{letter}"), &[], "").await;
+        assert_eq!(
+            (status, body.as_slice()),
+            (200, &b"Dear all"[..]),
+            "{kind}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        // The backup of the night fails.
+        call(socket, "POST", &format!("/api/v1/plans/{id}/run"), &[], "").await;
+        idle(&core).await;
+        let (_, _, body) = call(socket, "GET", "/api/v1/operations?limit=1", &[], "").await;
+        let last = parsed(&body);
+        assert_eq!(last[0]["error_code"], code, "{last}");
+        let (status, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/{letter}"), &[], "").await;
+        assert_eq!(
+            (status, body.as_slice()),
+            (200, &b"Dear all"[..]),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        for asked in [
+            "snapshots?fresh=1".to_string(),
+            format!("ls?snapshot=latest&path={}", data.display()),
+            "find?pattern=letter".to_string(),
+        ] {
+            let (status, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/{asked}"), &[], "").await;
+            let said = String::from_utf8_lossy(&body);
+            assert!(
+                status == 200 && said.contains(if asked.starts_with('s') { "short_id" } else { "letter" }),
+                "{asked}: {said}"
+            );
+        }
+        let state = test_and_record(&core.parts, &id, false).await;
+        assert_eq!((&state["state"], &state["code"]), (&json!("failed"), &json!(code)), "{state}");
+    }
+}
+
 /// A change is finished, and has its line in the audit log, though who asked went away; what
 /// only looks stops instead, and leaves its place to the next.
 #[tokio::test]

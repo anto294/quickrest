@@ -5,14 +5,9 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use tokio::process::ChildStdout;
-use tokio::task::JoinHandle;
+use super::{AsyncReadExt, Bytes, DOWNLOAD_CHUNK, EXIT_OK, Shared};
+use crate::restic::Reading;
 
-use super::{AsyncReadExt, Bytes, DOWNLOAD_CHUNK, EXIT_OK, Redactor, Shared};
-use crate::procs::{Running, read_end};
-
-/// The end of what restic says on stderr that is kept, in bytes.
-const SAID_KEPT: usize = 64 * 1024;
 /// How long the second piece is waited for, before the answer begins: with it, or with none, more is known of the whole.
 const SECOND: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 2000 });
 
@@ -21,14 +16,8 @@ const SECOND: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 2000
 // ---------------------------
 /// One that is under way.
 pub(super) struct Dump {
-    /// restic; it is stopped when this is dropped.
-    running: Running,
-    /// What it writes.
-    stdout: ChildStdout,
-    /// What it says, read to its end: it never waits for it.
-    said: JoinHandle<Vec<u8>>,
-    /// Takes the passwords out of that.
-    redact: Redactor,
+    /// restic, what it writes and what it says.
+    restic: Reading,
     /// The share of the repository, until restic has ended.
     shared: Option<Shared>,
     /// The pieces read before the answer began.
@@ -40,19 +29,15 @@ pub(super) struct Dump {
 }
 
 impl Dump {
-    /// One that was started, with its share of the repository; None when it has no output.
-    pub(super) fn new(mut running: Running, redact: Redactor, shared: Shared) -> Option<Self> {
-        let (stdout, stderr) = (running.child().stdout.take()?, running.child().stderr.take()?);
-        Some(Self {
-            running,
-            stdout,
-            said: tokio::spawn(read_end(stderr, SAID_KEPT)),
-            redact,
+    /// One that was started, with its share of the repository.
+    pub(super) fn new(restic: Reading, shared: Shared) -> Self {
+        Self {
+            restic,
             shared: Some(shared),
             ahead: VecDeque::new(),
             left: None,
             over: false,
-        })
+        }
     }
 
     /// Wait for it to begin: the size of the whole, when that is here already; or how restic ended (its code) and what
@@ -114,21 +99,21 @@ impl Dump {
     /// Read a piece; None when there is no more.
     async fn read(&mut self) -> Result<Option<Bytes>, String> {
         let mut piece = vec![0u8; DOWNLOAD_CHUNK];
-        let read = self.stdout.read(&mut piece).await.map_err(|err| format!(": {err}"))?;
+        let read = self.restic.stdout.read(&mut piece).await.map_err(|err| format!(": {err}"))?;
         piece.truncate(read);
         Ok((read > 0).then(|| Bytes::from(piece)))
     }
 
     /// Wait for restic to end, and let the repository go; its code and what it said, when it did not end well.
     async fn end(&mut self) -> Result<(), (i32, String)> {
-        let code = self.running.wait().await.ok().and_then(|status| status.code());
+        let code = self.restic.running.wait().await.ok().and_then(|status| status.code());
         self.shared = None;
         self.over = true;
         if code == Some(EXIT_OK) {
             return Ok(());
         }
-        let said = (&mut self.said).await.unwrap_or_default();
-        let text = self.redact.apply(&String::from_utf8_lossy(&said));
+        let said = (&mut self.restic.said).await.unwrap_or_default();
+        let text = self.restic.redact.apply(&String::from_utf8_lossy(&said));
         Err((code.unwrap_or(-1), text.trim().to_string()))
     }
 }

@@ -372,11 +372,15 @@ test("a failed operation says which disk is full, once, and what to do", async (
   };
   await open();
   await expect(details.getByText("The storage is full")).toHaveCount(1);
-  await expect(details.locator(".hint")).toContainText("Free some room in it, or keep fewer snapshots and prune.");
+  // What is there comes back all the same: said first, for who looks for a file.
+  await expect(details.locator(".hint")).toContainText("What is in it can be restored. To back up there again, free some room in it, or keep fewer snapshots and prune.");
   await expect(details.locator(".hint").getByRole("button", { name: "Open the storage" })).toBeVisible();
   expect(await overflows(page)).toEqual([]);
+  code = "storage_read_only";
+  await open();
+  await expect(details.locator(".hint")).toContainText("restore what you need first, then look at the disk");
   // The disk of a restore, or this machine's own, is not the storage; an older one says it by its log alone.
-  for (const [now, words, hints] of [["restore_full", "The disk where the files go is full", 0], ["machine_full", "A disk of this machine is full", 0], ["storage_auth", "The server no longer takes the login that the storage has", 1], ["restic_failed", "The storage is full: free some room, or prune the repository.", 1]]) {
+  for (const [now, words, hints] of [["storage_read_only", "The storage is read-only: nothing can be written there.", 1], ["restore_full", "The disk where the files go is full", 0], ["machine_full", "A disk of this machine is full", 0], ["storage_auth", "The server no longer takes the login that the storage has", 1], ["restic_failed", "The storage is full: free some room, or prune the repository.", 1]]) {
     code = now;
     await open();
     await expect(details.getByText(words)).toHaveCount(1);

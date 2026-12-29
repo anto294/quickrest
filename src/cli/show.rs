@@ -160,7 +160,7 @@ fn here(code: &str) -> Option<String> {
             "To have the state of another install in its place: quickrest config seal FILE there, then quickrest config import \
              FILE here"
         }
-        "repo_damaged" | "storage_full" => return Some(text(&format!("hint.{code}"), &[])),
+        "repo_damaged" | "storage_full" | "storage_read_only" => return Some(text(&format!("hint.{code}"), &[])),
         _ => return None,
     };
     Some(how.into())

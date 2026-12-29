@@ -1666,6 +1666,20 @@ async fn backs_up_database_dumps() {
         "mysqldump stands in for mariadb-dump: {:?}",
         op.with_log()
     );
+    // On a storage that is read-only by now the dump is given up at once, and the reason is not that of the dump.
+    let refused = dir.path().join("repos/disk/db/nothing-written");
+    std::fs::write(&refused, "read-only").unwrap();
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan.id), "manual", Value::Null)
+        .await
+        .unwrap();
+    let (status, told) = soon(&op).await;
+    assert_eq!(
+        (status.as_str(), told["error_code"].as_str()),
+        (FAILED, Some("storage_read_only")),
+        "{told}"
+    );
+    std::fs::remove_file(&refused).unwrap();
     // Back to folders: the password is dropped.
     document["database"] = Value::Null;
     document["paths"] = json!([dir.path().join("data").to_string_lossy()]);
@@ -2895,6 +2909,78 @@ async fn what_is_full_is_told() {
     let mut again = back;
     again["name"] = json!("again");
     assert_eq!(code(RESTORE, again).await, "restore_full");
+}
+
+/// What is in a storage where nothing can be written any more, not even restic's lock, is restored all the same, tested,
+/// prepared for a download and copied to another one. What has to write there fails at once, and says which of the two it is.
+#[tokio::test]
+async fn what_is_in_a_full_or_read_only_storage_is_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, [main, copy], _) = plan_with_a_copy(dir.path()).await;
+    let mut document = serde_json::to_value(first.store.config().plan(&main).unwrap()).unwrap();
+    document["retries"] = json!(0);
+    first.store.save_plan(Some(&main), &document).await.unwrap();
+    let folder_of = |repo: &str| std::path::PathBuf::from(&first.store.config().repo(repo).unwrap().url);
+    let refused = folder_of(&main).join("nothing-written");
+    let docs = dir.path().join("data/docs");
+    let root = dir.path().join("restore");
+    for (kind, code) in [("full", "storage_full"), ("read-only", "storage_read_only")] {
+        std::fs::write(&refused, kind).unwrap();
+        // One that has seen nothing yet of that storage.
+        let ((restic, commands), logs) = (fake_restic(dir.path()), LogBuffer::new(1000, false));
+        let (store, tmp) = (Arc::clone(&first.store), dir.path().join("tmp"));
+        let engine = Engine::new(store, Arc::new(restic), logs, "testhost", tmp, false);
+        engine.set_archives(Arc::new(crate::archives::Archives::new(
+            dir.path().join("downloads").join(kind),
+        )));
+        let back = json!({"snapshot": "latest", "paths": [docs], "root": root, "name": kind});
+        let prepared = json!({"snapshot": "latest", "path": docs, "archive": "tar", "by": "ann"});
+        for (what, params) in [(RESTORE, back), (VERIFY, Value::Null), (ARCHIVE, prepared)] {
+            let op = engine.submit(what, &main, None, "manual", params).await.unwrap();
+            let (status, told) = soon(&op).await;
+            assert_eq!(status, SUCCESS, "{kind}, {what}: {told}");
+        }
+        let restored = root.join(kind).join(docs.join("a.txt").strip_prefix("/").unwrap());
+        assert_eq!(std::fs::read_to_string(restored).unwrap(), "hello");
+        let without = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains(" --no-lock"))
+            .count();
+        assert_eq!(
+            commands.lock().unwrap().len(),
+            without + 1,
+            "one try, the first: {commands:?}"
+        );
+        for what in [BACKUP, FORGET, PRUNE, CHECK] {
+            let op = engine.submit(what, &main, Some(&main), "manual", Value::Null).await.unwrap();
+            let (status, told) = soon(&op).await;
+            assert_eq!(
+                (status.as_str(), told["error_code"].as_str()),
+                (FAILED, Some(code)),
+                "{what}: {told}"
+            );
+        }
+    }
+
+    // A backup that takes the last bytes of its storage is copied all the same: from there, without a lock.
+    std::fs::remove_file(&refused).unwrap();
+    std::fs::write(dir.path().join("backup-fills"), "").unwrap();
+    // Nobody read there just before, as when the copy before this one took an hour.
+    std::fs::write(dir.path().join("says-stats"), "Fatal: no").unwrap();
+    let op = run(&first, BACKUP, &main, Some(&main), Value::Null).await;
+    let copies = op.row().summary.unwrap()["replicas"].clone();
+    assert_eq!(copies, json!([{"repo": copy, "ok": true}]), "{}", op.with_log());
+    let held = |repo: &str| {
+        let data: Value = serde_json::from_slice(&std::fs::read(folder_of(repo).join("repo.json")).unwrap()).unwrap();
+        let snapshots = data["snapshots"].as_array().unwrap().clone();
+        snapshots
+            .iter()
+            .filter(|one| !one["tags"].to_string().contains(CONFIG_TAG))
+            .count()
+    };
+    assert_eq!((held(&main), held(&copy)), (2, 2), "{}", op.with_log());
 }
 
 /// A restore where a disk or a share is not mounted would write on the disk under it: refused, with
