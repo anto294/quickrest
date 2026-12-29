@@ -1359,7 +1359,15 @@ test("a sheet printed is black on white whatever the theme, every line of it", a
   // The recovery kit, shown and printed: nothing is marked as saved.
   await logIn(page);
   await page.goto("/#/settings/keys");
-  await page.getByRole("button", { name: "Show the recovery kit" }).click();
+  const show = page.getByRole("button", { name: "Show the recovery kit" });
+  await expect(show).toBeVisible();
+  // From down the page, which stays there: of a page that is shorter on paper the browser goes back to the top, but a
+  // moment after.
+  await page.evaluate(() => {
+    document.documentElement.style.minHeight = "3000px";
+    window.scrollTo(0, 200);
+  });
+  await show.click();
   const kit = page.getByRole("dialog", { name: "Recovery kit" });
   await kit.getByLabel("Current password").fill("e2e-password-123");
   await kit.getByRole("button", { name: "Show the recovery kit" }).click();
@@ -1367,7 +1375,8 @@ test("a sheet printed is black on white whatever the theme, every line of it", a
   await page.emulateMedia({ media: "print" });
   const printed = await kit.evaluate((node) => {
     const storages = getComputedStyle(/** @type {Element} */ (node.querySelector(".kit-sheet pre.log")));
-    const top = Math.round(node.getBoundingClientRect().top);
+    // From the top of the page, not of the window.
+    const top = Math.round(node.getBoundingClientRect().top + window.scrollY);
     return { text: storages.color, paper: getComputedStyle(node).backgroundColor, height: storages.maxHeight, overflow: storages.overflowY, top };
   });
   // At the top of the paper, not in its middle.
