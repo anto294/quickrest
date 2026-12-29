@@ -395,6 +395,7 @@ impl Store {
             ca_cert: storage.map(|s| self.ca_file(s)).unwrap_or_default(),
             low_priority: false,
             asked: false,
+            unlocked: false,
             hides: storage.is_some_and(config::Storage::hides),
         }
     }

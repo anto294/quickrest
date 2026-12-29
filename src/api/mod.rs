@@ -147,7 +147,7 @@ const FIND_BATCH: usize = 10;
 const FIND_TIME: Duration = Duration::from_secs(90);
 /// The longest value of a maintenance's login.
 const MAX_LOGIN_VALUE: usize = 1024;
-/// How long a read of the page waits for a repository held alone (a prune, a check, a
+/// How long a read of the page waits for a repository held alone (a prune, a deletion, a
 /// console command that writes) before answering repo_busy, well under CORE_TIMEOUT.
 const READ_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 /// How long the answer to a key change waits for its end, under CORE_TIMEOUT: past it the
@@ -1389,18 +1389,19 @@ fn append_only(config: &crate::config::Config, repo: &str) -> bool {
 // ---------------------------
 //   read_repo
 // ---------------------------
-/// Share a repository before the operations that wait to have it alone, waiting at most READ_WAIT for
-/// one that has it; else repo_busy, rather than the gateway's timeout. target then has
+/// Share a repository, to read it, before the operations that wait to have it alone, and beside a check that has it;
+/// any other one is waited for, READ_WAIT at most: else repo_busy, rather than the gateway's timeout. target then has
 /// the key of now: the operation waited for may have changed it. And it is asked: a lock that
 /// another machine, or a run that did not end, left in the repository is told in seconds too.
 async fn read_repo(parts: &Parts, id: &str, target: &mut Target) -> Result<Shared, Response> {
-    let shared = tokio::time::timeout(READ_WAIT, parts.engine.turns(id).share_first())
+    let shared = tokio::time::timeout(READ_WAIT, parts.engine.turns(id).read_first())
         .await
         .map_err(|_| error(409, "repo_busy"))?;
     if let Some(key) = parts.store.key_now(id) {
         target.password = key;
     }
     target.asked = true;
+    target.unlocked = shared.is_beside();
     Ok(shared)
 }
 

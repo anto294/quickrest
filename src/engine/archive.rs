@@ -88,7 +88,7 @@ impl Engine {
         // Written down now, while it may wait for hours: the next start knows what to prepare, and how many times
         // it was tried, whatever happens to this machine.
         self.record(op).await;
-        let (repo, target) = self.repo(&op.repo)?;
+        let (repo, mut target) = self.repo(&op.repo)?;
         let _turn = if let Ok(turn) = archives.turn.try_lock() {
             turn
         } else {
@@ -100,7 +100,7 @@ impl Engine {
             op.phase("");
             turn
         };
-        let _shared = self.shared_first(op, &repo.id).await?;
+        let _shared = self.reads_first(op, &repo.id, &mut target).await?;
         let target = self.with_key_now(&target, &repo.id);
         self.start(op);
         op.phase("counts");

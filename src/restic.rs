@@ -471,6 +471,8 @@ impl Redactor {
 // ---------------------------
 /// How to reach one repository: its address, password, backend variables and the options of its backend.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+// Each says one thing of a run, whatever the others say.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Target {
     /// RESTIC_REPOSITORY.
     pub url: String,
@@ -497,6 +499,9 @@ pub struct Target {
     /// Somebody waits for the answer, a request of the page: a lock is waited for
     /// RETRY_LOCK_ASKED only, and one left by a run that is no more is told, not removed.
     pub asked: bool,
+    /// What only reads goes without a lock: a check of QuickRest's own has locked the repository, and nobody can
+    /// remove anything from it meanwhile (engine/turns.rs).
+    pub unlocked: bool,
     /// What is deleted there is hidden instead (config::Storage::hides).
     pub hides: bool,
 }
@@ -816,15 +821,19 @@ impl Restic {
     }
 
     /// The words of a command, that have it go without a lock when it was seen that none can be written in the
-    /// repository it reads: target, or the source of a copy.
+    /// repository it reads, which is target, or the source of a copy, or when it is to go so (Target::unlocked).
     fn lock_or_not(&self, target: &Target, args: &[String], source: Option<&Target>) -> Vec<String> {
         let read = match (command_of(args), source) {
             ("copy", Some(source)) => source,
             _ if only_reads(args) => target,
             _ => return args.to_vec(),
         };
-        let refused = self.lock_known(&read.url) == Some(false) && !args.iter().any(|arg| arg == NO_LOCK);
-        if refused { without_lock(args) } else { args.to_vec() }
+        let without = read.unlocked || self.lock_known(&read.url) == Some(false);
+        if without && !args.iter().any(|arg| arg == NO_LOCK) {
+            without_lock(args)
+        } else {
+            args.to_vec()
+        }
     }
 
     /// Run restic through the engine binary: "<engine> restic ...", and rclone repositories

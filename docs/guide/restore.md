@@ -228,8 +228,9 @@ it again.
 A restore begins at once, also while a backup or a copy that lasts for days goes on. It waits, and
 Activity says for which operation, only for:
 
-- a **prune** or a **check** that is running, which has the repository alone. To go on now, stop it in
-  Activity: nothing is lost, and it is made again at its next time;
+- a **prune** that is running, or a deletion of snapshots, which has the repository alone. To go on now, stop
+  it in Activity: nothing is lost, and it is made again at its next time. A **check** that is running is not
+  waited for, unless a backup is to be made first: that one is, and Activity says so;
 - with **Where they were**, a backup of the plan that is reading the same files, or that has not ended yet
   when a [command](databases-snapshots-hooks.md#hooks) comes after it, or another restore that is writing
   them.

@@ -274,7 +274,9 @@ impl Engine {
             args.push(format!("--read-data-subset={}", repo.check_subset));
         }
         {
-            let (_slot, _alone) = self.slot_and_exclusive(op, CHECK, &[&repo.storage], &repo.id).await?;
+            let (_slot, alone) = self.slot_and_exclusive(op, CHECK, &[&repo.storage], &repo.id).await?;
+            // It reads all of it for hours, perhaps, and writes nothing.
+            alone.lets_read();
             let target = self.with_key_now(&target, &repo.id);
             self.start(op);
             self.restic(op, &target, &args, None, None).await?;
@@ -448,16 +450,17 @@ impl Engine {
         (repo, target): (&Repo, &Target),
         gave_way: &mut Vec<String>,
     ) -> OpResult<()> {
+        let mut target = target.clone();
         if request.backup_first {
             self.backup_before(op, plan, gave_way).await?;
         }
         let _alone = self.files_for(op, &plan.id, gave_way).await?;
         // Its turn on the repository before the plan's command, which may stop what uses the files, and before its
-        // containers are stopped: a check that is under way there may go on for hours.
+        // containers are stopped: a prune that is under way there may go on for hours.
         let turn = if plan.hooks.restore_before.is_empty() && !Self::stands_still(plan) {
             None
         } else {
-            Some(self.shared_first(op, &repo.id).await?)
+            Some(self.reads_first(op, &repo.id, &mut target).await?)
         };
         let result = async {
             if !plan.hooks.restore_before.is_empty() {
@@ -468,7 +471,7 @@ impl Engine {
             }
             let mut still = self.still_for_restore(op, request, plan).await?;
             op.phase("restore");
-            let restored = self.restore_runs(op, request, Some(plan), (repo, target), turn).await;
+            let restored = self.restore_runs(op, request, Some(plan), (repo, &target), turn).await;
             self.go_on(op, &mut still, false).await;
             restored
         }
@@ -637,11 +640,12 @@ impl Engine {
                 s.insert("untouched".into(), json!(untouched));
             });
         }
+        let mut target = target.clone();
         let _shared = match turn {
             Some(shared) => shared,
-            None => self.shared_first(op, &repo.id).await?,
+            None => self.reads_first(op, &repo.id, &mut target).await?,
         };
-        let target = &self.with_key_now(target, &repo.id);
+        let target = &self.with_key_now(&target, &repo.id);
         self.start(op);
         // Set aside last, once nothing is left to wait for: the file is away from its place
         // only while restic writes the one of the backup.

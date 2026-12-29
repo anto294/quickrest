@@ -113,7 +113,8 @@ in the history (Activity):
 
 **Heavy** operations (backup, prune, check, restore test) obey the concurrency limits: a limit per
 storage and one for the whole node. Backups, copies and restores use a repository together. What
-removes or rewrites (a prune, a check, a retention) has it alone: one that is due while others use it
+removes or rewrites (a prune, a retention) has it alone, and so does a check, but for who browses, downloads
+or restores: one that is due while others use it
 moves after them ([who waits for whom](../guide/schedules-and-retention.md#how-runs-share-the-machine)).
 
 ## Plan states

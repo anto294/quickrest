@@ -1924,10 +1924,23 @@ impl Engine {
     }
 
     /// Share a repository for an operation that somebody waits for: before those that wait to have it alone
-    /// (turns.rs). While one has it, for hours perhaps when it is a check, this one says which.
+    /// (turns.rs). While one has it, for hours perhaps when it is a prune, this one says which.
     async fn shared_first(&self, op: &Operation, repo: &str) -> OpResult<Shared> {
         let turns = self.turns(repo);
-        let mut turn = std::pin::pin!(turns.share_first());
+        self.turn_of(op, &turns, turns.share_first()).await
+    }
+
+    /// The same for one that only reads, which a check lets in beside it: its restic is to read as target says then.
+    async fn reads_first(&self, op: &Operation, repo: &str, target: &mut Target) -> OpResult<Shared> {
+        let turns = self.turns(repo);
+        let shared = self.turn_of(op, &turns, turns.read_first()).await?;
+        target.unlocked = shared.is_beside();
+        Ok(shared)
+    }
+
+    /// Wait for a turn that comes first, and say which operation it waits for.
+    async fn turn_of(&self, op: &Operation, turns: &Turns, turn: impl Future<Output = Shared>) -> OpResult<Shared> {
+        let mut turn = std::pin::pin!(turn);
         let phase = lock(&op.state).phase.clone();
         let mut told = false;
         loop {

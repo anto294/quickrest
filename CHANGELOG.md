@@ -11,6 +11,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - **How far a copy, a check and a prune are**, where a bar only swept, for hours at times: the share that is done, how many packs of how many, and how long it takes still, in the page and in the terminal. A copy says how fast it goes too.
 - **A copy that is left behind is told.** A copy on a USB disk that is away waits for it, and each backup is a success all the same: nothing said that the disk had not been brought for a year, and that the copy had the files of a year before. Now the plan's page says of each copy up to when it has the backups. When one has lacked them for a month, or as long as the plan says (**Tell me when a copy is behind**, `copy_days`), the plan is **Copy behind** on the dashboard and in `quickrest status`, and one notification goes out for all the copies on that disk. It is so for every copy, also in a cloud. The report, the API and the metrics have it too. See [Copies](docs/guide/plans.md#copies-3-2-1).
 
+### Changed
+
+- **A check keeps nobody from the backups any more.** It has the repository for itself, for hours when that is large, and until it was over a snapshot could not be opened, a file not searched nor downloaded, and a restore waited. It writes nothing, so all of these go on beside it now; only the backups of that repository wait for it, as before. See [How runs share the machine](docs/guide/schedules-and-retention.md#how-runs-share-the-machine).
+
 ### Fixed
 
 - **Nothing could be restored from a storage that was full to the last byte, or read-only**, as the system makes a disk when it finds errors on it. restic writes a lock there before it reads: a restore, a download and a search failed, and on a read-only disk they did not answer for minutes. They go on without that lock now, and so they do with a login that may only read. A backup that takes the last bytes is copied to the other storages all the same. One to a read-only storage fails at once and says why, no longer after a quarter of an hour. See [When the storage is full, or read-only](docs/guide/restore.md#when-the-storage-is-full-or-read-only).

@@ -4367,6 +4367,60 @@ async fn a_locked_repository_is_told_to_who_asks() {
     core.stop.cancel();
 }
 
+/// A check that goes on for hours keeps nobody from looking into the backups, nor from taking files out of them:
+/// what only reads goes on beside it, without the lock that restic would not give.
+#[tokio::test]
+async fn a_check_keeps_nobody_from_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let socket = &core.socket;
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("a.txt"), "one").unwrap();
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [data]}).to_string();
+    let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+    assert_eq!(status, 201, "{}", parsed(&body));
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    for _ in 0..2 {
+        idle(&core).await;
+        let run = format!("/api/v1/plans/{id}/run");
+        assert_eq!(call(socket, "POST", &run, &[], "").await.0, 202);
+    }
+    idle(&core).await;
+    let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
+    let ids: Vec<String> = (0..2).map(|n| parsed(&body)[n]["id"].as_str().unwrap().to_string()).collect();
+    let back = json!({"snapshot": "latest", "paths": [data], "into": "in_place", "existing": "rollback"}).to_string();
+    let reads = [
+        ("GET", "snapshots?refresh=1".to_string(), ""),
+        ("GET", "find?pattern=a.txt".to_string(), ""),
+        ("GET", "ls?snapshot=latest&path=/".to_string(), ""),
+        ("GET", format!("diff?from={}&to={}", ids[1], ids[0]), ""),
+        ("GET", format!("download?snapshot=latest&path={}/a.txt", data.display()), ""),
+        ("POST", "restore/preview".to_string(), back.as_str()),
+    ];
+    let waits = dir.path().join("check-waits");
+    std::fs::write(&waits, "").unwrap();
+    let (_, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/check"), &[], "").await;
+    let check = core.parts.engine.active(parsed(&body)["id"].as_i64().unwrap()).unwrap();
+    // The made-up restic locks the repository meanwhile, as restic does.
+    let locks = dir.path().join("repos/disk/docs/locks");
+    while std::fs::read_dir(&locks).map_or(0, Iterator::count) == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for over in [false, true] {
+        for (method, path, body) in &reads {
+            let (status, _, body) = call(socket, method, &format!("/api/v1/repos/{id}/{path}"), &[], body).await;
+            assert_eq!(status, 200, "{path}: {}", String::from_utf8_lossy(&body));
+        }
+        assert_eq!(check.status() == "running", !over);
+        let _ = std::fs::remove_file(&waits);
+        check.finished().await;
+        assert_eq!(check.status(), "success");
+    }
+    core.stop.cancel();
+}
+
 /// Send a POST over the Unix socket and go away without its answer, once begun has ended.
 async fn ask_and_leave(socket: &FsPath, uri: &str, headers: &[(&str, &str)], body: &str, begun: impl Future<Output = ()>) {
     use tokio::io::AsyncWriteExt;

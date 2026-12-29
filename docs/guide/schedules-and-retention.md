@@ -68,9 +68,10 @@ first time only.
   and the node have room ([limits](storages.md#concurrency-and-limits)); otherwise it waits,
   queued, in order.
 - **Who waits for whom:** a backup, a copy and a restore use a repository together. A prune, a
-  check and a deletion have it alone: one that is due while others use it moves after them. Whoever
-  looks at a snapshot or restores never waits for one that has not begun; while one runs, a restore
-  says which it waits for. While a plan is restored, or somebody [downloads](restore.md#download-at-once-or-prepared-first)
+  check and a deletion have it alone: one that is due while others use it moves after them. A check may
+  last for hours and writes nothing: meanwhile you browse, search, download and restore as ever, and only
+  the backups of that repository wait for it. Whoever looks at a snapshot or restores never waits for one that
+  has not begun; while a prune or a deletion runs, a restore says which it waits for. While a plan is restored, or somebody [downloads](restore.md#download-at-once-or-prepared-first)
   from it, its backups go on, before a prune or a check that waits for the end of that; and none of its
   snapshots is removed: the retention is left to the next backup, a deletion whose delay is over to the
   hour after.

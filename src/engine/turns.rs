@@ -11,12 +11,20 @@
 //! While somebody takes files out of it (a restore, a download) the operations that share it go before those
 //! too: a download may be left halfway in a browser for days, and the backups would stand behind a prune that
 //! waits for its end.
+//!
+//! A check has a repository alone, for hours when it reads all of the data, and writes nothing there: whatever
+//! only reads goes on beside it (Exclusive::lets_read). restic would not let it, for a check locks the
+//! repository for itself; so it goes without a lock, which that of the check makes good, since nobody else can
+//! remove anything meanwhile. When the check is over they share the repository as any other, and who waits to
+//! have it alone waits for them.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, watch};
+
+use crate::procs::lock;
 
 /// How long who goes first waits in its turn before: most of what it finds there ends in a moment.
 const IN_TURN: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 1000 });
@@ -34,6 +42,8 @@ pub struct Turns {
     counts: Arc<Counts>,
     /// The operation that has it alone, 0 when none has.
     holder: Arc<AtomicI64>,
+    /// Who reads beside a check.
+    beside: Arc<Beside>,
 }
 
 /// How many share a repository, but for the pages that read for some seconds.
@@ -47,6 +57,67 @@ struct Counts {
     downloads: AtomicUsize,
 }
 
+/// Those that read a repository beside an operation that has it alone and writes nothing.
+struct Beside {
+    /// Whether there is such an operation now.
+    open: watch::Sender<bool>,
+    /// Who reads.
+    readers: Mutex<Readers>,
+}
+
+/// Those that began beside such an operation.
+#[derive(Default)]
+struct Readers {
+    /// How many there are.
+    count: usize,
+    /// Their share of the repository, one for all, once that operation is over.
+    share: Option<OwnedRwLockReadGuard<()>>,
+}
+
+impl Default for Beside {
+    /// Of a repository that nobody uses.
+    fn default() -> Self {
+        Self {
+            open: watch::channel(false).0,
+            readers: Mutex::default(),
+        }
+    }
+}
+
+impl Beside {
+    /// Read beside the operation that has the repository now, when it lets one.
+    fn enter(self: &Arc<Self>) -> Option<Reader> {
+        let mut readers = lock(&self.readers);
+        // Under the same lock as its end.
+        self.open.borrow().then(|| {
+            readers.count += 1;
+            Reader(Arc::clone(self))
+        })
+    }
+}
+
+/// One of them, until it is dropped.
+struct Reader(Arc<Beside>);
+
+impl Drop for Reader {
+    /// One less; the last one gives their share back.
+    fn drop(&mut self) {
+        let mut readers = lock(&self.0.readers);
+        readers.count -= 1;
+        if readers.count == 0 {
+            readers.share = None;
+        }
+    }
+}
+
+/// How somebody shares a repository.
+enum Share {
+    /// By its lock.
+    Lock { _lock: OwnedRwLockReadGuard<()> },
+    /// Beside an operation that has it alone and writes nothing.
+    Beside { _reader: Reader },
+}
+
 /// A share of a repository, until it is dropped.
 pub struct Shared {
     /// Who shares it, this one among them when it lasts.
@@ -58,10 +129,15 @@ pub struct Shared {
     /// Whether it is a download straight from the page.
     is_download: bool,
     /// Let go after it.
-    _lock: OwnedRwLockReadGuard<()>,
+    share: Share,
 }
 
 impl Shared {
+    /// Whether it began beside a check: restic, which would wait for that, is to read without a lock.
+    pub fn is_beside(&self) -> bool {
+        matches!(self.share, Share::Beside { .. })
+    }
+
     /// It lasts, for hours perhaps.
     #[must_use]
     pub fn that_lasts(mut self) -> Self {
@@ -102,14 +178,31 @@ impl Drop for Shared {
 pub struct Exclusive {
     /// Whose it is, for who asks (Turns::holder).
     holder: Arc<AtomicI64>,
-    /// Let go after it.
-    _lock: OwnedRwLockWriteGuard<()>,
+    /// Who reads beside it.
+    beside: Arc<Beside>,
+    /// Let go after it; none only while it is dropped.
+    lock: Option<OwnedRwLockWriteGuard<()>>,
+}
+
+impl Exclusive {
+    /// It writes nothing there: from now on others may read beside it.
+    pub fn lets_read(&self) {
+        let _readers = lock(&self.beside.readers);
+        self.beside.open.send_replace(true);
+    }
 }
 
 impl Drop for Exclusive {
-    /// Nobody has it alone any more.
+    /// Nobody has it alone any more. Those that began to read beside it share it from now on, with nobody in
+    /// between who could have it alone.
     fn drop(&mut self) {
         self.holder.store(0, Ordering::SeqCst);
+        let mut readers = lock(&self.beside.readers);
+        self.beside.open.send_replace(false);
+        let alone = self.lock.take();
+        if readers.count > 0 {
+            readers.share = alone.map(OwnedRwLockWriteGuard::downgrade);
+        }
     }
 }
 
@@ -134,6 +227,7 @@ impl Default for Turns {
             first: watch::channel(0).0,
             counts: Arc::default(),
             holder: Arc::default(),
+            beside: Arc::default(),
         }
     }
 }
@@ -141,12 +235,17 @@ impl Default for Turns {
 impl Turns {
     /// A share, with its lock; first when somebody waits for it.
     fn shared(&self, lock: OwnedRwLockReadGuard<()>, first: bool) -> Shared {
+        self.shares(Share::Lock { _lock: lock }, first)
+    }
+
+    /// The same, however it shares it.
+    fn shares(&self, share: Share, first: bool) -> Shared {
         Shared {
             counts: Arc::clone(&self.counts),
             first,
             lasts: false,
             is_download: false,
-            _lock: lock,
+            share,
         }
     }
 
@@ -170,6 +269,21 @@ impl Turns {
     /// already is waited for.
     pub async fn share_first(&self) -> Shared {
         self.shared(self.lock_first().await, true)
+    }
+
+    /// The same, for what only reads: beside one that has it alone, when that writes nothing, also one that began
+    /// while this waited.
+    pub async fn read_first(&self) -> Shared {
+        let mut open = self.beside.open.subscribe();
+        loop {
+            if let Some(reader) = self.beside.enter() {
+                return self.shares(Share::Beside { _reader: reader }, true);
+            }
+            tokio::select! {
+                lock = self.lock_first() => return self.shared(lock, true),
+                _ = open.wait_for(|open| *open) => {}
+            }
+        }
     }
 
     /// The lock shared, before those that wait to have it alone.
@@ -222,7 +336,8 @@ impl Turns {
         self.holder.store(op, Ordering::SeqCst);
         Exclusive {
             holder: Arc::clone(&self.holder),
-            _lock: lock,
+            beside: Arc::clone(&self.beside),
+            lock: Some(lock),
         }
     }
 
@@ -297,6 +412,51 @@ mod tests {
         assert_eq!(turns.holder(), Some(5));
         drop(alone);
         assert!(soon(turns.share()).await.is_some());
+    }
+
+    /// Beside a check others read, also those that waited when it began; whoever writes waits for it. When it is over
+    /// they share the repository as any other: a prune waits for the last of them, and a backup does not.
+    #[tokio::test]
+    async fn beside_a_check_others_read() {
+        let turns = Arc::new(Turns::default());
+        let check = turns.alone(1).await;
+        let waits = {
+            let turns = Arc::clone(&turns);
+            tokio::spawn(async move { turns.read_first().await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!waits.is_finished(), "a prune lets nobody in");
+        check.lets_read();
+        let first = soon(waits).await.expect("it is let in").unwrap();
+        let second = soon(turns.read_first()).await.expect("so is another one").of_a_download();
+        assert!(first.is_beside() && second.is_beside() && turns.is_downloaded());
+        assert!(
+            turns.try_share().is_none() && soon(turns.share_first()).await.is_none(),
+            "a backup writes"
+        );
+        drop(first);
+        drop(check);
+        assert_eq!(turns.holder(), None);
+        let prune = {
+            let turns = Arc::clone(&turns);
+            tokio::spawn(async move { turns.alone(2).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!prune.is_finished(), "one still reads");
+        let backup = soon(turns.share()).await.expect("nobody has it alone any more");
+        let third = soon(turns.read_first()).await.unwrap();
+        assert!(!backup.is_beside() && !third.is_beside());
+        drop((backup, third));
+        assert!(!prune.is_finished() && turns.is_downloaded());
+        drop(second);
+        let prune = soon(prune).await.expect("its turn has come").unwrap();
+        assert!(!turns.is_downloaded() && soon(turns.read_first()).await.is_none());
+        drop(prune);
+        // A check with nobody beside it lets go of it as any other.
+        let check = turns.try_alone(3).unwrap();
+        check.lets_read();
+        drop(check);
+        assert!(turns.try_alone(4).is_some());
     }
 
     /// Reads that follow each other, each begun before the one before it ends, do not keep the turn from who
