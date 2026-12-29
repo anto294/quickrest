@@ -1406,6 +1406,10 @@ fn answers_in_words() {
     assert!(line.chars().count() <= 78 && line.ends_with("..."), "{line}");
     let line = show::progress(&op, &Names { config: Value::Null });
     assert_eq!(line, "Backup #7 of p: Backing up, 46%, 1.5 KiB of 3 GiB, 1h 1m left");
+    let mut out = op.clone();
+    out["progress"]["disk_out"] = json!({"storage": "USB disk", "until": 1});
+    let line = show::progress(&out, &Names { config: Value::Null });
+    assert!(line.starts_with("Backup #7 of p: Waits for its disk, 46%"), "{line}");
     // How fast, before how long; where there is no room for both, how long.
     let mut fast = op.clone();
     fast["progress"]["bytes_per_second"] = json!(89_128_960);

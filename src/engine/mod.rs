@@ -228,6 +228,11 @@ const KEY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 const SAME_KEYS: usize = 5;
 /// How long an operation that somebody waits for waits for another one before it says which.
 const TOLD_AFTER: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2000 });
+/// How often an operation looks whether its disk was pulled out.
+const DISK_LOOK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 5000 });
+/// For how long it waits for that disk. Restic tries again for a quarter of an hour, more and more seldom, and goes on
+/// from where it was when the disk is back in time; with less than that, it still has a try left once it is.
+const DISK_BACK: Duration = Duration::from_millis(if cfg!(test) { 1500 } else { 600_000 });
 /// How many times in a row a backup that was under way when the machine went down is queued again; and how many
 /// times in all a file that is prepared for download.
 const MAX_RESUMES: u64 = 3;
@@ -238,6 +243,8 @@ const STOPPED: &str = "stopped";
 pub const CUTS: &str = "cuts";
 /// The trigger of a backup that a restore in place waits for.
 const FOR_RESTORE: &str = "restore";
+/// The field of the progress with the storage whose disk was pulled out, and until when it is waited for (pulled_out).
+const DISK_OUT: &str = "disk_out";
 /// The trigger of a backup, or of a file prepared for download, that is queued again after a stop.
 pub const RESUME: &str = "resume";
 /// The fields of a status line of restic the page shows.
@@ -416,6 +423,8 @@ struct OpState {
     places: Vec<(String, String)>,
     /// Whether QuickRest ended it by itself, to be made again (Engine::end_those): no failure.
     made_again: bool,
+    /// The storage whose disk was pulled out in the middle and did not come back: it was ended for that (pulled_out).
+    gone: Option<String>,
     /// The last status line of restic.
     progress: Map<String, Value>,
     /// How fast it goes, from one of those lines to the next.
@@ -535,6 +544,20 @@ impl Operation {
     /// Whether it reads the files of a plan, or is to.
     fn reads(&self, plan: &str) -> bool {
         self.kind == BACKUP && self.plan.as_deref() == Some(plan) && lock(&self.state).stage == Stage::Reads
+    }
+
+    /// Say no more that it waits for the disk of a storage.
+    fn waits_no_more(&self, storage: &str) {
+        let extra = &mut lock(&self.state).extra;
+        if extra.get(DISK_OUT).is_some_and(|out| out["storage"] == storage) {
+            extra.remove(DISK_OUT);
+        }
+    }
+
+    /// Why it ended, from what stopped it: nobody cancelled one whose disk did not come back.
+    fn ended_by(&self, err: OpError) -> OpError {
+        let gone = lock(&self.state).gone.clone().filter(|_| err == OpError::Cancelled);
+        gone.map_or(err, |name| OpError::failed("disk_unplugged", &name))
     }
 
     /// Whether it waits for a time to come: its random delay, or the next try of a backup that failed.
@@ -941,6 +964,68 @@ impl Engine {
         (!disks.present(storage)).then(|| storage.name.clone())
     }
 
+    /// Ends once the disk of a repository that an operation works with was pulled out in the middle, and is not back
+    /// within DISK_BACK: with the name of its storage. Never of one that is on no disk. Until then the operation goes
+    /// on, and says what it waits for.
+    async fn pulled_out(&self, op: &Operation, repo: &str) -> String {
+        let config = self.store.config();
+        let storage = config.repo(repo).and_then(|repo| config.storage(&repo.storage));
+        let (Some(disks), Some(storage)) = (self.disks.get(), storage.filter(|storage| !storage.disk_uuid.is_empty())) else {
+            return std::future::pending().await;
+        };
+        let name = &storage.name;
+        // However this ends, also with the work that it is beside of.
+        let _told = Told { op, storage: name };
+        let mut since: Option<Instant> = None;
+        loop {
+            tokio::time::sleep(DISK_LOOK).await;
+            match (disks.out(storage) == Some(true), since) {
+                (true, None) => {
+                    since = Some(Instant::now());
+                    let minutes = DISK_BACK.as_secs() / 60;
+                    let text =
+                        format!("{name}: its disk was unplugged. It goes on if the disk is back within {minutes} minutes");
+                    self.log(op, &text, SOURCE_QUICKREST);
+                    let until = history::now() + DISK_BACK.as_secs_f64();
+                    let out = json!({"storage": name, "until": until});
+                    lock(&op.state).extra.insert(DISK_OUT.into(), out);
+                }
+                (true, Some(since)) if since.elapsed() >= DISK_BACK => {
+                    self.log(op, &format!("{name}: its disk did not come back"), SOURCE_QUICKREST);
+                    return name.clone();
+                }
+                (false, Some(_)) => {
+                    since = None;
+                    self.log(op, &format!("{name}: its disk is back"), SOURCE_QUICKREST);
+                    op.waits_no_more(name);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The operations under way that write to a storage, or read it: those of a repository that is there, and the
+    /// backups of the plans with a copy there. Not one that waits for a time to come.
+    pub fn at_work_on(&self, storage: &str) -> Vec<Arc<Operation>> {
+        let config = self.store.config();
+        let there = |op: &&Arc<Operation>| {
+            let plan = op
+                .plan
+                .as_deref()
+                .filter(|_| op.kind == BACKUP)
+                .and_then(|id| config.plan(id));
+            config.repo(&op.repo).is_some_and(|repo| repo.storage == storage)
+                || plan.is_some_and(|plan| plan.replicas.iter().any(|copy| copy.storage == storage))
+        };
+        let active = lock(&self.active);
+        active
+            .values()
+            .filter(there)
+            .filter(|op| !op.waits_for_a_time())
+            .cloned()
+            .collect()
+    }
+
     /// The name of the storage of a repository when its disk is plugged in but not mounted
     /// at the storage's folder (disks::Watch::not_mounted): nothing may be written there.
     pub async fn disk_not_mounted(&self, repo_id: &str) -> Option<String> {
@@ -1051,6 +1136,7 @@ impl Engine {
                 stage: Stage::Reads,
                 places: Vec::new(),
                 made_again: false,
+                gone: None,
                 progress: Map::new(),
                 pace: pace::Pace::default(),
                 phase: String::new(),
@@ -1349,12 +1435,21 @@ impl Engine {
             work.map(|ended| ended.unwrap_or_else(|fault| Err(OpError::failed("internal_error", &fault_text(&*fault)))));
         tokio::pin!(work);
         let mut save = tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_SAVE, PROGRESS_SAVE);
+        let mut out = std::pin::pin!(self.pulled_out(&op, &op.repo));
+        let mut waits = true;
         let result = loop {
             tokio::select! {
                 result = &mut work => break result,
                 _ = save.tick() => self.save_progress(&op).await,
+                // Ended as when somebody asks for it: what a hook stopped is started again.
+                name = &mut out, if waits => {
+                    waits = false;
+                    lock(&op.state).gone = Some(name);
+                    op.cancel.cancel();
+                }
             }
         };
+        let result = result.map_err(|err| op.ended_by(err));
         let result = match result {
             Err(err) => Err(self.explained(&op, &op.repo, err).await),
             done => done,
@@ -2123,6 +2218,27 @@ fn first_id(snapshot: &Value) -> &str {
         .filter(|id| !id.is_empty())
         .or_else(|| snapshot.get("id").and_then(Value::as_str))
         .unwrap_or_default()
+}
+
+// ---------------------------
+//   Told
+// ---------------------------
+/// While it lasts, an operation may say that it waits for the disk of a storage (Engine::pulled_out).
+struct Told<'a> {
+    /// The operation.
+    op: &'a Operation,
+    /// The storage, by its name.
+    storage: &'a str,
+}
+
+// ---------------------------
+//   Told Drop
+// ---------------------------
+impl Drop for Told<'_> {
+    /// It says so no more.
+    fn drop(&mut self) {
+        self.op.waits_no_more(self.storage);
+    }
 }
 
 // ---------------------------

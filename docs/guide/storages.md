@@ -343,7 +343,9 @@ use is a copy kept away from the machine: a plan backs up to a NAS or a cloud an
 the disk (a replica), or two disks are swapped each week, each a storage of its own.
 
 1. Give the disk a filesystem first: ext4 is best (exFAT, NTFS and FAT work: restic needs no
-   permissions nor links).
+   permissions nor links). FAT and exFAT keep no journal: of a disk that is pulled out too early,
+   what was written in the last half a minute may be damaged, as the repository itself just after it
+   was made.
 2. Pick the disk in the page and the folder it is mounted at (under `REPO_ROOTS`).
 3. Add the line the page gives to `/etc/fstab` and start its automount: the system then
    mounts the disk when QuickRest writes there and unmounts it soon after (once nothing has read it
@@ -360,6 +362,12 @@ late only by its recovery point objective, which says when it is time to bring t
 there waits for the next plug, and the backups of its plan go on without it. Once the disk has been away for a
 month, or as long as the plan says, the copy is [behind](plans.md#copies-3-2-1), and a notification says so. The
 prunes, the checks and the restore tests that were due there meanwhile are made after the backups.
+
+**Pulled out in the middle** of a backup or of a copy, the operation says so and waits for the disk for ten
+minutes: plug it in again, and it goes on from where it was. After that it ends, and says why. A copy is then made the
+next time that the disk is plugged in, and the notification that the disk can be unplugged counts among those done only
+the plans whose copy there is whole. In a container it is not told that the disk is out: the operation tries for up to
+half an hour, and fails.
 
 In a container, QuickRest cannot see the disks: type the filesystem's UUID (`lsblk -f`), and
 have the host mount the disk at the folder given to the container (in Docker, with

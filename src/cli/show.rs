@@ -519,6 +519,8 @@ fn summary_pair(key: &str, value: &Value, names: &Names) -> (String, String) {
 pub fn progress(op: &Value, names: &Names) -> String {
     let progress = &op["progress"];
     let mut parts = vec![match progress["phase"].as_str() {
+        // Its disk was pulled out: that is what somebody has to know.
+        _ if progress["disk_out"].is_object() => text("copy.waits", &[]),
         Some(phase) => text(&format!("phase.{phase}"), &[]),
         None => state(op),
     }];

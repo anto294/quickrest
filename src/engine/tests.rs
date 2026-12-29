@@ -5923,6 +5923,184 @@ async fn how_fast_it_goes_is_told() {
     assert_eq!(told(1_000_000), None);
 }
 
+/// Wait until something is so, which has to be soon.
+async fn until(is: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if is() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("it did not come to that");
+}
+
+/// The disk of a copy is pulled out in the middle: the backup says so, and goes on once it is back; when it does not
+/// come back it ends by itself, and says that the copy was not made.
+#[tokio::test]
+async fn a_disk_pulled_out_in_the_middle_of_a_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, [repo, copy], _) = plan_with_a_copy(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths.clone())));
+    let store = &engine.store;
+    let far = store.config().repo(&copy).unwrap().storage.clone();
+    let mut document = serde_json::to_value(store.config().storage(&far).unwrap()).unwrap();
+    document["disk_uuid"] = json!("2f6c1b2e-9a7d");
+    let at = document["location"].as_str().unwrap().to_string();
+    store.save_storage(Some(&far), &document).await.unwrap();
+    // Another one is always there, as that of the system: with none at all it would be a container.
+    crate::disks::tests::usb(&paths, "sda1", 1, "0a1b2c3d");
+    let plug = || crate::disks::tests::usb(&paths, "sdb1", 17, "2f6c1b2e-9a7d");
+    plug();
+    std::fs::write(&paths.mountinfo, format!("81 1 8:17 / {at} rw - ext4 /dev/sdb1 rw\n")).unwrap();
+    let copying = dir.path().join("copy-waits");
+    let out = |op: &Operation| lock(&op.state).extra.get(DISK_OUT).cloned();
+    for back in [true, false] {
+        std::fs::write(&copying, "").unwrap();
+        let op = engine
+            .submit(BACKUP, &repo, Some(&repo), "schedule", Value::Null)
+            .await
+            .unwrap();
+        until(|| lock(&op.state).phase == "replicas").await;
+        assert_eq!(engine.at_work_on(&far).len(), 1);
+        // One that waits for its hour, perhaps for long, writes nothing meanwhile.
+        lock(&op.state).extra.insert("starts_at".into(), json!(1));
+        assert!(engine.at_work_on(&far).is_empty());
+        lock(&op.state).extra.remove("starts_at");
+        crate::disks::tests::unplug(&paths, "sdb1", 17);
+        until(|| out(&op).is_some()).await;
+        let told = out(&op).unwrap();
+        let left = told["until"].as_f64().unwrap() - history::now();
+        assert!(
+            told["storage"] == "far" && left > 0.0 && left <= DISK_BACK.as_secs_f64(),
+            "{told}"
+        );
+        if back {
+            // It is given its time.
+            tokio::time::sleep(DISK_BACK / 3).await;
+            assert!(out(&op).is_some());
+            plug();
+            until(|| out(&op).is_none()).await;
+            std::fs::remove_file(&copying).unwrap();
+        }
+        let (status, told) = soon(&op).await;
+        let log = told["log"].to_string();
+        let made = &told["summary"]["replicas"][0];
+        let whole = crate::copies::whole(&engine.history, &repo, &copy);
+        if back {
+            assert!(
+                status == SUCCESS && log.matches("far: its disk is back").count() == 1,
+                "{told}"
+            );
+            assert_eq!((made, whole), (&json!({"repo": copy, "ok": true}), true));
+        } else {
+            assert!(status == WARNING && log.contains("far: its disk did not come back"), "{told}");
+            assert_eq!(told["error_code"], "copy_unplugged");
+            assert_eq!(made, &json!({"repo": copy, "ok": false, "code": "disk_unplugged"}));
+            assert!(!whole && out(&op).is_none());
+        }
+        assert!(engine.at_work_on(&far).is_empty());
+    }
+}
+
+/// Restic gives up before QuickRest does: the reason is the same, and the next copy does not say that it waits for a disk.
+#[tokio::test]
+async fn a_copy_that_fails_while_its_disk_is_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, [repo, copy], _) = plan_with_a_copy(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths.clone())));
+    let store = &engine.store;
+    let far = store.config().repo(&copy).unwrap().storage.clone();
+    let mut document = serde_json::to_value(store.config().storage(&far).unwrap()).unwrap();
+    document["disk_uuid"] = json!("2f6c1b2e-9a7d");
+    let at = document["location"].as_str().unwrap().to_string();
+    store.save_storage(Some(&far), &document).await.unwrap();
+    crate::disks::tests::usb(&paths, "sda1", 1, "0a1b2c3d");
+    crate::disks::tests::usb(&paths, "sdb1", 17, "2f6c1b2e-9a7d");
+    std::fs::write(&paths.mountinfo, format!("81 1 8:17 / {at} rw - ext4 /dev/sdb1 rw\n")).unwrap();
+    let copying = dir.path().join("copy-waits");
+    std::fs::write(&copying, "").unwrap();
+    let op = engine
+        .submit(BACKUP, &repo, Some(&repo), "schedule", Value::Null)
+        .await
+        .unwrap();
+    until(|| lock(&op.state).phase == "replicas").await;
+    // Gone with all that is on it, as it is for restic.
+    std::fs::rename(&at, format!("{at}-gone")).unwrap();
+    crate::disks::tests::unplug(&paths, "sdb1", 17);
+    until(|| lock(&op.state).extra.contains_key(DISK_OUT)).await;
+    std::fs::remove_file(&copying).unwrap();
+    let (status, told) = soon(&op).await;
+    assert_eq!(
+        (status.as_str(), &told["error_code"]),
+        (WARNING, &json!("copy_unplugged")),
+        "{told}"
+    );
+    assert_eq!(told["summary"]["replicas"][0]["code"], "disk_unplugged");
+    assert!(!told["log"].to_string().contains("did not come back"), "{told}");
+    // Told for as long as the copy is made: the one after it, somewhere else, waits for no disk.
+    let looks = tokio::time::timeout(DISK_BACK / 3, engine.pulled_out(&op, &copy)).await;
+    let log = op.with_log()["log"].to_string();
+    assert!(
+        looks.is_err() && log.matches("far: its disk was unplugged").count() == 2,
+        "{log}"
+    );
+    assert!(!lock(&op.state).extra.contains_key(DISK_OUT));
+    // That of the plan's own repository, on another disk, is still told.
+    lock(&op.state)
+        .extra
+        .insert(DISK_OUT.into(), json!({"storage": "disk", "until": 1}));
+    op.waits_no_more("far");
+    assert!(lock(&op.state).extra.contains_key(DISK_OUT));
+}
+
+/// The same of the disk that a plan backs up to: it fails, with why, and the hook after a failure starts again what the
+/// one before had stopped.
+#[tokio::test]
+async fn the_disk_of_the_repository_pulled_out_in_the_middle() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths.clone())));
+    let store = &engine.store;
+    let storage = store.config().repo(&repo).unwrap().storage.clone();
+    let mut document = serde_json::to_value(store.config().storage(&storage).unwrap()).unwrap();
+    document["disk_uuid"] = json!("2f6c1b2e-9a7d");
+    let at = document["location"].as_str().unwrap().to_string();
+    store.save_storage(Some(&storage), &document).await.unwrap();
+    crate::disks::tests::usb(&paths, "sda1", 1, "0a1b2c3d");
+    crate::disks::tests::usb(&paths, "sdb1", 17, "2f6c1b2e-9a7d");
+    std::fs::write(&paths.mountinfo, format!("81 1 8:17 / {at} rw - ext4 /dev/sdb1 rw\n")).unwrap();
+    let (hooks, noted) = (dir.path().join("hooks"), dir.path().join("hooks.log"));
+    std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let note = format!(
+        "#!/bin/sh\necho \"$QUICKREST_EVENT $QUICKREST_ERROR\" >> {}\n",
+        noted.display()
+    );
+    program(&hooks.join("note.sh"), &note);
+    let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+    document["hooks"] = json!({"before": "note.sh", "failure": "note.sh"});
+    store.save_plan(Some(&plan), &document).await.unwrap();
+    std::fs::write(dir.path().join("backup-slow"), "30").unwrap();
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan), "schedule", Value::Null)
+        .await
+        .unwrap();
+    until(|| !lock(&op.state).progress.is_empty()).await;
+    crate::disks::tests::unplug(&paths, "sdb1", 17);
+    let (status, told) = soon(&op).await;
+    assert_eq!(
+        (status.as_str(), &told["error_code"]),
+        (FAILED, &json!("disk_unplugged")),
+        "{told}"
+    );
+    assert!(told["log"].to_string().contains("its disk did not come back"), "{told}");
+    let name = store.config().storage(&storage).unwrap().name.clone();
+    let noted = std::fs::read_to_string(&noted).unwrap();
+    assert_eq!(noted, format!("before \nfailure {name}\n"));
+}
+
 /// The hour of a restore test comes while the first copy is made, for days perhaps: there is nothing to test in
 /// it yet, and that is no failure. Once a copy was made, an empty repository is one.
 #[tokio::test]

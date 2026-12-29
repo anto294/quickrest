@@ -72,7 +72,7 @@ function operationRow(op) {
   if (fraction !== null) {
     row.append(el("div", { class: "progress" }, el("i", { style: null })));
     row.querySelector(".progress i").style.width = `${Math.round(fraction * 100)}%`;
-  } else if (op.status === "running") {
+  } else if (op.status === "running" && !progress.disk_out) {
     // Running with no share known yet: a bar that sweeps.
     row.append(el("div", { class: "progress unknown", "aria-hidden": "true" }, el("i")));
   }
@@ -99,6 +99,8 @@ function operationRow(op) {
   // A line ends between two of them, never between a number and its unit.
   if (details.length) row.append(el("p", { class: "muted small", text: details.map((one) => one.replaceAll(" ", "\u00a0")).join(" · ") }));
   if (progress.current) row.append(el("p", { class: "muted small mono ellipsis", text: progress.current }));
+  // Its disk was pulled out in the middle.
+  if (progress.disk_out) row.append(el("p", { class: "small warn-text", text: t("operation.disk_out", { name: progress.disk_out.storage, time: when(progress.disk_out.until) }) }));
   return row;
 }
 

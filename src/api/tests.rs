@@ -5158,6 +5158,73 @@ async fn disk_plugged_in_when_needed() {
     wanted.sort();
     assert_eq!(made, wanted, "{ops}");
     assert!([&docs, &copy].iter().all(|repo| ran(repo).as_deref() != Some("0")));
+    // A backup whose copy on this disk could not be made is not among those done, though it is a warning: who reads
+    // that the disk can be unplugged would take away one without it.
+    let mounted = std::fs::read_to_string(&paths.mountinfo).unwrap();
+    let told = async |plugs: usize| {
+        std::fs::write(&paths.mountinfo, "").unwrap();
+        for _ in 0..1500 {
+            let logs = core.parts.logs.since(0).into_iter().map(|line| line.text);
+            let ended: Vec<String> = logs
+                .filter(|text| text.starts_with("Usb: ") && text.contains(" failed; "))
+                .collect();
+            if ended.len() == plugs {
+                return ended.last().unwrap().clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("not told of {plugs} plugs");
+    };
+    assert_eq!(told(2).await, "Usb: 2 backups done, 0 failed; it can be unplugged");
+    std::fs::write(&paths.mountinfo, &mounted).unwrap();
+    std::fs::rename(location.join("mail"), location.join("mail-elsewhere")).unwrap();
+    Arc::clone(&core.parts.disks).plug(&core.parts, &storage).await;
+    idle(&core).await;
+    assert_eq!(told(3).await, "Usb: 1 backups done, 1 failed; it can be unplugged");
+    let backups = parsed(&call(socket, "GET", "/api/v1/operations?limit=2", &[], "").await.2);
+    let of_mail = backups
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["plan"] == json!(mail))
+        .unwrap();
+    assert_eq!(
+        (&of_mail["status"], &of_mail["error_code"]),
+        (&json!(WARNING), &json!("replica_failed"))
+    );
+    // Nor is it said while one that was at work there before still makes its copy, to which that of the plug leaves its
+    // own.
+    std::fs::rename(location.join("mail-elsewhere"), location.join("mail")).unwrap();
+    std::fs::write(&paths.mountinfo, &mounted).unwrap();
+    let copying = dir.path().join("copy-waits");
+    std::fs::write(&copying, "").unwrap();
+    let (_, _, body) = call(socket, "POST", &format!("/api/v1/plans/{mail}/run"), &[], "").await;
+    let before = parsed(&body)["id"].clone();
+    let phase = || {
+        let under_way = core.parts.engine.status();
+        let before = under_way.iter().find(|op| op["id"] == before);
+        before.map(|op| op["progress"]["phase"].clone())
+    };
+    while phase() != Some(json!("replicas")) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Arc::clone(&core.parts.disks).plug(&core.parts, &storage).await;
+    while core.parts.engine.active_count() > 1 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::write(&paths.mountinfo, "").unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let lines = core.parts.logs.since(0).into_iter().map(|line| line.text);
+    assert_eq!(
+        lines
+            .filter(|text| text.starts_with("Usb: ") && text.contains(" failed; "))
+            .count(),
+        3
+    );
+    std::fs::write(&paths.mountinfo, &mounted).unwrap();
+    std::fs::remove_file(&copying).unwrap();
+    idle(&core).await;
+    assert_eq!(told(4).await, "Usb: 2 backups done, 0 failed; it can be unplugged");
 }
 
 /// Roles: a viewer reads and changes nothing, an operator runs, a restorer browses, and a

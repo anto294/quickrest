@@ -5846,10 +5846,17 @@ test("how fast a running operation goes is said, beside the time that is left", 
   progress = { ...progress, bytes_per_second: 0, seconds_remaining: 0 };
   await expect(row).toContainText("File 123 of 456 · 0 B/s");
   await expect(row).not.toContainText("left");
+  // Its disk was pulled out: what to do, and for how long it waits.
+  progress = { phase: "replicas", disk_out: { storage: "USB disk", until: Math.floor(Date.now() / 1000) + 500 } };
+  await expect(row.locator(".warn-text")).toHaveText(/^USB disk was unplugged\. Plug it in again before .*\d:\d\d.*, and this goes on from where it was\.$/);
+  await expect(row.locator(".progress")).toHaveCount(0);
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".op .warn-text")).toEqual([]);
   // Too early to say, or an operation that has no bytes to count.
   progress = { phase: "verify", percent_done: 0.5, files_done: 5, total_files: 10 };
   await expect(row).toContainText("File 5 of 10");
   await expect(row).not.toContainText("/s");
+  await expect(row.locator(".warn-text")).toHaveCount(0);
 });
 
 test("a file that could not be prepared is told to who waits for it, with why", async ({ page }) => {

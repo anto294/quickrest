@@ -28,7 +28,7 @@ use crate::api::Parts;
 use crate::config::{Config, Storage, within};
 use crate::consts::SOURCE_QUICKREST;
 use crate::containers::Here;
-use crate::engine::{BACKUP, SubmitError};
+use crate::engine::{BACKUP, Operation, SubmitError};
 use crate::ground::{self, Ground, Stand};
 use crate::paths::realpath;
 
@@ -679,13 +679,18 @@ impl Watch {
 
     /// Whether the storage can be reached: always, unless it is on a disk that is not plugged in.
     pub fn present(&self, storage: &Storage) -> bool {
+        let out = self.out(storage);
+        storage.disk_uuid.is_empty() || !out.unwrap_or_else(|| !mounted(&self.paths, &storage.location))
+    }
+
+    /// Whether the disk of a storage is out, as far as the system says; None of a storage that is on none, and where
+    /// udev's database cannot be read: a disk that is only not mounted for a while is not told from one that is out.
+    pub fn out(&self, storage: &Storage) -> Option<bool> {
         if storage.disk_uuid.is_empty() {
-            return true;
+            return None;
         }
-        match list(&self.paths) {
-            Some(disks) => disks.iter().any(|d| d.uuid.eq_ignore_ascii_case(&storage.disk_uuid)),
-            None => mounted(&self.paths, &storage.location),
-        }
+        let there = |disks: Vec<Disk>| disks.iter().any(|disk| disk.uuid.eq_ignore_ascii_case(&storage.disk_uuid));
+        list(&self.paths).map(|disks| !there(disks))
     }
 
     /// Whether the disk of the storage is plugged in with no filesystem mounted at its
@@ -869,9 +874,22 @@ impl Watch {
             for op in ops.iter().chain(&made_up) {
                 op.finished().await;
             }
+            // One of them may have left its copies to a backup that was at work before.
+            for op in parts.engine.at_work_on(&storage.id) {
+                op.finished().await;
+            }
+            // A backup that ended with a warning is there; the copy that was to be made on this disk may not be.
+            let config = parts.store.config();
+            let copied = |op: &Operation| {
+                let plan = op.plan.as_deref().and_then(|id| config.plan(id));
+                plan.is_none_or(|plan| {
+                    let mut here = plan.replicas.iter().filter(|copy| copy.storage == storage.id);
+                    here.all(|copy| crate::copies::whole(&parts.history, &plan.id, &copy.id))
+                })
+            };
             let ok = ops
                 .iter()
-                .filter(|op| ["success", "warning"].contains(&op.status().as_str()))
+                .filter(|op| ["success", "warning"].contains(&op.status().as_str()) && copied(op))
                 .count();
             let failed = ops.len() - ok;
             let location = storage.location.clone();
