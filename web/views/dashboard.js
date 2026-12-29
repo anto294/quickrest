@@ -58,11 +58,11 @@ function operationRow(op) {
       // Together, also where they go on a line of their own.
       el("span", { class: "op-actions" },
         button(t("action.details"), () => showOperation(op.id), "link"),
-        // Who may have a file prepared may give it up, without being an operator.
-        !can("run") && !(op.kind === "archive" && can("restore")) ? null : iconButton("close", t("action.cancel"), async () => {
+        // Who is no operator may give up a file being prepared, and stop a restore that they asked for.
+        !can("run") && !op.yours && !(op.kind === "archive" && can("restore")) ? null : iconButton("close", t("action.cancel"), async () => {
           const text = [t("operation.cancel_text", { kind: t(`kind.${op.kind}`), target }), ...(op.kind === "restore" ? [t("operation.cancel_restore")] : [])].join(" ");
           if (!(await confirmDialog(t("operation.cancel_title"), text, t("action.cancel_operation"), true))) return;
-          const answer = can("run") ? await api("POST", `/api/v1/operations/${op.id}/cancel`) : await api("DELETE", archiveAddress(op.repo, String(op.id)));
+          const answer = can("run") || op.yours ? await api("POST", `/api/v1/operations/${op.id}/cancel`) : await api("DELETE", archiveAddress(op.repo, String(op.id)));
           if (!answer.ok) toast(errorText(answer.data), "error");
           await loadStatus();
         }, "ghost"))));

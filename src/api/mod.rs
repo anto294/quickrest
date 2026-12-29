@@ -617,9 +617,11 @@ fn command_may(method: &Method, template: &str, path: &str) -> bool {
 // ---------------------------
 //   Caller
 // ---------------------------
-/// Who sent a request, as the gateway says: the roles, and the plans of a token kept to some.
+/// Who sent a request, as the gateway says: the name, the roles, and the plans of a token kept to some.
 #[derive(Debug, Clone)]
 pub struct Caller {
+    /// The name (header_name).
+    pub user: String,
     /// The roles (roles.rs).
     pub roles: Vec<String>,
     /// The plans a token is kept to; None: every plan.
@@ -648,7 +650,8 @@ impl Caller {
                 .map(str::to_string)
                 .collect()
         });
-        Self { roles, plans }
+        let user = header_name(headers, HEADER_USER);
+        Self { user, roles, plans }
     }
 
     /// Whether the caller may see the repository's operations: always, unless it is a token
@@ -829,7 +832,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 //   get_status
 // ---------------------------
 /// The operations under way, the last backup and next run of each plan, the problems found at the start.
-async fn get_status(State(app): State<App>) -> Response {
+async fn get_status(State(app): State<App>, Extension(caller): Extension<Caller>) -> Response {
     let parts = Arc::clone(&app.parts);
     let config = parts.store.config();
     let history = Arc::clone(&parts.history);
@@ -837,7 +840,7 @@ async fn get_status(State(app): State<App>) -> Response {
     // Before the history is read: a backup that ends meanwhile is still told as running, and the
     // next time as ended, with the plan's last backup. The other way round it could be told as
     // ended with the backup before: a page draws the plan at that end, and would go on showing it.
-    let operations = parts.engine.status();
+    let operations = parts.engine.status(&caller.user);
     // Everything that reads a file or the history waits off the event loop: a copy of the
     // history (VACUUM INTO) can hold the database for seconds.
     let (updates, store, host) = (Arc::clone(&parts.updates), Arc::clone(&parts.store), parts.host.clone());

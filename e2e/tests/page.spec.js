@@ -6205,28 +6205,37 @@ test("a file that could not be prepared is told to who waits for it, with why", 
   await expect(dialog.getByRole("button", { name: "Prepare it again" })).toBeVisible();
 });
 
-test("who may only restore gives up a file that is being prepared", async ({ page }) => {
+test("who may only restore gives up a file that is being prepared, and stops a restore of their own", async ({ page }) => {
   const sent = [];
-  let running = true;
+  const running = new Map([[777, ["archive", { summary: { path: "/srv/photos" } }]], [778, ["check", {}]], [779, ["restore", { yours: false }]], [780, ["restore", { yours: true, progress: { percent_done: 0.4 } }]]]);
   await answerWith(page, "/api/v1/auth", (auth) => (auth.roles = ["restorer"]));
   await answerWith(page, "/api/v1/status", (status) => {
-    const under = (id, kind, more = {}) => ({ id, kind, plan: null, repo: status.plans[0].id, status: "running", queued: 1, started: 1, progress: {}, ...more });
-    status.operations = running ? [under(777, "archive", { summary: { path: "/srv/photos" } }), under(778, "check")] : [];
+    status.operations = [...running].map(([id, [kind, more]]) => ({ id, kind, plan: null, repo: status.plans[0].id, status: "running", queued: 1, started: 1, progress: {}, yours: false, ...more }));
   });
   await readyToDownload(page, () => [], (method, route) => {
     sent.push([method, route.request().url().split("/").pop()]);
-    running = false;
+    running.delete(777);
     return route.fulfill({ json: { stopped: 777 } });
   });
+  await page.route("**/api/v1/operations/*/cancel", (route) => {
+    sent.push([route.request().method(), route.request().url().split("/").at(-2)]);
+    running.delete(780);
+    return route.fulfill({ json: { ok: true } });
+  });
   await logIn(page);
-  // A check is not theirs to stop.
+  // A check is not theirs to stop, nor the restore of somebody else.
   const rows = page.locator(".op");
-  await expect(rows).toHaveCount(2);
-  await expect(rows.filter({ hasText: "Check" }).getByRole("button", { name: "Cancel" })).toHaveCount(0);
+  await expect(rows).toHaveCount(4);
+  await expect(rows.getByRole("button", { name: "Cancel" })).toHaveCount(2);
   await rows.filter({ hasText: "/srv/photos" }).getByRole("button", { name: "Cancel" }).click();
   await page.getByRole("dialog").getByRole("button", { name: "Stop it" }).click();
-  await expect(rows).toHaveCount(0);
-  expect(sent).toEqual([["DELETE", "777"]]);
+  await expect(rows).toHaveCount(3);
+  await rows.filter({ hasText: "40%" }).getByRole("button", { name: "Cancel" }).click();
+  await expect(page.getByRole("dialog")).toContainText("The files it has written so far stay");
+  await page.getByRole("dialog").getByRole("button", { name: "Stop it" }).click();
+  await expect(rows).toHaveCount(2);
+  await expect(rows.getByRole("button", { name: "Cancel" })).toHaveCount(0);
+  expect(sent).toEqual([["DELETE", "777"], ["POST", "780"]]);
 });
 
 test("a link or a pipe in a backup is not offered for download, for it holds nothing", async ({ page }) => {

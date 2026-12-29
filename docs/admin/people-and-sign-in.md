@@ -14,6 +14,7 @@ convenience.
 | See plans, storages, operations, the dashboard, the report, logs, `/metrics` | ✓ | ✓ | ✓ | ✓ |
 | Run backups, retention, checks, prunes, restore tests, size, unlock | | ✓ | | ✓ |
 | Test a storage or a repository, cancel an operation | | ✓ | | ✓ |
+| Cancel a restore that they asked for | | ✓ | ✓ | ✓ |
 | Pin a snapshot, keep snapshots waiting to be deleted | | ✓ | | ✓ |
 | Browse the files of snapshots, find, compare, download | | | ✓ | ✓ |
 | Restore into a new folder in `RESTORE_ROOTS` | | | ✓ | ✓ |

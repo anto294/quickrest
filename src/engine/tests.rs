@@ -3449,7 +3449,7 @@ async fn a_backup_that_read_nothing_gives_way_to_a_restore() {
         let why = "Stopped: a restore of this plan waits, and it is made again after";
         assert!(op.with_log()["log"].to_string().contains(why), "{:?}", op.with_log());
         let again = engine
-            .status()
+            .status("")
             .into_iter()
             .find(|one| one["kind"] == BACKUP)
             .expect("made again");
@@ -4892,7 +4892,7 @@ async fn retries_and_cancels() {
         engine.submit(BACKUP, &repo, Some(&plan), "manual", Value::Null).await,
         Err(SubmitError::Duplicate(_))
     ));
-    assert_eq!(engine.status().len(), 1);
+    assert_eq!(engine.status("").len(), 1);
     assert_eq!(engine.active_count(), 1);
     assert!(engine.active(op.id).is_some());
     assert!(engine.cancel(op.id).await);
@@ -5805,7 +5805,7 @@ while [ -e {} ]; do sleep 0.05; done
     };
     let engine = restart(dir.path());
     engine.resume().await;
-    let ops = engine.status();
+    let ops = engine.status("");
     assert_eq!(ops.len(), 1);
     assert_eq!(ops[0]["trigger"], RESUME);
     let resumed = engine.active(ops[0]["id"].as_i64().unwrap()).unwrap();
@@ -5855,7 +5855,7 @@ while [ -e {} ]; do sleep 0.05; done
         restart(dir.path())
     };
     engine.resume().await;
-    let again = engine.status();
+    let again = engine.status("");
     let told = format!("#{} is not queued again: #{} does the same", two[1], again[0]["id"]);
     assert_eq!((again.len(), &again[0]["trigger"]), (1, &json!(RESUME)));
     assert!(engine.logs.since(0).iter().any(|line| line.text == told), "{told}");
@@ -5883,7 +5883,7 @@ while [ -e {} ]; do sleep 0.05; done
             restart(dir.path())
         };
         assert!(engine.resume().await.is_empty());
-        let again = engine.active(engine.status()[0]["id"].as_i64().unwrap()).unwrap();
+        let again = engine.active(engine.status("")[0]["id"].as_i64().unwrap()).unwrap();
         let (status, told) = soon(&again).await;
         let summary = &told["summary"];
         assert_eq!(
@@ -5981,7 +5981,7 @@ async fn a_file_being_prepared_is_prepared_again_after_a_stop() {
     };
     let mut engine = restart(engine);
     assert!(engine.resume().await.is_empty());
-    let under = engine.status();
+    let under = engine.status("");
     assert_eq!(
         (under.len(), &under[0]["kind"], &under[0]["trigger"]),
         (1, &json!(ARCHIVE), &json!(RESUME))
@@ -6023,7 +6023,7 @@ async fn a_file_being_prepared_is_prepared_again_after_a_stop() {
         // The one that was interrupted too many times is told to who waits for it.
         assert_eq!(left.len(), usize::from(resumes == MAX_RESUMES), "{resumes} {hours}");
         assert_eq!(engine.active_count(), usize::from(taken), "{resumes} {hours}");
-        for op in engine.status() {
+        for op in engine.status("") {
             let op = engine.active(op["id"].as_i64().unwrap()).unwrap();
             op.finished().await;
             // Counted on, or there would be no last time.

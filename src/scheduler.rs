@@ -773,12 +773,12 @@ mod tests {
         assert_eq!(engine.active_count(), 0);
         scheduler.tick(at(3, 0)).await;
         scheduler.tick(at(3, 0)).await;
-        let ops = engine.status();
+        let ops = engine.status("");
         assert_eq!(ops.len(), 1, "the second tick is skipped while the first is queued");
         assert_eq!(ops[0]["trigger"], "schedule");
         // Waiting its random delay (0 to 30 minutes), still queued: the page sees when it starts.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let ops = engine.status();
+        let ops = engine.status("");
         if let Some(starts) = ops[0]["progress"]["starts_at"].as_f64() {
             let now = crate::history::now();
             assert!(starts > now - 1.0 && starts <= now + 1800.0, "{starts}");

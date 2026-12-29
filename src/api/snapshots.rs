@@ -575,7 +575,10 @@ pub(super) async fn post_restore(State(app): State<App>, Path(id): Path<String>,
             ),
         );
     }
-    submit(parts, RESTORE, &id, None, request.document()).await
+    // Kept with it: who may only restore may stop this one.
+    let mut asked = request.document();
+    asked["by"] = json!(header_name(&headers, HEADER_USER));
+    submit(parts, RESTORE, &id, None, asked).await
 }
 
 // ---------------------------

@@ -4,9 +4,9 @@ Browsing what the backups hold, finding a lost file, comparing two backups, down
 restoring, testing restores, pinning and deleting snapshots.
 
 Who may do what: everyone sees the list of snapshots; **restorers** (and admins) browse their
-files, download and restore (a restore over existing files asks for the password again);
-**operators** pin and keep snapshots; deleting and unpinning are for **admins**, with the
-password again.
+files, download and restore (a restore over existing files asks for the password again), and may
+stop a restore that they asked for; **operators** pin and keep snapshots, and stop any; deleting and
+unpinning are for **admins**, with the password again.
 
 ## The list of snapshots
 

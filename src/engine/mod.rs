@@ -539,6 +539,11 @@ impl Operation {
         lock(&self.state).row.error_code.clone()
     }
 
+    /// Whether it is a restore that this person asked for.
+    pub fn is_restore_of(&self, who: &str) -> bool {
+        self.kind == RESTORE && lock(&self.params)["by"] == *who
+    }
+
     /// Whether a restore waits for it: a backup made first.
     fn is_for_restore(&self) -> bool {
         lock(&self.state).row.trigger == FOR_RESTORE
@@ -1380,9 +1385,15 @@ impl Engine {
         self.ran_here().await;
     }
 
-    /// The queued and running operations, for the page.
-    pub fn status(&self) -> Vec<Value> {
-        lock(&self.active).values().map(|op| op.public()).collect()
+    /// The queued and running operations, for the page of who: of each, whether it is a restore of their own.
+    pub fn status(&self, who: &str) -> Vec<Value> {
+        let active = lock(&self.active);
+        let told = active.values().map(|op| {
+            let mut told = op.public();
+            told["yours"] = json!(op.is_restore_of(who));
+            told
+        });
+        told.collect()
     }
 
     /// Add a line to an operation's log, and to the log buffer with its ID.

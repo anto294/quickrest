@@ -4057,7 +4057,7 @@ async fn a_backup_follows_its_plan() {
     document["path"] = json!("docs");
     document["enabled"] = json!(false);
     ask("PUT", put, &document).await;
-    let backups = engine.status().iter().filter(|op| op["kind"] == "backup").count();
+    let backups = engine.status("").iter().filter(|op| op["kind"] == "backup").count();
     assert_eq!((op.status().as_str(), backups), ("cancelled", 0));
     std::fs::remove_file(waits).unwrap();
 }
@@ -5321,7 +5321,7 @@ async fn disk_plugged_in_when_needed() {
     let (_, _, body) = call(socket, "POST", &format!("/api/v1/plans/{mail}/run"), &[], "").await;
     let before = parsed(&body)["id"].clone();
     let phase = || {
-        let under_way = core.parts.engine.status();
+        let under_way = core.parts.engine.status("");
         let before = under_way.iter().find(|op| op["id"] == before);
         before.map(|op| op["progress"]["phase"].clone())
     };
@@ -5481,6 +5481,74 @@ async fn roles_and_scopes() {
             .iter()
             .any(|l| l.source == SOURCE_AUDIT && l.text.contains("\"token:ci\""))
     );
+}
+
+/// Who may only restore may stop a restore that they asked for: not the one of somebody else, nor anything else that
+/// runs. An operator stops any.
+#[tokio::test]
+async fn a_restorer_stops_a_restore_of_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let (data, root) = (dir.path().join("data"), dir.path().join("restore"));
+    std::fs::write(data.join("a.txt"), "one").unwrap();
+    let document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [data]}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+    let plan = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    idle(&core).await;
+    let ask = async |path: String, roles: &str, who: &str, body: Value| {
+        let headers = [(HEADER_ROLES, roles), (HEADER_USER, who)];
+        let (status, _, body) = call(socket, "POST", &path, &headers, &body.to_string()).await;
+        assert_eq!(status, 202, "{path}: {}", String::from_utf8_lossy(&body));
+        parsed(&body)["id"].as_i64().unwrap()
+    };
+    let restore = async |who: &str, name: &str| {
+        let what = json!({"snapshot": "latest", "paths": [data], "root": root, "name": name});
+        ask(format!("/api/v1/repos/{plan}/restore"), "restorer", who, what).await
+    };
+    let stop = async |id: i64, roles: &str, who: &str| {
+        let headers = [(HEADER_ROLES, roles), (HEADER_USER, who)];
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/operations/{id}/cancel"), &headers, "").await;
+        (status, parsed(&body)["error"].clone())
+    };
+    let theirs = async |who: &str| {
+        let headers = [(HEADER_ROLES, "restorer"), (HEADER_USER, who)];
+        let (_, _, body) = call(socket, "GET", "/api/v1/status", &headers, "").await;
+        let told = parsed(&body)["operations"].as_array().unwrap().clone();
+        told.iter().map(|op| op["yours"].clone()).collect::<Vec<_>>()
+    };
+    let refused = (403, json!("role_forbidden"));
+    let run = format!("/api/v1/plans/{plan}/run");
+    ask(run.clone(), "operator", "ann", Value::Null).await;
+    idle(&core).await;
+
+    let held = |command: &str| dir.path().join(format!("{command}-waits"));
+    std::fs::write(held("restore"), "").unwrap();
+    let one = restore("ann", "one").await;
+    assert_eq!(
+        (theirs("ann").await, theirs("bob").await),
+        (vec![json!(true)], vec![json!(false)])
+    );
+    for (roles, who) in [("restorer", "bob"), ("viewer", "ann"), ("restorer", "Ann")] {
+        assert_eq!(stop(one, roles, who).await, refused, "{roles} {who}");
+    }
+    assert!(core.parts.engine.active(one).is_some());
+    assert_eq!(stop(one, "restorer", "ann").await, (200, Value::Null));
+    let ended = |id: i64| core.parts.history.get(id).unwrap().unwrap().row.status;
+    assert_eq!(ended(one), "cancelled");
+    // Of somebody who only restores, by who runs the backups.
+    let two = restore("bob", "two").await;
+    assert_eq!(stop(two, "operator", "cid").await, (200, Value::Null));
+    assert_eq!(ended(two), "cancelled");
+    // A backup is not theirs to stop, though they had asked for it when they could.
+    std::fs::write(held("backup"), "").unwrap();
+    let backup = ask(run, "operator", "ann", Value::Null).await;
+    assert_eq!(theirs("ann").await, [json!(false)]);
+    assert_eq!(stop(backup, "restorer", "ann").await, refused);
+    assert_eq!(stop(backup, "operator", "ann").await, (200, Value::Null));
+    // One that is over, or never was, is not there for anybody.
+    assert_eq!(stop(one, "restorer", "ann").await, (404, json!("not_found")));
 }
 
 /// An operation is told as ended once the history has it: what is asked next, how its plan is or

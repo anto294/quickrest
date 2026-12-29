@@ -420,6 +420,9 @@ impl Engine {
             if request.writes_over() {
                 s.insert("existing".into(), json!(request.existing.name()));
             }
+            if let Some(by) = params.get("by") {
+                s.insert("by".into(), by.clone());
+            }
         });
         if !request.in_place() {
             return self.restore_runs(op, &request, plan.as_ref(), (&repo, &target), None).await;
