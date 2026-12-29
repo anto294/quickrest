@@ -493,7 +493,9 @@ fn summary_pair(key: &str, value: &Value, names: &Names) -> (String, String) {
         ("replicas", Value::Array(copies)) => copies
             .iter()
             .map(|copy| {
-                let went = if copy["ok"] == true {
+                let went = if copy["waiting"].is_string() {
+                    text("copy.waits", &[])
+                } else if copy["ok"] == true {
                     text("status.success", &[])
                 } else {
                     text(&format!("error.{}", copy["code"].as_str().unwrap_or("unknown")), &[])

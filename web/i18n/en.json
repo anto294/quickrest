@@ -412,6 +412,7 @@
   "copy.made_main": "{name} now backs up to {where}.",
   "copy.main_text": "{name} backs up to {where} from then on, and restores from there. Nothing is deleted, and it can be put back the same way.",
   "copy.main_title": "Make this copy the main repository?",
+  "copy.waits": "Waits for its disk",
   "copy.which": "Which copy",
   "count.plans": "{count} plans",
   "count.plans_one": "1 plan",

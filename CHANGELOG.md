@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- The details of a backup said **Success** beside a copy that had not been made, for its disk was not plugged in. They say that it waits for its disk.
 - The notices that snapshots are about to be deleted, and that somebody asks for an approval, were sent as if they were of no hurry: with a green tick on ntfy, without a sound on Telegram, with the level `ok` to a webhook. They are urgent, as the guide has always said.
 
 ## [0.3.14] - 2026-12-28

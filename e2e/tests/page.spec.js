@@ -3785,6 +3785,16 @@ test("errors that a check finds in the backups are said before anything else", a
   await expect(hero.getByRole("heading")).toHaveText("Everything is protected");
 });
 
+test("a backup says which copies wait for their disk, and does not call them made", async ({ page }) => {
+  const now = Math.floor(Date.now() / 1000);
+  await page.route("**/api/v1/operations/778", (route) => route.fulfill({ json: { id: 778, kind: "backup", plan: "p", repo: "p", trigger: "schedule", status: "success", queued: now, started: now, ended: now + 60, attempt: 1, error: null, error_code: null, log: [], summary: { replicas: [{ repo: "USB disk", ok: true, waiting: "disk_absent" }, { repo: "NAS", ok: true }] } } }));
+  await logIn(page);
+  await page.evaluate(() => showOperation(778));
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("USB disk: Waits for its disk");
+  await expect(dialog).toContainText("NAS: Success");
+});
+
 test("notifications that do not get through are said on the dashboard", async ({ page }) => {
   let undelivered = { since: Math.floor(Date.now() / 1000) - 90000, at: Math.floor(Date.now() / 1000), text: "ntfy.example: 401 Unauthorized" };
   await answerWith(page, "/api/v1/status", (status) => (status.undelivered = undelivered));

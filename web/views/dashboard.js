@@ -136,7 +136,7 @@ function summaryPair(key, value) {
   else if (key === "into" && typeof value === "string") shown = t(`restore.into_${value}`);
   else if (key === "existing" && typeof value === "string") shown = t(`restore.existing_${value}`);
   else if ((key === "kept" || key === "spared") && Array.isArray(value)) shown = value.join("\n");
-  else if (key === "replicas" && Array.isArray(value)) shown = value.map((r) => `${repoName(r.repo)}: ${r.ok ? t("status.success") : t(`error.${r.code || "unknown"}`)}`).join("\n");
+  else if (key === "replicas" && Array.isArray(value)) shown = value.map((r) => `${repoName(r.repo)}: ${r.waiting ? t("copy.waits") : r.ok ? t("status.success") : t(`error.${r.code || "unknown"}`)}`).join("\n");
   else if (typeof value === "number") shown = number(value);
   else if (typeof value === "object") shown = JSON.stringify(value);
   else shown = String(value);

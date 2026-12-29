@@ -1805,6 +1805,20 @@ async fn a_storage_and_a_repository_tested() {
     assert!(show::test_failure(&away).unwrap().contains("not plugged in"));
 }
 
+/// A backup does not say that a copy is made when it waits for its disk.
+#[test]
+fn a_copy_that_waits_for_its_disk() {
+    let names = show::Names {
+        config: json!({"plans": [{"id": "mail", "name": "Mail"}], "repos": [{"id": "copy", "plan": "mail", "name": "Mail → USB"},
+            {"id": "more", "plan": "mail", "name": "Mail → NAS"}]}),
+    };
+    let backup = json!({"id": 1, "kind": "backup", "status": "success", "plan": "mail", "repo": "mail",
+        "summary": {"replicas": [{"repo": "copy", "ok": true, "waiting": "disk_absent"}, {"repo": "more", "ok": true}]}});
+    let told = show::operation(&backup, &names);
+    assert!(told.contains("Mail → USB: Waits for its disk"), "{told}");
+    assert!(told.contains("Mail → NAS: Success"), "{told}");
+}
+
 /// Snapshots that wait to be deleted are seen, and kept.
 #[tokio::test]
 async fn deletions_seen_and_kept() {
