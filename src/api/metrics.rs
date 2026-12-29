@@ -83,8 +83,22 @@ pub(super) async fn get_metrics(State(app): State<App>) -> Response {
         let active = parts.engine.active_count() as f64;
         metric("operations_active", "Operations queued or running.", &vec![(vec![], active)]);
         let (mut status, mut ok, mut duration, mut added) = (Samples::new(), Samples::new(), Samples::new(), Samples::new());
+        let (mut copied, mut behind) = (Samples::new(), Samples::new());
         for plan in &config.plans {
             let tags = vec![("plan", plan.name.clone()), ("id", plan.id.clone())];
+            for copy in crate::copies::told(&parts.history, plan, crate::history::now()).unwrap_or_default() {
+                let repo = config.repos.iter().find(|repo| copy["repo"] == repo.id.as_str());
+                let Some(repo) = repo else { continue };
+                let tags = vec![
+                    ("plan", plan.name.clone()),
+                    ("repo", repo.name.clone()),
+                    ("id", repo.id.clone()),
+                ];
+                if let Some(has) = copy["has"].as_f64() {
+                    copied.push((tags.clone(), has));
+                }
+                behind.push((tags, if copy["behind"] == true { 1.0 } else { 0.0 }));
+            }
             if let Ok(Some(last)) = parts.history.last(BACKUP, Some(&plan.id), None, DONE) {
                 let value = match last.row.status.as_str() {
                     SUCCESS => 0.0,
@@ -129,6 +143,16 @@ pub(super) async fn get_metrics(State(app): State<App>) -> Response {
             "backup_last_added_bytes",
             "Bytes the last successful backup added (before compression).",
             &added,
+        );
+        metric(
+            "copy_newest_timestamp_seconds",
+            "When the newest backup that the copy has was made.",
+            &copied,
+        );
+        metric(
+            "copy_behind",
+            "1 when the copy has lacked something for longer than its plan allows.",
+            &behind,
         );
         let (mut size, mut tested) = (Samples::new(), Samples::new());
         let (mut checks, mut restores) = (Samples::new(), Samples::new());

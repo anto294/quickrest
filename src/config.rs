@@ -119,6 +119,11 @@ const MAX_RETRY_DELAY: i64 = 24 * 60;
 pub const MAX_START_DELAY: i64 = 120;
 /// The longest recovery point objective, in hours: a year, as long as the history is kept.
 pub const MAX_RPO_HOURS: i64 = 8760;
+/// For how many days a copy may lack something before somebody is told, unless the plan says otherwise: a month and some
+/// days, for a disk that comes on the first Sunday of each month never to be late.
+const COPY_DAYS: i64 = 35;
+/// The most of them: a year.
+const MAX_COPY_DAYS: i64 = 366;
 /// The largest keep-* count.
 const MAX_KEEP: i64 = 100_000;
 /// The longest address.
@@ -1062,6 +1067,8 @@ pub struct Plan {
     /// The recovery point objective: the most hours of changes the plan may lose, that is the
     /// oldest its newest good backup may be; 0 for none.
     pub rpo_hours: i64,
+    /// For how many days a copy may lack something before it is behind (copies.rs); 0 for never.
+    pub copy_days: i64,
     /// Its backups (restic, and the copies to its replicas) run at low priority.
     pub low_priority: bool,
     /// What forget keeps.
@@ -2274,6 +2281,7 @@ pub fn plan_from_json(
         run_missed: check.flag("run_missed", true),
         start_delay: check.number("start_delay", 0, 0, MAX_START_DELAY),
         rpo_hours: check.number("rpo_hours", 0, 0, MAX_RPO_HOURS),
+        copy_days: check.number("copy_days", COPY_DAYS, 0, MAX_COPY_DAYS),
         low_priority: check.flag("low_priority", false),
         retention,
         forget,

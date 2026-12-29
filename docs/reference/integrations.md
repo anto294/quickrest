@@ -16,6 +16,8 @@ sent to syslog.
 | `quickrest_backup_last_success_timestamp_seconds` | `plan`, `id` | when its last good backup ended (Unix time): one that [lacks something that older ones have](../guide/plans.md#when-a-disk-is-not-mounted) does not count |
 | `quickrest_backup_last_duration_seconds` | `plan`, `id` | how long that backup took |
 | `quickrest_backup_last_added_bytes` | `plan`, `id` | bytes it added, before compression |
+| `quickrest_copy_newest_timestamp_seconds` | `plan`, `repo`, `id` | when the newest backup that a copy has was made (Unix time) |
+| `quickrest_copy_behind` | `plan`, `repo`, `id` | 1 when a copy has lacked something for [longer than its plan allows](../guide/plans.md#copies-3-2-1) |
 | `quickrest_repo_size_bytes` | `repo`, `id` | the repository's size at its last measure |
 | `quickrest_repo_tested` | `repo`, `id` | 1 when the repository was tested with its current configuration |
 | `quickrest_check_last_status` | `repo`, `id` | the repository's last check: 0 success, 2 failed |
@@ -50,6 +52,8 @@ groups:
         expr: time() - quickrest_backup_last_success_timestamp_seconds > 36 * 3600
       - alert: QuickrestBackupsInDoubt
         expr: quickrest_check_last_status == 2 or quickrest_restore_test_last_status == 2
+      - alert: QuickrestCopyBehind
+        expr: quickrest_copy_behind == 1
       - alert: QuickrestDown
         expr: up{job="quickrest"} == 0
         for: 10m
@@ -62,9 +66,9 @@ notifications cover the same ground from inside QuickRest.
 
 Each notification is one message, `QuickRest: <what happened>` (with the install's name in
 brackets when one is set), and whether it is **urgent** (failures, warnings, a plan out of its
-objective, deletions waiting, approvals, a week that needs a look). It is sent with a POST,
-within 10 seconds; an answer of 300 or more is a failure, written in the log, and the message is
-sent again later, for a day, with a line that says when it was due.
+objective, a copy that is behind, deletions waiting, approvals, a week that needs a look). It is
+sent with a POST, within 10 seconds; an answer of 300 or more is a failure, written in the log, and
+the message is sent again later, for a day, with a line that says when it was due.
 
 | Service | Request |
 |---|---|

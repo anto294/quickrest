@@ -671,6 +671,16 @@ The page asks half a second after the folders stay as they are, for a saved plan
 
 *Off this machine* is one notion for the page, the configuration and the compliance report: a cloud, a server that is not this very machine, a folder that is a share of one. The report took every folder for a disk of this machine, a NAS mounted there included, and every server for another machine, one on `localhost` included.
 
+## A copy that is behind: told after a month, once for each disk
+
+A copy on a disk that is away waits, and the backup is a success: the disk is away on purpose, most of the times, and a warning every night for a month is one that nobody reads. But the same words were said after a night and after a year. The report counted the copy among those off the machine, and the 3-2-1 marks were full.
+
+What is measured is since when the copy has lacked something, not the age of what it has: a plan that is run once a year has a copy as old as its own repository, and nothing is missing there. So the time of the newest snapshot of a copy is kept with that of the first one that it lacks (`src/copies.rs`), written before the copy begins: one that is cut short, or fails, lacks it already. The times are those that the plan remembers of its snapshots (`engine/elsewhere.rs`), and of the copies made by an older version the history says it, once.
+
+The limit is the plan's, for a disk that is swapped each week and one that comes each season are both right. It is on unless somebody turns it off, since who needs it is who does not know of it. A month is thirty-five days: with thirty a disk that is brought on the first Sunday of each month would be late four times a year, and a notice that is wrong is worse than none.
+
+Ten plans with a copy on one disk are behind on the same night, some hours apart. They are told in one message, with those that would be behind within a day; and the message that they are back waits for the last of them. It is sent for a copy that was brought up to date, and for nothing else: one that is not behind any more because its plan allows more days, or that is in another place from now on, still lacks what it lacked. The state of the plan has a name of its own, less than late and more than a warning: the backups are there, in one place less than somebody believes.
+
 ## The page installs as an app, with no service worker
 
 The page has a manifest and icons, so a browser can install it as an app and a phone can add it to its home screen. The PNG icons are drawn from `web/logo.svg` by `e2e/icons.js`. An icon "any" is the logo as it is; the maskable one keeps the drawing inside the circle that Android always shows, whatever shape it cuts; the iPhone's fills its square, since an iPhone makes black what is transparent. They are reachable without a login, as the manifest is: a browser or a phone asks for them without the login's cookie.
@@ -757,7 +767,9 @@ A deployment to GitHub Pages made by the run of a `release` event (its ref is th
 
 ## The tests of the page: in parts on GitHub, and one check for them all
 
-Every test of the page is made on a phone and on a desktop, in Chrome and in WebKit. At 670 of them, one after the other, they took an hour of the 75 minutes that they had, at each push, and once more for the version of a release. They cannot run beside each other on one install, since they change its settings and count its operations. So GitHub has eight installs, each on a machine of its own: a newcomer's first steps are taken on every one, and the tests are dealt out among them (`--shard`). It takes a little over ten minutes, and when one fails that part alone is run again.
+Every test of the page is made on a phone and on a desktop, in Chrome and in WebKit. At 670 of them, one after the other, they took an hour of the 75 minutes that they had, at each push, and once more for the version of a release. They cannot run beside each other on one install, since they change its settings and count its operations. So GitHub has eight installs, each on a machine of its own: a newcomer's first steps are taken on every one, and the tests are dealt out among them (`--shard`). It takes about a quarter of an hour, and when one fails that part alone is run again.
+
+A test with the real engine has six minutes, though none takes more than one: each step of restic waits for the disk, and on a machine whose disk is busy one of them took more than the two minutes that it had. What it had made was left to the tests after it.
 
 A test of the page may then ask for what the first steps left (`backup-and-restore.spec.js`), never for what another test did: which ones ran before it, on the same install, changes with the number of the parts.
 

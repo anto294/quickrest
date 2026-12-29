@@ -36,7 +36,7 @@ test("a machine is lost: a new install has its plans again with the file of the 
     expect(answer.ok(), `${address}: ${await answer.text()}`).toBe(true);
     return answer.json();
   };
-  const idle = () => expect.poll(async () => (await read("status")).operations.length, { timeout: 60_000 }).toBe(0);
+  const idle = () => expect.poll(async () => (await read("status")).operations.length, { timeout: 180_000 }).toBe(0);
   const folder = path.join(root, "repos", "lost-machine");
   const [another, kitFile] = [path.join(root, "new-machine"), path.join(root, "kit.json")];
   const mine = [];

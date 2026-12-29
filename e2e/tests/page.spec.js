@@ -1359,7 +1359,15 @@ test("a sheet printed is black on white whatever the theme, every line of it", a
   // The recovery kit, shown and printed: nothing is marked as saved.
   await logIn(page);
   await page.goto("/#/settings/keys");
-  await page.getByRole("button", { name: "Show the recovery kit" }).click();
+  const show = page.getByRole("button", { name: "Show the recovery kit" });
+  await expect(show).toBeVisible();
+  // From down the page, which stays there: of a page that is shorter on paper the browser goes back to the top, but a
+  // moment after.
+  await page.evaluate(() => {
+    document.documentElement.style.minHeight = "3000px";
+    window.scrollTo(0, 200);
+  });
+  await show.click();
   const kit = page.getByRole("dialog", { name: "Recovery kit" });
   await kit.getByLabel("Current password").fill("e2e-password-123");
   await kit.getByRole("button", { name: "Show the recovery kit" }).click();
@@ -1367,7 +1375,8 @@ test("a sheet printed is black on white whatever the theme, every line of it", a
   await page.emulateMedia({ media: "print" });
   const printed = await kit.evaluate((node) => {
     const storages = getComputedStyle(/** @type {Element} */ (node.querySelector(".kit-sheet pre.log")));
-    const top = Math.round(node.getBoundingClientRect().top);
+    // From the top of the page, not of the window.
+    const top = Math.round(node.getBoundingClientRect().top + window.scrollY);
     return { text: storages.color, paper: getComputedStyle(node).backgroundColor, height: storages.maxHeight, overflow: storages.overflowY, top };
   });
   // At the top of the paper, not in its middle.
@@ -3783,6 +3792,146 @@ test("errors that a check finds in the backups are said before anything else", a
   await page.goto("/#/");
   await page.evaluate(() => refresh());
   await expect(hero.getByRole("heading")).toHaveText("Everything is protected");
+});
+
+test("a backup says which copies wait for their disk, and does not call them made", async ({ page }) => {
+  const now = Math.floor(Date.now() / 1000);
+  await page.route("**/api/v1/operations/778", (route) => route.fulfill({ json: { id: 778, kind: "backup", plan: "p", repo: "p", trigger: "schedule", status: "success", queued: now, started: now, ended: now + 60, attempt: 1, error: null, error_code: null, log: [], summary: { replicas: [{ repo: "USB disk", ok: true, waiting: "disk_absent" }, { repo: "NAS", ok: true }] } } }));
+  await logIn(page);
+  await page.evaluate(() => showOperation(778));
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("USB disk: Waits for its disk");
+  await expect(dialog).toContainText("NAS: Success");
+});
+
+test("a copy that has lacked the backups for long is said, and how far each copy is", async ({ page }) => {
+  // A plan with a copy on a disk that is away since a month and a half: each backup is a success.
+  const day = 86400;
+  const now = Math.floor(Date.now() / 1000);
+  let copy = { has: now - 46 * day, lacks: now - 45 * day, behind: true };
+  let days = 35;
+  let present = false;
+  let state = "behind";
+  let id = "";
+  await answerWith(page, "/api/v1/config", (config) => {
+    const plan = config.plans.find((one) => one.name === "Documents");
+    ({ id } = plan);
+    config.storages.push({ ...config.storages[0], id: "usbusbus", name: "USB disk", disk_uuid: "2f6c1b2e-9a7d", on_plug: true });
+    plan.replicas = [{ id: "copycopy", storage: "usbusbus", path: "documents", own_key: false }];
+    plan.copy_days = days;
+    config.repos.push({ id: "copycopy", plan: id, storage: "usbusbus", name: "Documents → USB disk", url: "/mnt/usb/documents", own_key: false, tested: { state: "ok", at: now, code: "", params: null } });
+  });
+  await answerWith(page, "/api/v1/status", (status) => {
+    for (const plan of status.plans) plan.copies = plan.id === id ? [{ repo: "copycopy", ...copy }] : [];
+    status.disks = { ...status.disks, usbusbus: { present, running: [], since: now - 45 * day, last: null, fstab: true } };
+  });
+  await answerWith(page, "/api/v1/dashboard?*", (board) => {
+    for (const plan of board.plans) plan.state = plan.id === id ? state : "ok";
+  });
+  await logIn(page);
+  await page.evaluate(() => refresh());
+  const hero = page.locator(".hero");
+  await expect(hero.getByRole("heading")).toHaveText("A copy is behind");
+  await expect(hero).toHaveClass(/ warn( |$)/);
+  await expect(hero.locator(".hero-plans li")).toHaveText(/^Documents.*USB disk: up to (?!date).*\d/);
+  await expect(hero).toContainText(/(\d+) of \1 plans on time/);
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".hero-plans")).toEqual([]);
+  // In the plan: since when, what to do, and beside the copy.
+  await openPlan(page);
+  const said = page.locator("#banners .banner", { hasText: "is behind" });
+  await expect(said).toHaveText(/^The copy on USB disk is behind: it has the backups up to .*\d.* only\. Its disk is not plugged in: plug it in, and it is brought up to date at once\.$/);
+  await expect(page.locator(".plan-head")).toContainText("Copy behind");
+  const beside = page.locator(".fact-row", { hasText: "USB disk" }).locator("small");
+  await expect(beside).toHaveText(/^up to (?!date).*\d/);
+  await expect(beside).toHaveClass(/ warn-text$/);
+  await page.getByRole("tab", { name: "Repositories" }).click();
+  const row = page.locator(".repo-row", { hasText: "/mnt/usb/documents" });
+  await expect(row).toContainText(/up to (?!date).*\d/);
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, "#view")).toEqual([]);
+  // Where a plan is asked for by its state.
+  await page.goto("/#/plans");
+  await expect(page.locator("#view .state.behind")).toHaveText("Copy behind");
+  expect(await faintWords(page, "#view .state.behind")).toEqual([]);
+  // In the color of the other warnings.
+  const colors = await page.locator("#view .state.behind").evaluate((chip) => ["behind", "warned"].map((one) => {
+    chip.className = `state ${one}`;
+    return getComputedStyle(chip).color;
+  }));
+  expect(colors[0]).toBe(colors[1]);
+  await expect(page.getByLabel("Filter by state").locator("option", { hasText: "Copy behind" })).toHaveCount(1);
+  // The search offers it among the first, with nothing typed.
+  await page.evaluate(() => openPalette());
+  await expect(page.getByRole("dialog").getByRole("option").first()).toHaveText(/^Documents.*Copy behind/);
+  await page.keyboard.press("Escape");
+  // The report counts it, and so does the last column of its CSV.
+  await answerWith(page, "/api/v1/report?**", (report) => {
+    for (const plan of report.plans) plan.copies = [true, false].map((main) => ({ repo: main ? id : "copycopy", main, offsite: false, append_only: false, behind: main ? null : plan.name === "Documents" }));
+  });
+  await page.goto("/#/report");
+  const counted = page.locator(".report-table td", { hasText: "1 behind" });
+  await expect(counted).toHaveText("2 copies · none off this machine · 1 behind");
+  await expect(counted).toHaveClass("warn-text");
+  const [list] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Export CSV" }).click()]);
+  const columns = fs.readFileSync(/** @type {string} */ (await list.path()), "utf8").split(/\r?\n/).map((line) => line.slice(1, -1).split('","'));
+  expect(columns.map((line) => [line[0], line.at(-1)])).toEqual(expect.arrayContaining([["plan", "copies_behind"], ["Documents", "1"]]));
+
+  // Never copied; then the disk is back.
+  copy = { has: null, lacks: now - 45 * day, behind: true };
+  await openPlan(page);
+  await page.evaluate(() => refresh());
+  await expect(page.locator("#banners .banner", { hasText: "Nothing has been copied to USB disk yet." })).toBeVisible();
+  await expect(beside).toHaveText("nothing copied yet");
+  copy = { has: now, lacks: null, behind: false };
+  present = true;
+  state = "ok";
+  await page.evaluate(() => refresh());
+  await expect(beside).toHaveText(/^up to date, /);
+  await expect(beside).toHaveClass(/ muted$/);
+  await expect(page.locator("#banners .banner", { hasText: "USB disk" })).toHaveCount(0);
+
+  // After how long is chosen beside the copies, and is there only with one.
+  let sent = null;
+  await page.route(`**/api/v1/plans/${id}`, (route) => {
+    sent = route.request().postDataJSON();
+    return route.fulfill({ status: 409, json: { error: "changed_elsewhere", problems: [] } });
+  });
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const panel = page.locator("#panel");
+  await openPart(panel, "Where");
+  const choice = panel.getByLabel("Tell me when a copy is behind");
+  await expect(choice.locator("option:checked")).toHaveText("After a month");
+  expect(await choice.locator("option").allTextContents()).toEqual(["After a week", "After two weeks", "After a month", "After three months", "Never"]);
+  await choice.selectOption("After a week");
+  expect(await overflows(page)).toEqual([]);
+  await openList(panel);
+  await panel.locator(".changes-link").click();
+  const changes = page.locator("#dialog .changes");
+  await expect(changes).toContainText("Tell me when a copy is behind");
+  await expect(changes.locator("del")).toHaveText("After a month");
+  await expect(changes.locator("ins")).toHaveText("After a week");
+  await page.locator("#dialog").getByRole("button", { name: "Keep editing" }).click();
+  await panel.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => sent && sent.copy_days).toBe(8);
+  await page.unroute(`**/api/v1/plans/${id}`);
+  await leaveHalfWritten(page, "/#/plans");
+  // A number that somebody wrote elsewhere stays as it is.
+  days = 20;
+  await page.evaluate(() => refresh());
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  await openPart(panel, "Where");
+  await expect(choice.locator("option:checked")).toHaveText("After 20 days");
+  await expect(choice.locator("option")).toHaveCount(6);
+  await page.keyboard.press("Escape");
+  await expect(panel).toBeHidden();
+  await page.goto("/#/plans/new");
+  await openPart(page.locator("#view"), "Where");
+  await expect(page.getByRole("button", { name: "Add a copy" })).toBeVisible();
+  await expect(page.getByLabel("Tell me when a copy is behind")).toHaveCount(0);
+  await page.getByRole("button", { name: "Add a copy" }).click();
+  await expect(page.getByLabel("Tell me when a copy is behind")).toHaveValue("35");
 });
 
 test("notifications that do not get through are said on the dashboard", async ({ page }) => {

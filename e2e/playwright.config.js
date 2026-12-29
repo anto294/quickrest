@@ -28,6 +28,9 @@ const sso = keycloak
 const chrome = { browserName: "chromium", channel: process.env.CI ? "chrome" : undefined };
 // The first steps on a new install.
 const FLOW = "backup-and-restore.spec.js";
+// How long a test may take that works with the real engine, in ms: a minute as a rule, and several times as much on a
+// machine whose disk is busy, since every step of restic waits for it. One that is cut leaves its plans to the others.
+const REAL = 360_000;
 // The sizes the page is looked at in, each in one of the two themes.
 const phone = { viewport: { width: 390, height: 844 }, hasTouch: true };
 const desktop = { viewport: { width: 1440, height: 900 } };
@@ -50,8 +53,8 @@ module.exports = defineConfig({
   // "flow" uses a new install as a person does. All the others find what it left, and nothing more: page.spec.js
   // looks at the page, "beside it" is every other file.
   projects: [
-    { name: "flow", testMatch: FLOW, use: chrome },
-    { name: "beside it", testIgnore: [FLOW, "page.spec.js"], use: chrome, dependencies: ["flow"] },
+    { name: "flow", testMatch: FLOW, use: chrome, timeout: REAL },
+    { name: "beside it", testIgnore: [FLOW, "page.spec.js"], use: chrome, dependencies: ["flow"], timeout: REAL },
     ...[
       { name: "phone, Chrome", use: { ...chrome, ...phone, colorScheme: "light" } },
       { name: "phone, WebKit", use: { browserName: "webkit", ...phone, colorScheme: "dark" } },

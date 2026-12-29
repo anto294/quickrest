@@ -26,7 +26,9 @@ The first page. From top to bottom:
   plan is **Late** when a run was due more than three hours ago and was not made; a schedule just changed
   counts from its change on. It is **Errors found** when the last check, or the last restore test, of its
   repository or of a copy found something wrong, and **Not proven** when it could not be made: until
-  the same goes well ([what to do](../admin/troubleshooting.md#a-damaged-repository)).
+  the same goes well ([what to do](../admin/troubleshooting.md#a-damaged-repository)). It is **Copy behind**
+  when a [copy](plans.md#copies-3-2-1) has lacked the backups for longer than the plan allows, as one on a disk
+  that nobody has brought for a month.
 - **Space used**: what the repositories take at the end of each day, per storage, with the
   pace ("grows about 3 GiB a month") and a forecast ("full in about 40 days at this pace")
   once a week has been measured.
@@ -86,7 +88,7 @@ back as the history goes. A day with many shows the failed ones first.
 - per plan: its objective, the time within it (as a percentage), the breaches and the longest
   gap, the last backup, backups and failures, restore tests, checks, copies (and how many are off
   this machine: in a cloud, on a server that is not this machine itself, in a folder that is a share
-  of one), retention;
+  of one; and how many are [behind](plans.md#copies-3-2-1) now), retention;
 - in all: plans with an objective, those within it now, the average time within;
 - the encryption used.
 
@@ -126,6 +128,7 @@ What is notified:
 | One of them completed (with "Every operation") | no |
 | A restart stopped a restore; the machine went down so many times during a backup, or QuickRest was stopped so many times while it prepared a download, that it is not tried again | yes |
 | A plan went out of its recovery point objective, and when it is back | yes / no |
+| The copies on a storage are [behind](plans.md#copies-3-2-1), and when they are all up to date again: one for all of them | yes / no |
 | Snapshots will be deleted after a delay (delayed deletions) | yes |
 | A request waits for an admin's approval (four eyes) | yes |
 | A USB disk's backups are done: it can be unplugged | no, yes if some failed |
@@ -147,7 +150,7 @@ Name), to tell several installs apart. The payload of each service is in
 
 On Mondays at 08:00 by default (**Summary of the week**, any schedule, or off): how the last 7
 days went, the number of backups and how many went well, and the plans that need a look (errors found
-in the backups, last backup failed or ended with a warning, late, never backed up, not proven). Sent unless
+in the backups, last backup failed or ended with a warning, late, never backed up, not proven, a copy behind). Sent unless
 notifications are set to Never. When the machine was off at that time it goes at the next start, once the
 runs that were missed too are over.
 

@@ -7,7 +7,8 @@
 //! - the state of each plan: ok, late (a scheduled run is overdue, by the schedule it had when
 //!   the run was due), failing (its last backup failed), warned (it ended with a warning), never
 //!   (never backed up), damaged (the last check, or restore test, of one of its repositories found
-//!   something wrong), unproven (it could not be made), manual (no schedule) or off (disabled);
+//!   something wrong), unproven (it could not be made), behind (a copy has lacked something for long),
+//!   manual (no schedule) or off (disabled);
 //! - the calendar: every scheduled run in a range of time, for every schedule, and the runs
 //!   made in one.
 //!
@@ -78,6 +79,8 @@ pub struct Last {
     pub changed: Option<Since>,
     /// The checks and the restore tests that leave its backups in doubt (doubts).
     pub doubts: Vec<Record>,
+    /// Whether one of its copies is behind (copies.rs).
+    pub behind: bool,
 }
 
 // ---------------------------
@@ -123,7 +126,12 @@ pub fn repositories_swapped(history: &History, plan: &str, copy: &str) -> rusqli
         ])
         .chain(ran)
         .collect();
-    history.swap_repos(plan, copy, &kept)
+    history.swap_repos(plan, copy, &kept)?;
+    crate::copies::swapped(
+        history,
+        copy,
+        crate::engine::elsewhere::made_here(history, plan).last().copied(),
+    )
 }
 
 // ---------------------------
@@ -135,6 +143,7 @@ pub fn repository_moved(history: &History, id: &str, now: f64) -> rusqlite::Resu
     for kept in KEPT_OF_REPO {
         history.delete_meta(&format!("{kept}{id}"))?;
     }
+    crate::copies::begun_again(history, id)?;
     history.set_meta(&format!("{MOVED}{id}"), &now.to_string())
 }
 
@@ -209,6 +218,9 @@ pub fn collect(config: &Config, history: &History, now: f64, days: i64) -> rusql
             good: history.last_good(BACKUP, &plan.id)?,
             changed: changed(history, &plan.id, now as i64)?,
             doubts: doubts(config, history, &plan.id)?,
+            behind: crate::copies::told(history, plan, now)?
+                .iter()
+                .any(|copy| copy["behind"] == true),
         };
         last.insert(plan.id.clone(), found);
     }
@@ -385,8 +397,8 @@ fn sizes(config: &Config, backups: &[Record], days: &[String]) -> Value {
 // ---------------------------
 /// off (disabled), never (never backed up), damaged (the last check or restore test found something
 /// wrong), failing (its last backup failed), late (a scheduled run is overdue by LATE_GRACE), unproven
-/// (the last check or restore test could not be made), warned (its last backup ended with a warning),
-/// manual (no schedule) or ok: the worst first.
+/// (the last check or restore test could not be made), behind (one of its copies is), warned (its last
+/// backup ended with a warning), manual (no schedule) or ok: the worst first.
 fn plan_state(schedule: &str, enabled: bool, last: &Last, now: f64) -> &'static str {
     if !enabled {
         return "off";
@@ -400,10 +412,12 @@ fn plan_state(schedule: &str, enabled: bool, last: &Last, now: f64) -> &'static 
     if ended.row.status == FAILED {
         return "failing";
     }
-    let said = if last.doubts.is_empty() {
-        (ended.row.status == WARNING).then_some("warned")
-    } else {
+    let said = if !last.doubts.is_empty() {
         Some("unproven")
+    } else if last.behind {
+        Some("behind")
+    } else {
+        (ended.row.status == WARNING).then_some("warned")
     };
     if schedule.is_empty() {
         return said.unwrap_or("manual");
@@ -589,6 +603,22 @@ mod tests {
         }
         assert_eq!(doubted("", Some(&ok), &["repo_locked"]), "unproven");
         assert_eq!(doubted(daily, None, &["repo_damaged"]), "never");
+        // With a copy that is behind the backups are there, in one place less: after what is late or in doubt.
+        let behind = |schedule: &str, ended: &Record, doubts: Vec<Record>| {
+            let last = Last {
+                ended: Some(ended.clone()),
+                made: Some(ended.clone()),
+                doubts,
+                behind: true,
+                ..Last::default()
+            };
+            plan_state(schedule, true, &last, now)
+        };
+        for (ended, state) in [(&ok, "behind"), (&warned, "behind"), (&old, "late"), (&failed, "failing")] {
+            assert_eq!(behind(daily, ended, vec![]), state);
+        }
+        assert_eq!(behind("", &ok, vec![]), "behind");
+        assert_eq!(behind(daily, &ok, vec![look("restic_failed")]), "unproven");
         // Queued before the run due at 03:00 and still running then: it covers it.
         let mut long = backup("p", SUCCESS, at(2030, 5, 10, 0, 4), None);
         long.row.ended = Some(at(2030, 5, 10, 7, 15));
@@ -622,7 +652,14 @@ mod tests {
         for key in of_plan {
             history.set_meta(key, "the plan's").unwrap();
         }
+        history
+            .set_meta("made:plan", r#"{"since": 1, "times": [5, 9000000000]}"#)
+            .unwrap();
+        history.set_meta("copy:copy", r#"{"has": 1, "lacks": 2}"#).unwrap();
         repositories_swapped(&history, "plan", "copy").unwrap();
+        // The one of before, as a copy, has all that the plan made.
+        let copy = history.get_meta("copy:copy").unwrap().unwrap();
+        assert_eq!(copy, r#"{"has":9000000000,"lacks":null}"#);
         for prefix in of_repo {
             let kept = ["plan", "copy"].map(|id| history.get_meta(&format!("{prefix}{id}")).unwrap().unwrap());
             assert_eq!(kept, ["copy", "main"], "{prefix}");
@@ -684,8 +721,13 @@ mod tests {
             history.set_meta(&format!("{kept}{copy}"), "{}").unwrap();
             history.set_meta(&format!("{kept}{main}"), "{}").unwrap();
         }
+        let reach = format!("copy:{copy}");
+        history.set_meta(&reach, r#"{"has":1000000000,"lacks":null}"#).unwrap();
         repository_moved(&history, copy, 8.0).unwrap();
         assert_eq!(told(main), [(unread, false)]);
+        // As a copy it has nothing there yet.
+        let there = history.get_meta(&reach).unwrap().unwrap();
+        assert_eq!(there, r#"{"has":null,"lacks":null}"#);
         for kept in KEPT_OF_REPO {
             assert_eq!(history.get_meta(&format!("{kept}{copy}")).unwrap(), None, "{kept}");
             assert!(history.get_meta(&format!("{kept}{main}")).unwrap().is_some(), "{kept}");

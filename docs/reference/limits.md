@@ -38,6 +38,7 @@ Two kinds of default appear below:
 | `retries` | 0–5 | 2 | 2 |
 | `retry_delay` | 1–1,440 minutes | 10 | 10 |
 | `rpo_hours` | 0–8,760 (0: none) | 0 | 0 |
+| `copy_days` | 0–366 (0: never) | 35 | 35 |
 | `low_priority` | on/off | off | off |
 | `compression` | `auto`, `off`, `max` | `auto` | `auto` |
 | `pack_size` | 0 (restic's 16 MiB) or 4–128 MiB | 0 | 0 |

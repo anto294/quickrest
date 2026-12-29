@@ -493,7 +493,9 @@ fn summary_pair(key: &str, value: &Value, names: &Names) -> (String, String) {
         ("replicas", Value::Array(copies)) => copies
             .iter()
             .map(|copy| {
-                let went = if copy["ok"] == true {
+                let went = if copy["waiting"].is_string() {
+                    text("copy.waits", &[])
+                } else if copy["ok"] == true {
                     text("status.success", &[])
                 } else {
                     text(&format!("error.{}", copy["code"].as_str().unwrap_or("unknown")), &[])
@@ -1037,6 +1039,9 @@ fn to_look_at(status: &Value, names: &Names) -> Vec<String> {
                 doubt["id"]
             ));
         }
+        for copy in list(&plan["copies"]).iter().filter(|copy| copy["behind"] == true) {
+            look.push(copy_behind(plan, copy, &status["disks"], names));
+        }
     }
     let undelivered = &status["undelivered"];
     if undelivered.is_object() {
@@ -1068,6 +1073,31 @@ fn to_look_at(status: &Value, names: &Names) -> Vec<String> {
         ));
     }
     look
+}
+
+/// A copy of a plan that is behind, in words; disks are those that the storages are on, plugged in or not.
+fn copy_behind(plan: &Value, copy: &Value, disks: &Value, names: &Names) -> String {
+    let id = plain(&copy["repo"]);
+    let all = names.copies(plan["id"].as_str().unwrap_or_default());
+    let (_, storage, name) = all.into_iter().find(|(repo, ..)| *repo == id).unwrap_or_default();
+    let (key, time) = if copy["has"].is_number() {
+        ("copy.behind", &copy["has"])
+    } else {
+        ("copy.behind_none", &copy["lacks"])
+    };
+    let mut said = format!(
+        "{}: {}",
+        names.plan_name(plan["id"].as_str().unwrap_or_default()),
+        text(key, &[("name", clean(&name)), ("time", when(time))])
+    );
+    if disks[storage.as_str()]["present"] == false {
+        let starts = list(&names.config["storages"])
+            .iter()
+            .any(|one| one["id"] == storage.as_str() && one["on_plug"] == true);
+        let how = if starts { "copy.plug_in_starts" } else { "copy.plug_in" };
+        let _ = write!(said, " {}", text(how, &[]));
+    }
+    said
 }
 
 /// The checks made at the start in words, but for the quiet ones unless all are asked for.
@@ -1381,6 +1411,9 @@ fn copies(copies: &[Value]) -> String {
     });
     if count("append_only") > 0 {
         parts.push(counted("report.append_only", count("append_only")));
+    }
+    if count("behind") > 0 {
+        parts.push(counted("report.copies_behind", count("behind")));
     }
     parts.join(", ")
 }

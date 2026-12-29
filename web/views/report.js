@@ -23,14 +23,16 @@ function outcomeText(counts) {
   return counts.failed ? `${good} · ${t("report.failed_count", { count: counts.failed })}` : good;
 }
 
-// The copies of a plan in words: how many, how many away from this machine, append-only.
+// The copies of a plan in words: how many, how many away from this machine, append-only, behind.
 function planCopiesText(copies) {
   const away = copies.filter((c) => c.offsite).length;
   const locked = copies.filter((c) => c.append_only).length;
+  const behind = copies.filter((c) => c.behind).length;
   return [
     t("report.copies", { count: copies.length }),
     away ? t("report.offsite", { count: away }) : t("report.no_offsite"),
     locked ? t("report.append_only", { count: locked }) : null,
+    behind ? t("report.copies_behind", { count: behind }) : null,
   ].filter(Boolean).join(" · ");
 }
 
@@ -67,13 +69,13 @@ function objectiveBadge(plan) {
 function exportReport(report) {
   const iso = (seconds) => (seconds ? new Date(seconds * 1000).toISOString() : "");
   const hours = (seconds) => (typeof seconds === "number" ? (seconds / 3600).toFixed(1) : "");
-  const head = ["plan", "enabled", "rpo_hours", "met_now", "within_objective_percent", "breaches", "worst_gap_hours", "last_recovery_point", "backups_good", "backups_failed", "restore_tests_good", "restore_tests_failed", "last_restore_test", "checks_good", "checks_failed", "last_check", "copies", "offsite_copies", "append_only_copies", "retention"];
+  const head = ["plan", "enabled", "rpo_hours", "met_now", "within_objective_percent", "breaches", "worst_gap_hours", "last_recovery_point", "backups_good", "backups_failed", "restore_tests_good", "restore_tests_failed", "last_restore_test", "checks_good", "checks_failed", "last_check", "copies", "offsite_copies", "append_only_copies", "retention", "copies_behind"];
   const rows = report.plans.map((p) => [
     p.name, p.enabled, p.rpo_hours, p.met ?? "", typeof p.percent === "number" ? p.percent.toFixed(2) : "", p.breaches, hours(p.worst_gap), iso(p.last_point),
     p.backups.good, p.backups.failed, p.restore_tests.good, p.restore_tests.failed, iso(p.restore_tests.last_good),
     p.checks.good, p.checks.failed, iso(p.checks.last_good),
     p.copies.length, p.copies.filter((c) => c.offsite).length, p.copies.filter((c) => c.append_only).length,
-    describeRetention(p.retention, p.forget),
+    describeRetention(p.retention, p.forget), p.copies.filter((c) => c.behind).length,
   ]);
   saveFile(csvText([head, ...rows]), datedName(`quickrest-report-${report.days}d`, "csv"), "text/csv");
 }
@@ -139,7 +141,7 @@ VIEWS.report = async (view) => {
     el("td", { text: outcomeText(p.backups) }),
     outcomeCell(p.restore_tests),
     outcomeCell(p.checks),
-    el("td", { text: planCopiesText(p.copies) }),
+    el("td", { class: p.copies.some((c) => c.behind) ? "warn-text" : "", text: planCopiesText(p.copies) }),
     el("td", { text: describeRetention(p.retention, p.forget) })));
   view.append(card(t("report.by_plan"), null,
     stickyHead(el("table", { class: "list report-table" }, el("thead", {}, el("tr", {}, head)), el("tbody", {}, rows))),

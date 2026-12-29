@@ -3578,6 +3578,18 @@ async fn the_backup_before_a_restore_is_of_now() {
     let other = run(&engine, BACKUP, &another, Some(&another), Value::Null).await;
     let (status, told) = soon(&other).await;
     assert!(status == SUCCESS && !told["log"].to_string().contains("left to"), "{told}");
+    // All this time the copy has what it had, and lacks what that one made since then.
+    let known = || -> Value {
+        let kept = engine.history.get_meta(&format!("copy:{copy}")).unwrap().unwrap();
+        serde_json::from_str(&kept).unwrap()
+    };
+    let there_are = || super::elsewhere::made_here(&engine.history, &repo);
+    let (all, own) = (there_are(), lock(&long.state).made.unwrap());
+    let at_work = known();
+    assert!(
+        at_work["lacks"] == own && at_work["has"].as_i64().is_some_and(|has| has < own),
+        "{at_work} of {all:?}"
+    );
     // Which takes them in the copy once it has made its own, and not without end: what is made while it does is
     // left to the next one.
     let again = dir.path().join("stats-waits");
@@ -3586,12 +3598,16 @@ async fn the_backup_before_a_restore_is_of_now() {
     while !long.with_log()["log"].to_string().contains("Once more") {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // Until then the copy has what there was when it began, and lacks the first of those made beside it.
+    let next = all[all.iter().position(|made| *made == own).unwrap() + 1];
+    assert_eq!(known(), json!({"has": own, "lacks": next}), "{all:?}");
     let (status, told) = soon(&*night().await).await;
     let left = format!("left to the next backup: operation {} is still at its own", long.id);
     assert!(status == SUCCESS && told["log"].to_string().contains(&left), "{told}");
     std::fs::remove_file(&again).unwrap();
     let (status, told) = soon(&long).await;
     assert_eq!(status, SUCCESS, "{told}");
+    assert_eq!(known(), json!({"has": there_are().last(), "lacks": null}));
     let log = told["log"].to_string();
     assert_eq!(
         (log.matches("Once more").count(), log.matches("Copying to").count()),
@@ -4317,6 +4333,13 @@ async fn failures_hooks_and_replicas() {
     let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
     assert_eq!(op.status(), WARNING, "{:?}", op.with_log());
     assert_eq!(op.error_code().as_deref(), Some("replica_failed"));
+    // One that failed lacks this backup; one that is made has it.
+    let copy = || {
+        let plan = store.config().plan(&plan).unwrap().clone();
+        crate::copies::told(&engine.history, &plan, history::now()).unwrap()[0].clone()
+    };
+    let first = copy();
+    assert!(first["has"].is_null() && first["lacks"].is_number(), "{first}");
     assert_eq!(
         std::fs::read_to_string(dir.path().join("hooks.log")).unwrap(),
         "before running\nafter warning\n"
@@ -4363,6 +4386,11 @@ async fn failures_hooks_and_replicas() {
     let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
     assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
     assert_eq!(op.row().summary.unwrap()["replicas"][0]["ok"], true);
+    let now = copy();
+    assert!(
+        now["has"].as_f64() > first["lacks"].as_f64() && now["lacks"].is_null(),
+        "{now} after {first}"
+    );
     // A hook that writes a line too long to keep, then goes on: read to its end, on both its
     // streams, and none of them closed under it.
     let noisy = hooks.join("noisy.sh");

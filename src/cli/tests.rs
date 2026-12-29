@@ -1805,6 +1805,71 @@ async fn a_storage_and_a_repository_tested() {
     assert!(show::test_failure(&away).unwrap().contains("not plugged in"));
 }
 
+/// A backup does not say that a copy is made when it waits for its disk.
+#[test]
+fn a_copy_that_waits_for_its_disk() {
+    let names = show::Names {
+        config: json!({"plans": [{"id": "mail", "name": "Mail"}], "repos": [{"id": "copy", "plan": "mail", "name": "Mail → USB"},
+            {"id": "more", "plan": "mail", "name": "Mail → NAS"}]}),
+    };
+    let backup = json!({"id": 1, "kind": "backup", "status": "success", "plan": "mail", "repo": "mail",
+        "summary": {"replicas": [{"repo": "copy", "ok": true, "waiting": "disk_absent"}, {"repo": "more", "ok": true}]}});
+    let told = show::operation(&backup, &names);
+    assert!(told.contains("Mail → USB: Waits for its disk"), "{told}");
+    assert!(told.contains("Mail → NAS: Success"), "{told}");
+}
+
+/// A copy that has lacked the backups for long is among what needs a look, though each backup is a success.
+#[tokio::test]
+async fn a_copy_that_is_behind() {
+    let bench = Bench::new().await;
+    let far = local_storage(&bench.core.parts.store, bench.dir.path(), "far").await;
+    bench
+        .change(json!({"hooks": {}, "replicas": [{"storage": far, "path": "copy"}]}))
+        .await;
+    let copy = bench.core.parts.store.config().plan(&bench.plan).unwrap().replicas[0]
+        .id
+        .clone();
+    bench.init(&copy).await;
+    bench.ok(&["backup", "Data"]).await;
+    assert!(!bench.ok(&["status"]).await.contains("is behind"));
+    let known = |known: Value| {
+        let history = &bench.core.parts.history;
+        history.set_meta(&format!("copy:{copy}"), &known.to_string()).unwrap();
+    };
+    let second = 1_000_000_000_i64;
+    known(json!({"has": 1_700_000_000 * second, "lacks": 1_700_086_400 * second}));
+    let told = bench.ok(&["status"]).await;
+    let line = told
+        .lines()
+        .find(|line| line.contains("is behind"))
+        .unwrap_or_else(|| panic!("{told}"));
+    let time = crate::clock::local_text(1_700_000_000, "%Y-%m-%d %H:%M").unwrap();
+    assert_eq!(
+        line.trim(),
+        format!("- Data: The copy on far is behind: it has the backups up to {time} only.")
+    );
+    known(json!({"has": null, "lacks": 1_700_086_400 * second}));
+    let told = bench.ok(&["status"]).await;
+    assert!(told.contains("Data: Nothing has been copied to far yet."), "{told}");
+    // On a disk that is away: what to do, and when it is brought up to date.
+    let mut status = bench.json(&["status", "--json"]).await;
+    status["disks"] = json!({far.clone(): {"present": false}});
+    let mut config = bench.json(&["plans", "--json"]).await;
+    config = json!({"plans": config, "repos": [{"id": copy, "plan": bench.plan, "storage": far, "name": "Data → far"}],
+        "storages": [{"id": far, "name": "far", "on_plug": true}]});
+    let names = show::Names { config: config.clone() };
+    let told = show::status(&status, &names);
+    assert!(told.contains("plug it in, and it is brought up to date at once."), "{told}");
+    config["storages"][0]["on_plug"] = json!(false);
+    let names = show::Names { config };
+    let told = show::status(&status, &names);
+    assert!(
+        told.contains("plug it in, and the next backup brings it up to date."),
+        "{told}"
+    );
+}
+
 /// Snapshots that wait to be deleted are seen, and kept.
 #[tokio::test]
 async fn deletions_seen_and_kept() {
@@ -2005,7 +2070,7 @@ fn a_report_in_words() {
     let plan = json!({"name": "Data", "enabled": false, "rpo_hours": 5, "met": false, "percent": 99.96, "breaches": 2,
         "worst_gap": 90000, "last_point": null, "backups": {"good": 3, "failed": 1},
         "restore_tests": {"good": 1, "failed": 0, "last_good": 1_800_000_000}, "checks": {"good": 0, "failed": 0},
-        "copies": [{"offsite": false}, {"offsite": true, "append_only": true}],
+        "copies": [{"offsite": false}, {"offsite": true, "append_only": true, "behind": true}],
         "retention": {"keep_last": 3, "keep_daily": 0, "keep_within": "30d"}, "forget": true});
     let totals = json!({"plans": 1, "with_objective": 1, "meeting": 0, "average_percent": 87.25});
     let told = show::report(&json!({"days": 1, "instance": "", "totals": totals, "plans": [plan]}));
@@ -2018,7 +2083,7 @@ fn a_report_in_words() {
         "3, 1 failed",
         "1, last good 2027-01-15",
         "Never so far",
-        "2 copies, 1 off this machine, 1 append-only",
+        "2 copies, 1 off this machine, 1 append-only, 1 behind",
         "last 3, all within 30d",
     ] {
         assert!(told.contains(expected), "{expected}: {told}");

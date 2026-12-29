@@ -493,6 +493,7 @@ impl Scheduler {
         }
         if minute % OBJECTIVES_PERIOD == 0 {
             self.watch_objectives(minute).await;
+            self.watch_copies(minute).await;
         }
         // One whose configuration cannot be read has no plan at all: what waits for them is not thrown away.
         if self.engine.store.broken().is_none() {
@@ -585,6 +586,32 @@ impl Scheduler {
             }
             if let Some(notifier) = self.notifier.get() {
                 notifier.objective(&plan.name, plan.rpo_hours, &change);
+            }
+        }
+    }
+
+    /// Log, and notify, the storages whose copies are behind since the last look, or back (copies.rs).
+    async fn watch_copies(&self, minute: i64) {
+        let (config, history) = (self.engine.store.config(), Arc::clone(&self.engine.history));
+        #[allow(clippy::cast_precision_loss)]
+        let now = minute as f64;
+        let found = tokio::task::spawn_blocking(move || crate::copies::watch(&config, &history, now)).await;
+        let Ok(Ok(changes)) = found else {
+            self.log("ERROR: cannot read the history for the copies of the plans");
+            return;
+        };
+        for change in changes {
+            let (storage, plans) = (&change.storage, change.plans.join(", "));
+            if change.behind {
+                let days = change.days;
+                self.log(&format!(
+                    "Copies behind on {storage}: {plans} (up to {days} days without a new one)"
+                ));
+            } else {
+                self.log(&format!("Copies up to date again on {storage}: {plans}"));
+            }
+            if let Some(notifier) = self.notifier.get() {
+                notifier.copies(&change);
             }
         }
     }
@@ -943,6 +970,40 @@ mod tests {
             lines[0].contains("no backup within its objective of 1 h (the last one is 3 h old)"),
             "{lines:?}"
         );
+    }
+
+    /// As often, the copies on a storage that have lacked the backups for longer than their plans allow are logged,
+    /// once, and once when they are up to date again.
+    #[tokio::test]
+    async fn watches_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _, plan) = setup(dir.path()).await;
+        let store = Arc::clone(&engine.store);
+        let far = local_storage(&store, dir.path(), "far").await;
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        document["replicas"] = json!([{"storage": far, "path": "copy"}]);
+        let copy = store.save_plan(Some(&plan), &document).await.unwrap().replicas[0].id.clone();
+        let minute = at(2, 5);
+        let lacks = |since: Option<i64>| {
+            let known = json!({"has": 1, "lacks": since.map(|since| since * 1_000_000_000)});
+            engine.history.set_meta(&format!("copy:{copy}"), &known.to_string()).unwrap();
+        };
+        let told = || -> Vec<String> {
+            let lines = engine.logs.since(0).into_iter().map(|line| line.text);
+            lines.filter(|line| line.starts_with("Copies ")).collect()
+        };
+        let (clock, _) = clock(minute);
+        let scheduler = Scheduler::new(Arc::clone(&engine), Some(clock));
+        lacks(Some(minute - 36 * 86400));
+        scheduler.tick(minute + 60).await;
+        assert!(told().is_empty(), "{:?}", told());
+        scheduler.tick(minute).await;
+        scheduler.tick(minute + OBJECTIVES_PERIOD).await;
+        let behind = "Copies behind on far: Data (up to 36 days without a new one)";
+        assert_eq!(told(), [behind]);
+        lacks(None);
+        scheduler.tick(minute + 2 * OBJECTIVES_PERIOD).await;
+        assert_eq!(told(), [behind, "Copies up to date again on far: Data"]);
     }
 
     #[tokio::test]

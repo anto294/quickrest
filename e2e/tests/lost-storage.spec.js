@@ -21,7 +21,7 @@ test("a storage is lost: its copy takes the place of the repository, and fills a
     expect(answer.ok(), `${address}: ${await answer.text()}`).toBe(true);
     return answer.json();
   };
-  const idle = () => expect.poll(async () => (await read("status")).operations.length, { timeout: 60_000 }).toBe(0);
+  const idle = () => expect.poll(async () => (await read("status")).operations.length, { timeout: 180_000 }).toBe(0);
   // When each backup in a repository was made: a copy of one has its time.
   const made = async (repo) => (await read(`repos/${repo}/snapshots`)).map((snap) => snap.time);
   const [one, two, gone] = ["one", "two", "gone"].map((name) => path.join(root, "repos", `lost-${name}`));

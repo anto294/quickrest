@@ -165,6 +165,14 @@ impl Made {
 }
 
 // ---------------------------
+//   made_here
+// ---------------------------
+/// When each of the last snapshots of a plan was made here, in nanoseconds, in the order they were made in. Blocking.
+pub fn made_here(history: &History, plan: &str) -> Vec<i64> {
+    Made::of(history, plan).map(|made| made.times).unwrap_or_default()
+}
+
+// ---------------------------
 //   Known
 // ---------------------------
 /// What is known of the snapshots of a plan: which of them were made here, and when one that is not among them was made
@@ -240,6 +248,7 @@ impl Engine {
         // A wall clock in milliseconds fits an i64.
         #[allow(clippy::cast_possible_truncation)]
         let began = began.map_or(now, |began| (began * 1000.0).floor() as i64);
+        let copies: Vec<String> = plan.replicas.iter().map(|copy| copy.id.clone()).collect();
         let (here, history, plan) = (Arc::clone(&self.here), Arc::clone(&self.history), plan.id.clone());
         let keep = move || {
             let mut known = Made::of(&history, &plan).unwrap_or_default();
@@ -247,11 +256,27 @@ impl Engine {
                 Some(made) => known.add(made, began),
                 None => known.since = now,
             }
+            // What cannot be written down now is by the next backup: until then a copy looks as it did.
+            let _ = crate::copies::made(&history, &plan, &copies, made.unwrap_or(now * 1_000_000));
             let kept = known.keep(&history, &plan).and_then(|()| Self::keep_here(&here, &history));
             if kept.is_err() {
                 lock(&here).lost(began);
             }
         };
+        let _ = tokio::task::spawn_blocking(keep).await;
+    }
+
+    /// When the last snapshot of a plan was made, in nanoseconds; now, when nobody knows.
+    pub(super) async fn made_last(&self, plan: &Plan) -> i64 {
+        let (history, plan) = (Arc::clone(&self.history), plan.id.clone());
+        let last = tokio::task::spawn_blocking(move || made_here(&history, &plan).last().copied()).await;
+        last.ok().flatten().unwrap_or(now_millis() * 1_000_000)
+    }
+
+    /// Remember that a copy has every snapshot of its plan, up to the one made at a time (made_last).
+    pub(super) async fn remember_copied(&self, plan: &Plan, copy: &str, upto: i64) {
+        let (history, plan, copy) = (Arc::clone(&self.history), plan.id.clone(), copy.to_string());
+        let keep = move || crate::copies::copied(&history, &copy, upto, &made_here(&history, &plan));
         let _ = tokio::task::spawn_blocking(keep).await;
     }
 

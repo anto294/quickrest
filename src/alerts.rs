@@ -126,11 +126,30 @@ pub fn message(kind: &str, status: &str, error_code: Option<&str>, error: Option
 }
 
 // ---------------------------
+//   copies_text
+// ---------------------------
+/// The text of the notification of the copies on a storage that are behind, or back.
+fn copies_text(change: &crate::copies::Change, language: &str) -> String {
+    let key = if change.behind {
+        "notify.copies_behind"
+    } else {
+        "notify.copies_back"
+    };
+    let table = texts(language);
+    let days = counted(&table, "report.days", change.days.unsigned_abs()).replace("{count}", &change.days.to_string());
+    counted(&table, key, change.plans.len() as u64)
+        .replace("{time}", &days)
+        .replace("{storage}", &change.storage)
+        .replace("{names}", &change.plans.join(", "))
+}
+
+// ---------------------------
 //   summary_text
 // ---------------------------
 /// The summary of a week from the dashboard's summary of 7 days: the backups and how many
-/// went well, then the plans that need a look (damaged, failing, late, never backed up, unproven, or
-/// with a warning), each with why; and whether one is worse than a warning (sent as urgent).
+/// went well, then the plans that need a look (damaged, failing, late, never backed up, unproven, with a
+/// copy that is behind, or with a warning), each with why; and whether one is worse than a warning (sent as
+/// urgent).
 pub fn summary_text(board: &Value, names: &BTreeMap<String, String>, language: &str) -> (String, bool) {
     let table = texts(language);
     let text = |key: &str| table.get(key).cloned().unwrap_or_else(|| key.to_string());
@@ -147,8 +166,11 @@ pub fn summary_text(board: &Value, names: &BTreeMap<String, String>, language: &
     let (mut bad, mut urgent) = (Vec::new(), false);
     for plan in board.get("plans").and_then(Value::as_array).into_iter().flatten() {
         let state = plan.get("state").and_then(Value::as_str).unwrap_or_default();
-        if matches!(state, "damaged" | "failing" | "late" | "never" | "unproven" | "warned") {
-            urgent |= !matches!(state, "unproven" | "warned");
+        if matches!(
+            state,
+            "damaged" | "failing" | "late" | "never" | "unproven" | "behind" | "warned"
+        ) {
+            urgent |= !matches!(state, "unproven" | "behind" | "warned");
             let id = plan.get("id").and_then(Value::as_str).unwrap_or_default();
             let name = names.get(id).map_or(id, String::as_str);
             bad.push(format!("- {name}: {}", text(&format!("notify.summary_{state}"))));
@@ -492,6 +514,26 @@ impl Notifier {
         }
     }
 
+    /// The copies on a storage are behind (which is urgent), or back: queue one message for all of them, unless
+    /// notifications are off. Never fails, never waits.
+    pub fn copies(&self, change: &crate::copies::Change) {
+        let settings = self.store.config().settings.clone();
+        if settings.notify_on == "never" {
+            return;
+        }
+        let Some(target) = Target::of(&self.store) else {
+            return;
+        };
+        let text = named(&settings.instance_name, copies_text(change, &settings.notify_language));
+        let Some(queue) = lock(&self.queue).clone() else {
+            return;
+        };
+        if queue.try_send((target, text, change.behind)).is_err() {
+            self.logs
+                .add(SOURCE_ALERTS, "Too many notifications waiting: one was dropped");
+        }
+    }
+
     /// The backups a disk's plug started ended: ok of them went well, failed did not; whether
     /// the system unmounted it after. Queued unless notifications are off, whatever they are
     /// on (someone waits to unplug it), urgent when one failed. Never fails, never waits.
@@ -585,8 +627,8 @@ impl Notifier {
     }
 
     /// Snapshots of a repository wait to be deleted (delayed deletions): how many, and when.
-    /// Queued unless notifications are off, whatever they are on (someone may want to keep
-    /// them). Never fails, never waits.
+    /// Queued unless notifications are off, whatever they are on, always urgent (someone may want to keep
+    /// them, and may not have asked for it). Never fails, never waits.
     pub fn deletions(&self, repo: &str, count: usize, due: i64) {
         let settings = self.store.config().settings.clone();
         if settings.notify_on == "never" {
@@ -604,14 +646,14 @@ impl Notifier {
         let Some(queue) = lock(&self.queue).clone() else {
             return;
         };
-        if queue.try_send((target, text, false)).is_err() {
+        if queue.try_send((target, text, true)).is_err() {
             self.logs
                 .add(SOURCE_ALERTS, "Too many notifications waiting: one was dropped");
         }
     }
 
     /// Someone asked for an approval (four eyes): who, what (method and path) and why.
-    /// Queued unless notifications are off, whatever they are on (an admin must act).
+    /// Queued unless notifications are off, whatever they are on, always urgent (an admin must act).
     /// Never fails, never waits.
     pub fn approval(&self, who: &str, what: &str, reason: &str) {
         let settings = self.store.config().settings.clone();
@@ -638,7 +680,7 @@ impl Notifier {
         let Some(queue) = lock(&self.queue).clone() else {
             return;
         };
-        if queue.try_send((target, text, false)).is_err() {
+        if queue.try_send((target, text, true)).is_err() {
             self.logs
                 .add(SOURCE_ALERTS, "Too many notifications waiting: one was dropped");
         }
@@ -763,6 +805,8 @@ mod tests {
     fn one_is_told_as_one() {
         let table = texts("en");
         for key in [
+            "copies_back",
+            "copies_behind",
             "deletions_waiting",
             "disk_done",
             "disk_done_mounted",
@@ -780,6 +824,84 @@ mod tests {
             assert_eq!(counted(&table, &key, 0), two, "{key}");
         }
         assert_eq!(counted(&table, "notify.none", 1), "notify.none");
+    }
+
+    /// The copies on one storage are told together, by the names of their plans.
+    #[test]
+    fn copies_that_are_behind() {
+        let change = |plans: &[&str], behind: bool, days: i64| crate::copies::Change {
+            storage: "USB disk".into(),
+            plans: plans.iter().map(ToString::to_string).collect(),
+            behind,
+            days,
+        };
+        for (plans, behind, text) in [
+            (
+                &["Docs"][..],
+                true,
+                "QuickRest: the copy of Docs on USB disk is behind: it lacks the backups of the last 36 days.",
+            ),
+            (
+                &["Docs", "Mail"],
+                true,
+                "QuickRest: the copies of Docs, Mail on USB disk are behind: they lack the backups of the last 36 days.",
+            ),
+            (
+                &["Docs"],
+                false,
+                "QuickRest: the copy of Docs on USB disk is up to date again.",
+            ),
+            (
+                &["Docs", "Mail"],
+                false,
+                "QuickRest: the copies of Docs, Mail on USB disk are up to date again.",
+            ),
+        ] {
+            assert_eq!(copies_text(&change(plans, behind, 36), "en"), text);
+        }
+        let text = copies_text(&change(&["Docs"], true, 1), "en");
+        assert!(text.ends_with("it lacks the backups of the last 1 day."), "{text}");
+    }
+
+    /// What is wrong is urgent and what is well again is not: the services mark the two in another way.
+    #[tokio::test]
+    async fn wrong_is_urgent_and_well_again_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(store_in(dir.path()));
+        let somewhere = json!({"notify_format": "json", "notify_url": "https://notify.invalid/hook"});
+        store.save_settings(&somewhere).await.unwrap();
+        let (sender, mut queued) = mpsc::channel::<Message>(QUEUE_SIZE);
+        let notifier = Notifier {
+            store,
+            logs: LogBuffer::new(10, false),
+            queue: Mutex::new(Some(sender)),
+            task: Mutex::new(None),
+        };
+        for wrong in [true, false] {
+            notifier.copies(&crate::copies::Change {
+                storage: "USB disk".into(),
+                plans: vec!["Docs".into()],
+                behind: wrong,
+                days: 36,
+            });
+            let (_, text, urgent) = queued.try_recv().unwrap();
+            assert_eq!((urgent, text.contains(" is behind: ")), (wrong, wrong), "{text}");
+            let change = crate::rpo::Change {
+                plan: "main".into(),
+                breached: wrong,
+                age: 30.0 * 3600.0,
+            };
+            notifier.objective("Docs", 24, &change);
+            let (_, text, urgent) = queued.try_recv().unwrap();
+            assert_eq!((urgent, text.contains(" is back within ")), (wrong, !wrong), "{text}");
+        }
+        // Somebody has to act before a time, or for another to go on.
+        notifier.deletions("Docs", 2, 0);
+        notifier.approval("ann", "DELETE /api/v1/plans/x", "");
+        for words in [" will be deleted after ", " asks for an approval"] {
+            let (_, text, urgent) = queued.try_recv().unwrap();
+            assert!(urgent && text.contains(words), "{text}");
+        }
     }
 
     #[tokio::test]
@@ -809,6 +931,7 @@ mod tests {
         for (state, words, wanted) in [
             ("damaged", "a check or a restore test found errors in its backups", true),
             ("unproven", "its last check or restore test could not be made", false),
+            ("behind", "a copy of it is behind", false),
         ] {
             let board = json!({"backups": 7, "success_rate": 1.0, "plans": [{"id": "a", "state": state}]});
             let (text, urgent) = summary_text(&board, &names, "en");
@@ -1048,6 +1171,13 @@ mod tests {
             age: 30.0 * 3600.0,
         };
         notifier.objective("Main", 24, &breach);
+        let copies = crate::copies::Change {
+            storage: "Far".into(),
+            plans: vec!["Main".into()],
+            behind: true,
+            days: 36,
+        };
+        notifier.copies(&copies);
         notifier.deletions("Main", 2, 0);
         // An address on a public name that resolves nowhere: the send fails, and is logged.
         store
@@ -1058,6 +1188,7 @@ mod tests {
         let off = json!({"notify_format": "json", "notify_on": "never"});
         store.save_settings(&off).await.unwrap();
         notifier.summary(Arc::clone(&engine.history)).await;
+        notifier.copies(&copies);
         store.save_settings(&json!({"notify_format": "json"})).await.unwrap();
         notifier.done(&failed);
         let key = engine
@@ -1080,6 +1211,7 @@ mod tests {
         notifier.done(&file);
         notifier.summary(Arc::clone(&engine.history)).await;
         notifier.objective("Main", 24, &breach);
+        notifier.copies(&copies);
         notifier.deletions("Main", 2, 0);
         assert_eq!(notifier.name_of(&failed), "Main");
         assert_eq!(notifier.name_of(&file), "/srv (Main)");
@@ -1091,8 +1223,8 @@ mod tests {
             .filter(|l| l.source == SOURCE_ALERTS)
             .map(|l| l.text)
             .collect();
-        assert_eq!(lines.len(), 8, "{lines:?}");
-        assert!(lines.pop().is_some_and(|l| l.contains("lost with this stop: 6")), "{lines:?}");
+        assert_eq!(lines.len(), 9, "{lines:?}");
+        assert!(lines.pop().is_some_and(|l| l.contains("lost with this stop: 7")), "{lines:?}");
         assert_eq!(lines.iter().filter(|l| l.starts_with("Summary")).count(), 1, "{lines:?}");
         assert!(
             lines
@@ -1102,6 +1234,7 @@ mod tests {
         // Stopped: nothing more is queued.
         notifier.done(&failed);
         notifier.objective("Main", 24, &breach);
+        notifier.copies(&copies);
         store.save_settings(&json!({"notify_on": "never"})).await.unwrap();
         notifier.objective("Main", 24, &breach);
         notifier.deletions("Main", 2, 0);

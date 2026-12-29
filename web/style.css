@@ -1460,6 +1460,7 @@ dl.facts dd {
 .badge.warn,
 .state.warn,
 .state.warned,
+.state.behind,
 .state.unproven,
 .state.late {
   color: var(--warn-text);

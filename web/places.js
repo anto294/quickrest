@@ -333,3 +333,54 @@ function roomBar(room, name) {
   const { bar, tone } = usedBar(room.total, room.free, name);
   return el("span", { class: "storage-room" }, bar, el("small", { class: tone === "ok" ? "muted" : tone === "warn" ? "warning" : "bad", text: t("system.disk_free", { free: bytes(room.free), total: bytes(room.total) }) }));
 }
+
+// ---------------------------
+//   How far behind the copies are
+// ---------------------------
+
+// The limits offered, in days, each with its words: a week is one and a day, a month is one and some days,
+// for a disk that comes on the first Sunday of each month never to be late.
+const COPY_LIMITS = [[8, "week"], [16, "two_weeks"], [35, "month"], [95, "three_months"], [0, "never"]];
+
+// After how long a copy is behind, in words.
+function copyDaysText(days) {
+  const known = COPY_LIMITS.find(([limit]) => limit === days);
+  return known ? t(`plan.copy_days_${known[1]}`) : t("plan.copy_days_after", { count: days });
+}
+
+// The choice of it for a draft, with a number of days that somebody else wrote among the others.
+function copyDaysField(draft) {
+  const limits = COPY_LIMITS.map(([limit]) => limit);
+  const all = limits.includes(draft.copy_days) ? limits : [draft.copy_days, ...limits];
+  const choice = select(all.map((limit) => [limit, copyDaysText(limit)]), draft.copy_days, { onchange: (e) => (draft.copy_days = Number(e.target.value)) });
+  return named("copy_days", field(t("plan.copy_days"), choice, t("plan.copy_days_help")));
+}
+
+// What the status says of a copy by its repository: { has, lacks, behind }.
+function copyNow(repo) {
+  return (statusPlan(repo.plan).copies || []).find((copy) => copy.repo === repo.id) || {};
+}
+
+// The copies of a plan that are behind: [repository, what is known of it].
+function copiesBehind(plan) {
+  return STATE.config.repos.filter((repo) => repo.plan === plan && repo.id !== plan).map((repo) => [repo, copyNow(repo)]).filter(([, copy]) => copy.behind);
+}
+
+// The name of the storage that a copy is on.
+function copyName(repo) {
+  return (storageOf(repo.storage) || {}).name || repo.storage;
+}
+
+// Up to when a copy has the backups, in a few words.
+function copyReach(copy) {
+  if (!copy.has) return t("copy.nothing");
+  return t(copy.lacks ? "copy.up_to" : "copy.up_to_date", { time: when(copy.has) });
+}
+
+// A copy that is behind, in words, and what to do when its disk is away.
+function copyBehindText(repo, copy) {
+  const storage = storageOf(repo.storage) || {};
+  const disk = ((STATE.status || {}).disks || {})[storage.id];
+  const known = copy.has ? t("copy.behind", { name: copyName(repo), time: when(copy.has) }) : t("copy.behind_none", { name: copyName(repo), time: when(copy.lacks) });
+  return disk && !disk.present ? `${known} ${t(storage.on_plug ? "copy.plug_in_starts" : "copy.plug_in")}` : known;
+}
