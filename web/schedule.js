@@ -237,8 +237,9 @@ function othersHours(draft) {
 //   The picker itself
 // ---------------------------
 
-// A schedule picker for an expression; allowOff offers "off". The node's value() gives the expression. onruns is told
-// the next runs after each change, none when there is no schedule.
+// A schedule picker for an expression; allowOff offers "off". The node's value() gives the expression. onchange is told
+// what somebody chooses: not the expression that there was, though it is written another way here ("@weekly"). onruns is
+// told the next runs, none when there is no schedule.
 function schedulePicker(expression, allowOff = true, onchange = null, onruns = null) {
   let state = parseSchedule(expression);
   if (state.mode === "off" && !allowOff) state = { mode: "daily", hours: [3], minute: 0 };
@@ -256,7 +257,7 @@ function schedulePicker(expression, allowOff = true, onchange = null, onruns = n
   const words = el("p", { class: "schedule-words" });
   const runs = el("ul", { class: "schedule-runs" });
   let timer = 0;
-  const changed = () => {
+  const show = () => {
     const cron = scheduleCron(state);
     words.textContent = describeSchedule(cron);
     clearTimeout(timer);
@@ -264,7 +265,10 @@ function schedulePicker(expression, allowOff = true, onchange = null, onruns = n
       const next = await nextRuns(cron, runs);
       if (next && onruns) onruns(next);
     }, 250);
-    if (onchange) onchange(cron);
+  };
+  const changed = () => {
+    show();
+    if (onchange) onchange(scheduleCron(state));
   };
   const draw = () => {
     clear(body);
@@ -396,7 +400,7 @@ function schedulePicker(expression, allowOff = true, onchange = null, onruns = n
   }));
   box.append(modes, body, el("div", { class: "schedule-preview" }, words, runs, zoneNote()));
   draw();
-  changed();
+  show();
   box.value = () => scheduleCron(state);
   return box;
 }

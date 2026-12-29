@@ -3520,6 +3520,33 @@ test("an answer that comes once a plan's editor is closed does not touch the nex
   await expect(panel).not.toHaveAttribute("data-dirty");
 });
 
+test("a schedule that is written another way is not changed by looking at it", async ({ page }) => {
+  // As the terminal, a file of configuration as code or the API may have written them.
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+    Object.assign(config.plans[0], { schedule: "@daily", verify_schedule: "@weekly", prune_schedule: "0 4 * * SUN" });
+  });
+  await logIn(page);
+  await openPlan(page);
+  const panel = page.locator("#panel");
+  const edit = page.getByRole("button", { name: "Edit", exact: true }).first();
+  await edit.click();
+  await openPart(panel, "When");
+  await expect(panel.locator(".schedule-words").first()).toHaveText("Every day at 12:00 AM");
+  await page.waitForTimeout(500);
+  await expect(panel).not.toHaveAttribute("data-dirty");
+  await expect(panel.locator(".changes-link")).toBeHidden();
+  await panel.getByRole("button", { name: "Close" }).click();
+  await expect(panel).toBeHidden();
+  // What somebody chooses is a change.
+  await edit.click();
+  await openPart(panel, "When");
+  await panel.getByRole("radio", { name: "Every week" }).click();
+  await expect(panel).toHaveAttribute("data-dirty", "1");
+  await panel.getByRole("button", { name: "Close" }).click();
+  await page.getByRole("dialog", { name: "Discard the changes?" }).getByRole("button", { name: "Discard" }).click();
+});
+
 test("among many storages one is found by its name or its kind", async ({ page }) => {
   await answerWith(page, "/api/v1/config", (config) => {
     config.storages[0].name = "Attic";
