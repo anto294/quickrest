@@ -2776,6 +2776,7 @@ test("the folders chosen are counted once, and each click on what is left out sa
   await expect(chip("Caches")).toHaveText("Caches6 GiB");
   await expect(chip("Downloaded packages")).toHaveText("Downloaded packages8 GiB");
   await expect(chip("Trash")).toHaveText("Trash");
+  await expect(chip("Snapshots of the disk")).toHaveAttribute("title", /^\*\*\/\.snapshots\n\*\*\/\.zfs\n/);
   // Each click only sums again: nothing more is asked.
   await chip("Caches").click();
   await expect(box.locator(".total")).toHaveText("A backup would take95 files, 24 GiB");
@@ -2787,7 +2788,7 @@ test("the folders chosen are counted once, and each click on what is left out sa
   await page.waitForTimeout(1500);
   expect(asked).toHaveLength(1);
   expect(asked[0]).toMatchObject({ paths: ["/srv/a", "/srv/b", "/srv/gone"], excludes: [] });
-  expect(Object.keys(asked[0].apart)).toEqual(["caches", "packages", "trash", "temporary", "desktop"]);
+  expect(Object.keys(asked[0].apart)).toEqual(["caches", "packages", "trash", "temporary", "desktop", "snapshots"]);
   expect(await overflows(page)).toEqual([]);
   // A pattern of one's own changes the question; one that takes others back wants all of them.
   await page.locator("summary", { hasText: "Filters" }).click();

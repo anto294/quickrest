@@ -1561,6 +1561,7 @@
   "plan.preset_caches": "Caches",
   "plan.preset_desktop": "Desktop system files",
   "plan.preset_packages": "Downloaded packages",
+  "plan.preset_snapshots": "Snapshots of the disk",
   "plan.preset_temporary": "Temporary files",
   "plan.preset_trash": "Trash",
   "plan.presets": "Often left out",

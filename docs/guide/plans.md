@@ -238,6 +238,7 @@ The chips:
 | Trash | `**/.local/share/Trash`, `**/.Trash-*`, `**/.Trashes`, `**/$RECYCLE.BIN`, `**/#recycle`, `**/.recycle` |
 | Temporary files | `**/*.tmp`, `**/*.temp`, `**/*.swp`, `**/*~` |
 | Desktop system files | `**/.DS_Store`, `**/Thumbs.db`, `**/desktop.ini` |
+| Snapshots of the disk | `**/.snapshots`, `**/.zfs`, `**/.snapshot`, `**/#snapshot`, `**/timeshift/snapshots`, `**/timeshift-btrfs/snapshots`: those that Snapper, ZFS, Timeshift or a NAS keep beside the files, whole copies of them |
 
 ### Dry run: how much it is
 
@@ -336,8 +337,8 @@ Look at the count before you save it:
   their compose files: leave them out by that path (`/source/var/lib/docker/overlay2` in a container), and keep
   the [volumes](#containers), where the data is;
 - the snapshots that the system keeps of its own disks, as those of Snapper in `/.snapshots` and
-  `/home/.snapshots`, or of Timeshift, are whole copies of it, each read from the first file to the last: leave
-  them out (`**/.snapshots`).
+  `/home/.snapshots`, or of Timeshift, are whole copies of it, each read from the first file to the last:
+  **Snapshots of the disk**, under **Often left out**, [leaves them out](#filters).
 
 ## When
 

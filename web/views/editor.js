@@ -87,6 +87,7 @@ const EXCLUDE_PRESETS = [
   ["trash", ["**/.local/share/Trash", "**/.Trash-*", "**/.Trashes", "**/$RECYCLE.BIN", "**/#recycle", "**/.recycle"]],
   ["temporary", ["**/*.tmp", "**/*.temp", "**/*.swp", "**/*~"]],
   ["desktop", ["**/.DS_Store", "**/Thumbs.db", "**/desktop.ini"]],
+  ["snapshots", ["**/.snapshots", "**/.zfs", "**/.snapshot", "**/#snapshot", "**/timeshift/snapshots", "**/timeshift-btrfs/snapshots"]],
 ];
 
 // A new plan's document for a repository that is already there (what the import page
