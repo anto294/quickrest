@@ -346,8 +346,8 @@ the disk (a replica), or two disks are swapped each week, each a storage of its 
    permissions nor links).
 2. Pick the disk in the page and the folder it is mounted at (under `REPO_ROOTS`).
 3. Add the line the page gives to `/etc/fstab` and start its automount: the system then
-   mounts the disk when QuickRest writes there and unmounts it a minute after, with
-   `nosuid,nodev,noexec`. QuickRest never mounts anything itself.
+   mounts the disk when QuickRest writes there and unmounts it soon after (once nothing has read it
+   for twenty seconds), with `nosuid,nodev,noexec`. QuickRest never mounts anything itself.
    Until the disk is mounted at that folder, QuickRest writes nothing there (the folder
    would be a plain one of the system disk): tests and backups fail, saying the disk is
    plugged in but not mounted.
@@ -382,6 +382,7 @@ A storage's **grade** is a judgement of the backend for restic repositories (con
 | Kind | When | With | What |
 |---|---|---|---|
 | Local folder (`local`) | 2026-12-27 | ext4 | in full |
+| USB disk (`local` with `disk_uuid`) | 2026-12-29 | a stick with FAT, on a machine with GNOME; ext4, FAT and exFAT on a stick made up by the kernel | set up with the line of the page; the copy of a plan, the disk unmounted by the system, unplugged, waited for and put in again; a restore and a check from it; pulled out in the middle of a copy and put in again (the made-up one) |
 | restic REST server (`rest`) | 2026-12-27 | rest-server 0.15, with a login; over https, with an authority of its own; append-only | in full; append-only, what deletes is refused, the rest goes well |
 | SSH/SFTP (`sftp`) | 2026-12-27 | OpenSSH | in full |
 | SMB / CIFS (`smb`) | 2026-12-27 | Samba 4.22 | in full |

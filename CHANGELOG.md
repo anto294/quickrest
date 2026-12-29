@@ -12,6 +12,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - The details of a backup said **Success** beside a copy that had not been made, for its disk was not plugged in. They say that it waits for its disk.
 - The notices that snapshots are about to be deleted, and that somebody asks for an approval, were sent as if they were of no hurry: with a green tick on ntfy, without a sound on Telegram, with the level `ok` to a webhook. They are urgent, as the guide has always said.
+- **On a machine with GNOME, at its login screen too, a USB disk was never unmounted after its backups**, and the notification said each time that it was still mounted. GNOME looks at the disks of `/etc/fstab` every minute, and the line that the page gives waited for a minute without anybody looking. It waits for twenty seconds, and the disk can be unplugged sooner on any other machine too. A line that is there already stays as it is: [how to change it](docs/admin/troubleshooting.md#backups-and-other-operations).
 
 ## [0.3.14] - 2026-12-28
 
