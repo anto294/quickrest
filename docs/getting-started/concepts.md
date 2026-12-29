@@ -126,6 +126,7 @@ moves after them ([who waits for whom](../guide/schedules-and-retention.md#how-r
 | Failing | The last backup failed |
 | Errors found | The last check found errors in the repository, or a restore test could not read the files back: [what to do](../admin/troubleshooting.md#a-damaged-repository) |
 | Not proven | The last check, or the last restore test, could not be made: whether the backups can be read is not known |
+| Copy behind | The backups are made, and one of the copies has lacked them [for long](../guide/plans.md#copies-3-2-1), as one on a disk that nobody brings |
 | Never run | No backup yet |
 | Manual | No schedule: runs only when started |
 | Paused | The schedule is off; the plan keeps everything |

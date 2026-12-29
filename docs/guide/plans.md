@@ -443,7 +443,18 @@ Over the copies, three marks fill as you choose:
 A NAS in the same room is off this machine, and a fire takes both: the best last copy is in another
 place.
 
-A copy to a USB disk that is away waits for the next time the disk is plugged in.
+A copy to a USB disk that is away waits for the next time the disk is plugged in, and the backups are a success
+all the same. So that nobody finds out too late, the plan's page says of each copy up to when it has the backups,
+and **Tell me when a copy is behind**, under the copies, sets after how long you are told: a week, two weeks, a
+month (as it is unless changed), three months, or never. What counts is since when the copy has lacked something,
+whatever the reason: a disk that is away, or a storage that does not answer. Then:
+
+- the plan is **Copy behind**, on the dashboard and in the list of the plans, and `quickrest status` names the copy;
+- one notification goes out for all the copies on that storage, and one when they are all up to date again.
+
+A week is eight days and a month thirty-five, for a disk that comes on the first Sunday of each month never to be
+late. Any other number of days is written from the terminal, `quickrest change-plan PLAN copy_days=20`, or in the
+[configuration as code](../admin/config-as-code.md).
 
 ## The plan's page
 

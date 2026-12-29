@@ -665,6 +665,32 @@ impl History {
         rows.collect()
     }
 
+    /// When the last backup of a plan began that was copied to a repository, and the first one since that was not, for
+    /// its disk was away or the copy failed: each None when there is none. Those that say nothing of that copy, as one
+    /// that left it to another, do not count.
+    pub fn last_copied(&self, plan: &str, repo: &str) -> rusqlite::Result<(Option<f64>, Option<f64>)> {
+        let db = self.db();
+        let mut statement = db.prepare(
+            "SELECT COALESCE(started, queued), summary FROM operations WHERE kind = 'backup' AND plan = ?1
+             AND instr(COALESCE(summary, ''), '\"replicas\"') > 0 ORDER BY id DESC",
+        )?;
+        let mut rows = statement.query(params![plan])?;
+        let mut lacks = None;
+        while let Some(row) = rows.next()? {
+            let (began, summary): (f64, String) = (row.get(0)?, row.get(1)?);
+            let summary: Value = serde_json::from_str(&summary).unwrap_or_default();
+            let copies = summary["replicas"].as_array();
+            let Some(copy) = copies.into_iter().flatten().find(|copy| copy["repo"] == repo) else {
+                continue;
+            };
+            if copy["ok"] == true && copy["waiting"].is_null() {
+                return Ok((Some(began), lacks));
+            }
+            lacks = Some(began);
+        }
+        Ok((None, lacks))
+    }
+
     /// The newest good backup of a plan (GOOD).
     pub fn last_good(&self, kind: &str, plan: &str) -> rusqlite::Result<Option<Record>> {
         let sql =
@@ -685,6 +711,13 @@ impl History {
             "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
         )?;
+        Ok(())
+    }
+
+    /// Set a meta value that is not there: one that is stays as it is.
+    pub fn add_meta(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+        self.db()
+            .execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?1, ?2)", params![key, value])?;
         Ok(())
     }
 

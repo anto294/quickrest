@@ -33,6 +33,7 @@ function newPlanDocument(on = "") {
     fs_snapshot: false,
     database: { kind: "" },
     rpo_hours: 0,
+    copy_days: 35,
     exclude_larger_than: "",
     tags: [],
     schedule: "0 3 * * *",

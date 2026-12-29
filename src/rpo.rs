@@ -152,15 +152,20 @@ pub fn report(
             last_verify = later(last_verify, ended(VERIFY)?);
             last_check = later(last_check, ended(CHECK)?);
         }
+        let told = crate::copies::told(history, plan, now)?;
         let copies: Vec<Value> = config
             .repos
             .iter()
             .filter(|r| r.plan == plan.id)
             .map(|repo| {
                 let storage = config.storage(&repo.storage);
+                let known = told.iter().find(|copy| copy["repo"] == repo.id.as_str());
                 json!({
                     "repo": repo.id,
                     "main": repo.id == plan.id,
+                    // Of a copy alone: the newest snapshot that it has, and whether it is behind.
+                    "has": known.map(|copy| &copy["has"]),
+                    "behind": known.map(|copy| &copy["behind"]),
                     "storage": storage.map_or(repo.storage.as_str(), |s| s.name.as_str()),
                     "kind": storage.map_or("", |s| s.kind.as_str()),
                     "rclone_type": storage.map_or("", |s| s.rclone_type.as_str()),

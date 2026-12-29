@@ -4969,6 +4969,23 @@ async fn disk_plugged_in_when_needed() {
     let op = parsed(&call(socket, "GET", &format!("/api/v1/operations/{op}"), &[], "").await.2);
     assert_eq!(op["status"], SUCCESS, "{op}");
     assert_eq!(op["summary"]["replicas"][0]["waiting"], "disk_absent");
+    // A success all the same: that the copy lacks it is told beside.
+    let copy_now = async || {
+        let status = parsed(&call(socket, "GET", "/api/v1/status", &[], "").await.2);
+        let plan = status["plans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|plan| plan["id"] == json!(mail))
+            .unwrap()
+            .clone();
+        plan["copies"][0].clone()
+    };
+    let copy = copy_now().await;
+    let made = op["started"].as_f64().unwrap();
+    let lacks = copy["lacks"].as_f64().unwrap();
+    assert!((made - 1.0..made + 60.0).contains(&lacks), "{copy} of {made}");
+    assert_eq!((&copy["has"], &copy["behind"]), (&Value::Null, &json!(false)));
     let listed = parsed(&call(socket, "GET", "/api/v1/disks", &[], "").await.2);
     assert_eq!(listed["disks"], Value::Null);
     for uri in [
@@ -5030,6 +5047,52 @@ async fn disk_plugged_in_when_needed() {
         .collect();
     assert_eq!(plugged.len(), 2, "{ops}");
     assert!(plugged.iter().all(|(_, status)| status == SUCCESS), "{ops}");
+    // It has everything now; and nobody was told, for it was never away for so long.
+    let copy = copy_now().await;
+    assert!(copy["has"].as_f64().unwrap() > lacks, "{copy} after {lacks}");
+    assert_eq!((&copy["lacks"], &copy["behind"]), (&Value::Null, &json!(false)), "{copy}");
+    // Away for a month and more: the plan, the report and the metrics say it, each backup being a success.
+    let id = copy["repo"].as_str().unwrap();
+    let month = json!({"has": 1_000_000_000_i64, "lacks": 2_000_000_000_i64});
+    core.parts
+        .history
+        .set_meta(&format!("copy:{id}"), &month.to_string())
+        .unwrap();
+    assert_eq!(copy_now().await["behind"], true);
+    let board = parsed(&call(socket, "GET", "/api/v1/dashboard", &[], "").await.2);
+    let state = |plan: &str| {
+        board["plans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|one| one["id"] == plan)
+            .unwrap()["state"]
+            .clone()
+    };
+    assert_eq!((state(&mail), state(&docs)), (json!("behind"), json!("manual")), "{board}");
+    let report = parsed(&call(socket, "GET", "/api/v1/report", &[], "").await.2);
+    let of_mail = report["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|one| one["id"] == json!(mail))
+        .unwrap();
+    let told: Vec<(Value, Value)> = of_mail["copies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| (one["main"].clone(), one["behind"].clone()))
+        .collect();
+    assert_eq!(told, [(json!(true), Value::Null), (json!(false), json!(true))]);
+    let metrics = String::from_utf8(call(socket, "GET", "/metrics", &[], "").await.2).unwrap();
+    let labels = format!("{{plan=\"Mail\",repo=\"Mail → Usb\",id=\"{id}\"}}");
+    for line in [
+        format!("quickrest_copy_behind{labels} 1\n"),
+        format!("quickrest_copy_newest_timestamp_seconds{labels} 1\n"),
+    ] {
+        assert!(metrics.contains(&line), "{line} in {metrics}");
+    }
+    core.parts.history.set_meta(&format!("copy:{id}"), "{}").unwrap();
     // The end of the plug: flushed, not mounted (so it can be unplugged), in the status.
     std::fs::write(&paths.mountinfo, "").unwrap();
     // Up to 30 s: the flush (syncfs) waits for the whole filesystem, slow on a busy runner.

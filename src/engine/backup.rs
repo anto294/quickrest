@@ -921,7 +921,10 @@ impl Engine {
                     } else {
                         vec!["copy".to_string(), format!("--tag={}", plan.tag())]
                     };
+                    // Those that there are now: one that is made while these are copied may not be among them.
+                    let upto = self.made_last(plan).await;
                     self.restic(op, &replica_target, &args, None, Some(&source)).await?;
+                    self.remember_copied(plan, &replica.id, upto).await;
                 }
                 if forget && self.keeps_all(&replica).is_none() && !self.retention_left(op, &plan.id) {
                     let _alone = self.exclusive(op, &replica.id).await?;

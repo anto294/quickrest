@@ -52,6 +52,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `containers/` | The containers of this machine, asked of Docker and Podman over their sockets: what each keeps, the databases they run, and what no plan backs up of those a plan was made for; a program run in one, for the dumps (`daemon.rs`) |
 | `fssnap.rs` | Backups from snapshots of the filesystem (ZFS, btrfs), bound over the folders in restic's own mount namespace |
 | `appendonly.rs` | Whether a REST server refuses deletions (append-only), asked without deleting anything |
+| `copies.rs` | How far behind each copy of a plan is: what it has, since when it lacks something, and when somebody is told |
 | `rpo.rs` | Recovery point objectives: how a plan kept its objective over a period (the compliance report), and its changes, watched and notified |
 | `sealing.rs` | Secrets at rest: secrets.json and the copies of the state sealed with a data key, wrapped by the key of SECRETS_KEY (systemd credential, file, Vault); settled at the start |
 | `disks.rs` | Disks plugged in when needed: the disks read from sysfs and udev's database, the line of /etc/fstab, whether a storage's disk is there, and the watch that backs up on a plug and says when to unplug |

@@ -849,7 +849,11 @@ async fn get_status(State(app): State<App>) -> Response {
                     .and_then(|v| serde_json::from_str::<Value>(&v).ok());
                 let doubts = dashboard::doubts_told(&config, &history, &plan.id).unwrap_or_else(|_| json!([]));
                 let lacks = crate::engine::lacks(&history, &plan.id);
-                json!({"id": plan.id, "last": last, "last_good": good, "next": next, "verified": verified, "doubts": doubts, "lacks": lacks})
+                let copies = crate::copies::told(&history, plan, now).unwrap_or_default();
+                json!({
+                    "id": plan.id, "last": last, "last_good": good, "next": next, "verified": verified, "doubts": doubts,
+                    "lacks": lacks, "copies": copies,
+                })
             })
             .collect::<Vec<_>>();
         let kit = recovery::state(&store.config(), &store.vault(), &host);

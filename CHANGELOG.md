@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- **A copy that is left behind is told.** A copy on a USB disk that is away waits for it, and each backup is a success all the same: nothing said that the disk had not been brought for a year, and that the copy had the files of a year before. Now the plan's page says of each copy up to when it has the backups. When one has lacked them for a month, or as long as the plan says (**Tell me when a copy is behind**, `copy_days`), the plan is **Copy behind** on the dashboard and in `quickrest status`, and one notification goes out for all the copies on that disk. It is so for every copy, also in a cloud. The report, the API and the metrics have it too. See [Copies](docs/guide/plans.md#copies-3-2-1).
+
 ### Fixed
 
 - The details of a backup said **Success** beside a copy that had not been made, for its disk was not plugged in. They say that it waits for its disk.

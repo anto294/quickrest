@@ -436,8 +436,8 @@ const TESTED_RECENTLY_DAYS = 8;
 
 // The status of everything in one band: red when errors were found in the backups of a plan, or one is
 // failing; amber when one is late, has no backup yet, has a check or a restore test that could not be
-// made, ended its last backup with a warning or is paused, or when the state of the plans could not be
-// read; green only when every plan backs up on time, with nothing to say. With the facts that back it
+// made or a copy that is behind, ended its last backup with a warning or is paused, or when the state of
+// the plans could not be read; green only when every plan backs up on time, with nothing to say. With the facts that back it
 // and three figures.
 function statusHero(board) {
   const plans = STATE.config.plans;
@@ -445,7 +445,7 @@ function statusHero(board) {
   const count = (state) => states.filter((s) => s === state).length;
   const unknown = plans.length > 0 && states.length < plans.length;
   // Which plans the title is about: of the worst state there is.
-  const state = ["damaged", "failing", "late", "never", "unproven", "warned", "off"].find(count);
+  const state = ["damaged", "failing", "late", "never", "unproven", "behind", "warned", "off"].find(count);
   const why = { failing: "bad", late: "warn" }[state] || state || (unknown ? "unknown" : "ok");
   const level = ["damaged", "failing"].includes(state) ? "bad" : why === "ok" ? "ok" : "warn";
   const statusPlans = (STATE.status && STATE.status.plans) || [];
@@ -454,7 +454,7 @@ function statusHero(board) {
   const tested = statusPlans.filter((p) => p.verified && p.verified.time >= since && !restoreFailed(p)).length;
   const next = Math.min(...statusPlans.map((p) => p.next || Infinity));
   const line = [
-    t("dashboard.hero_plans", { ok: ["ok", "manual", "warned", "unproven", "damaged"].reduce((sum, one) => sum + count(one), 0), count: plans.length }),
+    t("dashboard.hero_plans", { ok: ["ok", "manual", "warned", "behind", "unproven", "damaged"].reduce((sum, one) => sum + count(one), 0), count: plans.length }),
     lastEnded ? t("dashboard.hero_last", { time: relative(lastEnded) }) : t("dashboard.hero_no_backup"),
     t("dashboard.hero_tested", { tested, count: plans.length, days: TESTED_RECENTLY_DAYS }),
   ].join(" · ");
@@ -485,13 +485,15 @@ function restoreFailed(info) {
 const HERO_PLANS = 3;
 
 // Why a plan in state (one of PLAN_STATES) is named under the status: its last error or warning, the
-// check or the restore test that failed, when it last backed up, or nothing more to say.
+// check or the restore test that failed, the copies that are behind, when it last backed up, or nothing
+// more to say.
 function heroReason(id, state) {
   const info = statusPlan(id);
   const look = (info.doubts || [])[0];
   if (["damaged", "unproven"].includes(state) && look) {
     return `${t(`kind.${look.kind}`)}: ${look.error_code ? t(`error.${look.error_code}`) : t("status.failed")} · ${relative(look.ended)}`;
   }
+  if (state === "behind") return copiesBehind(id).map(([repo, copy]) => `${copyName(repo)}: ${copyReach(copy)}`).join(" · ");
   if (["failing", "warned"].includes(state) && info.last) {
     const error = info.last.error_code ? t(`error.${info.last.error_code}`) : t(`status.${info.last.status}`);
     return `${error} · ${relative(info.last.ended)}`;

@@ -611,6 +611,7 @@ function wherePart(draft, ctx) {
       draft.replicas.push({ storage: other ? other.id : "", path: "", own_key: false });
       drawReplicas();
     }, "secondary small", "plus")));
+    if (draft.replicas.length) replicasBox.append(copyDaysField(draft));
     drawNotes();
   };
   const drawNotes = () => {
@@ -804,7 +805,7 @@ function planParts() {
 // The part a problem's field belongs to; "" for the name, which stands over all of them.
 function partOf(fieldName) {
   const top = fieldName.split(".")[0];
-  const map = { name: "", paths: "what", containers: "what", source: "what", source_path: "what", source_keep: "what", excludes: "what", iexcludes: "what", exclude_larger_than: "what", exclude_caches: "what", one_file_system: "what", fs_snapshot: "what", database: "what", db_password: "what", storage: "where", path: "where", own_key: "where", password: "where", compression: "where", replicas: "where", schedule: "when", start_delay: "when", rpo_hours: "when", retention: "retention", prune_schedule: "checks", prune_budget: "checks", check_schedule: "checks", check_subset: "checks", verify_schedule: "checks" };
+  const map = { name: "", paths: "what", containers: "what", source: "what", source_path: "what", source_keep: "what", excludes: "what", iexcludes: "what", exclude_larger_than: "what", exclude_caches: "what", one_file_system: "what", fs_snapshot: "what", database: "what", db_password: "what", storage: "where", path: "where", own_key: "where", password: "where", compression: "where", replicas: "where", copy_days: "where", schedule: "when", start_delay: "when", rpo_hours: "when", retention: "retention", prune_schedule: "checks", prune_budget: "checks", check_schedule: "checks", check_subset: "checks", verify_schedule: "checks" };
   return map[top] ?? "advanced";
 }
 

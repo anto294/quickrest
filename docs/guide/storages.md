@@ -357,9 +357,9 @@ Then, each time the disk is plugged in, the plans that write to it back up (with
 unplugged: after the backups, once the writes are flushed and the system unmounted it. While
 it is away, the scheduled runs of a plan that has its repository there are not queued, and the plan is
 late only by its recovery point objective, which says when it is time to bring the disk back. A copy
-there waits for the next plug, and the backups of its plan go on without it: they are on time, and
-nothing says that the disk has been away for long. The prunes, the checks and the restore tests that
-were due there meanwhile are made after the backups.
+there waits for the next plug, and the backups of its plan go on without it. Once the disk has been away for a
+month, or as long as the plan says, the copy is [behind](plans.md#copies-3-2-1), and a notification says so. The
+prunes, the checks and the restore tests that were due there meanwhile are made after the backups.
 
 In a container, QuickRest cannot see the disks: type the filesystem's UUID (`lsblk -f`), and
 have the host mount the disk at the folder given to the container (in Docker, with

@@ -126,7 +126,9 @@ function whereValue(plan) {
     storage && storage.disk_uuid ? factRow(t("disk.title"), diskState(storage)) : null,
     ...repos.filter((r) => r.id !== plan.id).map((r) => {
       const away = storageOf(r.storage);
-      return factRow(t("plan.replica"), dot(r.tested), " ", r.name.split(" → ").pop(), away && away.disk_uuid ? el("span", {}, " ", diskState(away)) : null);
+      const copy = copyNow(r);
+      return factRow(t("plan.replica"), dot(r.tested), " ", r.name.split(" → ").pop(), away && away.disk_uuid ? el("span", {}, " ", diskState(away)) : null,
+        copy.repo ? el("small", { class: `block ${copy.behind ? "warn-text" : "muted"}`, text: copyReach(copy) }) : null);
     }));
   return el("div", { class: "stack-tight" }, head, rows);
 }
@@ -548,7 +550,8 @@ function repositoriesPane(pane, plan) {
         el("div", { class: "plan-title" }, dot(repo.tested), el("strong", { text: repo.id === plan.id ? t("plan.main_repo") : t("plan.replica") }), repo.own_key ? el("span", { class: "badge muted", text: t("plan.own_key") }) : null,
           appendOnlyRepo(repo.id) ? el("span", { class: "badge info", title: t("storage.append_only_badge_help"), text: t("storage.append_only_badge") }) : null),
         el("p", { class: "mono small muted ellipsis", text: repo.url }),
-        stats ? el("p", { class: "small muted", text: t("plan.repo_size_is", { size: bytes(stats) }) }) : null),
+        stats ? el("p", { class: "small muted", text: t("plan.repo_size_is", { size: bytes(stats) }) }) : null,
+        copyNow(repo).repo ? el("p", { class: `small ${copyNow(repo).behind ? "warn-text" : "muted"}`, text: copyReach(copyNow(repo)) }) : null),
       el("div", { class: "repo-actions" },
         !can("run") ? null : button(t("action.test"), async () => {
           const answer = await api("POST", `/api/v1/repos/${repo.id}/test`);
@@ -732,6 +735,7 @@ async function planPage(view, id, tab) {
   }
   if (!plan.enabled) banners.append(banner("info", t("plan.paused_banner"), declaredPlan || !can("admin") ? null : button(t("action.resume"), () => setEnabled(plan, true), "secondary")));
   for (const problem of plan.problems || []) banners.append(banner("warning", problemText(problem)));
+  for (const [repo, copy] of copiesBehind(plan.id)) banners.append(banner("warning", copyBehindText(repo, copy)));
   for (const repo of STATE.config.repos.filter((r) => r.plan === plan.id && r.tested && NOT_MADE.includes(r.tested.code))) {
     const place = repo.id === plan.id ? plan : (plan.replicas || []).find((r) => r.id === repo.id) || {};
     const words = { name: repo.id === plan.id ? t("plan.main_repo") : t("plan.replica"), url: repo.url };
