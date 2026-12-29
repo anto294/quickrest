@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.14] - 2026-12-28
+
 ### Fixed
 
 - **`quickrest` typed alone in its container started a second QuickRest beside the first**, on the same configuration: so did `docker exec quickrest quickrest`, and any other start on a configuration folder that was in use. It said that the port was taken, which looked like a fault, and was a whole service all the same: it made every scheduled backup once more, began again a backup that was under way, and went by the plans as they were when it started. With a retention made longer since, it went on removing the snapshots that the new one keeps. And it stayed there after Ctrl+C. Now a second one never starts: it says that QuickRest is running already, and lists the commands. **If you have typed it, start the container again**: `docker restart quickrest`. It was so in every version. See [A second QuickRest](docs/admin/troubleshooting.md#a-second-quickrest).
@@ -738,7 +740,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.13...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.14...HEAD
+[0.3.14]: https://github.com/anto294/quickrest/compare/v0.3.13...v0.3.14
 [0.3.13]: https://github.com/anto294/quickrest/compare/v0.3.12...v0.3.13
 [0.3.12]: https://github.com/anto294/quickrest/compare/v0.3.11...v0.3.12
 [0.3.11]: https://github.com/anto294/quickrest/compare/v0.3.10...v0.3.11
