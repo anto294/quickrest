@@ -6,7 +6,7 @@ effect at the next restart (`systemctl restart quickrest`). The page shows what 
 environment sets and cannot change it.
 
 Values set here are **limits the page cannot widen**: a gateway taken over cannot change them
-either.
+either. A folder more is let in with [`quickrest allow`](cli.md#allow-a-folder), which writes it here.
 
 How a value is read:
 

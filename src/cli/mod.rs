@@ -8,6 +8,7 @@
 //! What a command prints goes through Console, which writes by escape whatever could act on the
 //! terminal: the names of files come from the backups, and who made a file chose its name.
 
+mod allow;
 mod fields;
 mod items;
 pub mod keyboard;
@@ -31,6 +32,7 @@ use hyper::body::Incoming;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use self::allow::Place;
 use self::fields::Kind;
 use self::person::Person;
 use self::show::Names;
@@ -290,6 +292,8 @@ pub struct Service {
     pub gateway: PathBuf,
     /// Who asks, for the audit log.
     pub who: String,
+    /// Where its settings are, and what starts it again.
+    pub place: Place,
 }
 
 // ---------------------------
@@ -302,6 +306,7 @@ impl Service {
             socket: config_dir(env).join(COMMAND_SOCKET),
             gateway: config_dir(env).join(WEB_DIR).join(COMMAND_SOCKET),
             who: who(env),
+            place: Place::here(),
         }
     }
 
@@ -754,6 +759,7 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
         "delete-token" => return people::delete_token(asked, service, console).await,
         "approvals" => return people::approvals(asked, service, console).await,
         "approve" | "deny" => return people::decide(asked, service, console).await,
+        "allow" => return allow::allow(asked, service, console).await,
         "folders" => return items::folders(asked, service, console).await,
         "repository" => return items::repository(asked, service, console).await,
         "check-update" => return settings::check_update(asked, service, console).await,

@@ -1784,9 +1784,9 @@ pub fn not_saved(data: &Value, names: &Names) -> String {
     for path in problems.iter().filter_map(|problem| problem["params"]["path"].as_str()) {
         let _ = write!(why, "\n  {}", clean(path));
     }
-    for (variable, roots, there) in [
-        ("BACKUP_ROOTS", "backup", any("path_outside_roots")),
-        ("REPO_ROOTS", "repo", why.contains("REPO_ROOTS")),
+    for (variable, roots, how, there) in [
+        ("BACKUP_ROOTS", "backup", "", any("path_outside_roots")),
+        ("REPO_ROOTS", "repo", " --storage", why.contains("REPO_ROOTS")),
     ] {
         if there {
             let open: Vec<String> = list(&names.config["roots"][roots]).iter().map(plain).collect();
@@ -1797,7 +1797,7 @@ pub fn not_saved(data: &Value, names: &Names) -> String {
             };
             let _ = write!(
                 why,
-                "\n{variable} is {open} (set in /etc/quickrest/env, or for the container)"
+                "\n{variable} is {open}. To let a folder in: quickrest allow{how} --restart FOLDER"
             );
         }
     }

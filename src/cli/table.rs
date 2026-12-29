@@ -163,6 +163,30 @@ pub const IN_PLACE: Choice = Choice {
     value: "",
     does: "put the files back where they were (inside RESTORE_INPLACE_ROOTS)",
 };
+/// --restore of allow.
+pub const RESTORES: Choice = Choice {
+    name: "restore",
+    value: "",
+    does: "for restores to make new folders in it (RESTORE_ROOTS)",
+};
+/// --in-place of allow.
+pub const OVER: Choice = Choice {
+    name: "in-place",
+    value: "",
+    does: "for restores to write over the files that are there (RESTORE_INPLACE_ROOTS)",
+};
+/// --storage of allow.
+pub const STORAGES: Choice = Choice {
+    name: "storage",
+    value: "",
+    does: "for a storage of this machine to be in it (REPO_ROOTS)",
+};
+/// --restart.
+pub const RESTART: Choice = Choice {
+    name: "restart",
+    value: "",
+    does: "start QuickRest again at once, for it to have the folder now; not in the middle of a restore",
+};
 /// --existing.
 pub const EXISTING: Choice = Choice {
     name: "existing",
@@ -696,6 +720,19 @@ pub const COMMANDS: &[Command] = &[
         choices: &[&YES, &JSON],
         does: "take a storage that no plan uses out of QuickRest; what is in it stays",
         more: "",
+    },
+    Command {
+        name: "allow",
+        group: "",
+        takes: "[FOLDER...]",
+        words: (0, 20),
+        choices: &[&RESTORES, &OVER, &STORAGES, &RESTART, &JSON],
+        does: "let QuickRest use one more folder of this machine; without one, those that it may use",
+        more: "Which folders it may read and write is root's to say, in /etc/quickrest/env, where the page cannot reach.\n\
+               This adds the folder to the right line of that file, and leaves the rest as it is: for plans to back it\n\
+               up, or for one of the options.\n\
+               \n\
+               \u{20} sudo quickrest allow --restart /mnt/photos",
     },
     Command {
         name: "folders",

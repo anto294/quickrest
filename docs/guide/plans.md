@@ -186,8 +186,8 @@ systemd there are the [hooks](databases-snapshots-hooks.md#hooks). Root forbids 
 - **The folders are said not to be on this machine.** Docker Desktop runs the containers in a virtual
   machine of its own, and their volumes are there: only the folders you give them are here.
 - **A volume may not be backed up.** Docker keeps them in `/var/lib/docker/volumes`, which the
-  packages leave out of `BACKUP_ROOTS`. The page gives the line for `/etc/quickrest/env`, which is
-  root's to write; then `sudo systemctl restart quickrest`.
+  packages leave out of `BACKUP_ROOTS`. The page gives the command that lets them in, which is root's:
+  `sudo quickrest allow --restart /var/lib/docker/volumes`.
 - **Podman's containers are not there.** Podman tells them on a socket that is closed unless it is
   opened: `sudo systemctl enable --now podman.socket`. It is root's alone.
 - **Those of a user are not there** (rootless Docker or Podman): only root's are asked. To have the

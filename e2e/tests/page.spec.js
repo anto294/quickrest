@@ -343,9 +343,15 @@ test("a notice keeps a long setting inside its box", async ({ page }) => {
   }
   await snapshot.getByRole("radio", { name: "Where they were" }).click();
   const notice = snapshot.locator(".banner");
+  await expect(notice).toContainText(`sudo quickrest allow --restart --in-place ${root}/data`);
+  expect(await overflows(page)).toEqual([]);
+  // One that was not installed with that file has a line for whatever gives it its environment.
+  kind = "other";
+  await page.evaluate(() => refresh());
+  await snapshot.getByRole("radio", { name: "A new folder" }).click();
+  await snapshot.getByRole("radio", { name: "Where they were" }).click();
   await expect(notice).toContainText(`RESTORE_INPLACE_ROOTS=${LONG_ROOT}`);
   await expect(notice).toContainText("/etc/quickrest/env");
-  expect(await overflows(page)).toEqual([]);
   // In a container the folders are read only as well, as its compose file has them.
   kind = "docker";
   await page.evaluate(() => refresh());
@@ -4125,7 +4131,7 @@ test("what is written while the page is still being drawn stays, when it was to 
   expect(again).toBe(1);
 });
 
-test("a folder that may not be backed up, or have backups in it, comes with the line that allows it", async ({ page }) => {
+test("a folder that may not be backed up, or have backups in it, comes with what allows it", async ({ page }) => {
   let kind = "package";
   await answerWith(page, "/api/v1/status", (status) => (status.update.kind = kind));
   await answerWith(page, "/api/v1/config", (config) => (config.roots = { ...config.roots, backup: ["/etc", "/srv"], repo: ["/srv/repos"] }));
@@ -4135,14 +4141,23 @@ test("a folder that may not be backed up, or have backups in it, comes with the 
     await page.goto("/#/plans/new");
     await page.getByLabel("What to back up").fill(folders);
   };
-  await inPlan("/srv/docs\n/mnt/photos/\n/etcetera");
-  await expect(line).toHaveText("BACKUP_ROOTS=/etc:/srv:/mnt/photos:/etcetera");
-  await expect(page.locator(".source-how")).toContainText("This server may not back up /mnt/photos, /etcetera.");
+  await inPlan("/srv/docs\n/mnt/photos/\n/etcetera\n/mnt/photos/old\n/mnt/a (b)");
+  await expect(line).toHaveText("sudo quickrest allow --restart /mnt/photos /etcetera '/mnt/a (b)'");
+  await expect(page.locator(".source-how")).toContainText("This server may not back up /mnt/photos, /etcetera, /mnt/photos/old, /mnt/a (b). To allow it, root runs this on the machine");
   expect(await overflows(page)).toEqual([]);
   expect(await faintWords(page, ".source-how")).toEqual([]);
   // All of the machine, that holds the others.
   await page.getByLabel("What to back up").fill("/");
+  await expect(line).toHaveText("sudo quickrest allow --restart /");
+  // Without a file that the command writes it is a line, with what there is.
+  kind = "other";
+  await page.evaluate(() => refresh());
+  await inPlan("/srv/docs\n/mnt/photos\n/etcetera");
+  await expect(line).toHaveText("BACKUP_ROOTS=/etc:/srv:/mnt/photos:/etcetera");
+  await page.getByLabel("What to back up").fill("/");
   await expect(line).toHaveText("BACKUP_ROOTS=/");
+  kind = "apt";
+  await page.evaluate(() => refresh());
   // Nothing of it once every folder is one that may.
   await page.getByLabel("What to back up").fill("/srv/docs");
   await expect(line).toHaveCount(0);
@@ -4158,7 +4173,7 @@ test("a folder that may not be backed up, or have backups in it, comes with the 
     return panel;
   };
   const panel = await inStorage();
-  await expect(line).toHaveText("REPO_ROOTS=/srv/repos:/mnt/nas/backups");
+  await expect(line).toHaveText("sudo quickrest allow --restart --storage /mnt/nas/backups");
   expect(await overflows(page)).toEqual([]);
   // In a container the folder is not there at all: it is to be given to it.
   await panel.getByRole("button", { name: "Cancel" }).click();

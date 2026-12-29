@@ -49,7 +49,7 @@ the service, not the page. When they do not answer either, the service is down.
 
 | Message | Meaning | Fix |
 |---|---|---|
-| `BACKUP_ROOTS` (or another root) is not set | nothing may be backed up (restored, stored locally) | set it in `/etc/quickrest/env` and restart |
+| `BACKUP_ROOTS` (or another root) is not set | nothing may be backed up (restored, stored locally) | [`sudo quickrest allow --restart FOLDER`](../reference/cli.md#allow-a-folder) |
 | *path* can be changed by others than root | QuickRest writes there as root, so that user could have it write anywhere | `chown root` and `chmod 755` the folder (and those above it) |
 | *path* cannot be written by the service | a restore over the files there fails: the disk is read-only, or it is `/etc`, `/usr` or `/boot`, which the packaged service keeps closed to itself | restore them [into a folder](../guide/restore.md#what-stays-closed) and move them by hand |
 | QuickRest does not run as root | it may not read everything it backs up | run the service as root (the packages do) |

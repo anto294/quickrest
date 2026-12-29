@@ -454,10 +454,9 @@ function diskPart(storage, location) {
 function diskSetup(storage) {
   const disk = (STATE.status && STATE.status.disks && STATE.status.disks[storage.id]) || {};
   const line = disk.fstab_line || "";
-  const quoted = (text) => `'${text.replace(/'/g, "'\\''")}'`;
   const steps = [
-    [t("disk.step_fstab"), `echo ${quoted(line)} | sudo tee -a /etc/fstab`],
-    [t("disk.step_start"), `sudo systemctl daemon-reload && sudo systemctl start "$(systemd-escape --path --suffix=automount ${quoted(storage.location)})"`],
+    [t("disk.step_fstab"), `echo ${shellWord(line)} | sudo tee -a /etc/fstab`],
+    [t("disk.step_start"), `sudo systemctl daemon-reload && sudo systemctl start "$(systemd-escape --path --suffix=automount ${shellWord(storage.location)})"`],
   ];
   return el("div", { class: "stack" },
     el("p", { class: "muted", text: t("disk.setup_intro") }),

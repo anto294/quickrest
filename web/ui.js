@@ -500,6 +500,11 @@ function banner(kind, text, ...actions) {
     actions.length ? el("div", { class: "banner-actions" }, actions) : null);
 }
 
+// A word of a command as a shell takes it: between quotes when it has something that means more there.
+function shellWord(text) {
+  return /^[\w@%+=:,./-]+$/.test(text) ? text : `'${text.replace(/'/g, "'\\''")}'`;
+}
+
 // Something to do on the machine: what it is for, then its commands with a copy button.
 function commandStep(text, command) {
   return el("div", { class: "stack" },

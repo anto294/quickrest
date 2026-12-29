@@ -199,12 +199,35 @@ function runtimeProblems(told) {
   return [banner("info", t(states.some(([, runtime]) => runtime.state === "unset") ? "containers.unset" : "containers.none"))];
 }
 
-// What root writes so that folders outside BACKUP_ROOTS can be backed up: the volumes all
-// together, each other folder by itself; none that is inside another one.
-function rootsLine(paths) {
+// The folders of some that root would allow to be backed up: the volumes all together, each other folder by
+// itself; none that is inside another one.
+function worthAllowing(paths) {
   const more = paths.map((path) => path.replace(/^(.*\/volumes)\/[^/]+(\/_data)?$/, "$1"));
-  const all = [...new Set([...STATE.config.roots.backup, ...more])];
-  return `BACKUP_ROOTS=${all.filter((one) => !all.some((other) => other !== one && pathWithin(one, other))).join(":")}`;
+  return [...new Set(more)].filter((one, _, all) => !all.some((other) => other !== one && pathWithin(one, other)));
+}
+
+// Whether root lets folders in by a command of the terminal (quickrest allow): where QuickRest was installed with the
+// file that it writes. Else it is a line for whatever gives QuickRest its environment.
+function hasAllow() {
+  return ["apt", "dnf", "pacman", "package", "tarball"].includes(((STATE.status || {}).update || {}).kind);
+}
+
+// What root does for some folders to be let in, by the setting that has them: a command, or its line. option is that of the
+// command, "" for none.
+function allowing(variable, roots, folders, option = "") {
+  if (hasAllow()) return ["sudo quickrest allow --restart", option, ...folders.map(shellWord)].filter(Boolean).join(" ");
+  const all = [...roots.filter((root) => !folders.some((folder) => pathWithin(root, folder))), ...folders];
+  return `${variable}=${all.join(":")}`;
+}
+
+// The same in a box, with what it is for.
+function allowStep(key, params, ...what) {
+  return containerStep(t(hasAllow() ? `${key}_command` : key, params), allowing(...what));
+}
+
+// The same for folders to be backed up.
+function backUpStep(paths) {
+  return allowStep("containers.outside", { paths: paths.join(", ") }, "BACKUP_ROOTS", STATE.config.roots.backup, worthAllowing(paths));
 }
 
 // Whether QuickRest runs in a container, which has of the machine only what it was given.
@@ -215,7 +238,7 @@ function inContainer() {
 // How folders are let be backed up that may not be, as somebody wrote them: by a line for root's file, or, in a
 // container, by one for each under its volumes.
 function letBackUp(paths) {
-  if (!inContainer()) return containerStep(t("containers.outside", { paths: paths.join(", ") }), rootsLine(paths));
+  if (!inContainer()) return backUpStep(paths);
   const inside = paths.map((path) => (path === "/" ? "/source" : `/source${path}`));
   return containerStep(t("plan.unseen", { paths: paths.join(", "), inside: inside.join(", ") }), paths.map((path, i) => `- ${path}:${inside[i]}:ro`).join("\n"));
 }
@@ -230,7 +253,7 @@ function givenAt(path) {
 
 // The same for a folder of this machine where backups are to go.
 function letKeep(folder) {
-  if (!inContainer()) return containerStep(t("storage.outside", { folder }), `REPO_ROOTS=${[...STATE.config.roots.repo, folder].join(":")}`);
+  if (!inContainer()) return allowStep("storage.outside", { folder }, "REPO_ROOTS", STATE.config.roots.repo, [folder], "--storage");
   const inside = `/repositories/${folder.split("/").pop()}`;
   return containerStep(t("storage.unseen", { folder, inside }), `- ${folder}:${inside}`);
 }
@@ -424,7 +447,7 @@ function containerChoice(draft, onpick, dump) {
       const those = (problem) => [...new Set(folders(chosen.length || open ? chosen : all).filter((folder) => folder.problem === problem && !leftOutByName(draft, folder.path)).map((folder) => folder.path))];
       const [outside, unseen, missing, away] = ["outside", "unseen", "missing", "away"].map(those);
       clear(box).append(...[
-        outside.length ? containerStep(t("containers.outside", { paths: outside.join(", ") }), rootsLine(outside)) : null,
+        outside.length ? backUpStep(outside) : null,
         missing.length ? el("p", { class: "warning small", text: t("containers.missing", { paths: missing.join(", ") }) }) : null,
         away.length ? el("p", { class: "warning small", text: t("containers.away", { paths: away.join(", ") }) }) : null,
         unseen.length ? containerStep(t("containers.unseen", { paths: unseen.join(", ") }), unseen.map((path) => `- ${path}:/source${path}:ro`).join("\n")) : null,

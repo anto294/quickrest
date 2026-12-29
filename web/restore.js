@@ -44,7 +44,8 @@ function inPlaceClosed(plan, paths) {
   if (paths.every((p) => roots.some((root) => pathWithin(p, root)))) return "";
   // The folders of the plan that hold what was chosen: what root would allow.
   const wanted = (plan.paths || []).filter((root) => paths.some((p) => pathWithin(p, root)));
-  return t(inContainer() ? "restore.in_place_closed_container" : "restore.in_place_closed", { line: `RESTORE_INPLACE_ROOTS=${[...roots, ...wanted].join(":")}` });
+  const key = inContainer() ? "restore.in_place_closed_container" : hasAllow() ? "restore.in_place_closed_command" : "restore.in_place_closed";
+  return t(key, { line: allowing("RESTORE_INPLACE_ROOTS", roots, wanted, "--in-place") });
 }
 
 // Whether one path can be put back where it was with one click (inPlaceClosed says why not).
@@ -210,7 +211,7 @@ function restoreBox(repo, snap, paths, done = closeDialog, preset = {}) {
   for (const input of [rootSelect, nameInput, folderInput]) input.addEventListener("input", changed);
 
   const closed = () => (state.into === "in_place" ? inPlaceClosed(plan, chosen()) : state.into === "folder" && !overRoots.length
-    ? t("restore.folder_closed", { line: `RESTORE_INPLACE_ROOTS=${newRoots[0] || "/srv/restore"}` })
+    ? t(hasAllow() ? "restore.folder_closed_command" : "restore.folder_closed", { line: allowing("RESTORE_INPLACE_ROOTS", [], [newRoots[0] || "/srv/restore"], "--in-place") })
     : state.into === "new" && !newRoots.length ? t("check.roots_unset", { name: "RESTORE_ROOTS" }) : "");
 
   // The fields under the destination: they depend on it.

@@ -119,16 +119,15 @@ is a number (the UID, and the GID of the group): on another machine the same num
 else's, so make its users with the numbers they had, or change the owner afterwards.
 
 **The environment decides, not the page.** A restore over existing files is closed until root
-names the folders it may write in, in `/etc/quickrest/env` (or the container's environment),
-then restarts the service:
+allows it, folder by folder:
 
 ```bash
-# Folders where a restore may write over existing files. Unset: only new folders.
-RESTORE_INPLACE_ROOTS=/srv/documents:/home
+sudo quickrest allow --restart --in-place /srv/documents /home
 ```
 
-A choice that is closed is still shown, with the exact line to add. In a container the folders must be mounted
-without `:ro` too.
+It writes them in `RESTORE_INPLACE_ROOTS`, in `/etc/quickrest/env`, and starts QuickRest again
+([more](../reference/cli.md#allow-a-folder)). A choice that is closed is still shown, with the exact command. In a
+container the folders are written in its environment, as the page says, and must be mounted without `:ro` too.
 
 > [!IMPORTANT]
 > QuickRest writes a restore as root. Open `RESTORE_INPLACE_ROOTS` only on folders whose

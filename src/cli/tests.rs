@@ -42,6 +42,11 @@ impl Bench {
             socket: dir.path().join(COMMAND_SOCKET),
             gateway: dir.path().join(WEB_DIR).join(COMMAND_SOCKET),
             who: "root (sudo, anna)".into(),
+            place: Place {
+                settings: dir.path().join("env"),
+                systemctl: dir.path().join("systemctl"),
+                kind: "apt",
+            },
         };
         let bench = Self {
             dir,
@@ -431,6 +436,7 @@ async fn help_needs_no_service() {
         socket: "/nonexistent/cli.sock".into(),
         gateway: "/nonexistent/web/cli.sock".into(),
         who: "root".into(),
+        place: Place::here(),
     };
     let run = async |arguments: &[&str]| {
         let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
@@ -881,6 +887,7 @@ async fn leaving_before_an_answer() {
         socket: dir.path().join(COMMAND_SOCKET),
         gateway: "/nonexistent/web/cli.sock".into(),
         who: "root".into(),
+        place: Place::here(),
     };
     // It takes the connection, and says nothing.
     let silent = tokio::net::UnixListener::bind(&service.socket).unwrap();
@@ -1205,6 +1212,7 @@ async fn a_configuration_checked_by_the_service() {
         socket: "/nonexistent/cli.sock".into(),
         gateway: "/nonexistent/web/cli.sock".into(),
         who: "root".into(),
+        place: Place::here(),
     };
     assert!(config_check(&nobody, Path::new("x"), &json!({})).await.is_none());
 }
@@ -2794,7 +2802,8 @@ async fn a_plan_needs_the_key_of_the_backups() {
         "{told}"
     );
     let told = show::not_saved(&refused("path_outside_roots", "paths"), &names);
-    assert!(told.contains("\nBACKUP_ROOTS is not set (set in "), "{told}");
+    let how = "\nBACKUP_ROOTS is not set. To let a folder in: quickrest allow --restart FOLDER";
+    assert!(told.contains(how), "{told}");
 }
 
 /// A new plan of the terminal is that of the page: what is written in one place is in the other.
@@ -2876,7 +2885,14 @@ fn made_up(dir: &Path, answers: Answers, gone_after: usize) -> (Service, Arc<std
     tokio::spawn(async move { axum::serve(listener, router).await });
     let who = "root".to_string();
     let gateway = "/nonexistent/web/cli.sock".into();
-    (Service { socket, gateway, who }, sent)
+    let place = Place::here();
+    let service = Service {
+        socket,
+        gateway,
+        who,
+        place,
+    };
+    (service, sent)
 }
 
 /// Change the schedule of the plan of a made up service: the exit code, what was printed, the errors.
@@ -3254,6 +3270,7 @@ async fn settings_changed_meanwhile_are_kept() {
             socket,
             gateway: "/nonexistent/web/cli.sock".into(),
             who: "root".into(),
+            place: Place::here(),
         };
         let ask = async |words: &[&str]| {
             let words: Vec<String> = words.iter().map(ToString::to_string).collect();
