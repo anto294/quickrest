@@ -678,8 +678,10 @@ function whenPart(draft) {
   // The recovery point objective: the most changes the plan may lose, watched and reported.
   const objectives = [...new Set([0, 1, 2, 4, 6, 8, 12, 24, 36, 48, 72, 168, draft.rpo_hours || 0])].sort((a, b) => a - b).map((n) => [n, rpoText(n)]);
   const rpo = select(objectives, draft.rpo_hours || 0, { onchange: (e) => (draft.rpo_hours = Number(e.target.value)) });
+  const others = othersHours(draft);
   return el("div", { class: "stack" },
-    named("schedule", el("div", {}, schedulePicker(draft.schedule, true, (cron) => (draft.schedule = cron)), el("small", { class: "field-error", role: "alert" }))),
+    named("schedule", el("div", {}, schedulePicker(draft.schedule, true, (cron) => (draft.schedule = cron), others.follow), el("small", { class: "field-error", role: "alert" }))),
+    others,
     // On by default and hardly ever turned off: basic mode shows them only once off.
     shownOption(draft.run_missed) && toggle(t("plan.run_missed"), draft.run_missed, t("plan.run_missed_help"), (e) => (draft.run_missed = e.target.checked)),
     shownOption(draft.resume) && toggle(t("plan.resume"), draft.resume, t("plan.resume_help"), (e) => (draft.resume = e.target.checked)),

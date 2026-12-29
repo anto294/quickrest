@@ -673,17 +673,29 @@ fn copies(
 /// shell where it needs it. Without all, only those one looks for and those that are not as
 /// in a new one.
 pub fn written(kind: Kind, document: &Value, names: &Names, all: bool) -> Vec<String> {
+    lines_of(kind.model(), document, names, &|looked_for, value, new| {
+        all || (if looked_for { !is_empty(value) } else { value != new })
+    })
+}
+
+/// Whether nothing is set in a field.
+fn is_empty(value: &Value) -> bool {
+    [json!(""), json!(0), json!([])].contains(value)
+}
+
+/// Whether to write a field: whether it is one of those that one looks for, its value, and that of a new one.
+type Wanted<'a> = &'a dyn Fn(bool, &Value, &Value) -> bool;
+
+/// The fields of a document as a command writes them, those that are wanted, beside a new one.
+fn lines_of(new_one: &Value, document: &Value, names: &Names, wanted: Wanted<'_>) -> Vec<String> {
     let mut lines = Vec::new();
     for (name, value) in ordered(document) {
         // What the API adds to the document (its state, its revision) is no field of it.
-        let Some(new) = kind.model().get(name).filter(|_| !OWN.contains(&name.as_str())) else {
+        let Some(new) = new_one.get(name).filter(|_| !OWN.contains(&name.as_str())) else {
             continue;
         };
         let looked_for = FIRST.contains(&name.as_str()) || name == "options";
-        let shown = |value: &Value, new: &Value| {
-            let empty = [json!(""), json!(0), json!([])].contains(value);
-            all || (if looked_for { !empty } else { value != new })
-        };
+        let shown = |value: &Value, new: &Value| wanted(looked_for, value, new);
         let mut line = |field: &str, value: &str| lines.push(format!("{field}={}", quoted(value)));
         match value {
             // Many lines of letters: told apart (show::one).
@@ -704,6 +716,55 @@ pub fn written(kind: Kind, document: &Value, names: &Names, all: bool) -> Vec<St
         }
     }
     lines
+}
+
+/// What a new plan starts from, as the page proposes it (editor.js, newPlanDocument): every night at three, a week of
+/// days, a month of weeks and a year of months kept, its repository pruned and a restore tested every week, and the
+/// repository checked every month.
+pub fn proposed() -> Value {
+    let mut plan = Kind::Plan.model().clone();
+    for (field, value) in [
+        ("schedule", "0 3 * * *"),
+        ("prune_schedule", "0 4 * * 0"),
+        ("check_schedule", "0 5 1 * *"),
+        ("check_subset", "*/12"),
+        ("verify_schedule", "0 6 * * 0"),
+    ] {
+        plan[field] = json!(value);
+    }
+    plan
+}
+
+/// The command that makes a plan as this one, here or on another machine with the same storages. What is empty here and
+/// is not in a new one is written too. Its secrets are not in it (secrets_of).
+pub fn command_of(document: &Value, names: &Names) -> String {
+    let anew = |looked_for: bool, value: &Value, new: &Value| value != new || (looked_for && !is_empty(value));
+    let name = document["name"].as_str().unwrap_or_default();
+    let mut words = vec![format!("sudo quickrest add-plan {}", quoted(name))];
+    let lines = lines_of(&proposed(), document, names, &anew);
+    words.extend(
+        lines
+            .into_iter()
+            .filter(|line| !line.starts_with("name=") && line != "enabled=yes"),
+    );
+    words.join(" \\\n    ")
+}
+
+/// The secrets that a plan has and neither its command nor its file tells, by their fields: a key of its own, that of a
+/// copy, the password of its database, the address it calls.
+pub fn secrets_of(document: &Value) -> Vec<&'static str> {
+    let own_key = |one: &Value| one["own_key"] == true;
+    let mut copies = document["replicas"].as_array().into_iter().flatten();
+    let there = [
+        ("password", own_key(document) || copies.any(own_key)),
+        ("db_password", document["db_password_set"] == true),
+        ("healthcheck_url", document["healthcheck_set"] == true),
+    ];
+    there
+        .into_iter()
+        .filter(|(_, there)| *there)
+        .map(|(field, _)| field)
+        .collect()
 }
 
 /// A value as a command writes it: a storage by its name, a copy as STORAGE:FOLDER.

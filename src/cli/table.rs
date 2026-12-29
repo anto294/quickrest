@@ -181,6 +181,18 @@ pub const STORAGES: Choice = Choice {
     value: "",
     does: "for a storage of this machine to be in it (REPO_ROOTS)",
 };
+/// --command.
+pub const AS_COMMAND: Choice = Choice {
+    name: "command",
+    value: "",
+    does: "the command that makes it again, here or on another machine with the same storages",
+};
+/// --yaml.
+pub const AS_YAML: Choice = Choice {
+    name: "yaml",
+    value: "",
+    does: "a file of configuration as code with this plan alone",
+};
 /// --restart.
 pub const RESTART: Choice = Choice {
     name: "restart",
@@ -614,9 +626,10 @@ pub const COMMANDS: &[Command] = &[
         group: "Plans and storages",
         takes: "PLAN",
         words: (1, 1),
-        choices: &[&EVERY, &JSON],
+        choices: &[&EVERY, &AS_COMMAND, &AS_YAML, &JSON],
         does: "a plan with its fields",
-        more: "Each line is a field as quickrest change-plan takes it.",
+        more: "Each line is a field as quickrest change-plan takes it. With --command, or --yaml, it is written to be made\n\
+               again; its secrets are not in it, and which it has is said.",
     },
     Command {
         name: "add-plan",

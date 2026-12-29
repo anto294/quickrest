@@ -91,8 +91,8 @@ use self::metrics::get_metrics;
 #[cfg(test)]
 use self::metrics::labels;
 use self::plans::{
-    delete_plan, plan_operation, plan_write_command, post_plan_dry_run, post_plan_same_disk, post_use_copy, save_new_plan,
-    save_plan,
+    delete_plan, get_written, plan_operation, plan_write_command, post_plan_dry_run, post_plan_same_disk, post_use_copy,
+    save_new_plan, save_plan,
 };
 pub use self::plans::{plan_deleted, plan_saved};
 use self::snapshots::{
@@ -575,7 +575,8 @@ fn as_command(headers: &mut HeaderMap) {
 /// Whether a command may make a request that its roles do not allow (an administrator's): make,
 /// change and delete plans and storages, let a copy take the place of a repository, pause a plan and
 /// let it run again, count what a backup would hold, run a command of restic's that only reads, look
-/// into a storage, at a repository there and at the containers of the machine, change the settings, send
+/// into a storage, at a repository there and at the containers of the machine, tell a plan as the command that
+/// makes it, change the settings, send
 /// a test notification, list
 /// and make the copies of the state, note that the recovery kit was put away, look for an update,
 /// take operations out of the history, and check and apply the configuration as code. One by one,
@@ -599,7 +600,13 @@ fn command_may(method: &Method, template: &str, path: &str) -> bool {
             | "/api/v1/operations/remove"
             | "/api/v1/update/check",
         )
-        | ("GET", "/api/v1/state/copies" | "/api/v1/storages/{storage}/folders" | "/api/v1/containers")
+        | (
+            "GET",
+            "/api/v1/state/copies"
+            | "/api/v1/storages/{storage}/folders"
+            | "/api/v1/containers"
+            | "/api/v1/plans/{plan}/written",
+        )
         | ("PUT", "/api/v1/settings")
         | ("PUT" | "DELETE", "/api/v1/plans/{plan}" | "/api/v1/storages/{storage}") => true,
         ("POST", "/api/v1/plans/{plan}/{op}") => matches!(last, "pause" | "resume" | "command"),
@@ -743,6 +750,7 @@ fn routes(parts: Arc<Parts>, peers: Option<Vec<u32>>, commands: bool) -> (Router
         .route("/api/v1/plans/dry-run", post(post_plan_dry_run))
         .route("/api/v1/plans/same-disk", post(post_plan_same_disk))
         .route("/api/v1/plans/{plan}", put(save_plan).delete(delete_plan))
+        .route("/api/v1/plans/{plan}/written", get(get_written))
         .route("/api/v1/plans/{plan}/{op}", post(plan_operation))
         .route("/api/v1/plans/{plan}/command/write", post(plan_write_command))
         .route("/api/v1/operations", get(get_operations))

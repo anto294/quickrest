@@ -282,6 +282,17 @@ enum Halt {
 type Step<T> = Result<T, Halt>;
 
 // ---------------------------
+//   plan_as_command
+// ---------------------------
+/// The command that makes the plan with an ID, from the configuration as the API gives it, and the secrets that are not in
+/// it; None when there is no such plan.
+pub fn plan_as_command(config: Value, id: &str) -> Option<(String, Vec<&'static str>)> {
+    let names = Names { config };
+    let plan = names.config["plans"].as_array()?.iter().find(|plan| plan["id"] == id)?;
+    Some((fields::command_of(plan, &names), fields::secrets_of(plan)))
+}
+
+// ---------------------------
 //   Service
 // ---------------------------
 /// The service that runs on this machine.

@@ -88,6 +88,12 @@ never reads and asks for again. A duplicate of a paused plan is not paused.
 A plan that comes from [configuration as code](../admin/config-as-code.md) can be duplicated too:
 the new one is made in the page, and is not in the file.
 
+**For another machine**, **More → Copy as a command or a file** writes the plan whole: as the command that makes it
+again in a terminal, or as a file of [configuration as code](../admin/config-as-code.md) with it alone. The storages
+that it names have to be there, by the same names. What is a secret is not in it, and is said by its name: a key of its
+own, the password of its database, the address that its backups call. The same from a terminal:
+`sudo quickrest plan Documents --command`, or `--yaml`.
+
 ## What: the sources
 
 **Back up from** one of four kinds:
@@ -498,6 +504,7 @@ compression), whether it is restorable and when that was tested, and the actions
 | Check now, Prune now, Measure now, Unlock | operator | that operation on a repository |
 | Pause / Resume | admin | turns the schedule off or on |
 | Duplicate | admin | opens a new plan with the choices of this one ([above](#duplicate-a-plan)) |
+| Copy as a command or a file | admin | the plan to be made again on another machine: the [command](../reference/cli.md#plans-and-storages) of the terminal, or a file of [configuration as code](../admin/config-as-code.md) |
 | Edit, Delete | admin | deleting the plan stops what runs for it, and leaves its backups in the storage, where they can be brought back |
 | Restic console | admin | restic commands on the plan's repositories ([below](#restic-console)) |
 | Change the key | admin | a new key for a repository |

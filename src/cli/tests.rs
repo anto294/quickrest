@@ -2527,6 +2527,96 @@ async fn secrets_of_a_storage_from_the_terminal() {
     );
 }
 
+/// A plan written as a command, or as a file, makes one that is the same but for its name and its place, whatever is
+/// in it: words that a shell would take apart, what is off and is on in a new one. Its secrets are named, and not told.
+#[tokio::test]
+async fn a_plan_written_is_the_same_plan() {
+    let bench = Bench::new().await;
+    let far = local_storage(&bench.core.parts.store, bench.dir.path(), "Far away").await;
+    for folder in ["data/docs/it's $HOME", "data/more"] {
+        std::fs::create_dir_all(bench.path(folder)).unwrap();
+    }
+    bench.hook("before.sh", "exit 0");
+    let at = |name: &str| bench.path(name);
+    let document = json!({
+        "name": "Bob's \"docs\"", "storage": bench.disk, "path": "one", "paths": [at("data/docs/it's $HOME"), at("data/more")],
+        "containers": ["docker:cloud/*"], "containers_meanwhile": "stop", "containers_minutes": 15,
+        "excludes": ["*.iso", "a b/*", "it's"], "iexcludes": ["*.BAK"], "exclude_larger_than": "2G", "exclude_caches": false,
+        "tags": ["x", "y"], "schedule": "", "start_delay": 5, "rpo_hours": 24, "copy_days": 7, "run_missed": false,
+        "retention": {"keep_last": 5, "keep_within": "1m"}, "prune_schedule": "", "check_schedule": "0 5 * * 0", "check_subset": "",
+        "verify_schedule": "", "retries": 0, "retry_delay": 3, "compression": "max", "pack_size": 64, "resume": false,
+        "hooks": {"before": "before.sh"}, "replicas": [{"storage": far, "path": "one"}], "enabled": false,
+        "healthcheck_url": "https://hc.example.com/secret-word",
+    });
+    let store = &bench.core.parts.store;
+    let plain = json!({"name": "Plain", "storage": bench.disk, "path": "plain", "paths": [at("data/more")]});
+    for (nth, document) in [document, plain].into_iter().enumerate() {
+        let plan = store.save_plan(None, &document).await.unwrap();
+        let read = |name: &str| {
+            let plan = store.config().plans.iter().find(|one| one.name == name).cloned().expect(name);
+            let mut told = serde_json::to_value(plan).unwrap();
+            for its_own in ["id", "name", "path"] {
+                told.as_object_mut().unwrap().remove(its_own);
+            }
+            for copy in told["replicas"].as_array_mut().unwrap() {
+                (copy["id"], copy["path"]) = (Value::Null, Value::Null);
+            }
+            told
+        };
+        let (code, command, said) = bench.run(&["plan", &plan.id, "--command"]).await;
+        assert_eq!(code, EXIT_OK, "{said}");
+        assert_eq!(
+            said,
+            if nth == 0 {
+                "Its secrets are not in it: healthcheck_url. Add them where it is made.\n"
+            } else {
+                ""
+            }
+        );
+        assert!(
+            command.starts_with("sudo quickrest add-plan ") && !command.contains("secret-word"),
+            "{command}"
+        );
+        // Read by a shell, as when it is pasted in a terminal.
+        let script = format!("sudo() {{ shift; printf '%s\\0' \"$@\"; }}\nHOME=/nobody\n{command}");
+        let ran = std::process::Command::new("/bin/sh").arg("-c").arg(script).output().unwrap();
+        let words = String::from_utf8(ran.stdout).unwrap();
+        let mut words: Vec<String> = words.split_terminator('\0').map(str::to_string).collect();
+        assert_eq!(words[1], plan.name);
+        words[1] = format!("Again {nth}");
+        for word in &mut words {
+            *word = word
+                .replace("path=one", "path=two")
+                .replace("path=plain", "path=two-plain")
+                .replace(":one", ":two");
+        }
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let (code, out, err) = bench.run(&words).await;
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert_eq!(read(&plan.name), read(&format!("Again {nth}")), "{command}");
+        // And as a file of configuration as code, which names the others not at all, and leaves them alone.
+        let yaml = bench.ok(&["plan", &plan.id, "--yaml"]).await;
+        assert!(!yaml.contains("secret-word"), "{yaml}");
+        let place = if nth == 0 { "path: one" } else { "path: plain" };
+        let name = yaml.lines().find(|line| line.starts_with("  - name: ")).unwrap().to_string();
+        let yaml = yaml
+            .replace(&name, &format!("  - name: File {nth}"))
+            .replace(place, &format!("path: file-{nth}"));
+        let file = bench.path("plan.yaml");
+        std::fs::write(&file, yaml).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let before = store.config().plans.len();
+        let (code, out, err) = bench.run(&["config", "apply", &file]).await;
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert_eq!(
+            (store.config().plans.len(), read(&format!("File {nth}"))),
+            (before + 1, read(&plan.name))
+        );
+    }
+    let (code, _, err) = bench.run(&["storage", "disk", "--yaml"]).await;
+    assert!(code == EXIT_USAGE && err.contains("no option --yaml"), "{err}");
+}
+
 /// What is said to do for a server that is not trusted yet is done as it is said, with what
 /// ssh-keyscan prints: its keys are kept, and told by the fingerprints a person compares.
 #[tokio::test]

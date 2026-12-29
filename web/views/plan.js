@@ -698,6 +698,46 @@ async function createRepo(repo) {
 }
 
 // ---------------------------
+//   Written for somewhere else
+// ---------------------------
+
+// A plan to be made again, on another machine or here: the command of the terminal, and a file of configuration as
+// code with it alone. The service writes both, as its own terminal reads them.
+async function writtenPlan(plan) {
+  const here = stillHere();
+  const answer = await api("GET", `/api/v1/plans/${plan.id}/written`);
+  if (!here(answer)) return;
+  if (!answer.ok) {
+    toast(errorText(answer.data), "error");
+    return;
+  }
+  const { command, yaml, secrets } = answer.data;
+  const text = el("pre", { class: "log" });
+  const help = el("p", { class: "muted small" });
+  const storages = [...new Set([plan.storage, plan.source, ...(plan.replicas || []).map((copy) => copy.storage)].filter(Boolean))].map((id) => (storageOf(id) || {}).name || id).join(", ");
+  const name = `${plan.name.replace(/[^\p{L}\p{N}._-]+/gu, "-")}.yaml`;
+  const save = button(t("action.download"), () => saveFile(yaml, name, "application/yaml"), "secondary", "download");
+  let form = "command";
+  const draw = () => {
+    text.textContent = form === "command" ? command : yaml;
+    help.textContent = t(`written.${form}_help`, { storages });
+    save.hidden = form === "command";
+  };
+  const forms = segmented([["command", t("written.command")], ["file", t("written.file")]], form, (key) => {
+    form = key;
+    draw();
+  });
+  forms.setAttribute("aria-label", t("action.write_plan"));
+  draw();
+  openDialog(t("written.title", { name: plan.name }), el("div", { class: "stack" },
+    forms,
+    help,
+    text,
+    secrets.length ? banner("info", t("written.secrets", { secrets: secrets.map((one) => t(`written.secret_${one}`)).join(", ") })) : null,
+    el("div", { class: "actions" }, save, button(t("action.copy"), () => copyText(text.textContent), "", "copy"))));
+}
+
+// ---------------------------
 //   View
 // ---------------------------
 
@@ -721,6 +761,7 @@ async function planPage(view, id, tab) {
       plan.forget && !appendOnlyRepo(plan.id) ? [t("action.forget_now"), "history", () => queue(`/api/v1/plans/${plan.id}/forget`)] : null,
       advancedMode() && can("admin") ? [t("console.open"), "logs", () => resticConsole(plan)] : null,
       can("admin") ? [t("action.duplicate"), "copy", () => duplicatePlan(plan)] : null,
+      can("admin") ? [t("action.write_plan"), "download", () => writtenPlan(plan)] : null,
       declaredPlan || !can("admin") ? null : [t("action.delete"), "trash", async () => {
         if (await deletePlan(plan)) go("plans");
       }, "danger"],

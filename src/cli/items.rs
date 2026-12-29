@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::fields::{self, Given, Kind};
 use super::show::{self, Names, clean};
-use super::table::{Asked, EVERY, JSON, KEY, NO_COPY, PASSWORD, YES};
+use super::table::{AS_COMMAND, AS_YAML, Asked, EVERY, JSON, KEY, NO_COPY, PASSWORD, YES};
 use super::{Console, EXIT_OK, EXIT_WARNING, Halt, Service, Step, escaped, item, names, people, person, protected};
 use crate::config::within;
 use crate::declared::MAX_SECRET_FILE;
@@ -51,7 +51,26 @@ const FOLDER_MAX: usize = 60;
 /// A plan or a storage with its fields, as change-plan and change-storage take them.
 pub(super) async fn one(kind: Kind, asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
     let names = names(service).await?;
-    let (_, document) = found(kind, asked, &names)?;
+    let (id, document) = found(kind, asked, &names)?;
+    if asked.has(&AS_COMMAND) || asked.has(&AS_YAML) {
+        let written = service.ask("GET", &format!("/api/v1/plans/{id}/written"), None).await?;
+        let form = if asked.has(&AS_COMMAND) { "command" } else { "yaml" };
+        console.say(&format!("{}\n", written[form].as_str().unwrap_or_default().trim_end()));
+        // Beside it, for what is sent to a file to be the command alone.
+        let secrets: Vec<&str> = written["secrets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !secrets.is_empty() {
+            console.note(&format!(
+                "Its secrets are not in it: {}. Add them where it is made.",
+                secrets.join(", ")
+            ));
+        }
+        return Ok(EXIT_OK);
+    }
     if asked.has(&JSON) {
         console.say_json(&document);
     } else {
@@ -348,10 +367,7 @@ fn take_folders(one: &Value, paths: &mut Vec<String>, alone: bool, held: &dyn Fn
     said
 }
 
-/// A new plan as the page proposes it (editor.js, newPlanDocument): every night at three, a week
-/// of days, a month of weeks and a year of months kept, its repository pruned and a restore
-/// tested every week, and the repository checked every month; on the storage there is, when
-/// there is one alone.
+/// A new plan as the page proposes it (fields::proposed), on the storage there is, when there is one alone.
 fn new_plan(name: &str, names: &Names) -> Value {
     let storages = names.list("storages");
     let storage = if let [(id, _)] = storages.as_slice() {
@@ -359,17 +375,12 @@ fn new_plan(name: &str, names: &Names) -> Value {
     } else {
         ""
     };
-    let mut plan = Kind::Plan.model().clone();
+    let mut plan = fields::proposed();
     for (field, value) in [
         ("name", json!(name)),
         ("path", json!(folder_of(name))),
         ("storage", json!(storage)),
         ("paths", json!([])),
-        ("schedule", json!("0 3 * * *")),
-        ("prune_schedule", json!("0 4 * * 0")),
-        ("check_schedule", json!("0 5 1 * *")),
-        ("check_subset", json!("*/12")),
-        ("verify_schedule", json!("0 6 * * 0")),
     ] {
         plan[field] = value;
     }

@@ -4131,6 +4131,109 @@ test("what is written while the page is still being drawn stays, when it was to 
   expect(again).toBe(1);
 });
 
+test("the editor shows when the other plans begin, and which do so together with this one", async ({ page }) => {
+  // The server's clock is five hours ahead of UTC: the hours are those of its schedules, whatever the browser's are.
+  const ahead = 5 * 3600;
+  const midnight = Math.ceil((Date.now() / 1000 + ahead) / 86400) * 86400 - ahead;
+  const at = (hour, minute = 0, day = 0) => midnight + day * 86400 + hour * 3600 + minute * 60;
+  let others = [];
+  let own = [at(3), at(3, 0, 1)];
+  const asked = [];
+  await answerWith(page, "/api/v1/status", (status) => (status.zone = { name: "Asia/Tashkent", offset: "+05:00" }));
+  await answerWith(page, "/api/v1/config", (config) => {
+    const [plan] = config.plans;
+    config.storages[0].max_concurrent = 2;
+    const other = (id, name, storage) => ({ ...plan, id, name, storage: storage || plan.storage });
+    config.plans.push(other("photos00", "Photos"), other("musics00", "Music"), other("mails000", "Mail", "elsewhere"));
+  });
+  await page.route("**/api/v1/cron?*", (route) => route.fulfill({ json: { runs: own } }));
+  await page.route("**/api/v1/calendar?*", (route) => {
+    asked.push(new URL(route.request().url()).searchParams);
+    return route.fulfill({ json: { from: 0, to: 0, runs: others, truncated: false } });
+  });
+  await logIn(page);
+  const plan = (await (await page.request.get("/api/v1/config")).json()).plans.find((one) => one.name === "Documents");
+  const editor = page.locator("#panel");
+  const said = editor.getByRole("status").filter({ hasText: "half an hour" });
+  const bars = editor.locator(".hours");
+  const heights = () => bars.locator(".hour").evaluateAll((all) => Object.fromEntries(all.map((one, hour) => [hour, one.firstChild.style.height]).filter(([, height]) => height !== "0%")));
+  const open = async () => {
+    await page.goto("/#/plans");
+    await page.reload();
+    await page.getByText("Documents", { exact: true }).first().click();
+    await page.locator(".fact", { has: page.getByText("Schedule", { exact: true }) }).getByRole("button", { name: "Change" }).click();
+    await expect(editor.locator(".schedule")).toBeVisible();
+  };
+  // With no other plan there is nothing to show.
+  others = [{ at: at(3), kind: "backup", plan: plan.id, repo: plan.id }];
+  await open();
+  await expect.poll(() => asked.length).toBeGreaterThan(0);
+  await expect(bars).toBeHidden();
+  // Each hour as high as many begin in it, each plan once: this one is not among them, but has its own marked.
+  const run = (kind, id, time) => ({ at: time, kind, plan: id, repo: id });
+  others.push(run("backup", "photos00", at(3, 10)), run("backup", "photos00", at(3, 10, 1)), run("prune", "mails000", at(3, 20)), run("backup", "musics00", at(23)));
+  // Later than the week that is shown, and together with a run of this one all the same.
+  others.push(run("check", "musics00", at(3, 5, 9)));
+  own = [at(3), at(3, 0, 9)];
+  await open();
+  await expect(bars).toBeVisible();
+  await expect.poll(heights).toEqual({ 3: "100%", 23: "50%" });
+  await expect(bars.locator(".hour.own")).toHaveCount(1);
+  await expect(bars.locator(".hour").nth(3)).toHaveClass("hour own");
+  await expect(bars.locator(".hour").nth(3)).toHaveAttribute("title", /\nPhotos\nMail \(Prune\)$/);
+  await expect(bars).toHaveAttribute("aria-label", /: 2, .*: 1$/);
+  await expect(said).toHaveText("Within half an hour of this one begin too: Photos, Mail (Prune), Music (Check).");
+  expect(Number(asked.at(-1).get("to"))).toBeGreaterThan(at(3, 5, 9));
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, "#panel .field")).toEqual([]);
+  // More of them than the storage takes at once: some wait.
+  others.push(run("backup", "musics00", at(3, 15)));
+  await open();
+  await expect(said).toContainText("Disk takes 2 at a time: the others wait for their turn.".replace("Disk", (await page.evaluate(() => STATE.config.storages[0].name))));
+  await expect(said).not.toHaveClass(/muted/);
+  // Alone at its hour; and without a schedule there is nothing to say of it.
+  own = [at(12)];
+  await open();
+  await expect(said).toHaveText("No other plan begins within half an hour of this one.");
+  await expect(bars.locator(".hour").nth(12)).toHaveClass("hour own");
+  await editor.getByRole("radio", { name: "Off", exact: true }).click();
+  await expect(bars.locator(".hour.own")).toHaveCount(0);
+  await expect(said).toHaveCount(0);
+  await expect(bars).toBeVisible();
+});
+
+test("a plan is copied as the command that makes it, or as a file", async ({ page }) => {
+  await logIn(page);
+  await openPlan(page);
+  const more = async () => {
+    await page.getByRole("button", { name: "More", exact: true }).first().click();
+    await page.getByRole("menuitem", { name: "Copy as a command or a file" }).click();
+  };
+  await more();
+  const dialog = page.getByRole("dialog");
+  const text = dialog.locator("pre");
+  await expect(dialog.getByRole("heading", { name: "Documents, to be made again" })).toBeVisible();
+  await expect(text).toContainText("sudo quickrest add-plan Documents \\\n    paths=");
+  await expect(dialog.getByRole("button", { name: "Download" })).toBeHidden();
+  await expect(dialog.getByText("for it is a secret")).toHaveCount(0);
+  expect(await overflows(page)).toEqual([]);
+  await dialog.getByRole("radio", { name: "File", exact: true }).click();
+  await expect(text).toContainText("mode: merge\nplans:\n  - name: Documents\n");
+  const [download] = await Promise.all([page.waitForEvent("download"), dialog.getByRole("button", { name: "Download" }).click()]);
+  expect(download.suggestedFilename()).toBe("Documents.yaml");
+  expect(fs.readFileSync(await download.path(), "utf8")).toBe(await text.textContent());
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, "#dialog")).toEqual([]);
+  await page.keyboard.press("Escape");
+  // What it has and does not tell is said, by its name.
+  await page.route("**/written", async (route) => {
+    const answer = await route.fetch();
+    return route.fulfill({ json: { ...(await answer.json()), secrets: ["password", "healthcheck_url"] } });
+  });
+  await more();
+  await expect(dialog.getByText("Not in it, for it is a secret: a key of its own, the address that its backups call.")).toBeVisible();
+});
+
 test("a folder that may not be backed up, or have backups in it, comes with what allows it", async ({ page }) => {
   let kind = "package";
   await answerWith(page, "/api/v1/status", (status) => (status.update.kind = kind));

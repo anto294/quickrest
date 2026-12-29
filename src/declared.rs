@@ -30,7 +30,7 @@ use yaml_rust2::parser::{Event, Parser};
 use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::api::Parts;
-use crate::config::{self, Config, Problem, Roots};
+use crate::config::{self, Config, Plan, Problem, Roots};
 use crate::consts::{SOURCE_AUDIT, SOURCE_QUICKREST};
 use crate::store::{StoreError, TESTED_FAILED};
 use crate::vault::Vault;
@@ -1195,7 +1195,6 @@ impl Declared {
 /// The configuration in force as the file's document: items named, storages named in the
 /// plans, no ID; each secret null (kept as it is), never its value.
 pub fn document_of(config: &Config) -> Value {
-    let name_of = |id: &str| config.storage(id).map_or_else(|| id.to_string(), |s| s.name.clone());
     let storages: Vec<Value> = config
         .storages
         .iter()
@@ -1213,38 +1212,7 @@ pub fn document_of(config: &Config) -> Value {
             data
         })
         .collect();
-    let plans: Vec<Value> = config
-        .plans
-        .iter()
-        .map(|plan| {
-            let mut data = serde_json::to_value(plan).unwrap_or_default();
-            data["storage"] = json!(name_of(&plan.storage));
-            if !plan.source.is_empty() {
-                data["source"] = json!(name_of(&plan.source));
-            }
-            data["replicas"] = Value::Array(
-                plan.replicas
-                    .iter()
-                    .map(|r| json!({"storage": name_of(&r.storage), "path": r.path, "own_key": r.own_key}))
-                    .collect(),
-            );
-            if let Some(map) = data.as_object_mut() {
-                map.remove("id");
-                // Left out, they mean the same: no database, no hook.
-                if !plan.database.is_set() {
-                    map.remove("database");
-                }
-                if map
-                    .get("hooks")
-                    .and_then(Value::as_object)
-                    .is_some_and(|h| h.values().all(|v| v == ""))
-                {
-                    map.remove("hooks");
-                }
-            }
-            data
-        })
-        .collect();
+    let plans: Vec<Value> = config.plans.iter().map(|plan| plan_of(config, plan)).collect();
     json!({
         "version": VERSION,
         "mode": "merge",
@@ -1252,6 +1220,53 @@ pub fn document_of(config: &Config) -> Value {
         "storages": storages,
         "plans": plans,
     })
+}
+
+// ---------------------------
+//   plan_of
+// ---------------------------
+/// A plan as the file describes it: its storages by their names, no ID.
+fn plan_of(config: &Config, plan: &Plan) -> Value {
+    let name_of = |id: &str| config.storage(id).map_or_else(|| id.to_string(), |s| s.name.clone());
+    let mut data = serde_json::to_value(plan).unwrap_or_default();
+    data["storage"] = json!(name_of(&plan.storage));
+    if !plan.source.is_empty() {
+        data["source"] = json!(name_of(&plan.source));
+    }
+    data["replicas"] = Value::Array(
+        plan.replicas
+            .iter()
+            .map(|r| json!({"storage": name_of(&r.storage), "path": r.path, "own_key": r.own_key}))
+            .collect(),
+    );
+    if let Some(map) = data.as_object_mut() {
+        map.remove("id");
+        // Left out, they mean the same: no database, no hook.
+        if !plan.database.is_set() {
+            map.remove("database");
+        }
+        if map
+            .get("hooks")
+            .and_then(Value::as_object)
+            .is_some_and(|h| h.values().all(|v| v == ""))
+        {
+            map.remove("hooks");
+        }
+    }
+    data
+}
+
+// ---------------------------
+//   export_plan
+// ---------------------------
+/// One plan as the YAML of a file of its own, that leaves alone what it does not name.
+pub fn export_plan(config: &Config, plan: &Plan) -> String {
+    let mut out = "# A plan of QuickRest, for a file of configuration as code: the whole of one, or its part under\n\
+                   # \"plans\" for the one that there is. The storages that it names have to be there.\n"
+        .to_string();
+    let document = json!({"version": VERSION, "mode": "merge", "plans": [plan_of(config, plan)]});
+    emit(&document, 0, &mut out);
+    out
 }
 
 // ---------------------------

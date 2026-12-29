@@ -2425,6 +2425,46 @@ details > summary {
   margin-inline-end: -0.8rem;
 }
 
+/* When the other plans begin, an hour of the day a column (schedule.js, othersHours()): the hours of the plan that is
+   edited have a line under them. */
+.hours {
+  display: grid;
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+  gap: 2px;
+  height: 3rem;
+}
+
+.hour {
+  display: flex;
+  align-items: end;
+  padding-bottom: 3px;
+  border-bottom: 3px solid transparent;
+  background: linear-gradient(var(--border), var(--border)) bottom / 100% 1px no-repeat;
+}
+
+.hour b {
+  width: 100%;
+  border-radius: 2px 2px 0 0;
+  background: var(--muted);
+  opacity: 0.55;
+}
+
+.hour.own {
+  border-bottom-color: var(--accent);
+}
+
+.hour.own b {
+  background: var(--accent);
+  opacity: 1;
+}
+
+.hours-axis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
 /* ---------------------------
    Charts
    --------------------------- */

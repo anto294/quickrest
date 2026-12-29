@@ -23,6 +23,14 @@ always shows the schedule in words and the **next 5 runs**.
 All the times of one day share the same minute (`0 2,14` is fine, 02:00 and 14:30 are not):
 use a cron expression otherwise, or two plans.
 
+### Beside the other plans
+
+When other plans have a schedule, the editor of a plan shows **when they begin**: a bar for each hour of the
+day by the server's clock, as high as many begin in it in the next week, with a line under the hours of this
+one. Under the bars are the names of those that begin within half an hour of it: backups, and prunes, checks and
+restore tests too. When more of them back up to the same storage than
+[it takes at once](storages.md#concurrency-and-limits), it says so: the others wait for their turn, and nothing is lost.
+
 ### Cron syntax
 
 Five fields, as in crontab(5): **minute hour day-of-month month day-of-week**.

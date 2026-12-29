@@ -94,6 +94,7 @@ link, when something cannot be read, and when the count was cut.
 | Command | Does |
 |---|---|
 | `quickrest plan PLAN`, `quickrest storage STORAGE` | shows its fields, a `FIELD=VALUE` a line; with `--all` also those that are as in a new one. Of the secrets, only the names |
+| `quickrest plan PLAN --command`, `--yaml` | the plan to be made again, here or on another machine: the command that does it, or a file of [configuration as code](../admin/config-as-code.md). Its secrets are not in it, and which it has is said on the standard error |
 | `quickrest add-storage NAME FIELD=VALUE...` | makes a storage, and tests it |
 | `quickrest add-plan NAME FIELD=VALUE...` | makes a plan, and its repository |
 | `quickrest change-plan PLAN FIELD=VALUE...`, `quickrest change-storage STORAGE FIELD=VALUE...` | changes the fields written, and nothing else |

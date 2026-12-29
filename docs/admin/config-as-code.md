@@ -84,7 +84,8 @@ plans:
 ```
 
 - **Field names are the page's**: `quickrest config export` writes every field of every plan
-  and storage, with its value. A mistyped field is refused with its name, never ignored.
+  and storage, with its value; `quickrest plan PLAN --yaml`, or **More → Copy as a command or a file** on its page,
+  writes one plan. A mistyped field is refused with its name, never ignored.
 - **Plans and storages are found by name**, storages named by plans too; the IDs stay
   QuickRest's. A name changed in the file is a new plan or storage: to rename one, take it
   out of the file and reload, rename it in the page, then put it back under its new name.
