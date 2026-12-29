@@ -379,11 +379,18 @@ jobs:
       - name: Test against the real engine
         run: QUICKREST_TEST_ENGINE="$PWD/target/engine/quickrest-engine" cargo test --locked real_engine
 
-  e2e:
-    name: End-to-end
+  e2e-part:
+    # One after the other they took an hour: they are dealt out, each part on a machine and an install of its own.
+    # With one more number in the matrix there is one part more, and each has less to do.
+    name: End-to-end, part ${{ matrix.part }}
     runs-on: ubuntu-latest
-    # The tests take about 40, and once the packages of WebKit took 25 more to come.
-    timeout-minutes: 75
+    # The tests take about 8, and once the packages of WebKit took 25 more to come.
+    timeout-minutes: 45
+    strategy:
+      # Every test that fails is told at once.
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -392,6 +399,9 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The same for all the parts: one of them keeps it.
+          save-if: ${{ matrix.part == 1 }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -427,20 +437,40 @@ jobs:
           docker logs keycloak
           exit 1
       - name: Back up, restore, sign in through Keycloak, and look at the page on a phone and a desktop
-        run: npx --no-install playwright test
+        # Playwright deals them out among as many parts as the matrix has: none is left out, and none is run twice
+        # but for the first steps, that each part takes on its install.
+        run: npx --no-install playwright test --shard="$((INDEX + 1))/$PARTS"
         working-directory: e2e
         env:
           CI: "1"
           E2E_KEYCLOAK: http://localhost:8080
+          INDEX: ${{ strategy.job-index }}
+          PARTS: ${{ strategy.job-total }}
       - name: Keep the report of a failed run
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: e2e-report
+          name: e2e-report-${{ matrix.part }}
           path: |
             e2e/playwright-report
             e2e/test-results
           retention-days: 7
+
+  e2e:
+    # The name that the protection of main asks for. It runs whatever became of the parts: there a check that was
+    # skipped counts as one that passed.
+    name: End-to-end
+    needs: e2e-part
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every part has passed
+        env:
+          PARTS: ${{ needs.e2e-part.result }}
+        run: |
+          echo "The parts: $PARTS"
+          [ "$PARTS" = success ]
 
   fuzz:
     name: Fuzz
