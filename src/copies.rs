@@ -179,6 +179,15 @@ pub fn told(history: &History, plan: &Plan, now: f64) -> rusqlite::Result<Vec<Va
 }
 
 // ---------------------------
+//   lacks_one
+// ---------------------------
+/// Whether a copy lacks one snapshot of its plan and no more, the last one, made at a time. Not of one that has none yet:
+/// what there is to copy to it is not known, as when a plan that has gone on for years gets a copy. Blocking.
+pub fn lacks_one(history: &History, plan: &str, repo: &str, last: i64) -> bool {
+    Copy::of(history, plan, repo).is_ok_and(|known| known.has.is_some() && known.lacks == Some(last))
+}
+
+// ---------------------------
 //   whole
 // ---------------------------
 /// Whether a copy of a plan has all that the plan made; not when nobody can tell. Blocking.
@@ -311,10 +320,15 @@ mod tests {
         assert_eq!(of(&history, &plan, at(500)), (None, None, false));
         made(&history, &plan.id, copies, day(1)).unwrap();
         assert_eq!(of(&history, &plan, at(2)), (None, Some(at(1)), false));
+        assert!(
+            !lacks_one(&history, &plan.id, &repo, day(1)),
+            "what was there before the plan is not known"
+        );
         // One that was made while the first was being copied is not there.
         made(&history, &plan.id, copies, day(2)).unwrap();
         copied(&history, &repo, day(1), &[day(1), day(2)]).unwrap();
         assert_eq!(of(&history, &plan, at(2)), (Some(at(1)), Some(at(2)), false));
+        assert!(lacks_one(&history, &plan.id, &repo, day(2)));
         copied(&history, &repo, day(2), &[day(1), day(2)]).unwrap();
         assert_eq!(
             of(&history, &plan, at(900)),
@@ -325,6 +339,7 @@ mod tests {
         for n in 3..=14 {
             made(&history, &plan.id, copies, day(n)).unwrap();
         }
+        assert!(!lacks_one(&history, &plan.id, &repo, day(14)), "it lacks twelve");
         assert_eq!(of(&history, &plan, at(13)), (Some(at(2)), Some(at(3)), false));
         assert_eq!(of(&history, &plan, at(13) + 1.0), (Some(at(2)), Some(at(3)), true));
         // Paused, or with nobody who wants to know, it is not behind.

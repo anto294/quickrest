@@ -243,6 +243,57 @@ def refuse_if_locked(folder, command, opts):
             sys.exit(11)
 
 
+def refuse_to_write(folder):
+    """As restic where its lock cannot be written: a file nothing-written in the repository's folder says why.
+
+    "full" is a disk with no byte left, and restic gives up at once. On one that is "read-only" it tries again
+    and again, for a quarter of an hour (a minute here); so it does with a "cloud" that is full, where rclone says why on
+    a line of its own, and on an "sftp" server, which says no more than that it failed. Each try is a line of
+    the file tries beside it.
+    """
+    why = folder / "nothing-written"
+    if not why.exists():
+        return
+    kind, lock = why.read_text(), f"{folder}/locks/{'ab' * 32}-tmp-1913367480"
+    said = {
+        "full": f"write {lock}: no space left on device",
+        "read-only": f"open {lock}: read-only file system",
+        "cloud": "server response unexpected: 500 Internal Server Error (500)",
+        "sftp": f'OpenFile {lock}: sftp: "Failure" (SSH_FX_FAILURE)',
+    }[kind]
+    for wait in (0.2, 0.3, 0.4, 60) if kind != "full" else ():
+        with open(folder / "tries", "a") as tries:
+            tries.write(f"{kind}\n")
+        if kind == "cloud":
+            print("rclone: 2026/01/01 00:00:00 ERROR : locks/abab: Post request rcat error: googleapi: Error 403: The user's Drive storage quota has been exceeded., storageQuotaExceeded", file=sys.stderr)
+        print(f"Save(<lock/ababababab>) returned error, retrying after {wait}s: {said}", file=sys.stderr, flush=True)
+        time.sleep(wait)
+    # Who reads may see the end of its output before its words.
+    os.close(1)
+    time.sleep(0.05)
+    print(f"Save(<lock/ababababab>) failed: {said}\nunable to create lock in backend: {said}", file=sys.stderr)
+    sys.exit(1)
+
+
+def stay(words):
+    """Stop here for as long as a file counts-wait in FAKE_RESTIC_STATE holds these words."""
+    waits, until = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "counts-wait", time.monotonic() + 120
+    while waits.exists() and waits.read_text() == words and time.monotonic() < until:
+        time.sleep(0.02)
+
+
+def count(what, total):
+    """As restic counts what it does where it writes no JSON: its last line alone, unless RESTIC_PROGRESS_FPS asks for
+    one each second. Made up here: a quarter of all after twenty seconds, where it may stay ("packs copied"), and
+    then all of them ("all packs copied")."""
+    if os.environ.get("RESTIC_PROGRESS_FPS"):
+        done = max(total // 4, 1)
+        print(f"[0:00]          0 {what}\n[0:20] {100 * done / total:.2f}%  {done} / {total} {what}", flush=True)
+        stay(what)
+    print(f"[0:21] 100.00%  {total} / {total} {what}", flush=True)
+    stay(f"all {what}")
+
+
 def find(data, ident, tags=()):
     if ident == "latest":
         # By its date, as restic: one of the future is the last.
@@ -436,10 +487,13 @@ def main():
             (folder / "locks" / name).unlink()
         print(f"successfully removed {len(gone)} locks" if gone else "unlock done")
         return
-    if "no-lock" not in opts:
-        refuse_if_locked(folder, command, opts)
-        if command == "copy":
-            refuse_if_locked(Path(os.environ["RESTIC_FROM_REPOSITORY"]), command, opts)
+    # A copy writes a lock where it writes, whatever it is told of the repository that it reads.
+    locked = [folder] if "no-lock" not in opts or command == "copy" else []
+    if command == "copy" and "no-lock" not in opts:
+        locked.append(Path(os.environ["RESTIC_FROM_REPOSITORY"]))
+    for one in locked:
+        refuse_to_write(one)
+        refuse_if_locked(one, command, opts)
     if command == "cat":
         out({"version": 2, "id": "1234abcd"})
     elif command == "backup":
@@ -513,6 +567,9 @@ def main():
         snap["summary"] = {"total_files_processed": files, "total_bytes_processed": size}
         data["snapshots"].append(snap)
         save(folder, data)
+        # With a file backup-fills in FAKE_RESTIC_STATE it took the last bytes that there were (refuse_to_write).
+        if (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "backup-fills").exists():
+            (folder / "nothing-written").write_text("full")
         # With a file answer-lost there the snapshot is in the repository, and nobody hears of it.
         if (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "answer-lost").exists():
             print("Fatal: unable to save snapshot: connection reset by peer", file=sys.stderr)
@@ -786,12 +843,24 @@ def main():
         have = {first(s) for s in data["snapshots"]}
         # Those named, else those with the tags.
         chosen = lambda s: any(s["id"].startswith(p) for p in pos) if pos else all(t in s["tags"] for t in tags)
-        for snap in source["snapshots"]:
-            if chosen(snap) and first(snap) not in have:
-                data["snapshots"].append(snap)
-                shutil.copytree(source_folder / "data" / snap["id"], folder / "data" / snap["id"], dirs_exist_ok=True)
-                print(f"snapshot {snap['id'][:8]} copied")
+        copied = []
+        for snap in filter(chosen, source["snapshots"]):
+            named = f"\nsnapshot {snap['id'][:8]} of [{' '.join(snap['paths'])}] at {snap['time']} by root@{snap['hostname']}"
+            if first(snap) in have:
+                # It says it of each, with --verbose.
+                if "verbose" in opts:
+                    print(f"{named}\nskipping source snapshot {snap['id'][:8]}, was already copied to snapshot {snap['id'][:8]}")
+                continue
+            print(f"{named}\n  copy started, this may take a while...")
+            if "verbose" in opts:
+                print("  copy 9 blobs with disk size 8.000 MiB in 40 packfiles", flush=True)
+            count("packs copied", 40)
+            data["snapshots"].append(snap)
+            shutil.copytree(source_folder / "data" / snap["id"], folder / "data" / snap["id"], dirs_exist_ok=True)
+            copied.append(snap["id"][:8])
         save(folder, data)
+        for ident in copied:
+            print(f"snapshot {ident} saved, copied from source snapshot {ident}")
     elif command == "tag":
         # As restic: a snapshot whose tags change is written as a new one (a new ID, its
         # first ID kept as "original") and the old one removed; one that has the tag
@@ -823,8 +892,24 @@ def main():
         for ident in pos[1:]:
             Path(f"pack-{ident}").write_text("a pack")
         print(f"saved {len(list(Path().glob('pack-*')))} packs in {Path.cwd()}")
-    elif command in ("prune", "check"):
-        print(f"{command} done")
+    elif command == "check":
+        print("load indexes\ncheck all packs\ncheck snapshots, trees and blobs")
+        count("snapshots", 8)
+        if any(name.startswith("read-data") for name in opts):
+            print("read all data", flush=True)
+            stay("read all data")
+            count("packs", 40)
+        print("no errors were found")
+    elif command == "prune":
+        print("loading all snapshots...\nfinding data that is still in use for 8 snapshots")
+        count("snapshots", 8)
+        print("searching used packs...\ncollecting packs for deletion and repacking")
+        count("packs processed", 40)
+        print("\nto repack:             1 blobs / 1.000 KiB\n\nrepacking packs")
+        count("packs repacked", 48)
+        print("removing 12 old packs")
+        count("files deleted", 12)
+        print("done")
     else:
         print(f"Fatal: unknown command {command}", file=sys.stderr)
         sys.exit(1)

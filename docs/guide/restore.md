@@ -208,6 +208,21 @@ would be inside the container, out of sight, and
 A plan with a [command before a restore](databases-snapshots-hooks.md#hooks) is looked at after that
 command, which may mount it.
 
+### When the storage is full, or read-only
+
+What is in it can be restored all the same. restic writes a lock in a repository before it reads anything
+there. Where it cannot, on a disk with not a byte left, on one that the system made read-only because it found
+errors, or with a login that may only read, QuickRest reads without that lock: the list of the snapshots, their
+folders, a search, a download, a restore and its test go as ever, and the log of the operation says so.
+
+A backup, a retention, a prune and a check do write there: they fail, and say which of the two it is.
+[What to do then](../admin/troubleshooting.md#backups-and-other-operations). With a disk that has errors, restore
+what you need before anything else.
+
+The lock is there for the prunes of others. QuickRest makes none of its own while somebody reads; if another
+machine prunes the same repository at that moment, the restore may miss some files: it says which, and fails. Start
+it again.
+
 ### When it waits
 
 A restore begins at once, also while a backup or a copy that lasts for days goes on. It waits, and

@@ -207,6 +207,7 @@ impl Engine {
         self.start(op);
         self.log(op, &format!("$ restic {}", args.join(" ")), SOURCE_RESTIC);
         let mut on_text = |text: &str| lock(&op.state).push_log(text, true);
+        let mut on_count = |count: &Value| op.counts(count, false);
         let outcome = if crate::console::writes_packs(&args) {
             let failed = |err: std::io::Error| OpError::failed("save_failed", &err.to_string());
             std::fs::create_dir_all(&self.tmp_dir).map_err(failed)?;
@@ -215,11 +216,26 @@ impl Engine {
                 .tempdir_in(&self.tmp_dir)
                 .map_err(failed)?;
             self.restic
-                .run_in(packs.path(), &target, &args, None, Some(&mut on_text), &op.cancel)
+                .run_in(
+                    packs.path(),
+                    &target,
+                    &args,
+                    Some(&mut on_count),
+                    Some(&mut on_text),
+                    &op.cancel,
+                )
                 .await?
         } else {
             self.restic
-                .run(&target, &args, None, Some(&mut on_text), None, false, &op.cancel)
+                .run(
+                    &target,
+                    &args,
+                    Some(&mut on_count),
+                    Some(&mut on_text),
+                    None,
+                    false,
+                    &op.cancel,
+                )
                 .await?
         };
         if outcome.exit_code != EXIT_OK {

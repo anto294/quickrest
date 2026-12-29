@@ -611,7 +611,7 @@ async fn exit_codes() {
     assert_eq!(code, EXIT_FAILED);
     let words = [
         "The storage is full: nothing more can be written there.",
-        "Free some room in it, or keep fewer",
+        "What is in it can be restored. To back up there again, free some room in it, or keep fewer",
     ];
     assert!(words.iter().all(|one| err.contains(one)), "{err}");
     std::fs::remove_file(&says).unwrap();
@@ -1396,6 +1396,14 @@ fn answers_in_words() {
     let told = show::error_text(&json!({"error": "repo_locked", "problems": [{"field": "", "code": "repo_locked"}]}));
     assert_eq!(told.matches("locked by another run").count(), 1, "{told}");
     assert!(told.ends_with("quickrest unlock PLAN"), "{told}");
+    // What to do first where nothing can be written any more, as the page says it.
+    for (code, first) in [
+        ("storage_full", "What is in it can be restored"),
+        ("storage_read_only", "restore what you need first"),
+    ] {
+        let told = show::error_text(&json!({"error": code}));
+        assert!(told.starts_with("The storage is ") && told.contains(first), "{told}");
+    }
     assert_eq!(show::error_text(&Value::Null), "Something went wrong.");
     let names = Names {
         config: json!({"plans": [{"id": "p", "name": "Photos of a very long summer by the sea, with friends"}]}),
@@ -1426,6 +1434,35 @@ fn answers_in_words() {
         line,
         "Backup #7 of Photos of a summer: Backing up, 46%, 1.5 KiB of 3 GiB, 1h 1m left"
     );
+    // What restic counts where it tells no bytes, and whether the time that is left is of all of it or of a step.
+    let counted = |progress: Value| {
+        let op = json!({"id": 9, "kind": "check", "repo": "p", "status": "running", "progress": progress});
+        show::progress(&op, &Names { config: Value::Null })
+    };
+    let packs = json!({"what": "packs", "done": 1200, "total": 40000});
+    let line = counted(json!({"percent_done": 0.03, "count": packs, "seconds_remaining": 9000}));
+    assert_eq!(line, "Check #9 of p: Running, 3%, packs read: 1200 of 40000, 2h 30m left");
+    let copied = json!({"what": "packs_copied", "done": 75, "total": 183});
+    let line = counted(
+        json!({"phase": "replicas", "percent_done": 0.41, "count": copied, "bytes_done": 1024,
+        "estimate_bytes": 2048, "step_seconds_remaining": 140}),
+    );
+    assert_eq!(
+        line,
+        "Check #9 of p: Copying, 41%, 1 KiB of 2 KiB, 2m 20s left for this snapshot"
+    );
+    // A copy says how many bytes, and no packs beside them.
+    let early = json!({"percent_done": 0.41, "count": copied, "bytes_done": 1024, "estimate_bytes": 2048});
+    assert_eq!(counted(early), "Check #9 of p: Running, 41%, 1 KiB of 2 KiB");
+    let again = json!({"what": "packs_repacked", "done": 6, "total": 12});
+    let line = counted(json!({"phase": "prune", "percent_done": 0.5, "count": again, "step_seconds_remaining": 60}));
+    assert!(
+        line.starts_with("Check #9 of p: Pruning, 50%, ") && line.ends_with("1m 0s left for this step"),
+        "{line}"
+    );
+    let newer = json!({"what": "things_done", "done": 1, "total": 2});
+    let line = counted(json!({"percent_done": 0.5, "count": newer}));
+    assert_eq!(line, "Check #9 of p: Running, 50%");
     let zip = json!({"id": 8, "kind": "archive", "repo": "p", "status": "running", "progress": {
         "phase": "archive", "bytes_done": 1536, "from_bytes": 3_221_225_472_u64}});
     let line = show::progress(&zip, &Names { config: Value::Null });

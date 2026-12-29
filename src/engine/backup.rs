@@ -913,18 +913,27 @@ impl Engine {
                     // dated later than now the retention would keep that, and the one just made would not
                     // be copied; it waits in the copy too. So it does with some that were not made here.
                     let chosen = forget && self.keeps_all(repo).is_some() && self.keeps_all(&replica).is_none();
+                    // With --verbose it says how many bytes there are to copy.
                     let args = if chosen
                         && self.ahead(op, plan, repo, &source).await.is_none()
                         && self.made_elsewhere(op, plan, &source).await.is_none()
                     {
                         let kept = self.kept_by_retention(op, plan, &source).await?;
-                        ["copy", "--"].map(str::to_string).into_iter().chain(kept).collect()
+                        let words = ["copy", "--verbose", "--"].map(str::to_string);
+                        words.into_iter().chain(kept).collect()
                     } else {
-                        vec!["copy".to_string(), format!("--tag={}", plan.tag())]
+                        vec!["copy".to_string(), "--verbose".into(), format!("--tag={}", plan.tag())]
                     };
                     // Those that there are now: one that is made while these are copied may not be among them.
                     let upto = self.made_last(plan).await;
-                    self.restic(op, &replica_target, &args, None, Some(&source)).await?;
+                    // The backup may have filled the disk that is copied from.
+                    self.restic.settle_lock(&source, &op.cancel).await;
+                    // Of the last copy alone, when it lacks this snapshot and no other, the time left is all there is.
+                    let last = plan.replicas.last().is_some_and(|copy| copy.id == replica.id);
+                    let whole = last && self.lacks_one(plan, &replica.id, upto).await;
+                    let mut on_count = |count: &Value| op.counts(count, whole);
+                    self.restic(op, &replica_target, &args, Some(&mut on_count), Some(&source))
+                        .await?;
                     self.remember_copied(plan, &replica.id, upto).await;
                 }
                 if forget && self.keeps_all(&replica).is_none() && !self.retention_left(op, &plan.id) {

@@ -607,6 +607,55 @@ impl Operation {
         state.progress = progress;
     }
 
+    /// Set the progress by a count of restic's (crate::counts): whole when that count is all that is left to do, else it is
+    /// a step of some. Of how many bytes there are to copy it is known how large they all are, and how many packs are done.
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn counts(&self, count: &Value, whole: bool) {
+        let number = |key: &str| count[key].as_u64().unwrap_or(0);
+        let (what, done, total) = (count["what"].as_str().unwrap_or_default(), number("done"), number("total"));
+        if what.is_empty() {
+            // It is over, and what comes next is not known.
+            lock(&self.state).pace = pace::Pace::default();
+            return self.progress(Map::new());
+        }
+        let mut progress = Map::new();
+        let named = json!({"what": what.replace(' ', "_"), "done": done, "total": count["total"]});
+        progress.insert("count".into(), named);
+        if total > 0 {
+            let seconds = number("seconds");
+            let one = pace::Count {
+                what,
+                done,
+                total,
+                seconds,
+            };
+            let share = done.min(total) as f64 / total as f64;
+            // All read, and the last ones are being written still: how many of them there are nobody says.
+            if done < total || !one.is_written_later() {
+                progress.insert("percent_done".into(), json!(share));
+            }
+            let bytes = count["bytes"].as_u64().map(|bytes| bytes as f64);
+            if let Some(bytes) = bytes {
+                progress.insert("bytes_done".into(), json!((bytes * share) as u64));
+                progress.insert("estimate_bytes".into(), json!(bytes as u64));
+            }
+            if let Some((speed, left)) = lock(&self.state).pace.counts(Instant::now(), one) {
+                if let Some(bytes) = bytes {
+                    progress.insert("bytes_per_second".into(), json!((bytes * speed / total as f64) as u64));
+                }
+                if let Some(left) = left {
+                    let key = if whole {
+                        "seconds_remaining"
+                    } else {
+                        "step_seconds_remaining"
+                    };
+                    progress.insert(key.into(), json!(left));
+                }
+            }
+        }
+        self.progress(progress);
+    }
+
     /// Set the phase; the progress of the one before is dropped.
     fn phase(&self, phase: &str) {
         let mut state = lock(&self.state);
@@ -1971,26 +2020,38 @@ impl Engine {
         self.restic_in(op, None, target, args, on_json, source).await
     }
 
-    /// restic, run in folder dir when given (a backup of a local copy, as ".").
+    /// restic, run in folder dir when given (a backup of a local copy, as "."). How far one is that writes no JSON is told
+    /// from its words.
     async fn restic_in(
         &self,
         op: &Operation,
         dir: Option<&std::path::Path>,
         target: &Target,
         args: &[String],
-        on_json: Option<crate::restic::OnJson<'_>>,
+        mut on_json: Option<crate::restic::OnJson<'_>>,
         source: Option<&Target>,
     ) -> OpResult<i32> {
         let mut on_text = self.heard(op);
+        // The data is what a check reads last, when it reads some. The others have more steps than one can tell.
+        let (checks, reads) = (
+            args.iter().any(|arg| arg == "check"),
+            args.iter().any(|arg| arg.starts_with("--read-data")),
+        );
+        let last = |what: &Value| checks && (what == "packs" || !reads);
+        let mut on_count = |count: &Value| op.counts(count, last(&count["what"]));
+        let on_json = match on_json.as_mut() {
+            Some(call) => &mut **call as crate::restic::OnJson<'_>,
+            None => &mut on_count,
+        };
         let outcome = match dir {
             Some(dir) => {
                 self.restic
-                    .run_in(dir, target, args, on_json, Some(&mut on_text), &op.cancel)
+                    .run_in(dir, target, args, Some(on_json), Some(&mut on_text), &op.cancel)
                     .await?
             }
             None => {
                 self.restic
-                    .run(target, args, on_json, Some(&mut on_text), source, false, &op.cancel)
+                    .run(target, args, Some(on_json), Some(&mut on_text), source, false, &op.cancel)
                     .await?
             }
         };

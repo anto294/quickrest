@@ -1666,6 +1666,20 @@ async fn backs_up_database_dumps() {
         "mysqldump stands in for mariadb-dump: {:?}",
         op.with_log()
     );
+    // On a storage that is read-only by now the dump is given up at once, and the reason is not that of the dump.
+    let refused = dir.path().join("repos/disk/db/nothing-written");
+    std::fs::write(&refused, "read-only").unwrap();
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan.id), "manual", Value::Null)
+        .await
+        .unwrap();
+    let (status, told) = soon(&op).await;
+    assert_eq!(
+        (status.as_str(), told["error_code"].as_str()),
+        (FAILED, Some("storage_read_only")),
+        "{told}"
+    );
+    std::fs::remove_file(&refused).unwrap();
     // Back to folders: the password is dropped.
     document["database"] = Value::Null;
     document["paths"] = json!([dir.path().join("data").to_string_lossy()]);
@@ -2895,6 +2909,78 @@ async fn what_is_full_is_told() {
     let mut again = back;
     again["name"] = json!("again");
     assert_eq!(code(RESTORE, again).await, "restore_full");
+}
+
+/// What is in a storage where nothing can be written any more, not even restic's lock, is restored all the same, tested,
+/// prepared for a download and copied to another one. What has to write there fails at once, and says which of the two it is.
+#[tokio::test]
+async fn what_is_in_a_full_or_read_only_storage_is_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, [main, copy], _) = plan_with_a_copy(dir.path()).await;
+    let mut document = serde_json::to_value(first.store.config().plan(&main).unwrap()).unwrap();
+    document["retries"] = json!(0);
+    first.store.save_plan(Some(&main), &document).await.unwrap();
+    let folder_of = |repo: &str| std::path::PathBuf::from(&first.store.config().repo(repo).unwrap().url);
+    let refused = folder_of(&main).join("nothing-written");
+    let docs = dir.path().join("data/docs");
+    let root = dir.path().join("restore");
+    for (kind, code) in [("full", "storage_full"), ("read-only", "storage_read_only")] {
+        std::fs::write(&refused, kind).unwrap();
+        // One that has seen nothing yet of that storage.
+        let ((restic, commands), logs) = (fake_restic(dir.path()), LogBuffer::new(1000, false));
+        let (store, tmp) = (Arc::clone(&first.store), dir.path().join("tmp"));
+        let engine = Engine::new(store, Arc::new(restic), logs, "testhost", tmp, false);
+        engine.set_archives(Arc::new(crate::archives::Archives::new(
+            dir.path().join("downloads").join(kind),
+        )));
+        let back = json!({"snapshot": "latest", "paths": [docs], "root": root, "name": kind});
+        let prepared = json!({"snapshot": "latest", "path": docs, "archive": "tar", "by": "ann"});
+        for (what, params) in [(RESTORE, back), (VERIFY, Value::Null), (ARCHIVE, prepared)] {
+            let op = engine.submit(what, &main, None, "manual", params).await.unwrap();
+            let (status, told) = soon(&op).await;
+            assert_eq!(status, SUCCESS, "{kind}, {what}: {told}");
+        }
+        let restored = root.join(kind).join(docs.join("a.txt").strip_prefix("/").unwrap());
+        assert_eq!(std::fs::read_to_string(restored).unwrap(), "hello");
+        let without = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains(" --no-lock"))
+            .count();
+        assert_eq!(
+            commands.lock().unwrap().len(),
+            without + 1,
+            "one try, the first: {commands:?}"
+        );
+        for what in [BACKUP, FORGET, PRUNE, CHECK] {
+            let op = engine.submit(what, &main, Some(&main), "manual", Value::Null).await.unwrap();
+            let (status, told) = soon(&op).await;
+            assert_eq!(
+                (status.as_str(), told["error_code"].as_str()),
+                (FAILED, Some(code)),
+                "{what}: {told}"
+            );
+        }
+    }
+
+    // A backup that takes the last bytes of its storage is copied all the same: from there, without a lock.
+    std::fs::remove_file(&refused).unwrap();
+    std::fs::write(dir.path().join("backup-fills"), "").unwrap();
+    // Nobody read there just before, as when the copy before this one took an hour.
+    std::fs::write(dir.path().join("says-stats"), "Fatal: no").unwrap();
+    let op = run(&first, BACKUP, &main, Some(&main), Value::Null).await;
+    let copies = op.row().summary.unwrap()["replicas"].clone();
+    assert_eq!(copies, json!([{"repo": copy, "ok": true}]), "{}", op.with_log());
+    let held = |repo: &str| {
+        let data: Value = serde_json::from_slice(&std::fs::read(folder_of(repo).join("repo.json")).unwrap()).unwrap();
+        let snapshots = data["snapshots"].as_array().unwrap().clone();
+        snapshots
+            .iter()
+            .filter(|one| !one["tags"].to_string().contains(CONFIG_TAG))
+            .count()
+    };
+    assert_eq!((held(&main), held(&copy)), (2, 2), "{}", op.with_log());
 }
 
 /// A restore where a disk or a share is not mounted would write on the disk under it: refused, with
@@ -5179,7 +5265,7 @@ async fn a_copy_does_not_take_again_what_it_forgot() {
                 .filter(|l| l.to_string().contains(text))
                 .count()
         };
-        count(" copied")
+        count(" saved, copied from ")
     };
     let held = |repo: &str| {
         let folder = store.config().repo(repo).unwrap().url.clone();
@@ -5506,7 +5592,7 @@ async fn maintains_append_only_storages() {
     );
     let told = op.with_log();
     assert!(told["summary"]["forgot"].is_null(), "{told}");
-    assert!(told["log"].to_string().contains("prune done"), "{told}");
+    assert!(told["log"].to_string().contains("removing 12 old packs"), "{told}");
     engine.history.delete_meta(&kept).unwrap();
     let op = run(&engine, MAINTAIN, &repo.id, None, admin).await;
     assert_eq!(op.status(), SUCCESS, "{}", op.with_log());
@@ -5932,6 +6018,145 @@ async fn until(is: impl Fn() -> bool) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("it did not come to that");
+}
+
+/// How far a copy, a check and a prune are is told from the words of restic while they go on: so many of how many, what
+/// share that is, and how long the rest takes, of the whole or of a step. The log has the last word of each count alone.
+#[tokio::test]
+async fn how_far_restic_is_where_it_writes_no_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, [main, copy], _) = plan_with_a_copy(dir.path()).await;
+    let waits = dir.path().join("counts-wait");
+    // What is told while it counts something, a quarter of it after twenty seconds, and the log once it is over.
+    let told_of = async |kind: &str, params: Value, what: &str| {
+        std::fs::write(&waits, what).unwrap();
+        let op = engine.submit(kind, &main, Some(&main), "manual", params).await.unwrap();
+        let progress = || {
+            let mut progress = op.public()["progress"].clone();
+            // What the last backup held, that a backup has beside it.
+            progress.as_object_mut().unwrap().remove("estimate_files");
+            progress
+        };
+        until(|| progress()["count"]["what"] == what.replace(' ', "_") && progress()["percent_done"].is_number()).await;
+        let progress = progress();
+        std::fs::remove_file(&waits).unwrap();
+        let (status, told) = soon(&op).await;
+        assert_eq!(status, SUCCESS, "{told}");
+        assert!(
+            told["progress"]["count"].is_null() && told["progress"]["percent_done"].is_null(),
+            "{told}"
+        );
+        let log: Vec<String> = told["log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line.as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            !log.iter()
+                .any(|line| line.contains("[0:00]") || line.contains("[0:20]") || line.contains("skipping")),
+            "{log:?}"
+        );
+        // One count for each snapshot that is copied, and the last line of each.
+        let counts = log.iter().filter(|line| line.contains("copy started")).count().max(1);
+        let last = |line: &&String| line.starts_with("[0:21] 100.00%") && line.ends_with(what);
+        assert_eq!(log.iter().filter(last).count(), counts, "{log:?}");
+        progress
+    };
+    let counted = |what: &str, total: u64, left: &str, seconds: u64| {
+        let count = json!({"what": what, "done": total / 4, "total": total});
+        json!({"count": count, "percent_done": 0.25, left: seconds})
+    };
+    let subset = |share: &str| {
+        engine.store.edit_config(|config| {
+            let repo = config.repos.iter_mut().find(|repo| repo.id == main).unwrap();
+            repo.check_subset = share.into();
+        });
+    };
+
+    // A check that reads no data has one count; one that does has two, and the data comes last.
+    subset("");
+    assert_eq!(
+        told_of(CHECK, Value::Null, "snapshots").await,
+        counted("snapshots", 8, "seconds_remaining", 60)
+    );
+    subset("5%");
+    assert_eq!(
+        told_of(CHECK, Value::Null, "snapshots").await,
+        counted("snapshots", 8, "step_seconds_remaining", 60)
+    );
+    assert_eq!(
+        told_of(CHECK, Value::Null, "packs").await,
+        counted("packs", 40, "seconds_remaining", 60)
+    );
+    // Between the two nothing is known: what the first one came to does not stay.
+    std::fs::write(&waits, "read all data").unwrap();
+    let op = engine.submit(CHECK, &main, None, "manual", Value::Null).await.unwrap();
+    until(|| op.with_log()["log"].to_string().contains("read all data")).await;
+    let between = op.public()["progress"].clone();
+    std::fs::remove_file(&waits).unwrap();
+    assert_eq!(between, json!({}));
+    assert_eq!(soon(&op).await.0, SUCCESS);
+    // A prune has some, and so may have what is typed in the console. What is written there takes a little longer than what
+    // was counted: some of it waits.
+    assert_eq!(
+        told_of(PRUNE, Value::Null, "packs repacked").await,
+        counted("packs_repacked", 48, "step_seconds_remaining", 67)
+    );
+    let typed = json!({"args": ["check"]});
+    assert_eq!(
+        told_of(COMMAND, typed, "snapshots").await,
+        counted("snapshots", 8, "step_seconds_remaining", 60)
+    );
+
+    // A copy says how many bytes there are to copy. Of the snapshot just made alone, that is all there is; one that lacks
+    // others too has more to come.
+    let mut copied = counted("packs_copied", 40, "seconds_remaining", 68);
+    for (key, value) in [
+        ("phase", json!("replicas")),
+        ("bytes_done", json!(2 << 20)),
+        ("estimate_bytes", json!(8 << 20)),
+        ("bytes_per_second", json!((8 << 20) / 80)),
+    ] {
+        copied[key] = value;
+    }
+    assert_eq!(told_of(BACKUP, Value::Null, "packs copied").await, copied);
+    crate::copies::begun_again(&engine.history, &copy).unwrap();
+    let left = copied.as_object_mut().unwrap().remove("seconds_remaining").unwrap();
+    copied["step_seconds_remaining"] = left;
+    assert_eq!(told_of(BACKUP, Value::Null, "packs copied").await, copied);
+    // With another copy to come it is not all either, though this one lacks no other snapshot.
+    let third = local_storage(&engine.store, dir.path(), "third").await;
+    let mut document = serde_json::to_value(engine.store.config().plan(&main).unwrap()).unwrap();
+    document["replicas"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"storage": third, "path": "third"}));
+    let plan = engine.store.save_plan(Some(&main), &document).await.unwrap();
+    let (added, never) = (plan.replicas[1].id.clone(), CancellationToken::new());
+    let target = engine
+        .store
+        .target(engine.store.config().repo(&added).unwrap(), None)
+        .unwrap();
+    let made = engine
+        .restic
+        .run(&target, &["init".to_string()], None, None, None, false, &never)
+        .await;
+    assert_eq!(made.unwrap().exit_code, 0);
+    assert_eq!(told_of(BACKUP, Value::Null, "packs copied").await, copied);
+    // Once all of them are read a copy is not at its end, for the last ones are being written; a check is.
+    for (kind, what, share) in [(BACKUP, "packs copied", Value::Null), (CHECK, "snapshots", json!(1.0))] {
+        std::fs::write(&waits, format!("all {what}")).unwrap();
+        let op = engine.submit(kind, &main, Some(&main), "manual", Value::Null).await.unwrap();
+        let progress = || op.public()["progress"].clone();
+        let all = |count: &Value| count["done"].is_number() && count["done"] == count["total"];
+        until(|| all(&progress()["count"])).await;
+        let told = progress();
+        std::fs::remove_file(&waits).unwrap();
+        assert_eq!(told["percent_done"], share, "{told}");
+        assert!(kind == CHECK || told["bytes_done"] == told["estimate_bytes"], "{told}");
+        assert_eq!(soon(&op).await.0, SUCCESS);
+    }
 }
 
 /// The disk of a copy is pulled out in the middle: the backup says so, and goes on once it is back; when it does not

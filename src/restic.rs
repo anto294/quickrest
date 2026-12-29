@@ -21,19 +21,22 @@
 //! the locks looked at, and goes once more without them when they were left (Restic::after).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::io::Cursor;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use nix::sys::signal::Signal;
 use regex::Regex;
-use serde_json::Value;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, Chain};
+use tokio::process::{ChildStderr, ChildStdout, Command};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::REST_ENV;
+use crate::counts::{self, Counts, Told};
 use crate::paths::free_space;
 use crate::procs::{Line, Lines, Running, new_session, new_session_at};
 use crate::storage::read_small;
@@ -69,6 +72,10 @@ pub const DUMP: [&str; 2] = ["dump", "--quiet"];
 pub const NOT_IN_SNAPSHOT: &str = "not found in snapshot";
 /// The lines of stderr kept for the error message and the history.
 const STDERR_LINES: usize = 40;
+/// The end of what restic says that is kept while its output is taken as it comes, in bytes.
+const SAID_KEPT: usize = 64 * 1024;
+/// How much of that output is read first, in bytes.
+const FIRST: usize = 64 * 1024;
 /// With less than this free where restic's cache is, a run goes without it: as much as the largest file
 /// that goes there (a plan's pack_size), so that one that did not fit does not stop the next run too.
 const CACHE_ROOM: u64 = 128 * 1024 * 1024;
@@ -80,6 +87,26 @@ pub const LINE_LIMIT: usize = 1024 * 1024;
 const OUTPUT_LIMIT: u64 = 64 * 1024 * 1024;
 /// What a secret becomes in any text.
 const REDACTED: &str = "***";
+/// The commands that only read a repository. Where no lock can be written, on a disk that is full or read-only or with
+/// a login that may only read, they go without one: it is there that a restore is needed most. QuickRest removes nothing
+/// while they read (turns.rs). Another machine that prunes meanwhile can make one fail, and damages nothing. Not check:
+/// it would take what a prune of another machine removes for lost.
+const READERS: [&str; 7] = ["snapshots", "ls", "dump", "find", "stats", "restore", "diff"];
+/// What has a command go without a lock. For copy it is that of the repository it reads: it writes the other always.
+const NO_LOCK: &str = "--no-lock";
+/// For how long a repository in which no lock could be written is read without one, before one is tried again; and for
+/// how long one in which it could is taken to be so.
+const LOCK_KNOWN: (Duration, Duration) = (Duration::from_secs(120), Duration::from_secs(600));
+/// After how many tries that failed no lock can be written, whatever the reason that is given: an SFTP server says
+/// "Failure" of a disk that is read-only, and nothing else.
+const LOCK_TRIES: u32 = 3;
+/// For how long after its start a run is watched for that. restic writes its lock anew every five minutes: that one of
+/// those fails is no reason to read everything again from the start, or to give up a disk that may come back.
+const LOCK_WATCHED: Duration = Duration::from_secs(240);
+/// The code of a run stopped because no lock could be written: nobody is told, it is made again without one.
+const LOCK_REFUSED: &str = "lock_refused";
+/// That of one that has to write, and cannot.
+const STORAGE_READ_ONLY: &str = "storage_read_only";
 /// The items a dry run could not read that are told of, at most (the engine sends no more).
 const SCAN_UNREADABLE: usize = 20;
 
@@ -107,6 +134,20 @@ static NO_ROOM: LazyLock<Regex> = LazyLock::new(|| {
         "(disk|drive|storage|volume) (is|was) full",
         "storage_?full",
         "minimum free drive threshold",
+    ];
+    Regex::new(&format!("(?i){}", words.join("|"))).expect("a valid pattern")
+});
+/// What is said where nothing can be written though there is room: by a disk that is read-only, by a server or a cloud
+/// that lets one only read.
+static READ_ONLY: LazyLock<Regex> = LazyLock::new(|| {
+    let words = [
+        "read-only file ?system",
+        "permission denied",
+        "operation not permitted",
+        "access ?denied",
+        "forbidden",
+        "insufficient ?(file ?)?(permissions?|authentication scopes)",
+        "sufficient permissions",
     ];
     Regex::new(&format!("(?i){}", words.join("|"))).expect("a valid pattern")
 });
@@ -204,6 +245,130 @@ fn without_calls(said: &str) -> String {
 /// Whether what was said is that there is no room left where the files go.
 pub fn is_full(said: &str) -> bool {
     NO_ROOM.is_match(said)
+}
+
+// ---------------------------
+//   only_reads
+// ---------------------------
+/// Whether a command only reads the repository (READERS).
+fn only_reads(args: &[String]) -> bool {
+    READERS.contains(&command_of(args))
+}
+
+// ---------------------------
+//   command_of
+// ---------------------------
+/// The command among the words given to restic, whose options are all written --name=value.
+fn command_of(args: &[String]) -> &str {
+    args.iter().find(|arg| !arg.starts_with('-')).map_or("", String::as_str)
+}
+
+// ---------------------------
+//   without_lock
+// ---------------------------
+/// The words of a command that is to go without a lock.
+fn without_lock(args: &[String]) -> Vec<String> {
+    let mut args = args.to_vec();
+    let command = args.iter().position(|arg| !arg.starts_with('-')).unwrap_or(0);
+    args.insert((command + 1).min(args.len()), NO_LOCK.into());
+    args
+}
+
+// ---------------------------
+//   Refusal
+// ---------------------------
+/// What restic has said so far of a lock that it cannot write.
+#[derive(Debug)]
+struct Refusal {
+    /// Whether the command only reads, and can go without.
+    reads: bool,
+    /// How many times it tried in vain.
+    tries: u32,
+    /// Whether it was said that nothing can be written: by rclone on a line of its own, before restic says the rest.
+    why: bool,
+    /// When the run began.
+    began: std::time::Instant,
+}
+
+// ---------------------------
+//   Refusal impl
+// ---------------------------
+impl Refusal {
+    /// What to watch for in a run that begins now: nothing when it writes no lock.
+    fn of(args: &[String]) -> Option<Self> {
+        let locks = command_of(args) == "copy" || !args.iter().any(|arg| arg == NO_LOCK);
+        locks.then(|| Self {
+            reads: only_reads(args),
+            tries: 0,
+            why: false,
+            began: std::time::Instant::now(),
+        })
+    }
+
+    /// Hear a line of restic: the code with which the run is to be stopped, once it is known that no lock can be
+    /// written. One that writes is stopped on a disk that is read-only, and nowhere else: what a server says may be
+    /// otherwise a moment later, and where a disk is full restic gives up by itself.
+    fn hears(&mut self, line: &str) -> Option<&'static str> {
+        if self.began.elapsed() > LOCK_WATCHED {
+            return None;
+        }
+        let tried = line.contains("Save(<lock/");
+        if !self.reads {
+            return (tried && line.contains("read-only file system")).then_some(STORAGE_READ_ONLY);
+        }
+        self.tries += u32::from(tried);
+        self.why |= NO_ROOM.is_match(line) || READ_ONLY.is_match(line);
+        // One that is held by another run is waited for: that is no refusal.
+        let gave_up = line.contains("unable to create lock") && !line.contains("already locked");
+        (gave_up || self.tries >= LOCK_TRIES || (self.tries > 0 && self.why)).then_some(LOCK_REFUSED)
+    }
+}
+
+// ---------------------------
+//   Reading
+// ---------------------------
+/// A restic whose output is taken as it comes (Restic::read).
+pub struct Reading {
+    /// restic; it is stopped when this is dropped.
+    pub running: Running,
+    /// What it writes, from the beginning.
+    pub stdout: Chain<Cursor<Vec<u8>>, ChildStdout>,
+    /// The end of what it says, once it is all said: it never waits for who reads it.
+    pub said: JoinHandle<Vec<u8>>,
+    /// Takes the passwords out of that.
+    pub redact: Redactor,
+}
+
+// ---------------------------
+//   Said
+// ---------------------------
+/// The end of what restic says while its output is taken as it comes: why it failed is there.
+#[derive(Default)]
+struct Said(Vec<u8>);
+
+// ---------------------------
+//   Said impl
+// ---------------------------
+impl Said {
+    /// One line more.
+    fn line(&mut self, text: &str) {
+        self.0.extend_from_slice(text.as_bytes());
+        self.0.push(b'\n');
+        // From the front, and only now and then.
+        if self.0.len() > 2 * SAID_KEPT {
+            self.0.drain(..self.0.len() - SAID_KEPT);
+        }
+    }
+
+    /// All the lines that there are still, to the last one.
+    async fn heard_out(mut self, mut lines: Lines<ChildStderr>) -> Vec<u8> {
+        while let Ok(Some(line)) = lines.next().await {
+            if let Line::Text(text) = line {
+                self.line(&text);
+            }
+        }
+        self.0
+    }
 }
 
 // ---------------------------
@@ -590,6 +755,8 @@ pub struct Restic {
     cache_room: u64,
     /// Where each command line goes (redacted).
     log: Arc<dyn Fn(&str) + Send + Sync>,
+    /// Whether a lock could be written in each repository, by its address, and when that was seen.
+    locks: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, bool)>>,
 }
 
 // ---------------------------
@@ -605,7 +772,59 @@ impl Restic {
             base_env,
             cache_room: CACHE_ROOM,
             log,
+            locks: std::sync::Mutex::default(),
         }
+    }
+
+    /// Whether a lock can be written in a repository, from what was seen in the last minutes.
+    fn lock_known(&self, url: &str) -> Option<bool> {
+        let locks = self.locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (when, could) = *locks.get(url)?;
+        let (without, with) = LOCK_KNOWN;
+        (when.elapsed() < if could { with } else { without }).then_some(could)
+    }
+
+    /// Remember what a run that was to write a lock in a repository tells of it: that it could, or could not. After one
+    /// that failed for something else nobody knows.
+    fn lock_seen(&self, url: &str, ran: &Result<Outcome, ResticError>) {
+        self.lock_is(
+            url,
+            match ran {
+                Ok(outcome) if outcome.exit_code == EXIT_OK => Some(true),
+                Err(err) if [LOCK_REFUSED, STORAGE_READ_ONLY].contains(&err.code.as_str()) => Some(false),
+                Err(err) if err.is_cancelled() => return,
+                _ => None,
+            },
+        );
+    }
+
+    /// Remember whether a lock can be written in a repository, or that it is not known any more.
+    fn lock_is(&self, url: &str, could: Option<bool>) {
+        let mut locks = self.locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match could {
+            Some(could) => locks.insert(url.to_string(), (std::time::Instant::now(), could)),
+            None => locks.remove(url),
+        };
+    }
+
+    /// Know whether a lock can be written in a repository, before a copy from it: restic does not say in which of the two
+    /// it could not write one. By a short read, when nothing was seen lately; what else is wrong is for the copy to say.
+    pub async fn settle_lock(&self, target: &Target, cancel: &CancellationToken) {
+        if self.lock_known(&target.url).is_none() {
+            let _ = self.json(target, &["snapshots", "--latest=1"], cancel).await;
+        }
+    }
+
+    /// The words of a command, that have it go without a lock when it was seen that none can be written in the
+    /// repository it reads: target, or the source of a copy.
+    fn lock_or_not(&self, target: &Target, args: &[String], source: Option<&Target>) -> Vec<String> {
+        let read = match (command_of(args), source) {
+            ("copy", Some(source)) => source,
+            _ if only_reads(args) => target,
+            _ => return args.to_vec(),
+        };
+        let refused = self.lock_known(&read.url) == Some(false) && !args.iter().any(|arg| arg == NO_LOCK);
+        if refused { without_lock(args) } else { args.to_vec() }
     }
 
     /// Run restic through the engine binary: "<engine> restic ...", and rclone repositories
@@ -710,13 +929,67 @@ impl Restic {
         (!asked).then_some("--cleanup-cache")
     }
 
-    /// Start restic with args on target: the running child (stopped with SIGINT when dropped) and the redactor of its output.
-    pub fn spawn(&self, target: &Target, args: &[String], source: Option<&Target>) -> std::io::Result<(Running, Redactor)> {
-        self.spawn_with(target, args, source, false, Path::new("/"), None)
+    /// Start a command that only reads (READERS), whose output is taken as it comes, and wait for the first of it, or for
+    /// the end when there is none. Where no lock can be written it is started again without one: only until then can it
+    /// be, for what it wrote is gone.
+    pub async fn read(&self, target: &Target, args: &[String], cancel: &CancellationToken) -> Result<Reading, ResticError> {
+        let mut args = self.lock_or_not(target, args, None);
+        'again: loop {
+            let mut refusal = Refusal::of(&args);
+            let (mut running, redact) = self
+                .spawn_with(target, &args, None, false, Path::new("/"), None)
+                .map_err(|err| not_started(&err, false))?;
+            let mut stdout = running.child().stdout.take().expect("piped");
+            let mut lines = Lines::new(running.child().stderr.take().expect("piped"), LINE_LIMIT);
+            let (mut first, mut said) = (vec![0; FIRST], Said::default());
+            let (mut writes, mut speaks) = (true, true);
+            while writes || speaks {
+                tokio::select! {
+                    () = cancel.cancelled() => {
+                        running.stop(Signal::SIGINT).await;
+                        return Err(ResticError::cancelled());
+                    }
+                    read = stdout.read(&mut first), if writes => match read {
+                        Ok(count) if count > 0 => {
+                            first.truncate(count);
+                            if refusal.is_some() {
+                                self.lock_is(&target.url, Some(true));
+                            }
+                            break;
+                        }
+                        // It wrote nothing: why, it may be about to say.
+                        _ => writes = false,
+                    },
+                    line = lines.next(), if speaks => match line {
+                        Ok(Some(Line::Text(text))) => {
+                            if refusal.as_mut().is_some_and(|refusal| refusal.hears(&text).is_some()) {
+                                running.stop(Signal::SIGINT).await;
+                                self.lock_is(&target.url, Some(false));
+                                args = without_lock(&args);
+                                continue 'again;
+                            }
+                            said.line(&text);
+                        }
+                        Ok(Some(Line::TooLong)) => {}
+                        Ok(None) | Err(_) => speaks = false,
+                    },
+                }
+            }
+            if !writes {
+                first.clear();
+            }
+            return Ok(Reading {
+                running,
+                stdout: Cursor::new(first).chain(stdout),
+                said: tokio::spawn(said.heard_out(lines)),
+                redact,
+            });
+        }
     }
 
-    /// spawn, with a pipe to restic's stdin when input is true (else stdin is /dev/null), in
-    /// folder dir, and in a mount namespace with binds when there are some.
+    /// Start restic with args on target: the running child (stopped with SIGINT when dropped) and the redactor of its
+    /// output. With a pipe to its stdin when input is true (else stdin is /dev/null), in folder dir, and in a mount
+    /// namespace with binds when there are some.
     fn spawn_with(
         &self,
         target: &Target,
@@ -743,6 +1016,9 @@ impl Restic {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .current_dir(dir);
+        if counts::is_asked(command_of(args)) {
+            command.env(counts::ASKED.0, counts::ASKED.1);
+        }
         new_session_at(&mut command, target.low_priority);
         if input {
             command.stdin(std::process::Stdio::piped());
@@ -764,12 +1040,12 @@ impl Restic {
         cancel: &CancellationToken,
     ) -> Result<(u64, [u8; 32]), ResticError> {
         use sha2::{Digest, Sha256};
-        let (mut running, redact) = self
-            .spawn(target, args, None)
-            .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
-        let mut stdout = running.child().stdout.take().expect("piped");
-        let stderr = running.child().stderr.take().expect("piped");
-        let errors = tokio::spawn(crate::procs::read_end(stderr, 64 * 1024));
+        let Reading {
+            mut running,
+            mut stdout,
+            said,
+            redact,
+        } = self.read(target, args, cancel).await?;
         let mut hasher = Sha256::new();
         let mut size: u64 = 0;
         let mut buffer = vec![0u8; 64 * 1024];
@@ -778,7 +1054,7 @@ impl Restic {
                 read = stdout.read(&mut buffer) => read,
                 () = cancel.cancelled() => {
                     running.stop(Signal::SIGINT).await;
-                    errors.abort();
+                    said.abort();
                     return Err(ResticError::cancelled());
                 }
             };
@@ -793,7 +1069,7 @@ impl Restic {
             }
             if part == Some(size) {
                 running.stop(Signal::SIGINT).await;
-                errors.abort();
+                said.abort();
                 return Ok((size, hasher.finalize().into()));
             }
         }
@@ -804,7 +1080,7 @@ impl Restic {
                 return Err(ResticError::cancelled());
             }
         };
-        let text = redact.apply(&String::from_utf8_lossy(&errors.await.unwrap_or_default()));
+        let text = redact.apply(&String::from_utf8_lossy(&said.await.unwrap_or_default()));
         let code = status.code().unwrap_or(-1);
         if code != EXIT_OK {
             return Err(ResticError::exited(&text, code, "restore_test_failed"));
@@ -832,7 +1108,8 @@ impl Restic {
             let writer = tokio::spawn(async move {
                 let _ = stdin.write_all(&input).await;
             });
-            let outcome = self.run_spawned(running, redact, None, None, true, cancel).await;
+            let refusal = Refusal::of(args);
+            let outcome = self.run_spawned(running, redact, None, None, true, refusal, cancel).await;
             writer.abort();
             let outcome = outcome?;
             if last {
@@ -915,13 +1192,31 @@ impl Restic {
         cancel: &CancellationToken,
     ) -> Result<Outcome, ResticError> {
         let (mut seen, mut last) = (Vec::new(), false);
+        let mut args = self.lock_or_not(target, args, source);
         loop {
+            let refusal = Refusal::of(&args);
+            let locks = refusal.is_some();
             let (running, redact) = self
-                .spawn_with(target, args, source, false, dir, binds)
+                .spawn_with(target, &args, source, false, dir, binds)
                 .map_err(|err| not_started(&err, binds.is_some()))?;
             let json = on_json.as_mut().map(|call| &mut **call as OnJson<'_>);
             let text = on_text.as_mut().map(|call| &mut **call as OnText<'_>);
-            let outcome = self.run_spawned(running, redact, json, text, keep_stdout, cancel).await?;
+            let ran = self
+                .run_spawned(running, redact, json, text, keep_stdout, refusal, cancel)
+                .await;
+            if locks {
+                self.lock_seen(&target.url, &ran);
+            }
+            let outcome = match ran {
+                Err(err) if err.code == LOCK_REFUSED => {
+                    if let Some(on_text) = on_text.as_mut() {
+                        on_text("No lock can be written there: read without one");
+                    }
+                    args = without_lock(&args);
+                    continue;
+                }
+                ran => ran?,
+            };
             if last {
                 return Ok(outcome);
             }
@@ -1025,8 +1320,10 @@ impl Restic {
     /// Run a short command about the locks, its stdout kept: never run again, whatever it says.
     async fn look(&self, target: &Target, args: &[&str], cancel: &CancellationToken) -> Result<Outcome, ResticError> {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
-        let (running, redact) = self.spawn(target, &args, None).map_err(|err| not_started(&err, false))?;
-        self.run_spawned(running, redact, None, None, true, cancel).await
+        let (running, redact) = self
+            .spawn_with(target, &args, None, false, Path::new("/"), None)
+            .map_err(|err| not_started(&err, false))?;
+        self.run_spawned(running, redact, None, None, true, None, cancel).await
     }
 
     /// Run restic like run (stdout not kept, no source) with what dump writes on its stdin
@@ -1088,7 +1385,10 @@ impl Restic {
                 }
             }
         });
-        let outcome = self.run_spawned(running, redact, on_json, on_text, false, &abort).await;
+        let refusal = Refusal::of(args);
+        let outcome = self
+            .run_spawned(running, redact, on_json, on_text, false, refusal, &abort)
+            .await;
         // A dump that gives nothing more after restic ended is stopped (dropped, it is killed).
         let fed = if let Ok(Ok(fed)) = tokio::time::timeout(FEED_WAIT, &mut feeder).await {
             fed.map_err(|(err, _)| err)
@@ -1111,7 +1411,10 @@ impl Restic {
         }
     }
 
-    /// Follow a restic started by spawn to its end: see run.
+    /// Follow a restic started by spawn to its end: see run. With a refusal to watch for, one that cannot write its lock
+    /// is stopped at once: on a disk that is read-only it would try again for a quarter of an hour.
+    // The parts of a run of restic: all needed, none worth a struct.
+    #[allow(clippy::too_many_arguments)]
     async fn run_spawned(
         &self,
         mut running: Running,
@@ -1119,6 +1422,7 @@ impl Restic {
         mut on_json: Option<OnJson<'_>>,
         mut on_text: Option<OnText<'_>>,
         keep_stdout: bool,
+        mut refusal: Option<Refusal>,
         cancel: &CancellationToken,
     ) -> Result<Outcome, ResticError> {
         let stdout = running.child().stdout.take().expect("piped");
@@ -1147,6 +1451,21 @@ impl Restic {
             kept.push_back(redact.apply(&text));
         };
         let mut output = Vec::new();
+        let mut counts = Counts::default();
+        // What restic writes on stdout: objects, words, and how far it is.
+        let told = |one: Told<'_>, on_json: Option<&mut OnJson<'_>>, on_text: Option<&mut OnText<'_>>| match one {
+            Told::Line(line) => dispatch(line, &redact, on_json, on_text),
+            Told::Count(count) => {
+                if let Some(on_json) = on_json {
+                    on_json(&count);
+                }
+            }
+            Told::Over => {
+                if let Some(on_json) = on_json {
+                    on_json(&json!({"message_type": "counted"}));
+                }
+            }
+        };
         let mut lines = Lines::new(stdout, LINE_LIMIT);
         let mut stdout_open = true;
         let mut stderr_open = true;
@@ -1161,14 +1480,24 @@ impl Restic {
                 line = lines_rx.recv(), if stderr_open => match line {
                     Some(text) => {
                         let text = ASK_RESTIC.replace(&text, "").into_owned();
+                        if let Some(code) = refusal.as_mut().and_then(|refusal| refusal.hears(&text)) {
+                            running.stop(Signal::SIGINT).await;
+                            errors.abort();
+                            return Err(ResticError::new(&redact.apply(&text), code));
+                        }
                         dispatch_error(&text, &redact, on_json.as_mut(), on_text.as_mut());
                         keep(text);
                     }
                     None => stderr_open = false,
                 },
                 read = read_part(&mut lines, keep_stdout, &mut output), if stdout_open => match read {
-                    Ok(Some(Line::Text(text))) if !keep_stdout => dispatch(&text, &redact, on_json.as_mut(), on_text.as_mut()),
-                    Ok(Some(_)) => {}
+                    Ok(Some(line)) => {
+                        // One that reads has its lock by now: what is said later is of the files.
+                        refusal = refusal.filter(|refusal| !refusal.reads);
+                        if let Line::Text(text) = line && !keep_stdout {
+                            counts.hear(&text, &mut |one| told(one, on_json.as_mut(), on_text.as_mut()));
+                        }
+                    }
                     Ok(None) | Err(_) => stdout_open = false,
                 },
             }
@@ -1177,6 +1506,7 @@ impl Restic {
                 break;
             }
         }
+        counts.end(&mut |one| told(one, on_json.as_mut(), on_text.as_mut()));
         if too_large {
             running.stop(Signal::SIGINT).await;
             errors.abort();
@@ -1906,6 +2236,289 @@ pub mod tests {
         assert_eq!((err.code.as_str(), unlocks()), ("repo_locked", 3));
     }
 
+    /// What restic says of a lock that it cannot write, line by line: what only reads is stopped once it is certain, to
+    /// go without one; what writes is stopped on a disk that is read-only, and nowhere else.
+    #[test]
+    fn a_lock_that_cannot_be_written_is_heard() {
+        let heard = |command: &str, lines: &[&str]| {
+            let mut refusal = Refusal::of(&[command.to_string()]).unwrap();
+            let at = lines.iter().position(|line| refusal.hears(line).is_some());
+            at.map(|at| at + 1)
+        };
+        let again = |why: &str| format!("Save(<lock/b1eac81554>) returned error, retrying after 605.659463ms: {why}");
+        let read_only = again("open /mnt/disk/docs/locks/b1ea-tmp-1913367480: read-only file system");
+        let failure = again("OpenFile /docs/locks/b1ea-restic-temp-0ce9: sftp: \"Failure\" (SSH_FX_FAILURE)");
+        let server = again("server response unexpected: 500 Internal Server Error (500)");
+        let quota = "rclone: 2026/12/29 17:00:00 ERROR : locks/b1ea: Post request rcat error: googleapi: Error 403: The \
+                     user's Drive storage quota has been exceeded., storageQuotaExceeded";
+        let full = "Save(<lock/b1eac81554>) failed: write /mnt/disk/docs/locks/b1ea-tmp-1913367480: no space left on device";
+        let gave_up = "unable to create lock in backend: client.PutObject: not entitled";
+        for (lines, read, write) in [
+            (&[read_only.as_str()][..], Some(1), Some(1)),
+            (&[full], Some(1), None),
+            (&[quota, &server, &server], Some(2), None),
+            (&[&again("client.PutObject: Access Denied.")], Some(1), None),
+            (
+                &[&again("googleapi: Error 403: Insufficient Permission, forbidden")],
+                Some(1),
+                None,
+            ),
+            // Words that nobody knows, and a server that only stumbled.
+            (&[&failure, &failure, &failure], Some(3), None),
+            (&[&server, &server], None, None),
+            (
+                &["Save(<lock/b1eac81554>) failed: client.PutObject: not entitled", gave_up],
+                Some(2),
+                None,
+            ),
+            // Held by another run; and what is said of other things than a lock.
+            (
+                &["unable to create lock in backend: repository is already locked by PID 7 on nas"],
+                None,
+                None,
+            ),
+            (
+                &["rclone: Failed to save config after 10 tries: permission denied", quota],
+                None,
+                None,
+            ),
+            (
+                &["Load(<data/8601c941>) returned error, retrying after 1s: read-only file system"; 4],
+                None,
+                None,
+            ),
+        ] {
+            assert_eq!(heard("restore", lines), read, "read: {lines:?}");
+            assert_eq!(heard("backup", lines), write, "write: {lines:?}");
+        }
+        assert_eq!(
+            Refusal::of(&["cat".into()]).unwrap().hears(&read_only),
+            Some(STORAGE_READ_ONLY)
+        );
+        // It writes its lock anew every five minutes: one that fails then stops nothing.
+        for command in ["restore", "backup"] {
+            let mut late = Refusal::of(&[command.to_string()]).unwrap();
+            late.began = late
+                .began
+                .checked_sub(LOCK_WATCHED + std::time::Duration::from_secs(1))
+                .unwrap();
+            assert!((0..9).all(|_| late.hears(&read_only).is_none()), "{command}");
+        }
+        // Without a lock there is none to watch for, but for the one that a copy writes where it writes.
+        let words = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
+        assert!(Refusal::of(&words("ls --no-lock --json")).is_none());
+        assert!(Refusal::of(&words("copy --no-lock --tag=x")).is_some());
+        assert_eq!(
+            without_lock(&words("--quiet ls --json x")),
+            words("--quiet ls --no-lock --json x")
+        );
+        assert_eq!(without_lock(&words("--quiet")), words("--quiet --no-lock"));
+    }
+
+    /// Where no lock can be written, what only reads goes on without one, at once, and says it: on a disk that is full, on
+    /// one that is read-only, where restic would try again for a quarter of an hour, in a cloud with no room left, on a
+    /// server that says only that it failed. The next ones do not try before some minutes are gone.
+    #[tokio::test]
+    async fn what_only_reads_goes_without_a_lock_that_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (restic, log) = fake_restic(dir.path());
+        let never = CancellationToken::new();
+        let words = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
+        let run_since = |from: usize| -> Vec<String> {
+            let lines = log.lock().unwrap();
+            let words = lines[from..]
+                .iter()
+                .map(|line| line.split(' ').skip(2).collect::<Vec<_>>().join(" "));
+            words.collect()
+        };
+        let docs = dir.path().join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        std::fs::write(docs.join("letter"), "Dear all").unwrap();
+        let backup = [words("backup --"), vec![docs.to_string_lossy().into_owned()]].concat();
+        for (kind, tries) in [("full", 0), ("read-only", 1), ("cloud", 1), ("sftp", 3)] {
+            let at = dir.path().join(kind);
+            let repo = target(&at.to_string_lossy());
+            restic
+                .run(&repo, &words("init"), None, None, None, false, &never)
+                .await
+                .unwrap();
+            restic.run(&repo, &backup, None, None, None, false, &never).await.unwrap();
+            std::fs::write(at.join("nothing-written"), kind).unwrap();
+            // Nothing is known of a new one but that it was made.
+            restic.locks.lock().unwrap().clear();
+
+            let (from, mut told) = (log.lock().unwrap().len(), Vec::new());
+            let mut on_text = |text: &str| told.push(text.to_string());
+            let args = words("snapshots --json");
+            let read = restic.run(&repo, &args, None, Some(&mut on_text), None, true, &never);
+            let read = tokio::time::timeout(std::time::Duration::from_secs(20), read).await;
+            let read = read.expect("it goes on at once").unwrap();
+            let listed: Value = serde_json::from_slice(&read.stdout).unwrap();
+            assert_eq!((read.exit_code, listed.as_array().unwrap().len()), (EXIT_OK, 1), "{kind}");
+            assert_eq!(run_since(from), ["snapshots --json", "snapshots --no-lock --json"], "{kind}");
+            assert_eq!(told.last().unwrap(), "No lock can be written there: read without one");
+            assert_eq!(told.iter().filter(|line| line.starts_with("No lock")).count(), 1, "{told:?}");
+            let tried = std::fs::read_to_string(at.join("tries")).unwrap_or_default().lines().count();
+            assert_eq!(tried, tries, "{kind}");
+
+            // What comes next does not even try, however restic is run; and nothing is looked at before it.
+            let from = log.lock().unwrap().len();
+            restic.settle_lock(&repo, &never).await;
+            restic.json(&repo, &["stats"], &never).await.unwrap();
+            let mut dump = restic.read(&repo, &words("dump -- latest /a"), &never).await.unwrap();
+            dump.running.wait().await.unwrap();
+            assert_eq!(
+                run_since(from),
+                ["--json stats --no-lock", "dump --no-lock -- latest /a"],
+                "{kind}"
+            );
+
+            // One whose output is taken as it comes, where a lock could be written a moment ago: it is started again,
+            // and what comes of it is whole.
+            restic.lock_is(&repo.url, Some(true));
+            let (from, letter) = (log.lock().unwrap().len(), docs.join("letter"));
+            let args = words(&format!("dump -- latest {}", letter.display()));
+            let dump = tokio::time::timeout(Duration::from_secs(20), restic.read(&repo, &args, &never)).await;
+            let mut dump = dump.expect("it goes on at once").unwrap();
+            let mut all = String::new();
+            dump.stdout.read_to_string(&mut all).await.unwrap();
+            assert_eq!((all.as_str(), dump.said.await.unwrap().len()), ("Dear all", 0), "{kind}");
+            let again = format!("dump --no-lock -- latest {}", letter.display());
+            assert_eq!(run_since(from), [args.join(" "), again], "{kind}");
+            assert_eq!(restic.lock_known(&repo.url), Some(false), "{kind}");
+
+            // Some minutes later one is tried again.
+            let past = std::time::Instant::now().checked_sub(LOCK_KNOWN.0).unwrap();
+            restic.locks.lock().unwrap().insert(repo.url.clone(), (past, false));
+            std::fs::remove_file(at.join("nothing-written")).unwrap();
+            let from = log.lock().unwrap().len();
+            restic.json(&repo, &["snapshots"], &never).await.unwrap();
+            assert_eq!(run_since(from), ["--json snapshots"], "{kind}");
+            restic.lock_is(&repo.url, None);
+            let mut dump = restic.read(&repo, &args, &never).await.unwrap();
+            dump.running.wait().await.unwrap();
+            assert_eq!(restic.lock_known(&repo.url), Some(true), "{kind}");
+        }
+    }
+
+    /// What has to write is told at once on a disk that is read-only, and fails as ever on one that is full; what reads after
+    /// it knows what it was told. A copy leaves out the lock of the repository it reads, and never that of the other.
+    #[tokio::test]
+    async fn what_writes_is_told_where_no_lock_can_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (restic, log) = fake_restic(dir.path());
+        let never = CancellationToken::new();
+        let words = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
+        let last = || {
+            log.lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .split(' ')
+                .skip(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let (at, other) = (dir.path().join("repo"), dir.path().join("other"));
+        let (repo, copy) = (target(&at.to_string_lossy()), target(&other.to_string_lossy()));
+        for made in [&repo, &copy] {
+            restic
+                .run(made, &words("init"), None, None, None, false, &never)
+                .await
+                .unwrap();
+        }
+        let docs = dir.path().join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        std::fs::write(docs.join("letter"), "Dear all").unwrap();
+        let backup = [words("backup --tag=x --"), vec![docs.to_string_lossy().into_owned()]].concat();
+        let ran = restic.run(&repo, &backup, None, None, None, false, &never).await.unwrap();
+        assert_eq!(ran.exit_code, EXIT_OK);
+        assert_eq!(restic.lock_known(&repo.url), Some(true));
+
+        // Full: it fails by itself, and nobody knows any more whether a lock can be written.
+        std::fs::write(at.join("nothing-written"), "full").unwrap();
+        let ran = restic.run(&repo, &backup, None, None, None, false, &never).await.unwrap();
+        assert_eq!((ran.exit_code, ran.code("x").as_str()), (1, "storage_full"));
+        assert_eq!(restic.lock_known(&repo.url), None);
+        restic.settle_lock(&repo, &never).await;
+        assert_eq!(
+            (restic.lock_known(&repo.url), last()),
+            (Some(false), "--json snapshots --no-lock --latest=1".into())
+        );
+
+        // Read-only: not after a quarter of an hour, and with no try of what reads next.
+        std::fs::write(at.join("nothing-written"), "read-only").unwrap();
+        restic.locks.lock().unwrap().clear();
+        for with_input in [false, true] {
+            let ran = async {
+                if with_input {
+                    let args = words("backup --stdin --stdin-filename=a");
+                    return restic.run_input(&repo, &args, b"a".to_vec(), &never).await;
+                }
+                restic.run(&repo, &backup, None, None, None, false, &never).await
+            };
+            let ran = tokio::time::timeout(std::time::Duration::from_secs(20), ran).await;
+            let err = ran.expect("it is told at once").unwrap_err();
+            assert_eq!(err.code, STORAGE_READ_ONLY);
+            assert!(err.text.contains("read-only file system"), "{}", err.text);
+        }
+        assert_eq!(restic.lock_known(&repo.url), Some(false));
+
+        // Copied from there all the same; and not to there, whatever is known of it.
+        let args = words("copy --tag=x");
+        let ran = restic
+            .run(&copy, &args, None, None, Some(&repo), false, &never)
+            .await
+            .unwrap();
+        assert_eq!(
+            (ran.exit_code, last()),
+            (EXIT_OK, "copy --no-lock --tag=x".into()),
+            "{}",
+            ran.error_text()
+        );
+        assert_eq!(restic.lock_known(&copy.url), Some(true));
+        let ran = restic.run(&repo, &args, None, None, Some(&copy), false, &never).await;
+        assert_eq!(
+            (ran.unwrap_err().code.as_str(), last()),
+            (STORAGE_READ_ONLY, "copy --tag=x".into())
+        );
+
+        // A dump whose hash is taken cannot be made again: it is looked at before.
+        restic.locks.lock().unwrap().clear();
+        let dump = [
+            words("dump -- latest"),
+            vec![docs.join("letter").to_string_lossy().into_owned()],
+        ]
+        .concat();
+        assert_eq!(restic.dump_hash(&repo, &dump, None, &never).await.unwrap().0, 8);
+    }
+
+    /// What restic says while its output is taken as it comes keeps nobody waiting, however much it is, and its last words
+    /// are kept: why it failed.
+    #[tokio::test]
+    async fn the_last_words_of_a_stream_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (restic, _) = fake_restic(dir.path());
+        let repo = target(&dir.path().join("repo").to_string_lossy());
+        let many: Vec<String> = (0..60_000).map(|n| format!("word {n}")).collect();
+        let words = format!("{}\nFatal: the server went away", many.join("\n"));
+        std::fs::write(dir.path().join("says-dump"), &words).unwrap();
+        let args = ["dump", "--", "latest", "/a"].map(str::to_string);
+        let never = CancellationToken::new();
+        let read = tokio::time::timeout(Duration::from_secs(20), restic.read(&repo, &args, &never)).await;
+        let mut read = read.expect("nobody waits").unwrap();
+        let mut all = Vec::new();
+        assert_eq!(read.stdout.read_to_end(&mut all).await.unwrap(), 0);
+        assert_eq!(read.running.wait().await.unwrap().code(), Some(1));
+        let said = String::from_utf8(read.said.await.unwrap()).unwrap();
+        assert!(said.len() <= 2 * SAID_KEPT, "{}", said.len());
+        // The first line that is kept may be cut.
+        let kept: Vec<&str> = said.lines().skip(1).collect();
+        let (why, before) = kept.split_last().unwrap();
+        assert_eq!(*why, "Fatal: the server went away");
+        assert!(before.len() > 1_000 && many.ends_with(&before.iter().map(ToString::to_string).collect::<Vec<_>>()));
+    }
+
     #[tokio::test]
     async fn runs_the_fake() {
         let dir = tempfile::tempdir().unwrap();
@@ -2209,8 +2822,6 @@ exit 3
         assert_eq!(FileError::of(&of_restore), error("/docs/a.txt", there));
     }
 
-    /// The real engine, when QUICKREST_TEST_ENGINE names one (engine/build.sh makes it): a
-    /// backup to a local repository and to one through the engine's own rclone. Skipped otherwise.
     #[tokio::test]
     async fn scans_what_a_backup_would_hold() {
         let dir = tempfile::tempdir().unwrap();
@@ -2569,6 +3180,94 @@ exit 3
         assert_eq!(backup(&["--ignore-inode"]).await, [0, 1, 0]);
     }
 
+    /// The real restic says how far a copy, a check and a prune are, once a second, in the words that crate::counts knows;
+    /// of what a copy has already it says nothing that is told. Skipped as real_engine is.
+    #[tokio::test]
+    async fn real_engine_says_how_far_it_is() {
+        let Ok(binary) = std::env::var("QUICKREST_TEST_ENGINE") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let folder = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let env = [
+            ("PATH", "/nonexistent".to_string()),
+            ("HOME", folder("home")),
+            ("RESTIC_CACHE_DIR", folder("cache")),
+        ];
+        let env = env.map(|(name, value)| (name.to_string(), value)).into_iter().collect();
+        let restic = Restic::new(&binary, env, Arc::new(|_: &str| {})).engine();
+        let never = CancellationToken::new();
+        let words = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
+        let (from, mut to) = (target(&folder("counts-from")), target(&folder("counts-to")));
+        for repo in [&from, &to] {
+            restic.json(repo, &["init"], &never).await.unwrap();
+        }
+        let big = dir.path().join("big");
+        std::fs::create_dir(&big).unwrap();
+        std::fs::write(big.join("random"), crate::random::bytes(4 << 20)).unwrap();
+        let backup = [words("backup --json --tag=x --"), vec![big.to_string_lossy().into_owned()]].concat();
+        let made = restic.run(&from, &backup, None, None, None, false, &never).await.unwrap();
+        assert_eq!(made.exit_code, EXIT_OK, "{}", made.error_text());
+        // It counts the packs that it reads: some seconds of that, for a line or two in the middle.
+        to.limit_download = 1024;
+        let run = async |repo: &Target, line: &str, source: Option<&Target>| {
+            let (mut counts, mut texts) = (Vec::new(), Vec::new());
+            let mut on_json = |count: &Value| counts.push(count.clone());
+            let mut on_text = |text: &str| texts.push(text.to_string());
+            let args = words(line);
+            let ran = restic.run(repo, &args, Some(&mut on_json), Some(&mut on_text), source, false, &never);
+            let ran = ran.await.unwrap();
+            assert_eq!(ran.exit_code, EXIT_OK, "{line}: {}", ran.error_text());
+            (counts, texts)
+        };
+        let (counts, texts) = run(&to, "copy --verbose --tag=x", Some(&from)).await;
+        to.limit_download = 0;
+        let packs: Vec<&Value> = counts.iter().filter(|count| count["what"] == "packs copied").collect();
+        let last = packs.last().expect("it counts packs");
+        assert!(last["done"] == last["total"] && last["done"].as_u64() > Some(0), "{counts:?}");
+        assert!(
+            last["bytes"]
+                .as_u64()
+                .is_some_and(|bytes| (4 << 20..5 << 20).contains(&bytes)),
+            "{counts:?}"
+        );
+        assert!(
+            packs.iter().any(|count| count["done"].as_u64() < count["total"].as_u64()),
+            "{counts:?}"
+        );
+        assert_eq!(counts.last().unwrap()["message_type"], "counted", "{counts:?}");
+        assert_eq!(
+            texts.iter().filter(|text| text.contains("packs copied")).count(),
+            1,
+            "{texts:?}"
+        );
+        let (counts, texts) = run(&to, "copy --verbose --tag=x", Some(&from)).await;
+        assert!(
+            counts.is_empty() && texts.is_empty(),
+            "it is there already: {counts:?} {texts:?}"
+        );
+        for (line, wanted) in [
+            ("check --read-data", &["snapshots", "packs"][..]),
+            ("prune", &["snapshots", "packs processed"]),
+            ("forget --tag=x --keep-last=1 --prune", &[]),
+        ] {
+            let (counts, texts) = run(&to, line, None).await;
+            for what in wanted {
+                let all = |count: &Value| count["what"] == *what && count["done"] == count["total"];
+                assert!(counts.iter().any(all), "{line}, {what}: {counts:?} {texts:?}");
+            }
+            // Every line that looks like a count is one, or this restic counts in other words.
+            let counted = texts.iter().filter(|text| text.starts_with('[')).count();
+            assert_eq!(
+                counted,
+                counts.iter().filter(|count| count["message_type"] == "counted").count(),
+                "{texts:?}"
+            );
+        }
+    }
+
+    /// The real engine, when QUICKREST_TEST_ENGINE names one (engine/build.sh makes it): a
+    /// backup to a local repository and to one through the engine's own rclone. Skipped otherwise.
     #[tokio::test]
     async fn real_engine() {
         let Ok(binary) = std::env::var("QUICKREST_TEST_ENGINE") else {

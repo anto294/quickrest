@@ -372,11 +372,18 @@ test("a failed operation says which disk is full, once, and what to do", async (
   };
   await open();
   await expect(details.getByText("The storage is full")).toHaveCount(1);
-  await expect(details.locator(".hint")).toContainText("Free some room in it, or keep fewer snapshots and prune.");
+  // What is there comes back all the same: said first, for who looks for a file.
+  await expect(details.locator(".hint")).toContainText("What is in it can be restored. To back up there again, free some room in it, or keep fewer snapshots and prune.");
   await expect(details.locator(".hint").getByRole("button", { name: "Open the storage" })).toBeVisible();
   expect(await overflows(page)).toEqual([]);
+  // On a phone too the words are no column of some letters beside the button.
+  const [box, words] = await Promise.all([".hint", ".hint p"].map((one) => details.locator(one).boundingBox()));
+  expect(words.width).toBeGreaterThan(box.width / 2);
+  code = "storage_read_only";
+  await open();
+  await expect(details.locator(".hint")).toContainText("restore what you need first, then look at the disk");
   // The disk of a restore, or this machine's own, is not the storage; an older one says it by its log alone.
-  for (const [now, words, hints] of [["restore_full", "The disk where the files go is full", 0], ["machine_full", "A disk of this machine is full", 0], ["storage_auth", "The server no longer takes the login that the storage has", 1], ["restic_failed", "The storage is full: free some room, or prune the repository.", 1]]) {
+  for (const [now, words, hints] of [["storage_read_only", "The storage is read-only: nothing can be written there.", 1], ["restore_full", "The disk where the files go is full", 0], ["machine_full", "A disk of this machine is full", 0], ["storage_auth", "The server no longer takes the login that the storage has", 1], ["restic_failed", "The storage is full: free some room, or prune the repository.", 1]]) {
     code = now;
     await open();
     await expect(details.getByText(words)).toHaveCount(1);
@@ -5857,6 +5864,40 @@ test("how fast a running operation goes is said, beside the time that is left", 
   await expect(row).toContainText("File 5 of 10");
   await expect(row).not.toContainText("/s");
   await expect(row.locator(".warn-text")).toHaveCount(0);
+});
+
+test("how far a copy, a check and a prune are is said, and of what the time that is left is", async ({ page }) => {
+  const MIB = 1024 ** 2;
+  let progress = { phase: "replicas", percent_done: 0.41, bytes_done: 1228.8 * MIB, estimate_bytes: 2969.6 * MIB, count: { what: "packs_copied", done: 75, total: 183 }, bytes_per_second: 12 * MIB, seconds_remaining: 140 };
+  await answerWith(page, "/api/v1/status", (status) => {
+    const { id } = status.plans[0];
+    status.operations = [{ id: 779, kind: "backup", plan: id, repo: id, status: "running", queued: 1, started: 1, progress }];
+  });
+  await logIn(page);
+  const row = page.locator(".op").first();
+  const told = row.locator("p").first();
+  // How large a copy is restic says, and the page how much of it is done, near enough: no packs beside that.
+  await expect(told).toHaveText("41% · 1.2 GiB / 2.9 GiB ≈ · 12 MiB/s · 2m 20s left");
+  // With other snapshots to come the time is that of this one.
+  progress = { ...progress, seconds_remaining: undefined, step_seconds_remaining: 140 };
+  await expect(told).toHaveText("41% · 1.2 GiB / 2.9 GiB ≈ · 12 MiB/s · 2m 20s left for this snapshot");
+  // All of it read, and the last packs being written still: it is not at its end, and the bar sweeps.
+  progress = { phase: "replicas", bytes_done: 2969.6 * MIB, estimate_bytes: 2969.6 * MIB, count: { what: "packs_copied", done: 183, total: 183 }, bytes_per_second: 12 * MIB };
+  await expect(told).toHaveText("2.9 GiB / 2.9 GiB ≈ · 12 MiB/s");
+  await expect(row.locator(".progress.unknown")).toHaveCount(1);
+  progress = { phase: "prune", percent_done: 0.5, count: { what: "packs_repacked", done: 6, total: 12 }, step_seconds_remaining: 60 };
+  await expect(told).toHaveText("50% · packs written again: 6 of 12 · 1m 0s left for this step");
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".op")).toEqual([]);
+  progress = { percent_done: 0.03, count: { what: "packs", done: 1200, total: 40000 }, seconds_remaining: 9000 };
+  await expect(told).toHaveText("3% · packs read: 1,200 of 40,000 · 2h 30m left");
+  await expect(row.locator(".progress i")).toHaveAttribute("style", /width: 3%/);
+  // What a newer restic counts has no words here: the share alone. And before it is known of how many, a bar that sweeps.
+  progress = { percent_done: 0.5, count: { what: "things_done", done: 1, total: 2 } };
+  await expect(told).toHaveText("50%");
+  progress = { count: { what: "packs_copied", done: 0, total: null } };
+  await expect(row.locator(".progress.unknown")).toHaveCount(1);
+  await expect(row.locator("p")).toHaveCount(0);
 });
 
 test("a file that could not be prepared is told to who waits for it, with why", async ({ page }) => {

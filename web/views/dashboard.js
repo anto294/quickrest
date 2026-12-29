@@ -92,8 +92,13 @@ function operationRow(op) {
       ? t("operation.files_of", { done: number(filesDone), total: number(total) }) + (progress.total_files ? "" : " ≈")
       : t("operation.files_done", { count: filesDone, done: number(filesDone) }));
   }
+  // What restic counts instead: the packs of the repository, its snapshots.
+  const count = progress.count || {};
+  if (count.total && typeof progress.bytes_done !== "number" && I18N.strings[`counted.${count.what}`]) details.push(t(`counted.${count.what}`, { done: number(count.done), total: number(count.total) }));
   if (typeof progress.bytes_per_second === "number") details.push(t("operation.speed", { size: bytes(progress.bytes_per_second) }));
   if (progress.seconds_remaining) details.push(t("operation.remaining", { time: duration(progress.seconds_remaining) }));
+  // Of the step alone, with others to come: each snapshot of a copy, each part of a prune.
+  if (progress.step_seconds_remaining) details.push(t(count.what === "packs_copied" ? "operation.remaining_snapshot" : "operation.remaining_step", { time: duration(progress.step_seconds_remaining) }));
   if (progress.starts_at) details.push(t("operation.starts_at", { time: when(progress.starts_at) }));
   if (progress.retry_at) details.push(t("operation.retry_at", { time: when(progress.retry_at) }));
   // A line ends between two of them, never between a number and its unit.
@@ -158,8 +163,8 @@ function errorHint(op) {
     closeDialog();
     go(`storages/${storage.id}`);
   }, "secondary small", "storage") : null;
-  // Which disk is full the service says by itself: the storage, or one that is not in the hints.
-  const full = { storage_full: "hint.storage_full", restore_full: "", machine_full: "" }[op.error_code];
+  // Which disk is full, or read-only, the service says by itself: the storage, or one that is not in the hints.
+  const full = { storage_full: "hint.storage_full", storage_read_only: "hint.storage_read_only", restore_full: "", machine_full: "" }[op.error_code];
   if (op.error_code === "repo_damaged") return el("div", { class: "hint" }, icon("info"), el("p", { class: "grow", text: t("hint.repo_damaged") }));
   if (full !== undefined) return full ? el("div", { class: "hint" }, icon("info"), el("p", { class: "grow", text: t(full) }), openStorage) : null;
   if (op.error_code === "storage_auth") return el("div", { class: "hint" }, icon("info"), el("p", { class: "grow", text: t("hint.login") }), openStorage);

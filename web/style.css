@@ -3304,6 +3304,11 @@ details > summary {
   flex: none;
 }
 
+/* A button with no room beside the words goes under them. */
+.hint > p {
+  flex: 1 1 14rem;
+}
+
 .log-tools {
   display: flex;
   justify-content: flex-end;
