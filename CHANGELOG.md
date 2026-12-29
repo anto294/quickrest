@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+
+- The notices that snapshots are about to be deleted, and that somebody asks for an approval, were sent as if they were of no hurry: with a green tick on ntfy, without a sound on Telegram, with the level `ok` to a webhook. They are urgent, as the guide has always said.
+
 ## [0.3.14] - 2026-12-28
 
 ### Fixed

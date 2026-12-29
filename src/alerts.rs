@@ -585,8 +585,8 @@ impl Notifier {
     }
 
     /// Snapshots of a repository wait to be deleted (delayed deletions): how many, and when.
-    /// Queued unless notifications are off, whatever they are on (someone may want to keep
-    /// them). Never fails, never waits.
+    /// Queued unless notifications are off, whatever they are on, always urgent (someone may want to keep
+    /// them, and may not have asked for it). Never fails, never waits.
     pub fn deletions(&self, repo: &str, count: usize, due: i64) {
         let settings = self.store.config().settings.clone();
         if settings.notify_on == "never" {
@@ -604,14 +604,14 @@ impl Notifier {
         let Some(queue) = lock(&self.queue).clone() else {
             return;
         };
-        if queue.try_send((target, text, false)).is_err() {
+        if queue.try_send((target, text, true)).is_err() {
             self.logs
                 .add(SOURCE_ALERTS, "Too many notifications waiting: one was dropped");
         }
     }
 
     /// Someone asked for an approval (four eyes): who, what (method and path) and why.
-    /// Queued unless notifications are off, whatever they are on (an admin must act).
+    /// Queued unless notifications are off, whatever they are on, always urgent (an admin must act).
     /// Never fails, never waits.
     pub fn approval(&self, who: &str, what: &str, reason: &str) {
         let settings = self.store.config().settings.clone();
@@ -638,7 +638,7 @@ impl Notifier {
         let Some(queue) = lock(&self.queue).clone() else {
             return;
         };
-        if queue.try_send((target, text, false)).is_err() {
+        if queue.try_send((target, text, true)).is_err() {
             self.logs
                 .add(SOURCE_ALERTS, "Too many notifications waiting: one was dropped");
         }
@@ -780,6 +780,39 @@ mod tests {
             assert_eq!(counted(&table, &key, 0), two, "{key}");
         }
         assert_eq!(counted(&table, "notify.none", 1), "notify.none");
+    }
+
+    /// What is wrong is urgent and what is well again is not: the services mark the two in another way.
+    #[tokio::test]
+    async fn wrong_is_urgent_and_well_again_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(store_in(dir.path()));
+        let somewhere = json!({"notify_format": "json", "notify_url": "https://notify.invalid/hook"});
+        store.save_settings(&somewhere).await.unwrap();
+        let (sender, mut queued) = mpsc::channel::<Message>(QUEUE_SIZE);
+        let notifier = Notifier {
+            store,
+            logs: LogBuffer::new(10, false),
+            queue: Mutex::new(Some(sender)),
+            task: Mutex::new(None),
+        };
+        for wrong in [true, false] {
+            let change = crate::rpo::Change {
+                plan: "main".into(),
+                breached: wrong,
+                age: 30.0 * 3600.0,
+            };
+            notifier.objective("Docs", 24, &change);
+            let (_, text, urgent) = queued.try_recv().unwrap();
+            assert_eq!((urgent, text.contains(" is back within ")), (wrong, !wrong), "{text}");
+        }
+        // Somebody has to act before a time, or for another to go on.
+        notifier.deletions("Docs", 2, 0);
+        notifier.approval("ann", "DELETE /api/v1/plans/x", "");
+        for words in [" will be deleted after ", " asks for an approval"] {
+            let (_, text, urgent) = queued.try_recv().unwrap();
+            assert!(urgent && text.contains(words), "{text}");
+        }
     }
 
     #[tokio::test]
