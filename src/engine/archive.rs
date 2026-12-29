@@ -4,7 +4,7 @@
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::{
-    ARCHIVE, Arc, DUMP, Duration, EXIT_OK, Engine, MAX_RESUMES, Map, OpError, OpResult, Operation, RESUME, Record,
+    ARCHIVE, Arc, DUMP, Duration, EXIT_OK, Engine, MAX_RESUMES, Map, NOTIFY, OpError, OpResult, Operation, RESUME, Record,
     SOURCE_QUICKREST, Signal, Target, Value, history, json, lock, paths, snapshot_id,
 };
 use crate::archives::{Archive, Archives, Part};
@@ -33,6 +33,8 @@ struct Asked {
     archive: String,
     /// Who asked for it.
     by: String,
+    /// Whether it is to be notified once it is ready, though the settings notify only what goes wrong.
+    notify: bool,
 }
 
 /// How much there is in a path of a snapshot.
@@ -67,6 +69,7 @@ impl Engine {
             path: text("path"),
             archive: text("archive"),
             by: text("by"),
+            notify: params[NOTIFY] == true,
         };
         // For the page to say what it is, from now on, and for the next start to ask for it again.
         op.summary(|s| {
@@ -76,6 +79,9 @@ impl Engine {
             }
             s.insert("snapshot_id".into(), json!(asked.snapshot));
             s.insert("by".into(), json!(asked.by));
+            if asked.notify {
+                s.insert(NOTIFY.into(), json!(true));
+            }
         });
         if let (Some(resumes), Some(from)) = (params.get("resumes"), params.get("resumed_from")) {
             op.summary(|s| {
@@ -185,7 +191,7 @@ impl Engine {
         } else {
             let params = json!({
                 "snapshot": text("snapshot_id"), "path": text("path"), "archive": text("archive"), "by": text("by"),
-                "resumes": resumes, "resumed_from": old.id,
+                NOTIFY: told(NOTIFY) == Some(&json!(true)), "resumes": resumes, "resumed_from": old.id,
             });
             match self.submit(ARCHIVE, repo, None, RESUME, params).await {
                 Ok(op) => format!("#{} queued again as #{}", old.id, op.id),

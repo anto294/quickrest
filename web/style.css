@@ -1268,6 +1268,11 @@ button.menu {
   display: block;
 }
 
+/* A choice under what a way is. */
+.way-text > .toggle {
+  margin-top: 0.6rem;
+}
+
 /* Two ways to the same thing, each with what it means and its button. */
 .way {
   display: flex;

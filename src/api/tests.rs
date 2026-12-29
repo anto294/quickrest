@@ -6590,8 +6590,8 @@ async fn files_are_prepared_for_download() {
 
     let done = prepare(&format!("{data}/a.txt"), "").await;
     assert_eq!(
-        (&done["status"], &done["summary"]["size"]),
-        (&json!("success"), &json!(10)),
+        (&done["status"], &done["summary"]["size"], &done["summary"]["notify"]),
+        (&json!("success"), &json!(10), &Value::Null),
         "{done}"
     );
     let ready = list().await[0].clone();
@@ -6671,8 +6671,22 @@ async fn files_are_prepared_for_download() {
         );
     }
     assert_eq!(list().await.as_array().unwrap().len(), 2);
-    let wrong = json!({"snapshot": "latest", "path": data, "archive": "rar"}).to_string();
-    assert_eq!(call(socket, "POST", &place, &anna, &wrong).await.0, 400);
+    for wrong in [
+        json!({"snapshot": "latest", "path": data, "archive": "rar"}),
+        json!({"snapshot": "latest", "path": data, "archive": "zip", "notify": "yes"}),
+    ] {
+        assert_eq!(
+            call(socket, "POST", &place, &anna, &wrong.to_string()).await.0,
+            400,
+            "{wrong}"
+        );
+    }
+    // One that is to be notified once it is ready says so in its summary, where the notifications look.
+    let asked = json!({"snapshot": "latest", "path": format!("{data}/none"), "notify": true}).to_string();
+    let op = parsed(&call(socket, "POST", &place, &anna, &asked).await.2);
+    idle(&core).await;
+    let (_, _, body) = call(socket, "GET", &format!("/api/v1/operations/{}", op["id"]), &[], "").await;
+    assert_eq!(parsed(&body)["summary"]["notify"], true);
 
     // For who may take files out of the backups alone, and in the repository that it is of.
     let viewer = [("x-quickrest-roles", "viewer,operator")];

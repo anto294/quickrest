@@ -5950,7 +5950,7 @@ async fn a_file_being_prepared_is_prepared_again_after_a_stop() {
     let snapshot = made.row().summary.unwrap()["snapshot_id"].clone();
     let docs = dir.path().join("data/docs");
     std::fs::write(dir.path().join("dump-hangs"), "").unwrap();
-    let asked = json!({"snapshot": "latest", "path": docs, "archive": "tar", "by": "ann"});
+    let asked = json!({"snapshot": "latest", "path": docs, "archive": "tar", "by": "ann", NOTIFY: true});
     let op = engine.submit(ARCHIVE, &repo, None, "manual", asked.clone()).await.unwrap();
     while op.public()["progress"]["phase"] != "archive" {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -5967,7 +5967,9 @@ async fn a_file_being_prepared_is_prepared_again_after_a_stop() {
     engine.stop().await;
     let left = engine.history.get(op.id).unwrap().unwrap().row;
     assert_eq!(left.status, RUNNING);
-    let what = json!({"path": docs, "archive": "tar", "snapshot_id": snapshot, "by": "ann", STOPPED: true});
+    let what = json!({
+        "path": docs, "archive": "tar", "snapshot_id": snapshot, "by": "ann", NOTIFY: true, STOPPED: true,
+    });
     assert_eq!(left.summary, Some(what.clone()));
     std::fs::remove_file(dir.path().join("dump-hangs")).unwrap();
     let restart = |engine: Arc<Engine>| {
@@ -5993,6 +5995,8 @@ async fn a_file_being_prepared_is_prepared_again_after_a_stop() {
         (&told["summary"]["resumes"], &told["summary"]["resumed_from"]),
         (&json!(1), &json!(op.id))
     );
+    // Who asked to be told once it is ready is told all the same.
+    assert_eq!(told["summary"][NOTIFY], true);
     let one = &ready.of(&repo)[0];
     assert_eq!(
         (told["summary"]["ready"].as_str(), one.by.as_str()),

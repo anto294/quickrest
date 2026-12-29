@@ -251,7 +251,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `GET /api/v1/repos/{repo}/diff?from=&to=` | R | compare two snapshots |
 | `GET /api/v1/repos/{repo}/download?snapshot=&path=&archive=&size=` | R | a file, or a folder as `zip` or `tar`; each one is in the audit log. `size`, of a file, is the one that `ls` has: the answer tells it (`Content-Length`), and a file that turns out shorter or longer ends as broken |
 | `GET /api/v1/archives` | R | the files that are ready, of every plan: `id`, `repo`, `snapshot`, `path`, `archive`, `name`, `size`, `made`, `ends`, `by` |
-| `POST /api/v1/repos/{repo}/archives` | R | prepare a file for download: `{"snapshot": …, "path": …, "archive": "zip"}` (`tar`, or none for a file); the operation (202), whose summary has the ID in `ready` once it is over |
+| `POST /api/v1/repos/{repo}/archives` | R | prepare a file for download: `{"snapshot": …, "path": …, "archive": "zip"}` (`tar`, or none for a file), and `"notify": true` for a notification once it is ready, whatever is notified of the rest; the operation (202), whose summary has the ID in `ready` once it is over |
 | `GET /api/v1/repos/{repo}/archives` | R | those of a repository |
 | `GET /api/v1/repos/{repo}/archives/{archive}` | R | the file, with its size; a part of it with `Range` (and `If-Range` with its `ETag`); each download is in the audit log |
 | `DELETE /api/v1/repos/{repo}/archives/{archive}` | R | delete it now; with the number of the operation, stop preparing it |

@@ -216,6 +216,8 @@
   "archive.goes": "deleted",
   "archive.is_ready": "{name} is ready to download.",
   "archive.not_ready": "{name} could not be prepared: {error}",
+  "archive.notify": "Send a notification too",
+  "archive.notify_help": "Once it is ready, where the notifications go: for when this page is closed by then.",
   "archive.now": "Download now",
   "archive.now_help": "It begins at once and lasts as long as the storage takes to give it, with no size to show. Leave the browser open: if the connection breaks, it begins again.",
   "archive.now_help_file": "It begins at once and lasts as long as the storage takes to give it. Leave the browser open: if the connection breaks, it begins again.",

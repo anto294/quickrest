@@ -6073,6 +6073,45 @@ test("a folder is downloaded at once or prepared first, and what is ready says f
   expect(asked.at(-1)[0]).toBe("DELETE");
 });
 
+test("who has a file prepared may have a notification once it is ready, where notifications go somewhere", async ({ page }) => {
+  const settings = { notify_on: "failure", notify_format: "ntfy", notify_set: true, email_host: "", email_to: [] };
+  await answerWith(page, "/api/v1/config", (config) => Object.assign(config.settings, settings));
+  const asked = [];
+  await page.route("**/api/v1/repos/abcdefgh/archives", (route) => {
+    asked.push(route.request().postDataJSON());
+    return route.fulfill({ status: 202, json: { id: 1, kind: "archive" } });
+  });
+  await logIn(page);
+  const dialog = page.getByRole("dialog", { name: "Download films" });
+  const choice = dialog.getByRole("switch", { name: /^Send a notification too/ });
+  const open = async () => {
+    await page.evaluate(() => refresh());
+    await page.evaluate(() => downloadDialog("abcdefgh", "abcd1234", { path: "/srv/films", type: "dir" }, closeDialog));
+    await expect(dialog.getByRole("button", { name: "Prepare it" })).toBeVisible();
+  };
+  await open();
+  await expect(choice).not.toBeChecked();
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, "#dialog")).toEqual([]);
+  await dialog.getByRole("button", { name: "Prepare it" }).click();
+  await expect(dialog).toBeHidden();
+  await open();
+  await dialog.locator(".toggle").click();
+  await expect(choice).toBeChecked();
+  await dialog.getByRole("button", { name: "Prepare it" }).click();
+  await expect(dialog).toBeHidden();
+  expect(asked).toEqual([{ snapshot: "abcd1234", path: "/srv/films", archive: "zip" }, { snapshot: "abcd1234", path: "/srv/films", archive: "zip", notify: true }]);
+  // Not where nobody would be told, nor where every operation is told anyway.
+  for (const other of [{ notify_on: "never" }, { notify_on: "always" }, { notify_on: "failure", notify_set: false }, { notify_format: "email", notify_set: true }]) {
+    Object.assign(settings, other);
+    await open();
+    await expect(choice).toHaveCount(0);
+  }
+  Object.assign(settings, { email_host: "mail.example.com", email_to: ["ann@example.com"] });
+  await open();
+  await expect(choice).toHaveCount(1);
+});
+
 test("a large file is asked about too, and at once has its size", async ({ page }) => {
   await logIn(page);
   await page.evaluate(() => downloadDialog("abcdefgh", "abcd1234", { path: "/srv/a film.mkv", type: "file", size: 5000000000 }, closeDialog));

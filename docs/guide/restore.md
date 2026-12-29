@@ -58,7 +58,7 @@ A file goes at once. For a folder, or a file larger than 1 GiB, QuickRest asks h
 | | Good for | How it goes |
 |---|---|---|
 | **Download now** | what is small, or on a storage nearby | it begins at once and nothing is written on QuickRest's machine. It lasts as long as the storage takes to give it, with the browser open; of a folder there is no size to show. If the connection breaks, or it is left paused for an hour, it begins again |
-| **Prepare it** | what is large, or on a storage far away | QuickRest makes the file on its own machine, while you do something else, and tells you when it is ready. The download then has its size and the time left, and goes on from where it broke off |
+| **Prepare it** | what is large, or on a storage far away | QuickRest makes the file on its own machine, while you do something else, and tells you when it is ready: in the page, and with **Send a notification too** where the [notifications](monitoring.md#notifications) go. The download then has its size and the time left, and goes on from where it broke off |
 
 A **ZIP** opens everywhere. A **TAR** keeps owners and permissions, and is made sooner: 2.3 GB of small files
 took 18 seconds as a tar and 41 as a zip on a test machine, and the zip was less than half as large.

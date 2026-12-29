@@ -155,8 +155,10 @@ pub const CHECK: &str = "check";
 /// A restore: into a new folder, into a folder chosen, or in place (restoring.rs).
 pub const RESTORE: &str = "restore";
 /// A file prepared for download: a folder of a snapshot as a zip or a tar, or a file of it (params
-/// "snapshot", "path", "archive", "by").
+/// "snapshot", "path", "archive", "by", NOTIFY).
 pub const ARCHIVE: &str = "archive";
+/// In what a file is asked with, and in the summary of its operation: that who asked is to be told once it is ready.
+pub const NOTIFY: &str = "notify";
 /// restic unlock.
 pub const UNLOCK: &str = "unlock";
 /// restic stats.

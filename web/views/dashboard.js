@@ -129,7 +129,7 @@ function runningCard(filter) {
 // ---------------------------
 
 // The fields of a summary not shown: they say how it ran, not what it did.
-const SUMMARY_HIDDEN = ["message_type", "dry_run", "phase", "percent_done", "current", "lacks", "cuts", "stopped", "ready"];
+const SUMMARY_HIDDEN = ["message_type", "dry_run", "phase", "percent_done", "current", "lacks", "cuts", "stopped", "ready", "notify"];
 
 // A field of an operation's summary in words: its name and its value, read for a person (a
 // size, a duration, a time, the copies made).

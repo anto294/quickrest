@@ -14,7 +14,7 @@ use super::{
 use crate::archives::Archive;
 use crate::consts::SOURCE_QUICKREST;
 use crate::deletions::SHORT_ID;
-use crate::engine::ARCHIVE;
+use crate::engine::{ARCHIVE, NOTIFY};
 
 // ---------------------------
 //   line
@@ -59,7 +59,7 @@ fn shown(one: &Archive, hours: i64) -> Value {
 //   post_archive
 // ---------------------------
 /// Prepare a folder of a snapshot as a zip or a tar ("archive"), or a file of it as it is, for a later download:
-/// 202 with the operation.
+/// 202 with the operation. With "notify" it is notified once it is ready.
 pub(super) async fn post_archive(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -84,6 +84,11 @@ pub(super) async fn post_archive(
     if !["", "zip", "tar"].contains(&archive.as_str()) {
         return error(400, "archive_invalid");
     }
+    let notify = match data.get(NOTIFY) {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(notify)) => *notify,
+        Some(_) => return error(400, "invalid_document"),
+    };
     app.audit.write(&line(
         "File prepared for download",
         &name_of(&app, &id),
@@ -93,7 +98,7 @@ pub(super) async fn post_archive(
         &asked_by,
     ));
     let by = header_name(&asked_by, HEADER_USER);
-    let params = json!({"snapshot": snapshot, "path": path, "archive": archive, "by": by});
+    let params = json!({"snapshot": snapshot, "path": path, "archive": archive, "by": by, NOTIFY: notify});
     submit(&app.parts, ARCHIVE, &id, None, params).await
 }
 

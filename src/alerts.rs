@@ -21,7 +21,9 @@ use crate::assets;
 use crate::config::LANGUAGES;
 use crate::consts::SOURCE_ALERTS;
 use crate::email::{self, Email};
-use crate::engine::{ARCHIVE, BACKUP, CHECK, CONTAINERS_DOWN, CUTS, FORGET, MAINTAIN, Operation, PRUNE, RESTORE, VERIFY};
+use crate::engine::{
+    ARCHIVE, BACKUP, CHECK, CONTAINERS_DOWN, CUTS, FORGET, MAINTAIN, NOTIFY, Operation, PRUNE, RESTORE, VERIFY,
+};
 use crate::history::{FAILED, History, OpRow, Record, SUCCESS, WARNING};
 use crate::notify::{self, NOTIFY_UNANSWERED, NotifyError};
 use crate::procs::{LogBuffer, lock};
@@ -482,7 +484,9 @@ impl Notifier {
         let target = Target::of(&self.store)?;
         let (row, language) = (op.row(), &settings.notify_language);
         let bad = row.status == FAILED || row.status == WARNING;
-        if !bad && (row.status != SUCCESS || settings.notify_on != "always") {
+        // A file is ready that somebody waits for, who asked to be told of it.
+        let awaited = op.kind == ARCHIVE && row.summary.as_ref().is_some_and(|summary| summary[NOTIFY] == true);
+        if !bad && (row.status != SUCCESS || settings.notify_on != "always" && !awaited) {
             return None;
         }
         let (code, error) = (row.error_code.as_deref(), row.error.as_deref());
@@ -1207,7 +1211,8 @@ mod tests {
         assert!(old(RESTORE, restore).is_none());
     }
 
-    /// Of what fails it is told why, or not, as the settings have it.
+    /// That a file is ready to download is told to who asked for that, whatever is notified of the rest; and of what
+    /// fails why, or not, as the settings have it.
     #[tokio::test]
     async fn what_is_told_of_an_operation() {
         let dir = tempfile::tempdir().unwrap();
@@ -1217,14 +1222,16 @@ mod tests {
         let repo = plan_on(&store, dir.path(), &disk, "main", json!({"name": "Main"})).await;
         let (restic, _) = fake_restic(dir.path());
         let logs = LogBuffer::new(100, false);
+        let restic = Arc::new(restic);
         let engine = Engine::new(
             Arc::clone(&store),
-            Arc::new(restic),
+            Arc::clone(&restic),
             Arc::clone(&logs),
             "h",
             dir.path().join("tmp"),
             false,
         );
+        engine.set_archives(Arc::new(crate::archives::Archives::new(dir.path().join("downloads"))));
         let notifier = Notifier::start(Arc::clone(&store), logs);
         let told = |op: &Operation| notifier.told_of(op).map(|(_, text, urgent)| (text, urgent));
         let settings = async |on: &str, details: bool| {
@@ -1249,6 +1256,35 @@ mod tests {
         );
         settings("failure", false).await;
         assert_eq!(told(&failed), Some((lines[0].to_string(), true)));
+
+        let target = store.target(store.config().repo(&repo.id).unwrap(), None).unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let made = restic.run(&target, &["init".into()], None, None, None, false, &stop).await;
+        assert_eq!(made.unwrap().exit_code, 0);
+        let docs = dir.path().join("data/docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("a.txt"), "hello").unwrap();
+        let backup = ended(BACKUP, Some(&repo.id), Value::Null).await;
+        assert_eq!(backup.status(), SUCCESS, "{}", backup.with_log());
+        let asked = |notify: bool| json!({"snapshot": "latest", "path": docs, "archive": "tar", "by": "ann", NOTIFY: notify});
+        let (awaited, other) = (
+            ended(ARCHIVE, None, asked(true)).await,
+            ended(ARCHIVE, None, asked(false)).await,
+        );
+        for op in [&awaited, &other] {
+            assert_eq!(op.status(), SUCCESS, "{}", op.with_log());
+        }
+        for (on, which) in [
+            ("failure", [true, false, false]),
+            ("always", [true, true, true]),
+            ("never", [false, false, false]),
+        ] {
+            settings(on, true).await;
+            assert_eq!([&awaited, &other, &backup].map(|op| told(op).is_some()), which, "{on}");
+        }
+        settings("failure", true).await;
+        let ready = format!("QuickRest: {} (Main) is ready to download.", docs.display());
+        assert_eq!(told(&awaited), Some((ready, false)));
         notifier.stop().await;
     }
 
