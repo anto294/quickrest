@@ -101,6 +101,16 @@ const MAX_PATHS: usize = 100;
 pub const MAX_PATH: usize = 4096;
 /// Containers and projects a plan names, at most.
 const MAX_CONTAINERS: usize = 100;
+/// What the containers of a plan do while their files are read (still.rs): they run on.
+pub const RUN: &str = "run";
+/// They are paused: they stand still, with what they have in memory.
+pub const PAUSE: &str = "pause";
+/// Those, and to be stopped.
+const CONTAINERS_MEANWHILE: &[&str] = &[RUN, "stop", PAUSE];
+/// For how many minutes they stand still at most, unless the plan says otherwise.
+const CONTAINERS_MINUTES: i64 = 60;
+/// The most of them: a day.
+const MAX_CONTAINERS_MINUTES: i64 = 1440;
 /// Exclude patterns of a plan, at most.
 const MAX_EXCLUDES: usize = 500;
 /// The longest exclude pattern.
@@ -1033,6 +1043,10 @@ pub struct Plan {
     /// for all those of a project; the same with podman. What is backed up is in paths; each
     /// backup looks whether these keep something that no plan backs up (containers::uncovered).
     pub containers: Vec<String>,
+    /// What they do while their files are read: one of CONTAINERS_MEANWHILE. RUN without containers.
+    pub containers_meanwhile: String,
+    /// For how many minutes at most they stand still for that; 0 for as long as it takes.
+    pub containers_minutes: i64,
     /// The rclone storage the plan backs up from, empty for folders of this machine. A backup
     /// first brings that folder into the plan's local copy (in STAGING_DIR), then backs up the copy.
     pub source: String,
@@ -2186,6 +2200,7 @@ pub fn plan_from_json(
     } else {
         (folders_of(&mut check, roots), containers_of(&mut check))
     };
+    let meanwhile = check.choice("containers_meanwhile", RUN, CONTAINERS_MEANWHILE);
     let patterns = patterns_of(&mut check);
     let mut tags: Vec<String> = Vec::new();
     for raw in check.items("tags", MAX_TAGS) {
@@ -2263,6 +2278,8 @@ pub fn plan_from_json(
             DEFAULT_VERIFY_SCHEDULE.to_string()
         },
         resume: check.flag("resume", true),
+        containers_meanwhile: if containers.is_empty() { RUN.into() } else { meanwhile },
+        containers_minutes: check.number("containers_minutes", CONTAINERS_MINUTES, 0, MAX_CONTAINERS_MINUTES),
         paths,
         containers,
         source,
@@ -4000,6 +4017,16 @@ mod tests {
             plan(good.clone(), json!({})).unwrap().containers,
             ["docker:cloud/*", "podman:wiki_db.1", "docker:cloud"]
         );
+        // They run on unless it is said otherwise, and then stand still for an hour at most, as the page proposes.
+        let as_proposed = plan(good.clone(), json!({})).unwrap();
+        assert_eq!(
+            (as_proposed.containers_meanwhile.as_str(), as_proposed.containers_minutes),
+            (RUN, 60)
+        );
+        // Of a plan without containers nothing stands still, whatever is written.
+        let stops = json!({"containers_meanwhile": "stop"});
+        let meanwhile = |containers: Value| plan(containers, stops.clone()).unwrap().containers_meanwhile;
+        assert_eq!((meanwhile(json!([])), meanwhile(good.clone())), (RUN.into(), "stop".into()));
         assert!(
             plan_from_json(
                 &json!({"name": "p", "storage": "ssss0000", "path": "a", "paths": ["/x"]}),

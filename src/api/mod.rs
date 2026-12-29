@@ -976,6 +976,8 @@ async fn get_config(State(app): State<App>) -> Response {
     .unwrap_or((false, ""));
     data["snapshots_possible"] = json!(possible);
     data["snapshots_problem"] = json!(problem);
+    // Whether a plan may have its containers stopped.
+    data["containers_stop"] = json!(!parts.store.sockets().no_stop);
     // What this install lacks to dump a database inside a Podman container, "" when nothing.
     data["podman_problem"] = json!(crate::dbdump::podman_problem(&parts.store.sockets(), false));
     // Where the local copies of storage folders go, and the room there, for the plan editor.

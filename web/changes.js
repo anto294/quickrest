@@ -82,6 +82,8 @@ const PLAN_CHANGES = [
   [["name"], "plan.name", (plan) => plan.name],
   [["paths", "source", "source_path", "database"], "plan.paths", sourceWords, sourceMeans],
   [["containers"], "containers.title", (plan) => containerNames(plan) || t("value.none")],
+  [["containers_meanwhile"], "containers.meanwhile", (plan) => t(`containers.${plan.containers_meanwhile}`)],
+  [["containers_minutes"], "containers.minutes", (plan) => number(plan.containers_minutes)],
   [["source_keep"], "source.keep", (plan) => onOff(plan.source_keep)],
   [["exclude_caches"], "plan.exclude_caches", (plan) => onOff(plan.exclude_caches)],
   [["one_file_system"], "plan.one_file_system", (plan) => onOff(plan.one_file_system)],

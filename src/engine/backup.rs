@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ahead::older;
 use super::stands::{INCOMPLETE, Looked, Stood};
+use super::still::Stopped;
 use super::{
     Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CUTS, CancellationToken, Duration, EXIT_INCOMPLETE,
     EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, FileErrors, HOOK_TIMEOUT, MISSING_NAMED, OpError,
@@ -133,7 +134,7 @@ impl Engine {
     }
 
     /// A backup with its hooks, retention and replicas.
-    pub(super) async fn backup(&self, op: &Operation) -> OpResult<()> {
+    pub(super) async fn backup(self: &Arc<Self>, op: &Operation) -> OpResult<()> {
         let (plan, repo, _) = self.planned(op).await?;
         // Waits while a restore puts the plan's files back in place.
         let mut files = Some(self.files_shared(&plan.id, &op.cancel).await?);
@@ -173,6 +174,7 @@ impl Engine {
             if plan.hooks.after.is_empty() && plan.hooks.failure.is_empty() {
                 files = None;
                 lock(&op.state).stage = if left.is_some() { Stage::Over } else { Stage::Rest };
+                self.follow_first(op).await;
             }
             for gap in &gaps {
                 self.log(op, gap, SOURCE_QUICKREST);
@@ -514,7 +516,8 @@ impl Engine {
         Ok(copy)
     }
 
-    /// One run of restic backup: of the plan's folders, or of its local copy when it backs up a storage.
+    /// One run of restic backup: of the plan's folders, or of its local copy when it backs up a storage. Its
+    /// containers stand still for it when the plan says so (still.rs), and go on whatever comes of it.
     pub(super) async fn backup_once(
         &self,
         op: &Operation,
@@ -527,6 +530,41 @@ impl Engine {
         if plan.database.is_set() {
             return self.backup_dump(op, plan, repo, target).await;
         }
+        if copy.is_some() || !Self::stands_still(plan) {
+            return self.backup_files(op, plan, repo, target, copy, stands, &mut None).await;
+        }
+        self.answers(target, &op.cancel).await?;
+        if !plan.fs_snapshot && self.runs_at_first(op, plan).await {
+            return self.backup_files(op, plan, repo, target, copy, stands, &mut None).await;
+        }
+        // What is mounted only while they run, as the volume of a container on a share, is not there any more.
+        let stood = if stands.is_empty() {
+            self.standing(plan).await
+        } else {
+            stands.clone()
+        };
+        let paused = plan.containers_meanwhile == config::PAUSE;
+        let mut still = Some(self.stand_still(op, plan, &plan.paths, paused).await);
+        op.phase("backup");
+        let backed = self.backup_files(op, plan, repo, target, copy, &stood, &mut still).await;
+        self.go_on(op, &mut still, false).await;
+        backed
+    }
+
+    /// The backup of the folders of a plan that is there to be read, or of a local copy. still are the containers
+    /// that stand still for it: they go on as soon as the files are read, or are in a snapshot.
+    // What one run needs, all of it.
+    #[allow(clippy::too_many_arguments)]
+    async fn backup_files(
+        &self,
+        op: &Operation,
+        plan: &Plan,
+        repo: &Repo,
+        target: &Target,
+        copy: Option<PathBuf>,
+        stands: &BTreeMap<String, Stand>,
+        still: &mut Option<Stopped>,
+    ) -> OpResult<()> {
         // A local copy is backed up as "." from inside it: its content is at the top of the
         // snapshot, as it is in the storage, whatever STAGING_DIR is.
         let (mut present, links, looked) = if copy.is_some() {
@@ -613,6 +651,7 @@ impl Engine {
             for line in &taken.described {
                 self.log(op, line, SOURCE_RESTIC);
             }
+            self.go_on(op, still, false).await;
             op.phase("backup");
             args.extend(taken.excludes.iter().map(|p| format!("--exclude={p}")));
             Some(taken)
@@ -632,23 +671,20 @@ impl Engine {
             Some("summary") => op.backed_up(data),
             _ => {}
         };
-        let exit_code = match taken {
-            Some(taken) => {
-                let ran = self.restic_bound(op, target, &args, &mut on_json, &taken.binds).await;
-                // Removed whatever restic did, even after a cancel.
-                let failed = taken.release().await;
-                if failed.is_empty() {
-                    self.log(op, "Snapshots removed", SOURCE_RESTIC);
-                }
-                for text in failed {
-                    self.log(op, &format!("Cannot remove a snapshot: {text}"), SOURCE_RESTIC);
-                }
-                ran?
+        let exit_code = if let Some(taken) = taken {
+            let ran = self.restic_bound(op, target, &args, &mut on_json, &taken.binds).await;
+            // Removed whatever restic did, even after a cancel.
+            let failed = taken.release().await;
+            if failed.is_empty() {
+                self.log(op, "Snapshots removed", SOURCE_RESTIC);
             }
-            None => {
-                self.restic_in(op, copy.as_deref(), target, &args, Some(&mut on_json), None)
-                    .await?
+            for text in failed {
+                self.log(op, &format!("Cannot remove a snapshot: {text}"), SOURCE_RESTIC);
             }
+            ran?
+        } else {
+            let reads = self.restic_in(op, copy.as_deref(), target, &args, Some(&mut on_json), None);
+            self.read_still(op, plan, still, reads).await?
         };
         unread.end(self, op, "read");
         self.keep_backed_up(plan, before, &present).await;
@@ -709,6 +745,17 @@ impl Engine {
         let kept = tokio::task::spawn_blocking(move || history.get_meta(&key)).await;
         let text = kept.ok().and_then(Result::ok).flatten().unwrap_or_default();
         serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    /// Whether each of these folders was in some backup of a plan, by itself or in another one: only what changed since
+    /// is read of it.
+    pub(super) async fn have_been_read(&self, plan: &Plan, folders: &[String]) -> bool {
+        let sets = self.backed_up(plan).await.sets;
+        let known: Vec<&String> = sets.iter().flatten().collect();
+        !sets.is_empty()
+            && folders
+                .iter()
+                .all(|folder| known.iter().any(|one| config::within(folder, &[one])))
     }
 
     /// Add to it a backup just made of these folders, in the place of the sets with some of them alone. When

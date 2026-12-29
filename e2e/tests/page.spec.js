@@ -3548,7 +3548,7 @@ test("among many storages one is found by its name or its kind", async ({ page }
  * their own. more changes the answer; asked counts the questions. */
 async function someContainers(page, more = () => {}) {
   const one = (runtime, project, name, image, folders, database = null) => ({ runtime, project, name, image, state: "running", database: database && { password: "", plans: [], ...database },
-    folders: folders.map(([path, volume, holds = "data", problem = ""]) => ({ path, volume, inside: "/inside", holds, problem, plans: [] })) });
+    folders: folders.map(([path, volume, holds = "data", problem = ""]) => ({ path, volume, inside: "/inside", holds, writes: holds !== "recipe", problem, plans: [] })) });
   const state = { asked: 0 };
   await page.route("**/api/v1/containers", (route) => {
     state.asked += 1;
@@ -3664,6 +3664,81 @@ test("containers are chosen by name, and what they keep goes into the plan", asy
     paths: ["/srv/volumes/abc/_data", "/srv/shop/compose.yaml", "/srv/more", "/srv/volumes/shop_html/_data"],
     excludes: ["/srv/shop/config"],
   });
+});
+
+test("the containers of a plan stand still while their files are read, when it says so", async ({ page }) => {
+  let mode = "basic";
+  let may = true;
+  await someContainers(page, (told) => {
+    // One that may only read what is backed up, and one that does not run.
+    const [app, , , wiki] = told.containers;
+    told.containers.push({ ...app, name: "shop-web-1", folders: [{ ...app.folders[1], writes: false }] });
+    wiki.state = "exited";
+  });
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = mode;
+    config.roots.backup = ["/srv"];
+    config.containers_stop = may;
+  });
+  const sent = [];
+  await page.route("**/api/v1/plans", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({ status: 400, json: { error: "invalid_config", problems: [{ field: "containers_meanwhile", code: "containers_stop_off", params: {} }] } });
+  });
+  await logIn(page);
+  const view = page.locator("#view");
+  const meanwhile = view.getByLabel("While their files are read");
+  const limit = view.getByLabel("For at most (minutes)");
+  const field = view.locator('[data-field="containers_meanwhile"]');
+  const still = view.locator(".container-row", { hasText: /(stopped|paused) while its files are read/ }).locator("strong");
+  const open = async () => {
+    await page.goto("/#/plans/new");
+    await page.reload();
+    await view.getByRole("radio", { name: "Containers", exact: true }).click();
+    await expect(view.getByRole("checkbox", { name: /^shop / })).toBeVisible();
+  };
+  await open();
+  // Of a plan of no container there is nothing to say; once some are chosen they run on, unless it is said otherwise.
+  await expect(meanwhile).toBeHidden();
+  for (const name of [/^shop /, /^wiki /]) await view.getByRole("checkbox", { name }).check();
+  await expect(meanwhile).toHaveValue("run");
+  await expect(field).toContainText("One that keeps a database in files (SQLite) is safer stopped.");
+  await expect(still).toHaveCount(0);
+  await meanwhile.selectOption("stop");
+  // Neither the one that only reads, nor the database whose files are not backed up, nor one that does not run.
+  await expect(still).toHaveText(["shop-app-1"]);
+  await expect(field).toContainText("After 1 h they go on, whatever is left to read, and the backup says so.");
+  await expect(limit).toBeHidden();
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, '[data-field="containers"]')).toEqual([]);
+  await meanwhile.selectOption("pause");
+  await expect(field).toContainText("The files are as after a power cut");
+  await expect(view.getByText("paused while its files are read")).toHaveCount(1);
+
+  // In advanced mode the time is a field, and the words leave it to that.
+  mode = "advanced";
+  await open();
+  await view.getByRole("checkbox", { name: /^shop / }).check();
+  await expect(limit).toBeHidden();
+  await meanwhile.selectOption("stop");
+  await expect(limit).toHaveValue("60");
+  await expect(field).not.toContainText("After 1 h");
+  await limit.fill("15");
+  expect(await overflows(page)).toEqual([]);
+  await openList(view);
+  await view.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]).toMatchObject({ containers: ["docker:shop/*"], containers_meanwhile: "stop", containers_minutes: 15 });
+  // What the service says of it is beside it.
+  await expect(field.locator(".field-error")).toHaveText("Root lets no plan stop a container of this machine (STOP_CONTAINERS).");
+
+  // Where root forbids it, it is said, and cannot be chosen.
+  may = false;
+  await open();
+  await view.getByRole("checkbox", { name: /^shop / }).check();
+  await expect(field).toContainText("Root lets no plan stop a container of this machine (STOP_CONTAINERS).");
+  expect(await meanwhile.locator("option").evaluateAll((all) => all.map((one) => [one.value, one.disabled]))).toEqual([["run", false], ["stop", true], ["pause", true]]);
 });
 
 test("the page of a plan says why its last backup ended with a warning", async ({ page }) => {

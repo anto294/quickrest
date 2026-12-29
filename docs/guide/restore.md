@@ -315,7 +315,9 @@ other. The containers must not run meanwhile.
 1. **On a new machine**, install Docker, restore the folder of `compose.yaml` where it was, and make
    the containers without starting them: `docker compose create`. Their volumes are then there,
    empty.
-2. **Stop them**, if they run: `docker compose stop`.
+2. **Stop them**, if they run: `docker compose stop`. For a restore where the files were, a plan that
+   [has them stand still](plans.md#while-their-files-are-read) for its backups stops them by itself, those that
+   write there, and starts them again after.
 3. **Restore each folder where it was**: a volume is `/var/lib/docker/volumes/NAME/_data`. In place,
    where [`RESTORE_INPLACE_ROOTS`](#restore) allows it; else into a new folder, then copied with its
    owners: `sudo cp -a /srv/quickrest/restore/…/_data/. /var/lib/docker/volumes/NAME/_data/`.

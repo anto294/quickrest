@@ -23,6 +23,8 @@ function newPlanDocument(on = "") {
     pack_size: 0,
     paths: [],
     containers: [],
+    containers_meanwhile: "run",
+    containers_minutes: 60,
     source: "",
     source_path: "",
     source_keep: true,
@@ -581,8 +583,8 @@ function dumpPlan(plan, one) {
 
 // Its document: like a duplicate, of nothing that is about files. The name comes from the container.
 function dumpDocument(plan, one) {
-  const { paths, containers, excludes, iexcludes, exclude_larger_than, fs_snapshot, hooks } = newPlanDocument();
-  const its = { paths, containers, excludes, iexcludes, exclude_larger_than, fs_snapshot, hooks, database: databaseOf(one) };
+  const { paths, containers, containers_meanwhile, containers_minutes, excludes, iexcludes, exclude_larger_than, fs_snapshot, hooks } = newPlanDocument();
+  const its = { paths, containers, containers_meanwhile, containers_minutes, excludes, iexcludes, exclude_larger_than, fs_snapshot, hooks, database: databaseOf(one) };
   return Object.assign(duplicateDocument(plan, proposedName(its)), its);
 }
 

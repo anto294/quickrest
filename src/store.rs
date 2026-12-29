@@ -1158,6 +1158,11 @@ impl Store {
                 problems.push(Problem::new("fs_snapshot", problem, Value::Null));
             }
         }
+        // What root does not let a plan do.
+        let stops = |plan: &Plan| plan.containers_meanwhile != config::RUN;
+        if plan.as_ref().is_some_and(stops) && self.sockets().no_stop {
+            problems.push(Problem::new("containers_meanwhile", "containers_stop_off", Value::Null));
+        }
         // A dump inside a Podman container needs what the service's sandbox may forbid: said
         // now, not at the first backup.
         if plan.as_ref().is_some_and(|p| p.database.runtime == "podman") {

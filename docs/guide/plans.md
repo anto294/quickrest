@@ -138,11 +138,39 @@ name, a database by that of its files, is not told again. With a project ticked 
 containers added to it later are looked at too. What is backed up never grows by itself, nor does
 what it costs on the storage.
 
-**The files are read while the containers run.** For an app that keeps a database in files, such as
-SQLite, stop it meanwhile with a [hook](databases-snapshots-hooks.md#example-stop-the-containers-of-a-project),
-or read from a [filesystem snapshot](databases-snapshots-hooks.md#filesystem-snapshots-zfs-btrfs).
+### While their files are read
 
-When something is not as you expect:
+An app that writes while its files are read may leave half of what it wrote in the backup. So the plan
+says what its containers do meanwhile:
+
+| | |
+|---|---|
+| **They run on** | as they are, unless you choose otherwise. One that keeps a database in files, such as SQLite, is safer stopped |
+| **They are stopped** | just before their files are read, and started again as soon as they are: before the retention and the [copies](#copies-3-2-1), and while a backup that failed waits for its next try |
+| **They are paused** | the same, without ending them: quicker, and nothing is lost of what they have in memory. The files are as after a power cut, which a database in files puts right when it starts |
+
+- **Which ones.** Those of the plan that run, and that may write to a folder that it backs up; the list says it
+  beside each. One that uses the network of one that is stopped (`network_mode: service:vpn`) is stopped with it,
+  for it would be left without. An app goes before the database that it needs (`depends_on`), and is started again
+  once that one is well.
+- **For how long.** As long as it takes to read what changed since the last backup, and an hour at most: then they
+  go on, whatever is left to read, and the backup ends with a warning. In advanced mode it is a number of minutes, up
+  to 1,440; 0 is for as long as it takes. From a [filesystem snapshot](databases-snapshots-hooks.md#filesystem-snapshots-zfs-btrfs)
+  they go on as soon as it is taken, in some seconds.
+- **The first backup** may last for days. It is made while they run, and another one follows at once with them
+  stopped, that has little left to read. So it is when a folder is added to the plan.
+- **If QuickRest is stopped in the middle**, or the machine turned off, what stood still is started at the next start of
+  QuickRest. One that does not start is tried again and again, and a notification says which and why.
+- **A [restore](restore.md#the-data-of-a-container) where the files were** stops them too, also those that a backup only
+  pauses, and writes nothing when one of them cannot be stopped.
+
+What cannot be stopped runs on, and the backup ends with a warning that says why: one started with `--rm`, which would
+be removed (it can be paused), one of a swarm, the one whose network QuickRest itself uses. Do not choose one that the
+machine needs to reach the storage, as its DNS server or its VPN: the backup would find nobody. For the services of
+systemd there are the [hooks](databases-snapshots-hooks.md#hooks). Root forbids all of it with
+[`STOP_CONTAINERS=false`](../reference/environment.md#safeguards).
+
+### When a container is not as you expect
 
 - **A folder has another path than in `compose.yaml`.** It is behind a link, and a backup follows
   none: the plan names where the folder really is.
@@ -150,8 +178,9 @@ When something is not as you expect:
   or it is on another disk and the plan has **Stay on the same disk**: **Back it up too** puts the
   folder itself in the list.
 - **A volume is mounted only while its container runs.** It has a disk or a share of its own: start the
-  container to choose it, and [keep it running](databases-snapshots-hooks.md#example-stop-the-containers-of-a-project)
-  while it is backed up.
+  container to choose it, and have it [paused](#while-their-files-are-read), not stopped, while it is backed up.
+  Stopped, its folder is there and is empty: it is not backed up so, and the backup
+  [says it](#when-a-disk-is-not-mounted).
 - **The containers of a swarm** have another name after each update of their service. Tick the stack, or
   the service, whole: that name stays. A dump names one container: make it again after an update.
 - **The folders are said not to be on this machine.** Docker Desktop runs the containers in a virtual

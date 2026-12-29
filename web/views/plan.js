@@ -150,6 +150,7 @@ function planFacts(plan) {
     plan.exclude_caches ? t("plan.caches_left_out") : null,
     plan.one_file_system && !plan.source ? t("plan.one_file_system_short") : null,
     plan.fs_snapshot && !plan.source ? t("plan.fs_snapshot_short") : null,
+    standStill(plan) ? t(`containers.short_${plan.containers_meanwhile}`) : null,
   ].filter(Boolean).join(" · ");
   // The repositories among them: its own, which it leaves out, and those it takes once more.
   const repos = plan.repositories || [];

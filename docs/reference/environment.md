@@ -109,6 +109,7 @@ read only. See [People, sign-in, tokens](../admin/people-and-sign-in.md#single-s
 | `PROTECT_SNAPSHOTS` | `false` | refuse every deletion of snapshots from QuickRest |
 | `DELETE_DELAY_HOURS` | unset | hours a deletion of snapshots waits (0 to 720), fixed; a value that is not a number makes them wait 24 hours. Unset: Settings → Safeguards decides |
 | `FOUR_EYES` | unset | `true`: protected operations always need another admin's approval; `false`: never. Unset: the page decides |
+| `STOP_CONTAINERS` | `true` | `false`: no plan has its [containers](../guide/plans.md#while-their-files-are-read) stopped or paused |
 
 ## Secrets at rest
 

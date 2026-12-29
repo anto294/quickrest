@@ -138,7 +138,9 @@ function summaryPair(key, value) {
   const label = named || key.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
   let shown;
   if (typeof value === "number" && /bytes|size|data_added|uncompressed/.test(key)) shown = bytes(value);
-  else if (typeof value === "number" && key === "total_duration") shown = duration(value);
+  else if (typeof value === "number" && ["total_duration", "containers_seconds"].includes(key)) shown = duration(value);
+  else if (/^containers_(stopped|paused)$/.test(key) && Array.isArray(value)) shown = value.join(", ");
+  else if (key === "containers_next") shown = t("containers.next");
   else if (typeof value === "string" && /^backup_(start|end)$/.test(key)) shown = when(Date.parse(value) / 1000);
   else if (key === "resumed_from" || key === "backup_operation") shown = `#${value}`;
   else if (key === "backup_snapshot" && typeof value === "string") shown = value.slice(0, 8);

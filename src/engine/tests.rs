@@ -7,7 +7,7 @@ use crate::store::tests::{has_recovery_key, local_storage, plan_on, store_in};
 use std::os::unix::fs::PermissionsExt;
 
 /// An engine on a store in dir, with a global key, one local repository and one plan of data/.
-async fn setup(dir: &std::path::Path) -> (Arc<Engine>, String, String) {
+pub(super) async fn setup(dir: &std::path::Path) -> (Arc<Engine>, String, String) {
     let store = Arc::new(store_in(dir));
     store.set_global_key("global-key-123").await.unwrap();
     let disk = local_storage(&store, dir, "disk").await;
@@ -43,7 +43,7 @@ async fn setup(dir: &std::path::Path) -> (Arc<Engine>, String, String) {
 }
 
 /// Run an operation and wait for its end.
-async fn run(engine: &Arc<Engine>, kind: &str, repo: &str, plan: Option<&str>, params: Value) -> Arc<Operation> {
+pub(super) async fn run(engine: &Arc<Engine>, kind: &str, repo: &str, plan: Option<&str>, params: Value) -> Arc<Operation> {
     let op = engine.submit(kind, repo, plan, "manual", params).await.unwrap();
     op.finished().await;
     op

@@ -96,7 +96,8 @@ plans:
   an alias, and refused.
 - **`containers`** say whose folders the `paths` of a plan are (`containers: ["docker:cloud/*"]`), and
   each backup [looks at them](../guide/plans.md#containers): the folders are written in `paths` all
-  the same.
+  the same. With `containers_meanwhile: stop` they are
+  [stopped while their files are read](../guide/plans.md#while-their-files-are-read).
 - **Settings** not named in the file are left alone; those named can no longer be changed
   from the page.
 - Anchors and aliases (`&`, `*`), several documents in a file and files over 1 MiB are

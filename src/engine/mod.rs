@@ -107,8 +107,8 @@ use crate::random;
 use crate::rclone::Rclone;
 use crate::recovery;
 use crate::restic::{
-    DUMP, EXIT_INCOMPLETE, EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, FileError, Redactor, Restic, ResticError, Target,
-    snapshot_id,
+    DUMP, EXIT_INCOMPLETE, EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, FileError, Outcome, Redactor, Restic, ResticError,
+    Target, snapshot_id,
 };
 use crate::store::{KeyMissing, Store};
 
@@ -121,6 +121,7 @@ pub mod elsewhere;
 mod pace;
 mod snapshots;
 mod stands;
+mod still;
 #[cfg(test)]
 mod tests;
 pub mod turns;
@@ -437,6 +438,8 @@ struct OpState {
     summary: Map<String, Value>,
     /// When the snapshot of a backup was made, once it is (elsewhere.rs).
     made: Option<i64>,
+    /// What became of the containers of its plan.
+    containers: still::Containers,
     /// Its log.
     log: VecDeque<String>,
 }
@@ -748,6 +751,8 @@ pub struct Engine {
     disks: OnceLock<Arc<crate::disks::Watch>>,
     /// Looks at the containers of this machine; unset, no plan is looked after for its own.
     containers: OnceLock<Arc<crate::containers::Containers>>,
+    /// Those that stand still for an operation.
+    still: still::Still,
     /// The files prepared for download; unset, none can be.
     archives: OnceLock<Arc<crate::archives::Archives>>,
     /// When QuickRest ran here, for the snapshots that somebody else made.
@@ -805,6 +810,7 @@ impl Engine {
             );
         }
         let here = elsewhere::Here::of(&store.history);
+        let still = still::Still::of(&store.history);
         Arc::new(Self {
             history: Arc::clone(&store.history),
             store,
@@ -832,6 +838,7 @@ impl Engine {
             woken: Mutex::new(HashMap::new()),
             disks: OnceLock::new(),
             containers: OnceLock::new(),
+            still,
             archives: OnceLock::new(),
             here: Arc::new(Mutex::new(here)),
         })
@@ -1192,6 +1199,7 @@ impl Engine {
                 extra: Map::new(),
                 summary: Map::new(),
                 made: None,
+                containers: still::Containers::default(),
                 log: VecDeque::new(),
             }),
             cancel: CancellationToken::new(),
@@ -1200,7 +1208,7 @@ impl Engine {
         lock(&self.active).insert(id, Arc::clone(&op));
         let engine = Arc::clone(self);
         let running = Arc::clone(&op);
-        tokio::spawn(async move { engine.run(running).await });
+        tokio::spawn(async move { Box::pin(engine.run(running)).await });
         Ok(op)
     }
 
@@ -1215,7 +1223,12 @@ impl Engine {
     /// Queue again a backup of a plan that gave way to a restore, by what it was started by; boxed as
     /// submit_backup is.
     fn submit_again<'a>(self: &'a Arc<Self>, plan: &'a str, trigger: &'a str) -> Submitted<'a> {
-        Box::pin(self.submit(BACKUP, plan, Some(plan), trigger, Value::Null))
+        self.submit_with(plan, trigger, Value::Null)
+    }
+
+    /// Queue a backup of a plan with some params, after another operation; boxed as submit_backup is.
+    fn submit_with<'a>(self: &'a Arc<Self>, plan: &'a str, trigger: &'a str, params: Value) -> Submitted<'a> {
+        Box::pin(self.submit(BACKUP, plan, Some(plan), trigger, params))
     }
 
     /// Queue the recovery key of a repository that a backup has just written; boxed as submit_backup is.
@@ -1529,6 +1542,23 @@ impl Engine {
             op.done.send_replace(true);
             return;
         }
+        // A service that is down is what one has to know first of all.
+        let result = match (result, self.who_is_down(&op).await) {
+            (Ok(()), Some(down)) => {
+                let mut state = lock(&op.state);
+                (state.row.error_code, state.row.error) = (None, None);
+                drop(state);
+                op.warn("containers_down", &down);
+                Ok(())
+            }
+            (Err(OpError::Cancelled), Some(down)) => Err(OpError::failed("containers_down", &down)),
+            (Err(OpError::Failed { code, text, retry }), Some(down)) => Err(OpError::Failed {
+                code,
+                text: format!("{text}. Not all of its containers run again: {down}"),
+                retry,
+            }),
+            (result, None) => result,
+        };
         {
             let mut state = lock(&op.state);
             match &result {
@@ -1565,6 +1595,7 @@ impl Engine {
         lock(&self.active).remove(&op.id);
         if op.kind == BACKUP && result.is_ok() {
             self.try_recovery_keys(&op).await;
+            self.follow_first(&op).await;
         }
         if let Some(on_done) = lock(&self.on_done).as_ref() {
             on_done(&op);
@@ -2055,14 +2086,7 @@ impl Engine {
                     .await?
             }
         };
-        if outcome.exit_code != EXIT_OK && outcome.exit_code != EXIT_INCOMPLETE {
-            return Err(OpError::Failed {
-                code: outcome.code("restic_failed"),
-                text: outcome.error_text(),
-                retry: outcome.exit_code != EXIT_NO_REPO && outcome.exit_code != EXIT_WRONG_PASSWORD,
-            });
-        }
-        Ok(outcome.exit_code)
+        ended(&outcome)
     }
 
     /// Run restic with binds (snapshots over the folders) for op; its exit code (an error past
@@ -2080,14 +2104,7 @@ impl Engine {
             .restic
             .run_bound(target, args, Some(on_json), Some(&mut on_text), binds, &op.cancel)
             .await?;
-        if outcome.exit_code != EXIT_OK && outcome.exit_code != EXIT_INCOMPLETE {
-            return Err(OpError::Failed {
-                code: outcome.code("restic_failed"),
-                text: outcome.error_text(),
-                retry: outcome.exit_code != EXIT_NO_REPO && outcome.exit_code != EXIT_WRONG_PASSWORD,
-            });
-        }
-        Ok(outcome.exit_code)
+        ended(&outcome)
     }
 
     /// Record that an operation reached a repository (or could not); never fails.
@@ -2095,6 +2112,21 @@ impl Engine {
         let store = Arc::clone(&self.store);
         let (id, code) = (repo.id.clone(), code.to_string());
         let _ = tokio::task::spawn_blocking(move || store.record_test("repo", &id, ok, &code, &Value::Null, None)).await;
+    }
+}
+
+// ---------------------------
+//   ended
+// ---------------------------
+/// The exit code of a run of restic that did its work (0, or 3 when not of everything), or its failure.
+fn ended(outcome: &Outcome) -> OpResult<i32> {
+    match outcome.exit_code {
+        code @ (EXIT_OK | EXIT_INCOMPLETE) => Ok(code),
+        code => Err(OpError::Failed {
+            code: outcome.code("restic_failed"),
+            text: outcome.error_text(),
+            retry: code != EXIT_NO_REPO && code != EXIT_WRONG_PASSWORD,
+        }),
     }
 }
 

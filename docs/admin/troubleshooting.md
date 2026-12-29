@@ -139,6 +139,10 @@ Other common cases:
 | The repository is busy with an operation that needs it alone | a prune, a check or a console command is running on it: wait for its end, or stop it in Activity (a prune and a check are made again at their next time) |
 | The hook must be root's and not writable by others | `chown root:root` and `chmod 755` the hook and its folder ([rules](../guide/databases-snapshots-hooks.md#where-hooks-come-from)) |
 | This install cannot run a dump inside a Podman container | open Podman's socket: `sudo systemctl enable --now podman.socket` ([why](../guide/databases-snapshots-hooks.md#in-a-container)) |
+| A container that was stopped for its files does not run again | the log of the operation says which one, and what Docker answered: a port that something else took meanwhile, a network that is gone. QuickRest goes on trying, each minute at first and then each half an hour, for a day; `docker start NAME` once what was wrong is put right ends it |
+| Backed up, but some of its containers ran while their files were read | the log says why one [could not be stopped](../guide/plans.md#while-their-files-are-read): started with `--rm`, of a swarm, started by somebody in the middle, as a program that looks after them may do |
+| Backed up, but its containers went on before all of their files were read | the time that the plan gives them was over. The next backup has less to read; else give them more minutes (advanced mode), or read from a [filesystem snapshot](../guide/databases-snapshots-hooks.md#filesystem-snapshots-zfs-btrfs) |
+| Nothing was restored: a container that uses these files could not be stopped | stop it by hand (`docker stop NAME`), and restore again |
 | A plan's containers keep something that no plan backs up, or are gone | the plan's page and `quickrest containers` say what: back it up too, or leave it out by name ([how](../guide/plans.md#containers)) |
 | Backups from snapshots are not available | the service needs a drop-in ([how](../guide/databases-snapshots-hooks.md#allow-it)) |
 | The storage is append-only: nothing is deleted from here | intended: use **Maintenance with a login…** |

@@ -46,6 +46,10 @@ const SUMMARY_SHORT: &[&str] = &[
     "data_added",
     "file_errors",
     "missing_paths",
+    "containers_stopped",
+    "containers_paused",
+    "containers_seconds",
+    "containers_next",
     "replicas",
     "forgot",
     "delayed",
@@ -482,7 +486,11 @@ fn summary_pair(key: &str, value: &Value, names: &Names) -> (String, String) {
         .iter()
         .any(|part| key.contains(part));
     let shown = match (key, value) {
-        ("total_duration", Value::Number(_)) => duration(value.as_f64().unwrap_or_default()),
+        ("total_duration" | "containers_seconds", Value::Number(_)) => duration(value.as_f64().unwrap_or_default()),
+        ("containers_next", _) => text("containers.next", &[]),
+        ("containers_stopped" | "containers_paused", Value::Array(names)) => {
+            names.iter().map(|name| clean(&plain(name))).collect::<Vec<_>>().join(", ")
+        }
         (_, Value::Number(_)) if sized => size(value),
         (_, Value::Number(_)) => number(value),
         ("backup_start" | "backup_end", Value::String(_)) => when_text(value),

@@ -561,6 +561,9 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
         parts.checks = checks;
     }
     let parts = Arc::clone(&core.parts);
+    // Also with a configuration that cannot be read: a service that was stopped for a backup is not to stay down.
+    let engine = Arc::clone(&parts.engine);
+    tokio::spawn(async move { engine.start_left().await });
     if parts.store.broken().is_none() {
         match parts.store.move_logins().await {
             Ok(names) => {

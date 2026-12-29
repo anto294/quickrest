@@ -19,6 +19,8 @@ Two kinds of default appear below:
 | `path` (in the storage) | up to 16 folders, 128 characters each | from the name | — (required) |
 | `paths` | up to 100, 4,096 characters each, inside `BACKUP_ROOTS` | the template's | none |
 | `containers` | up to 100: `docker:NAME`, `docker:PROJECT/*` for all those of a project, the same with `podman:` | those chosen | none |
+| `containers_meanwhile` (while their files are read) | `run`, `stop`, `pause` | `run` | `run` |
+| `containers_minutes` (for at most) | 0–1,440 (0: for as long as it takes) | 60 | 60 |
 | `excludes`, `iexcludes` | up to 500 patterns, 1,024 characters each | the template's | none |
 | `exclude_caches` | on/off | on | on |
 | `one_file_system` | on/off | off | off |

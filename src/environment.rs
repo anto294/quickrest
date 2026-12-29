@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::consts::{Env, env_text, yes_or_no};
 
 /// Every setting that QuickRest reads, in alphabetical order. The documentation has each of them.
-pub const NAMES: [&str; 63] = [
+pub const NAMES: [&str; 64] = [
     "AUDIT_SYSLOG",
     "BACKUP_HOST",
     "BACKUP_ROOTS",
@@ -53,6 +53,7 @@ pub const NAMES: [&str; 63] = [
     "RESTORE_ROOTS",
     "SECRETS_KEY",
     "STAGING_DIR",
+    "STOP_CONTAINERS",
     "TLS_CERT",
     "TLS_KEY",
     "TZ",
@@ -81,12 +82,13 @@ pub const NAMES: [&str; 63] = [
 /// Those that are a secret, or have one in them: never shown. Quotes may be a part of it, and are left there.
 const SECRET: [&str; 3] = ["METRICS_TOKEN", "OIDC_CLIENT_SECRET", "WEBUI_PASSWORD"];
 /// Those that are a yes or a no, each with the safer of the two: what a word that is neither is taken for.
-const FLAGS: [(&str, bool); 9] = [
+const FLAGS: [(&str, bool); 10] = [
     ("ENABLE_TLS", true),
     ("FORCE_HTTPS", true),
     ("FOUR_EYES", true),
     ("OIDC_ONLY", true),
     ("PROTECT_SNAPSHOTS", true),
+    ("STOP_CONTAINERS", false),
     ("UPDATE_CHECK", false),
     ("UPDATE_FROM_UI", false),
     ("WEBUI_LOCAL_LOGIN", false),

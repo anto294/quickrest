@@ -6277,7 +6277,7 @@ async fn containers_are_told() {
         json!({
             "runtime": "docker", "name": "app", "image": "nginx:alpine", "state": "running", "project": "cloud", "database": null,
             "folders": [{"path": data, "filesystem": told["containers"][0]["folders"][0]["filesystem"], "volume": "html",
-                "inside": "/html", "holds": "data", "problem": "", "plans": [plan_id]}],
+                "inside": "/html", "holds": "data", "writes": true, "problem": "", "plans": [plan_id]}],
         })
     );
     assert_eq!(told["leads"], json!({}));

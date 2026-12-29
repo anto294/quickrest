@@ -1,6 +1,7 @@
 //! What is asked of Docker and Podman, each over the socket it listens on: the containers there
-//! are, their volumes, what one of them was given, and a program run inside one (the dump of a
-//! database). Podman speaks Docker's API too, so there is one way for both.
+//! are, their volumes, what one of them was given, a program run inside one (the dump of a
+//! database), and one to stand still while its files are read (still.rs). Podman speaks Docker's
+//! API too, so there is one way for both.
 //!
 //! Whoever may write to such a socket can do anything on the machine. The core is root there
 //! already, and asks only what is in this module; the gateway cannot open the socket, and no
@@ -41,8 +42,8 @@ pub enum Silence {
     Stopped,
     /// This service may not open it.
     Denied,
-    /// It did not answer in time.
-    Slow,
+    /// It did not answer in so many seconds.
+    Slow(u64),
     /// Anything else, in words.
     Failed(String),
 }
@@ -67,7 +68,7 @@ impl Silence {
             Self::Absent => "there is no socket to ask it at".into(),
             Self::Stopped => "nobody answers at its socket".into(),
             Self::Denied => "this service may not open its socket".into(),
-            Self::Slow => format!("it did not answer in {} seconds", ANSWER_TIME.as_secs()),
+            Self::Slow(seconds) => format!("it did not answer in {seconds} seconds"),
             Self::Failed(text) => text.clone(),
         }
     }
@@ -126,11 +127,23 @@ async fn send(
 // ---------------------------
 /// Ask the daemon at socket: the status and the JSON of its answer (null for none).
 pub async fn ask(socket: &Path, method: Method, path: &str, body: Option<&Value>) -> Result<(u16, Value), Silence> {
+    ask_within(ANSWER_TIME, socket, method, path, body).await
+}
+
+/// The same, of something that takes as long as limit to be done.
+pub async fn ask_within(
+    limit: Duration,
+    socket: &Path,
+    method: Method,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<(u16, Value), Silence> {
     let asked = async {
         let (answer, _connection) = send(socket, method, path, body).await?;
         read_whole(answer).await
     };
-    tokio::time::timeout(ANSWER_TIME, asked).await.unwrap_or(Err(Silence::Slow))
+    let slow = Err(Silence::Slow(limit.as_secs()));
+    tokio::time::timeout(limit, asked).await.unwrap_or(slow)
 }
 
 /// The status and the JSON of an answer that ends.
@@ -201,11 +214,12 @@ impl Exec {
             return Err(refusal(status, &made));
         }
         let (path, start) = (format!("/exec/{id}/start"), json!({"Detach": false, "Tty": false}));
+        let slow = Silence::Slow(ANSWER_TIME.as_secs());
         let started = tokio::time::timeout(ANSWER_TIME, send(&self.socket, Method::POST, &path, Some(&start))).await;
-        let (answer, connection) = started.unwrap_or(Err(Silence::Slow)).map_err(words)?;
+        let (answer, connection) = started.unwrap_or_else(|_| Err(slow.clone())).map_err(words)?;
         if answer.status() != hyper::StatusCode::OK {
             let read = tokio::time::timeout(ANSWER_TIME, read_whole(answer)).await;
-            let (status, said) = read.unwrap_or(Err(Silence::Slow)).map_err(words)?;
+            let (status, said) = read.unwrap_or(Err(slow)).map_err(words)?;
             return Err(refusal(status, &said));
         }
         Ok(Running {
@@ -373,8 +387,68 @@ pub(crate) mod tests {
         pub stuck: Vec<String>,
         /// It refuses everything with this.
         pub refuses: Option<u16>,
+        /// It does what it is asked: it stops, pauses and starts its containers, and tells of each one how it is
+        /// besides what is in whole. Each writes how it is in a file with its name in this folder, as an app writes its own.
+        pub acts: Option<PathBuf>,
+        /// What it does not do, and says why: "start app".
+        pub cannot: BTreeMap<String, String>,
+        /// How long each of these takes: "stop app".
+        pub takes: BTreeMap<String, Duration>,
+        /// Those that end by themselves as soon as they are started, with this code.
+        pub dies: BTreeMap<String, i64>,
         /// What it was asked: the method, the path and the body.
         pub asked: Vec<(String, String, Value)>,
+    }
+
+    impl Answers {
+        /// One of the list, by its ID or its name.
+        fn found(&mut self, named: &str) -> Option<&mut Value> {
+            let list = self.list.as_array_mut()?;
+            list.iter_mut()
+                .find(|one| one["Id"] == named || one["Names"][0] == format!("/{named}"))
+        }
+
+        /// Its name.
+        fn name(one: &Value) -> String {
+            one["Names"][0]
+                .as_str()
+                .unwrap_or_default()
+                .trim_start_matches('/')
+                .to_string()
+        }
+
+        /// A container is so from now on, and writes it.
+        pub fn is_now(&mut self, named: &str, state: &str) {
+            let folder = self.acts.clone();
+            let Some(one) = self.found(named) else { return };
+            one["State"] = json!(state);
+            if let Some(folder) = folder {
+                std::fs::write(folder.join(Self::name(one)), state).unwrap();
+            }
+        }
+
+        /// What it tells of one alone.
+        fn whole_of(&mut self, named: &str) -> Option<Value> {
+            if self.acts.is_none() {
+                return self.whole.get(named).cloned();
+            }
+            let one = self.found(named)?.clone();
+            let state = one["State"].as_str().unwrap_or_default().to_string();
+            let more = self.whole.get(&Self::name(&one)).cloned().unwrap_or(Value::Null);
+            let runs = ["running", "paused", "restarting"].contains(&state.as_str());
+            let (paused, restarts) = (state == "paused", state == "restarting");
+            let mut whole = json!({
+                "Id": one["Id"], "Name": one["Names"][0],
+                "State": {"Status": state, "Running": runs, "Paused": paused, "Restarting": restarts, "ExitCode": 0},
+                "HostConfig": {"AutoRemove": false}, "Config": {"Env": []},
+            });
+            for (part, values) in more.as_object().into_iter().flatten() {
+                for (key, value) in values.as_object().into_iter().flatten() {
+                    whole[part][key] = value.clone();
+                }
+            }
+            Some(whole)
+        }
     }
 
     /// A daemon that answers on a socket of its own.
@@ -398,6 +472,7 @@ pub(crate) mod tests {
                 .route("/containers/json", get(list_of))
                 .route("/containers/{name}/json", get(whole_of))
                 .route("/containers/{name}/exec", post(exec_of))
+                .route("/containers/{name}/{what}", post(does))
                 .route("/volumes", get(volumes_of))
                 .route("/exec/{id}/start", post(start_of))
                 .route("/exec/{id}/json", get(end_of))
@@ -414,6 +489,19 @@ pub(crate) mod tests {
         /// The paths it was asked, in order.
         pub fn paths(&self) -> Vec<String> {
             lock(&self.answers).asked.iter().map(|(_, path, _)| path.clone()).collect()
+        }
+
+        /// What it was asked to do to its containers since it was last looked at, in order: "stop app".
+        pub fn done(&self) -> Vec<String> {
+            let mut answers = lock(&self.answers);
+            let asked = std::mem::take(&mut answers.asked);
+            let posts = asked.iter().filter(|(method, _, _)| method == "POST");
+            let read = posts.filter_map(|(_, path, _)| {
+                let (named, what) = path.strip_prefix("/containers/")?.split_once('/')?;
+                let one = answers.found(named)?;
+                Some(format!("{} {}", what.split('?').next()?, Answers::name(one)))
+            });
+            read.collect()
         }
     }
 
@@ -457,8 +545,8 @@ pub(crate) mod tests {
     async fn whole_of(State(answers): Shared, Named(name): Named<String>) -> Answer {
         asked(&answers, "GET", format!("/containers/{name}/json"), Value::Null).await?;
         let (whole, stuck) = {
-            let answers = lock(&answers);
-            (answers.whole.get(&name).cloned(), answers.stuck.contains(&name))
+            let mut answers = lock(&answers);
+            (answers.whole_of(&name), answers.stuck.contains(&name))
         };
         if stuck {
             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -482,6 +570,57 @@ pub(crate) mod tests {
             return Err((StatusCode::CONFLICT, Json(said)));
         }
         Ok((StatusCode::CREATED, Json(json!({"Id": "ab12"}))))
+    }
+
+    /// Something to be done to a container: stop, start, pause, unpause.
+    async fn does(
+        State(answers): Shared,
+        Named((named, what)): Named<(String, String)>,
+        uri: axum::http::Uri,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        if let Err(refused) = asked(&answers, "POST", uri.to_string(), Value::Null).await {
+            return refused.into_response();
+        }
+        let refused = |status: StatusCode, said: String| (status, Json(json!({"message": said}))).into_response();
+        let (state, cannot, takes, name) = {
+            let mut answers = lock(&answers);
+            let Some(one) = answers.found(&named).map(|one| one.clone()) else {
+                return refused(StatusCode::NOT_FOUND, format!("No such container: {named}"));
+            };
+            let (state, name) = (one["State"].as_str().unwrap_or_default().to_string(), Answers::name(&one));
+            let act = format!("{what} {name}");
+            (
+                state,
+                answers.cannot.get(&act).cloned(),
+                answers.takes.get(&act).copied(),
+                name,
+            )
+        };
+        if let Some(why) = cannot {
+            return refused(StatusCode::INTERNAL_SERVER_ERROR, why);
+        }
+        tokio::time::sleep(takes.unwrap_or_default()).await;
+        let (from, to) = match what.as_str() {
+            "stop" => (vec!["running", "restarting", "paused"], "exited"),
+            "start" => (vec!["exited", "created"], "running"),
+            "pause" => (vec!["running"], "paused"),
+            "unpause" => (vec!["paused"], "running"),
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        };
+        if !from.contains(&state.as_str()) {
+            return match what.as_str() {
+                "stop" | "start" => StatusCode::NOT_MODIFIED.into_response(),
+                _ => refused(StatusCode::CONFLICT, format!("cannot {what} {name}: it is {state}")),
+            };
+        }
+        let mut answers = lock(&answers);
+        answers.is_now(&named, to);
+        if let Some(code) = answers.dies.get(&name).copied().filter(|_| what == "start") {
+            answers.is_now(&named, "exited");
+            answers.whole.insert(name, json!({"State": {"ExitCode": code}}));
+        }
+        StatusCode::NO_CONTENT.into_response()
     }
 
     /// Its output, in the pieces a daemon makes, read by who asks in others.
@@ -617,7 +756,10 @@ pub(crate) mod tests {
         assert_eq!(refusal(status, &said), "not today");
         assert_eq!(refusal(500, &Value::Null), "it answered HTTP 500");
         fake.set(|answers| answers.slow = true);
-        assert_eq!(list(fake.socket.clone()).await, Err(Silence::Slow));
-        assert_eq!(Silence::Slow.text(), "it did not answer in 2 seconds");
+        let slow = list(fake.socket.clone()).await.unwrap_err();
+        assert_eq!(
+            (slow.text().as_str(), slow),
+            ("it did not answer in 2 seconds", Silence::Slow(2))
+        );
     }
 }

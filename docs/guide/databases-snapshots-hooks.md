@@ -185,31 +185,27 @@ Choose `app-db` before the backup, and back up `/srv/app` with `app.db` left out
 `/srv/app/app.db`). Keep hooks short and idempotent: a retry of the backup runs nothing
 again, but the next scheduled run does.
 
-### Example: stop the containers of a project
+### Example: stop a service
+
+The containers of a plan need no hook: [the plan stops them by itself](plans.md#while-their-files-are-read), and
+for a shorter time. A hook is for what it does not reach: a service of systemd, a container of Podman that
+systemd runs (Quadlet), something on another machine.
 
 ```sh
 #!/bin/sh
-# /var/lib/quickrest/hooks/cloud: stop the containers of the project "cloud" before the backup, start them after.
+# /var/lib/quickrest/hooks/wiki: stop the service "wiki" before the backup, start it after.
 set -eu
-of_cloud=$(docker ps -aq --filter label=com.docker.compose.project=cloud)
 case "$QUICKREST_EVENT" in
-  before) docker stop $of_cloud ;;
-  *) docker start $of_cloud ;;
+  before) systemctl stop wiki.service ;;
+  *) systemctl start wiki.service ;;
 esac
 ```
 
-Choose `cloud` before the backup, after a backup and after a failure: the last one starts them again
-when the backup fails or is cancelled. They are down for as long as the backup runs, its
+Choose `wiki` before the backup, after a backup and after a failure: the last one starts it again
+when the backup fails or is cancelled. It is down for as long as the backup runs, its
 [copies](plans.md#copies-3-2-1) included, and while one that failed waits for its next try. The first
 backup and the first copy are the longest, days perhaps with a server far away: make them without the
-hook. A database that is stopped makes no dump, so its plan runs at another hour.
-
-**A volume with a disk or a share of its own** (`driver_opts` with a `device` in `compose.yaml`: NFS,
-SMB, a partition) is mounted only while a container that has it runs. Stopped, its folder is there and
-is empty: it is not backed up so, and the backup [says it](plans.md#when-a-disk-is-not-mounted). With
-`docker pause` and `docker unpause` in the place of `docker stop` and `docker start` the containers
-stand still and keep their volumes. One that is another folder of the machine (`o: bind`) is backed up
-from that folder, and needs nothing.
+hook.
 
 ### With QuickRest in a container
 
@@ -217,8 +213,10 @@ A hook runs in the container of QuickRest. It finds there what the image has, th
 programs (BusyBox), and nothing of the machine: no `docker`, no `systemctl`, no `sqlite3`. The folder is
 `/config/hooks`, which is `./config/hooks` on the machine with the compose file of the guide.
 
-To stop other containers it takes [Docker's socket](../getting-started/install.md#the-other-containers-of-the-machine)
-among the volumes, and a client. Docker's own is one file that needs nothing else: `docker`, in the archive of its
+To stop the containers of a plan it takes no hook, only
+[Docker's socket](../getting-started/install.md#the-other-containers-of-the-machine) among the volumes: QuickRest
+[does it by itself](plans.md#while-their-files-are-read). To run something inside one it takes the socket and a
+client. Docker's own is one file that needs nothing else: `docker`, in the archive of its
 [static binaries](https://docs.docker.com/engine/install/binaries/).
 
 ```bash
@@ -229,13 +227,13 @@ sudo install -o root -g root -m 0755 cloud.sh ./config/hooks/cloud
 
 ```sh
 #!/bin/sh
-# ./config/hooks/cloud: stop two containers before the backup, start them after.
+# ./config/hooks/cloud: a Nextcloud that tells whoever uses it to wait, for as long as the backup lasts.
 set -eu
+occ() { /config/bin/docker exec -u www-data cloud-app-1 php occ "$@"; }
 case "$QUICKREST_EVENT" in
-  before) /config/bin/docker stop cloud-app-1 cloud-cron-1 ;;
-  *) /config/bin/docker start cloud-app-1 cloud-cron-1 ;;
+  before) occ maintenance:mode --on ;;
+  *) occ maintenance:mode --off ;;
 esac
 ```
 
-Choose it before the backup, after a backup and after a failure, as above; and never stop the container of
-QuickRest itself.
+Choose it before the backup, after a backup and after a failure, as above.

@@ -147,12 +147,12 @@ their repositories' snapshots and operations, and nothing else.
 - `containers`: each `{"runtime", "name", "image", "state", "project", "database", "folders"}`.
   `database` is null, or `{"kind", "user", "password", "plans"}`: `password` is the name of the
   variable the container has it in, never the password, and `plans` those that make its dump. Of
-  `folders` each is `{"path", "filesystem", "volume", "inside", "holds", "problem", "plans"}`:
+  `folders` each is `{"path", "filesystem", "volume", "inside", "holds", "writes", "problem", "plans"}`:
   `path` is where it is with its links followed, since a backup follows none; `filesystem` is where
   the filesystem it is on begins, from which a plan with `one_file_system` gets to it; `volume` is
   null for a folder of the machine and `""` for a volume without a name; `inside` is where the
   container has it; `holds` is `data`, `database` (its files), `recipe` (`compose.yaml`, `.env`) or `machine`
-  (something it was lent: a socket, the time zone); `problem` is `""`, `outside` (of
+  (something it was lent: a socket, the time zone); `writes` whether the container may write there; `problem` is `""`, `outside` (of
   `BACKUP_ROOTS`), `missing`, `away` (a disk or a share that is mounted only while the container
   runs, and is not now) or `unseen` (not given to QuickRest's container); `plans` are those
   that back it up;
@@ -164,6 +164,14 @@ their repositories' snapshots and operations, and nothing else.
 A plan's `containers` (`["docker:cloud/*", "podman:wiki"]`) say whose folders its `paths` are. They
 back up nothing by themselves: each backup looks at them as it begins, and ends with a warning, its
 `error_code` `containers_uncovered`, when something of theirs is left out.
+
+With `containers_meanwhile` (`stop` or `pause`; `run` leaves them alone) those that may write to the files stand still
+[while these are read](../guide/plans.md#while-their-files-are-read), for `containers_minutes` at most. The summary of
+the backup, and that of a restore in place, has their names in `containers_stopped` or `containers_paused` and for how
+long in `containers_seconds`; `containers_next` is true in that of a first backup, made while they ran, which another
+one follows. Codes of a warning: `containers_down` (one does not run again), `containers_ran` (one could not be
+stopped), `containers_early` (their time was over). `containers_not_stopped` fails a restore in place before it writes
+anything. `containers_stop` of `GET /api/v1/config` is false where root allows none of it.
 
 ### Storages
 

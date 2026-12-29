@@ -12,6 +12,7 @@ are set in the environment, where the page cannot undo them.
 | Root on this machine taken (ransomware) | [Append-only storages](#append-only-storages) | the storage itself |
 | A copy of the disk or of the configuration folder | [Sealed secrets](keys-and-recovery.md#secrets-at-rest) | `SECRETS_KEY` |
 | Someone erasing the traces | [Audit sent to a syslog server](../guide/monitoring.md#audit-log) | `AUDIT_SYSLOG` |
+| An admin of the page who stops the services of this machine | [`STOP_CONTAINERS=false`](../reference/environment.md#safeguards): no plan stops its containers | environment |
 | A retention that would remove too much | password again for a retention that keeps less; pinned snapshots | always on |
 
 ## Delayed deletions

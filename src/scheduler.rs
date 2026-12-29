@@ -501,6 +501,9 @@ impl Scheduler {
         }
         #[allow(clippy::cast_precision_loss)]
         self.engine.expire_archives(minute as f64).await;
+        // By itself: a daemon that does not answer holds nothing else up.
+        let engine = Arc::clone(&self.engine);
+        tokio::spawn(async move { engine.start_left().await });
         if minute - self.last_purge.load(Ordering::SeqCst) >= HOUSEKEEPING_PERIOD {
             self.last_purge.store(minute, Ordering::SeqCst);
             let keys = schedules.iter().map(|schedule| schedule.key.as_str());

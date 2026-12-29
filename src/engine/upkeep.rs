@@ -406,7 +406,7 @@ impl Engine {
     /// In place it may first back up the plan (so the restore can be undone), keeps the
     /// plan's backups waiting while it writes, and runs the plan's restore hooks around it:
     /// the one after runs however the restore ended, so what the one before stopped is
-    /// started again.
+    /// started again. So it is with the containers of a plan that has them stand still.
     pub(super) async fn restore(self: &Arc<Self>, op: &Operation) -> OpResult<()> {
         let (repo, target) = self.repo(&op.repo)?;
         let params = lock(&op.params).clone();
@@ -452,9 +452,9 @@ impl Engine {
             self.backup_before(op, plan, gave_way).await?;
         }
         let _alone = self.files_for(op, &plan.id, gave_way).await?;
-        // Its turn on the repository before the plan's command, which may stop what uses the files: a check
-        // that is under way there may go on for hours.
-        let turn = if plan.hooks.restore_before.is_empty() {
+        // Its turn on the repository before the plan's command, which may stop what uses the files, and before its
+        // containers are stopped: a check that is under way there may go on for hours.
+        let turn = if plan.hooks.restore_before.is_empty() && !Self::stands_still(plan) {
             None
         } else {
             Some(self.shared_first(op, &repo.id).await?)
@@ -466,8 +466,11 @@ impl Engine {
                 self.hook(op, plan, repo, name, "restore_before", "", &op.cancel, HOOK_TIMEOUT)
                     .await?;
             }
+            let mut still = self.still_for_restore(op, request, plan).await?;
             op.phase("restore");
-            self.restore_runs(op, request, Some(plan), (repo, target), turn).await
+            let restored = self.restore_runs(op, request, Some(plan), (repo, target), turn).await;
+            self.go_on(op, &mut still, false).await;
+            restored
         }
         .await;
         if plan.hooks.restore_after.is_empty() {

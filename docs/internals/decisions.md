@@ -896,3 +896,21 @@ A folder of theirs is told where it really is. restic follows no link: of `/home
 **The socket is not given to QuickRest's own container.** Who writes to it is root on the machine, and the image is made to have as little as it can. It works when it is given, since one who keeps everything in containers has QuickRest there too; the documentation says what it means first. The paths are then those of the machine, and QuickRest finds in the list its own container, and in it where each folder was given to it.
 
 **The password of a database is asked, not taken.** The environment of a container has it, and the core reads that environment to know the user of the dump. Taking the password from there would spare typing it once. It would also let whoever administers QuickRest, or a gateway taken over, dump any database of the machine by its container's name alone.
+
+## Containers stand still while their files are read, and no longer
+
+An app that writes while its files are read may leave half of it in the backup. Up to 0.3.14 the answer was a hook: a program to write, to put in a folder of root's and to choose at three moments. It stopped the app before the backup and started it after, and "after" was the end of all: the retention, the copies to other storages, a night of waiting for the next try. Few write one, and who does has the services down for longer than they have to.
+
+**The plan knows its containers, so it can stop them.** Not all of them: those that run and may write to a folder that it backs up. A proxy that has its configuration read-only stays up, and so does the database whose dump another plan makes. One that lives on the network of one that is stopped goes with it, though nobody chose it: it would be left without a network until it is started again, which is the well-known surprise of a VPN in a container.
+
+**For as short as it can be.** Nothing is stopped before the backup has its turn and the repository has answered, since one that cannot be reached is tried for a quarter of an hour. They go on when restic has ended, or when the snapshot of the filesystem is taken. Restic may have read the last file some packs before its end, but it does not say so without a line for each file.
+
+**The first backup stops nothing.** It may last for days, and who ticks "stop them" does not mean that. It is made while they run, and another one follows at once, with them stopped, that reads what changed since. The same for a folder that no backup had. They are two runs in the list, each with its own numbers.
+
+**An hour at most, unless the plan says otherwise.** A storage that hangs at three in the morning is not to keep a service down until somebody wakes up. After that they go on with the backup still under way, and it ends with a warning: a copy of files that changed is worth more than none, and the next backup has less to read.
+
+**What is stopped is written down first.** When a machine is turned on again Docker starts what ran, and not what somebody had stopped. So the list is in `history.db` before the first one is stopped, and what is found there at the start and belongs to no operation is started, and tried again when it does not start.
+
+**Stopped or paused.** Paused, a container keeps what it has in memory and is back in an instant, and its files are as after a power cut: good for a database that is made for it. It is the one way for a container that is removed when it stops (`--rm`), and for a volume that is mounted only while its container runs. A restore in place always stops: one that is paused would go on over the files of the backup with what it had in memory of the others.
+
+**Who may ask for it.** An admin, as for any other change of a plan, and it is in the audit log. It is more than reading: with a session that was stolen a service could be stopped. With the same session all of its data could be read, and its backups deleted, so the page is not where that line is drawn: root's environment is, with `STOP_CONTAINERS=false`. It is not off until root allows it, for then a plan of containers would need a line in root's file before the option that makes it right.

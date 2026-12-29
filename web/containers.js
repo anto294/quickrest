@@ -236,6 +236,55 @@ function letKeep(folder) {
 }
 
 // ---------------------------
+//   While their files are read
+// ---------------------------
+
+// For how many minutes the containers of a plan stand still at most, unless it says otherwise.
+const STILL_MINUTES = 60;
+
+// Whether the containers of a plan stand still while its files are read, stopped or paused.
+function standStill(plan) {
+  return (plan.containers || []).length > 0 && ["stop", "pause"].includes(plan.containers_meanwhile);
+}
+
+// Whether a container does so for a draft: one that is chosen, that runs, and may write to what is backed up.
+function standsStillFor(draft, one) {
+  const writes = one.folders.some((folder) => folder.writes && folder.holds !== "machine" && !folder.problem && backedUpHere(draft, folder));
+  return standStill(draft) && containerChosen(draft, one) && ["running", "restarting"].includes(one.state) && writes;
+}
+
+// What the containers of a draft do while their files are read, and for how long at most. onpick runs after each choice;
+// redraw() follows the draft.
+function meanwhileChoice(draft, onpick) {
+  const may = STATE.config.containers_stop !== false;
+  const kinds = ["run", "stop", "pause"];
+  const choice = select(kinds.map((key) => [key, t(`containers.${key}`)]), draft.containers_meanwhile, { onchange: () => {
+    draft.containers_meanwhile = choice.value;
+    onpick();
+  } });
+  for (const option of choice.options) option.disabled = !may && option.value !== "run";
+  const node = named("containers_meanwhile", field(t("containers.meanwhile"), choice, " ", true));
+  const help = node.querySelector("small.muted");
+  const limit = numberInput(draft.containers_minutes, 0, 1440, { oninput: () => {
+    draft.containers_minutes = limit.value.trim() === "" ? STILL_MINUTES : Number(limit.value);
+  } });
+  const most = named("containers_minutes", field(t("containers.minutes"), limit, t("containers.minutes_help")));
+  const both = el("div", { class: "stack" }, node, most);
+  both.redraw = () => {
+    const kind = kinds.includes(draft.containers_meanwhile) ? draft.containers_meanwhile : "run";
+    choice.value = kind;
+    both.hidden = !draft.containers.length;
+    // Where the field is not shown the words say what it holds.
+    const shown = kind !== "run" && shownOption(draft.containers_minutes === STILL_MINUTES);
+    most.hidden = !shown;
+    const words = [may ? t(`containers.${kind}_help`) : t("containers.stop_off")];
+    if (may && kind !== "run" && !shown) words.push(t("containers.stop_limit", { time: minutes(STILL_MINUTES) }));
+    help.textContent = words.join(" ");
+  };
+  return both;
+}
+
+// ---------------------------
 //   The list
 // ---------------------------
 
@@ -314,11 +363,12 @@ function containerChoice(draft, onpick, dump) {
     const leave = act("containers.leave", ({ path }) => leaveOut(draft, [path]));
     const loosely = el("div", { class: "container-loose" }, loose, el("div", { class: "actions start" }, take, leave));
     const database = one.database ? databaseLine(one) : null;
+    const still = el("p", { class: "muted small" });
     const row = el("li", { class: "container-row" },
       el("label", { class: "container-head" }, input,
         el("span", { class: "container-title" }, el("strong", { text: one.name }),
           el("small", { class: "muted", text: [one.image, running ? "" : t("containers.stopped")].filter(Boolean).join(" · ") }))),
-      el("div", { class: "container-more" }, keeps, chips, database, loosely));
+      el("div", { class: "container-more" }, keeps, chips, still, database, loosely));
     row.redraw = () => {
       const chosen = containerChosen(draft, one);
       input.checked = chosen;
@@ -327,6 +377,8 @@ function containerChoice(draft, onpick, dump) {
       chips.hidden = !chosen || !mine.length;
       for (const chip of chips.children) chip.redraw();
       if (database) database.redraw();
+      still.hidden = !standsStillFor(draft, one);
+      still.textContent = still.hidden ? "" : t(`containers.will_${draft.containers_meanwhile}`);
       const left = chosen ? looseFolders(draft, one) : [];
       loosely.hidden = !left.length;
       loose.textContent = left.length ? t("containers.loose", { paths: left.map((folder) => folder.path).join(", ") }) : "";
@@ -419,14 +471,15 @@ function containerChoice(draft, onpick, dump) {
     } }) : null;
     const some = Object.values(answer.data.runtimes).some((runtime) => runtime.state === "ok");
     const [closed, gone] = [closedFolders(all), goneNames(answer.data)];
-    drawn = [...groups, closed, gone];
+    const meanwhile = meanwhileChoice(draft, changed(() => {}));
+    drawn = [...groups, closed, gone, meanwhile];
     body.append(...[
       ...runtimeProblems(answer.data),
       gone,
       search,
       rows.length ? el("div", { class: `container-list${many ? " many" : ""}` }, groups, none) : some ? el("p", { class: "muted", text: t("containers.empty") }) : null,
       closed,
-      rows.length ? el("small", { class: "muted", text: t("containers.live") }) : null,
+      meanwhile,
     ].filter(Boolean));
     node.redraw();
   };

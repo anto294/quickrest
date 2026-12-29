@@ -59,6 +59,14 @@ engine/build.sh
 QUICKREST_TEST_ENGINE=$PWD/target/engine/quickrest-engine cargo test real_engine
 ```
 
+What stops and starts containers is tried on a real Docker or Podman too, by its socket, with an
+image made of the shell of your machine:
+
+```bash
+tests/shell-image.sh docker quickrest-test
+QUICKREST_TEST_DOCKER=/var/run/docker.sock QUICKREST_TEST_IMAGE=quickrest-test cargo test real_daemon
+```
+
 The tests run beside each other in one process. A program that a test writes and runs, a hook for
 example, is written with `crate::procs::tests::program`: with `std::fs::write` it fails now and
 then with "Text file busy".

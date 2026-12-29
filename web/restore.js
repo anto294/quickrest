@@ -227,7 +227,7 @@ function restoreBox(repo, snap, paths, done = closeDialog, preset = {}) {
       // Nothing typed yet: the folders to choose from, without a click.
       if (!folderInput.value.trim() && picker.list.hidden) picker.open();
     }
-    if (state.into === "in_place") options.append(el("p", { class: "muted small", text: t("restore.in_place_help") }));
+    if (state.into === "in_place") options.append(el("p", { class: "muted small", text: [t("restore.in_place_help"), plan && standStill(plan) ? t("restore.containers_help") : ""].filter(Boolean).join(" ") }));
     if (state.into !== "in_place" && oneFolder()) {
       options.append(toggle(t("restore.full_paths"), state.fullPaths, t("restore.full_paths_help", { path: chosen()[0] }), (e) => {
         state.fullPaths = e.target.checked;
