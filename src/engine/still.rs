@@ -630,7 +630,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{run, setup};
-    use super::super::{BACKUP, FAILED, RESTORE, SUCCESS, WARNING};
+    use super::super::{BACKUP, CONTAINERS_DOWN, FAILED, RESTORE, SUCCESS, WARNING};
     use super::*;
     use crate::containers::daemon::tests::Fake;
     use crate::containers::tests::told as listed;
@@ -1030,10 +1030,8 @@ mod tests {
         let op = cloud.backup().await;
         let (status, code, error) = ended_as(&op);
         assert_eq!((status.as_str(), code.as_str()), (FAILED, "restic_failed"));
-        assert!(
-            error.contains("on fire. Not all of its containers run again: app: port"),
-            "{error}"
-        );
+        assert!(error.contains("the storage is on fire") && !error.contains("app"), "{error}");
+        assert_eq!(op.row().summary.unwrap()[CONTAINERS_DOWN], words);
         cloud.restic("says-backup", None);
         cloud.restic("backup-slow", Some("30"));
         let op = cloud.begin().await;

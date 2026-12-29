@@ -178,6 +178,9 @@ const ADOPT_CHUNK: usize = 500;
 /// The retention and prune of a repository on an append-only storage, with a login typed in
 /// the page (params "login", "address", "retention", "prune"; never kept).
 pub const MAINTAIN: &str = "maintain";
+/// The containers that stood still for an operation and do not run again, with why: the key of its summary, and the
+/// code of one that ended with nothing worse.
+pub const CONTAINERS_DOWN: &str = "containers_down";
 /// A storage woken this recently is not woken again.
 const WAKE_FRESH: Duration = Duration::from_secs(600);
 /// How often an rclone storage is asked for its room (after a measure of a repository on it), in seconds.
@@ -1553,22 +1556,25 @@ impl Engine {
             op.done.send_replace(true);
             return;
         }
-        // A service that is down is what one has to know first of all.
-        let result = match (result, self.who_is_down(&op).await) {
-            (Ok(()), Some(down)) => {
-                let mut state = lock(&op.state);
-                (state.row.error_code, state.row.error) = (None, None);
-                drop(state);
-                op.warn("containers_down", &down);
-                Ok(())
+        // A service that is down is what one has to know first of all: the operation ends with that, unless it failed
+        // for a reason of its own, and then has it beside.
+        let result = if let Some(down) = self.who_is_down(&op).await {
+            op.summary(|s| {
+                s.insert(CONTAINERS_DOWN.into(), json!(down));
+            });
+            match result {
+                Ok(()) => {
+                    let mut state = lock(&op.state);
+                    (state.row.error_code, state.row.error) = (None, None);
+                    drop(state);
+                    op.warn(CONTAINERS_DOWN, &down);
+                    Ok(())
+                }
+                Err(OpError::Cancelled) => Err(OpError::failed(CONTAINERS_DOWN, &down)),
+                failed @ Err(OpError::Failed { .. }) => failed,
             }
-            (Err(OpError::Cancelled), Some(down)) => Err(OpError::failed("containers_down", &down)),
-            (Err(OpError::Failed { code, text, retry }), Some(down)) => Err(OpError::Failed {
-                code,
-                text: format!("{text}. Not all of its containers run again: {down}"),
-                retry,
-            }),
-            (result, None) => result,
+        } else {
+            result
         };
         {
             let mut state = lock(&op.state);

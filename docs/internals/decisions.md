@@ -261,6 +261,14 @@ The address an authenticator app takes holds the secret, so its QR code is made 
 
 Email is sent by a small SMTP client of QuickRest's own over tokio and rustls, which the binary has already: a mail crate would bring far more code than the few commands needed. The connection is TLS from the start (port 465) or STARTTLS, which is then required: a server that does not offer it gets nothing, not even the login. Anything the server sends before the TLS handshake is dropped with the session (STARTTLS injection). The server is reached like the other notification addresses (not the server itself, not link-local), its certificate is checked against the system's authorities, and the addresses, checked when saved, cannot carry a line break into a command or a header. The password is a secret like the others: never sent back to the page, in the recovery kit.
 
+## A notification says why in full, where somebody wants it to
+
+A notification of a failure had the words of its code alone, as "Restic failed.": enough to know that something is wrong, and not to know whether to get up. The reason names a folder, a file, a server, which is what one has to know, and which goes to a service that may be somebody else's, on a topic that others may read. So it is a choice, in view beside the service. A new install has it on. One that was there goes on as it was, since an update has nothing more go out by itself; and a document of settings that does not speak of it leaves it off, for the same reason.
+
+The reason is one line of a thousand characters at most, whatever is in it: no name of a file can add a line that QuickRest did not write, and ntfy makes an attachment of what is longer than 4,096 bytes. Of what restic and rclone wrote, it is the line that says why, without the date and the step that failed; the secrets are out of it already, as they are of the log.
+
+A container that was stopped for a backup and does not run again is told whatever else went wrong and whatever was chosen: a service that is down comes before a backup that failed.
+
 ## Changing the global key needs a typed phrase
 
 Changing a global key that is set changes the key of every repository on it: a mistake there is the most expensive one QuickRest can make. Besides the password (and the code), the core wants the phrase `CHANGE THE GLOBAL KEY` in the request, and the page lets you press the button only after a few seconds of reading what it does.

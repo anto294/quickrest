@@ -21,8 +21,8 @@ use crate::assets;
 use crate::config::LANGUAGES;
 use crate::consts::SOURCE_ALERTS;
 use crate::email::{self, Email};
-use crate::engine::{ARCHIVE, BACKUP, CHECK, CUTS, FORGET, MAINTAIN, Operation, PRUNE, RESTORE, VERIFY};
-use crate::history::{FAILED, History, Record, SUCCESS, WARNING};
+use crate::engine::{ARCHIVE, BACKUP, CHECK, CONTAINERS_DOWN, CUTS, FORGET, MAINTAIN, Operation, PRUNE, RESTORE, VERIFY};
+use crate::history::{FAILED, History, OpRow, Record, SUCCESS, WARNING};
 use crate::notify::{self, NOTIFY_UNANSWERED, NotifyError};
 use crate::procs::{LogBuffer, lock};
 use crate::store::Store;
@@ -46,6 +46,9 @@ const TRY_AGAIN: &[Duration] = &[
 ];
 /// A message is tried again for this long, then given up.
 const GIVE_UP_AFTER: Duration = Duration::from_secs(24 * 3600);
+
+/// The most characters of a reason told in full: ntfy makes a file of a message of more than 4,096 bytes.
+const WHY_MAX: usize = 1000;
 
 /// The meta key of the notifications that do not get through: {since, at, text}, the first time and the last
 /// one, and why; none once one does, or the settings of where they go change.
@@ -123,6 +126,29 @@ pub fn message(kind: &str, status: &str, error_code: Option<&str>, error: Option
         .replace("{error}", &error)
         .trim_end()
         .to_string()
+}
+
+// ---------------------------
+//   more_of
+// ---------------------------
+/// What follows the message said of an operation that ended, a line each. With details, why it ended so in full, when
+/// the message does not say it already: which folder or file, what the server answered. Then a service that is down,
+/// whatever else went wrong.
+fn more_of(row: &OpRow, said: &str, details: bool, language: &str) -> Vec<String> {
+    let why = |text: &str| {
+        let line = crate::text::why(text, WHY_MAX);
+        (details && !line.is_empty() && !said.contains(&line)).then_some(line)
+    };
+    let code = row.error_code.as_deref();
+    // One with nothing to add has the code again in the place of the reason.
+    let error = row.error.as_deref().filter(|error| Some(*error) != code);
+    let mut lines: Vec<String> = error.and_then(why).into_iter().collect();
+    let down = row.summary.as_ref().and_then(|summary| summary[CONTAINERS_DOWN].as_str());
+    if let Some(down) = down.filter(|_| code != Some(CONTAINERS_DOWN)) {
+        lines.extend(texts(language).get(&format!("error.{CONTAINERS_DOWN}")).cloned());
+        lines.extend(why(down));
+    }
+    lines
 }
 
 // ---------------------------
@@ -446,36 +472,35 @@ impl Notifier {
         path.map_or_else(|| name.clone(), |path| format!("{path} ({name})"))
     }
 
+    /// What is to be sent of an operation that ended, where to, and whether it is urgent; None when the settings ask
+    /// for nothing of it.
+    fn told_of(&self, op: &Operation) -> Option<(Target, String, bool)> {
+        let settings = self.store.config().settings.clone();
+        if settings.notify_on == "never" || !NOTIFIED_KINDS.contains(&op.kind.as_str()) {
+            return None;
+        }
+        let target = Target::of(&self.store)?;
+        let (row, language) = (op.row(), &settings.notify_language);
+        let bad = row.status == FAILED || row.status == WARNING;
+        if !bad && (row.status != SUCCESS || settings.notify_on != "always") {
+            return None;
+        }
+        let (code, error) = (row.error_code.as_deref(), row.error.as_deref());
+        let said = message(&op.kind, &row.status, code, error, &self.name_of(op), language);
+        let more = more_of(&row, &said, settings.notify_details, language);
+        let text = named(&settings.instance_name, [vec![said], more].concat().join("\n"));
+        Some((target, text, bad))
+    }
+
     /// An operation ended: queue its message when the settings ask for it. Never fails, never waits.
     pub fn done(&self, op: &Operation) {
-        let settings = self.store.config().settings.clone();
-        let status = op.status();
-        if settings.notify_on == "never" || !NOTIFIED_KINDS.contains(&op.kind.as_str()) {
-            return;
-        }
-        let Some(target) = Target::of(&self.store) else {
+        let Some(message) = self.told_of(op) else {
             return;
         };
-        let bad = status == FAILED || status == WARNING;
-        if !bad && (settings.notify_on != "always" || status != SUCCESS) {
-            return;
-        }
-        let row = op.row();
-        let text = named(
-            &settings.instance_name,
-            message(
-                &op.kind,
-                &status,
-                row.error_code.as_deref(),
-                row.error.as_deref(),
-                &self.name_of(op),
-                &settings.notify_language,
-            ),
-        );
         let Some(queue) = lock(&self.queue).clone() else {
             return;
         };
-        if queue.try_send((target, text, bad)).is_err() {
+        if queue.try_send(message).is_err() {
             self.logs
                 .add(SOURCE_ALERTS, "Too many notifications waiting: one was dropped");
         }
@@ -798,6 +823,46 @@ mod tests {
             Some("QuickRest: test notification")
         );
         assert!(read_texts("none").is_empty());
+    }
+
+    /// With details a message says why in full, once and in few lines; without them its words alone. A service that is
+    /// down is told either way.
+    #[test]
+    fn a_message_says_why() {
+        let more = |code: &str, error: &str, down: Option<&str>, details: bool| {
+            let row = OpRow {
+                error_code: Some(code.into()),
+                error: Some(error.into()),
+                summary: down.map(|down| json!({CONTAINERS_DOWN: down})),
+                ..OpRow::default()
+            };
+            let said = message(BACKUP, FAILED, Some(code), Some(error), "Docs", "en");
+            assert!(said.starts_with("QuickRest: Backup Docs failed: "), "{said}");
+            more_of(&row, &said, details, "en")
+        };
+        let missing = "Missing: /srv/docs, /srv/photos";
+        assert_eq!(more("backup_incomplete", missing, None, true), [missing]);
+        assert!(more("backup_incomplete", missing, None, false).is_empty());
+        let restic = "Is there a repository?\nFatal: unable to open config file: dial tcp 192.0.2.1:22: i/o timeout";
+        assert_eq!(
+            more("restic_failed", restic, None, true),
+            ["unable to open config file: dial tcp 192.0.2.1:22: i/o timeout"]
+        );
+        // Nothing to add: the code in the place of a reason, or what the message says already.
+        assert!(more("no_snapshot", "no_snapshot", None, true).is_empty());
+        assert!(more("a_code_without_words", "locked", None, true).is_empty());
+        assert!(more("restic_failed", "", None, true).is_empty());
+        let long = more("restic_failed", &"é".repeat(5000), None, true);
+        assert_eq!((long.len(), long[0].chars().count()), (1, WHY_MAX + 1));
+
+        let down = "data: port is already allocated";
+        let words = texts("en")["error.containers_down"].clone();
+        assert_eq!(
+            more("backup_incomplete", missing, Some(down), true),
+            [missing, words.as_str(), down]
+        );
+        assert_eq!(more("backup_incomplete", missing, Some(down), false), [words]);
+        assert_eq!(more(CONTAINERS_DOWN, down, Some(down), true), [down]);
     }
 
     /// One of a thing is told as one, in every text with a number in front of it.
@@ -1140,6 +1205,51 @@ mod tests {
             .await
             .unwrap();
         assert!(old(RESTORE, restore).is_none());
+    }
+
+    /// Of what fails it is told why, or not, as the settings have it.
+    #[tokio::test]
+    async fn what_is_told_of_an_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(store_in(dir.path()));
+        store.set_global_key("global-key-123").await.unwrap();
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        let repo = plan_on(&store, dir.path(), &disk, "main", json!({"name": "Main"})).await;
+        let (restic, _) = fake_restic(dir.path());
+        let logs = LogBuffer::new(100, false);
+        let engine = Engine::new(
+            Arc::clone(&store),
+            Arc::new(restic),
+            Arc::clone(&logs),
+            "h",
+            dir.path().join("tmp"),
+            false,
+        );
+        let notifier = Notifier::start(Arc::clone(&store), logs);
+        let told = |op: &Operation| notifier.told_of(op).map(|(_, text, urgent)| (text, urgent));
+        let settings = async |on: &str, details: bool| {
+            let settings = json!({
+                "notify_format": "json", "notify_url": "https://notify.invalid/hook", "notify_on": on, "notify_details": details,
+            });
+            store.save_settings(&settings).await.unwrap();
+        };
+        let ended = async |kind: &str, plan: Option<&str>, params: Value| {
+            let op = engine.submit(kind, &repo.id, plan, "manual", params).await.unwrap();
+            op.finished().await;
+            op
+        };
+        // The repository is not there yet.
+        let failed = ended(CHECK, None, Value::Null).await;
+        settings("failure", true).await;
+        let (text, urgent) = told(&failed).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            urgent && lines.len() == 2 && lines[0].starts_with("QuickRest: Check Main failed: "),
+            "{text}"
+        );
+        settings("failure", false).await;
+        assert_eq!(told(&failed), Some((lines[0].to_string(), true)));
+        notifier.stop().await;
     }
 
     #[tokio::test]

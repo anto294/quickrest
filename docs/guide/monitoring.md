@@ -113,6 +113,10 @@ and JSON exports carry the same figures (`GET /api/v1/report?days=N` too).
 | Email | an SMTP server, always encrypted: TLS from the start (usually 465) or STARTTLS, required (usually 587); sender; up to 10 recipients; a user and password if the server needs them |
 
 **Notify**: on **Failures and warnings** (default), **Every operation**, or **Never**.
+**Say why in full**: a failure or a warning also says, on a line of its own, which folder or file it was, or what
+the server answered. Without it a message has its words alone ("Restic failed."), and one opens the page to know. The
+names of your folders, files and servers go to the service then, and to whoever reads there: leave it off where that is
+not for them. It is on in a new install, and off in one made up to 0.3.14 until you turn it on.
 **Send a test** checks the address, and says why when nothing could be sent. The address is kept
 with the secrets, never shown again. From a terminal: `quickrest change-settings` and
 [`quickrest test-notification`](../reference/cli.md#settings-notifications-copies).
@@ -124,7 +128,7 @@ What is notified:
 
 | Event | Urgent |
 |---|---|
-| A backup, a restore test, a check, a prune, a retention run, a restore, a [file prepared for download](restore.md#download-at-once-or-prepared-first) or a maintenance failed, or completed with warnings | yes |
+| A backup, a restore test, a check, a prune, a retention run, a restore, a [file prepared for download](restore.md#download-at-once-or-prepared-first) or a maintenance failed, or completed with warnings; and whether a container [stopped for it](plans.md#while-their-files-are-read) does not run again | yes |
 | One of them completed (with "Every operation") | no |
 | A restart stopped a restore; the machine went down so many times during a backup, or QuickRest was stopped so many times while it prepared a download, that it is not tried again | yes |
 | A plan went out of its recovery point objective, and when it is back | yes / no |

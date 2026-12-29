@@ -50,6 +50,7 @@ const SUMMARY_SHORT: &[&str] = &[
     "containers_paused",
     "containers_seconds",
     "containers_next",
+    "containers_down",
     "replicas",
     "forgot",
     "delayed",

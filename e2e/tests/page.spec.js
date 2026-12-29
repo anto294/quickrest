@@ -5658,6 +5658,36 @@ test("a test notification that was not sent says why", async ({ page }) => {
   expect(await overflows(page)).toEqual([]);
 });
 
+test("whether a notification says why in full is a choice, and is saved with the others", async ({ page }) => {
+  let now = true;
+  const sent = [];
+  await answerWith(page, "/api/v1/config", (config) => (config.settings.notify_details = now));
+  await page.route("**/api/v1/settings", (route) => {
+    if (route.request().method() !== "PUT") return route.continue();
+    sent.push(route.request().postDataJSON());
+    now = sent.at(-1).notify_details;
+    return route.fulfill({ json: {} });
+  });
+  await logIn(page);
+  await page.goto("/#/settings/notifications");
+  const row = page.locator('[data-field="notify_details"]');
+  const choice = row.getByRole("switch", { name: "Say why in full", exact: true });
+  const save = page.locator(".settings-body").getByRole("button", { name: "Save", exact: true });
+  await expect(choice).toBeChecked();
+  await expect(row).toContainText("These names go to the service above");
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".settings-body")).toEqual([]);
+  await row.locator(".toggle").click();
+  await expect(choice).not.toBeChecked();
+  await save.click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]).toMatchObject({ notify_details: false, notify_on: "failure" });
+  // Read again, it is as it was saved; and the settings of another part leave it so.
+  await page.reload();
+  await expect(choice).not.toBeChecked();
+  expect(await page.evaluate(() => settingsBody({}).notify_details)).toBe(false);
+});
+
 test("the name proposed for a folder of what is restored has no dash too many", async ({ page }) => {
   await logIn(page);
   // The plan's name is cut where a space was.
