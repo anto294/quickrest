@@ -3791,6 +3791,45 @@ test("the containers of a plan stand still while their files are read, when it s
   expect(await meanwhile.locator("option").evaluateAll((all) => all.map((one) => [one.value, one.disabled]))).toEqual([["run", false], ["stop", true], ["pause", true]]);
 });
 
+test("what a save says of a field stays when the count of the folders ends after it", async ({ page }) => {
+  await someContainers(page);
+  let count = null;
+  await page.route("**/api/v1/plans/dry-run", (route) => (count = route));
+  await page.route("**/api/v1/plans", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    return route.fulfill({ status: 400, json: { error: "invalid_config", problems: [{ field: "containers_meanwhile", code: "containers_stop_off", params: {} }] } });
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  await view.getByRole("radio", { name: "Containers", exact: true }).click();
+  await view.getByRole("checkbox", { name: /^shop / }).check();
+  await view.getByLabel("While their files are read").selectOption("stop");
+  // The folders are being counted when the plan is saved, and refused.
+  await expect.poll(() => count !== null).toBe(true);
+  await openList(view);
+  await view.getByRole("button", { name: "Save", exact: true }).click();
+  const error = (field) => view.locator(`[data-field="${field}"] > .field-error`);
+  const said = "Root lets no plan stop a container of this machine (STOP_CONTAINERS).";
+  await expect(error("containers_meanwhile")).toHaveText(said);
+  await count.fulfill({ json: { files: 6, dirs: 0, others: 0, bytes: 6144, folders: [{ path: "/srv/shop/config", files: 6, dirs: 0, others: 0, bytes: 6144 }], missing: [], errors: 0, unreadable: [], truncated: false } });
+  await expect(view.locator(".folder-count .total")).toBeVisible();
+  await expect(error("containers_meanwhile")).toHaveText(said);
+  // Of the folders the count says what is wrong, and takes it back.
+  const paths = view.getByLabel("What to back up");
+  const again = async (folders, answer) => {
+    count = null;
+    await paths.fill(folders);
+    await expect.poll(() => count !== null).toBe(true);
+    await count.fulfill(answer);
+  };
+  await again("/opt/x", { status: 400, json: { error: "invalid_config", problems: [{ field: "paths", code: "path_outside_roots", params: { path: "/opt/x" } }] } });
+  await expect(error("paths")).toHaveText("Outside the allowed folders. (/opt/x)");
+  await expect(error("containers_meanwhile")).toHaveText(said);
+  await again("/srv/more", { json: { files: 1, dirs: 0, others: 0, bytes: 1, folders: [{ path: "/srv/more", files: 1, dirs: 0, others: 0, bytes: 1 }], missing: [], errors: 0, unreadable: [], truncated: false } });
+  await expect(error("paths")).toHaveText("");
+});
+
 test("the page of a plan says why its last backup ended with a warning", async ({ page }) => {
   const last = { id: 1, status: "warning", error_code: "part_unmounted", error: "/srv/nas is empty", ended: Math.floor(Date.now() / 1000) - 7200 };
   await answerWith(page, "/api/v1/status", (status) => Object.assign(status.plans[0], { last }));

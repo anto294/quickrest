@@ -487,7 +487,7 @@ function whatPart(draft, ctx) {
     snapshotToggle);
   // The folders were counted: the presets say how much each is, and the fields what is wrong.
   node.counted = drawPresets;
-  node.refused = (answer) => showProblems(node, answer.ok ? {} : answer.data, null);
+  node.refused = (answer) => showProblems(node, answer.ok ? {} : answer.data, null, COUNTED);
   // What a link leads to in the place of the link, once.
   node.follow = (path, to) => {
     draft.paths = [...new Set(draft.paths.map((other) => (other.replace(/\/+$/, "") === path ? to : other)))];

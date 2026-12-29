@@ -917,9 +917,11 @@ function fieldError(problem) {
   return about && !words.includes(about) ? `${words} (${about})` : words;
 }
 
-// Show the problems of an answer next to the fields named by data-field, the rest in box.
-function showProblems(root, data, box) {
-  for (const node of root.querySelectorAll(".field-error")) node.textContent = "";
+// Show the problems of an answer next to the fields named by data-field, the rest in box. of: the fields that the
+// answer speaks of, where it does not of all of them; what is said of the others stays.
+function showProblems(root, data, box, of = null) {
+  const theirs = of ? of.map((name) => `[data-field="${name}"] .field-error`).join(", ") : ".field-error";
+  for (const node of root.querySelectorAll(theirs)) node.textContent = "";
   const rest = [];
   for (const problem of data.problems || []) {
     const target = root.querySelector(`[data-field="${CSS.escape(problem.field)}"] .field-error`);
