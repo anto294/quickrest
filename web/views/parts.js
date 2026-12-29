@@ -285,7 +285,7 @@ function templateChips(draft, onpick) {
   const box = el("div", { class: "chips", role: "group", "aria-label": t("template.title") });
   const said = el("p", { class: "muted small", role: "status" });
   const draw = () => {
-    clear(box).append(...PLAN_TEMPLATES.map((template) => {
+    clear(box).append(...planTemplates().map((template) => {
       const [key, iconName, values] = template;
       const allowed = foldersOf(template).some(allowedPath);
       const on = templateOn(draft, template);
@@ -347,7 +347,7 @@ function whatPart(draft, ctx) {
   };
   // The list of the containers, once it was opened.
   let containers = null;
-  const templates = ctx.fresh && !draft.like && PLAN_TEMPLATES.some((template) => foldersOf(template).some(allowedPath)) ? templateChips(draft, () => {
+  const templates = ctx.fresh && !draft.like && planTemplates().some((template) => foldersOf(template).some(allowedPath)) ? templateChips(draft, () => {
     synced();
     ctx.remake("when", "retention");
   }) : null;
@@ -375,7 +375,7 @@ function whatPart(draft, ctx) {
     : null;
   if (snapshotToggle && snapshotProblem && !draft.fs_snapshot) snapshotToggle.input.disabled = true;
   // The list labeled as a field, the button and the line of what is left out under it.
-  const roots = STATE.config.roots.backup.join(", ");
+  const roots = rootsHere().join(", ");
   const pathsHelp = () => nothingThere() || t(!roots ? "check.roots_unset" : mode === "containers" ? "containers.paths_help" : "plan.paths_help", { roots, name: "BACKUP_ROOTS" });
   const pathsField = named("paths", field(t("plan.paths"), sources, " ", true));
   const pathsNote = pathsField.querySelector("small.muted");

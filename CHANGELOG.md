@@ -18,6 +18,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Changed
 
+- **A new install may back up the volumes of Docker and Podman** without a setting to change: they are among its `BACKUP_ROOTS`. One that is there keeps the folders that it has: `sudo quickrest allow --restart /var/lib/docker/volumes` adds them.
 - **A check keeps nobody from the backups any more.** It has the repository for itself, for hours when that is large, and until it was over a snapshot could not be opened, a file not searched nor downloaded, and a restore waited. It writes nothing, so all of these go on beside it now; only the backups of that repository wait for it, as before. See [How runs share the machine](docs/guide/schedules-and-retention.md#how-runs-share-the-machine).
 
 ### Fixed

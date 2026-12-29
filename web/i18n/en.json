@@ -2382,7 +2382,7 @@
   "table.actions": "Actions",
   "table.choose": "Choose",
   "template.docker": "Docker volumes",
-  "template.docker_help": "/var/lib/docker/volumes; stop or dump the databases first, with a hook (Advanced).",
+  "template.docker_help": "All of /var/lib/docker/volumes, read while the containers run. To choose among them, and have them stopped meanwhile: Containers, above.",
   "template.home": "Home folders",
   "template.home_help": "/home, without caches, trash and node_modules; every night, 7 daily, 4 weekly, 12 monthly.",
   "template.not_allowed": "Needs {paths} in BACKUP_ROOTS.",

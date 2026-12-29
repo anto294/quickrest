@@ -26,7 +26,7 @@ which when they do. A sample file with comments: [packaging/env.example](../../p
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `BACKUP_ROOTS` | none (packages: `/etc:/home:/root:/srv:/opt`; image: `/source`) | folders a plan may back up, separated by `:`, spaces or commas. Unset: nothing |
+| `BACKUP_ROOTS` | none (packages: `/etc:/home:/root:/srv:/opt`, and the volumes of Docker and Podman, `/var/lib/docker/volumes:/var/lib/containers/storage/volumes`; image: `/source`) | folders a plan may back up, separated by `:`, spaces or commas. Unset: nothing |
 | `RESTORE_ROOTS` | none (packages: `/srv/quickrest/restore`; image: `/restore`) | folders a restore may make a new folder in: nothing existing is written over there |
 | `RESTORE_INPLACE_ROOTS` | none | folders where a restore may write over existing files: into a folder of one's choice inside them, or back where the files were. Unset: only new folders. See [Restore](../guide/restore.md#restore) |
 | `REPO_ROOTS` | none (packages: `/srv/quickrest/repositories`; image: `/repositories`) | folders a local storage may be in |

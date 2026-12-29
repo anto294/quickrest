@@ -897,6 +897,8 @@ A folder of theirs is told where it really is. restic follows no link: of `/home
 
 **The socket is not given to QuickRest's own container.** Who writes to it is root on the machine, and the image is made to have as little as it can. It works when it is given, since one who keeps everything in containers has QuickRest there too; the documentation says what it means first. The paths are then those of the machine, and QuickRest finds in the list its own container, and in it where each folder was given to it.
 
+**The volumes are among the folders of a new install.** Up to 0.3.14 they were not, and who chose a container had to open a file as root before the first backup, or did not. What may be backed up is also what an admin of the page may read, so each folder there is a choice: `/home`, `/root` and `/etc` were in it already, and hold more than the volumes do. An install that is there keeps its own list, for an update never changes `/etc/quickrest/env`.
+
 **The password of a database is asked, not taken.** The environment of a container has it, and the core reads that environment to know the user of the dump. Taking the password from there would spare typing it once. It would also let whoever administers QuickRest, or a gateway taken over, dump any database of the machine by its container's name alone.
 
 ## Containers stand still while their files are read, and no longer

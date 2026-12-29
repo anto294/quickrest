@@ -67,6 +67,20 @@ const PLAN_TEMPLATES = [
   ["docker", "storage", { paths: ["/var/lib/docker/volumes"], excludes: [], schedule: "0 3 * * *", retention: RETENTION_PRESETS[1][1] }],
 ];
 
+// The templates that make sense on this machine: not one of a folder that may be backed up and is not there, as the
+// volumes of Docker where there is no Docker.
+function planTemplates() {
+  const { absent } = STATE.config.roots;
+  return PLAN_TEMPLATES.filter((template) => foldersOf(template).some((path) => !absent.includes(path)) || !foldersOf(template).length);
+}
+
+// The folders that may be backed up and are there; all of them where none is.
+function rootsHere() {
+  const { backup, absent } = STATE.config.roots;
+  const here = backup.filter((root) => !absent.includes(root));
+  return here.length ? here : backup;
+}
+
 // Whether BACKUP_ROOTS lets a plan back up path: it is a root or inside one.
 function allowedPath(path) {
   return STATE.config.roots.backup.some((root) => path === root || path.startsWith(root.endsWith("/") ? root : `${root}/`));

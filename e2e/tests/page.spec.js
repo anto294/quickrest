@@ -2722,9 +2722,25 @@ test("a new plan is saved as soon as it says what to back up, and nothing writte
   await start.getByRole("button", { name: "Home folders" }).click();
   await expect(folders).toHaveValue("/srv/photos\n/etc");
   await expect.poll(() => outline(page)).toMatchObject({ What: "/srv/photos, /etc", When: "Every day at 02:30 AM", Retention: "7 daily · 4 weekly · 12 monthly · 3 yearly" });
-  // One that this machine may not back up says why, and changes nothing.
+  // One that this machine may not back up says why, and changes nothing; one of a folder that is not there is not shown.
   await start.getByRole("button", { name: "Docker volumes" }).click({ force: true });
   await expect(view.getByText("Docker volumes: Needs /var/lib/docker/volumes in BACKUP_ROOTS.")).toBeVisible();
+  expect(await page.evaluate(() => {
+    const { roots } = STATE.config;
+    const shown = (backup, absent) => {
+      STATE.config.roots = { ...roots, backup, absent };
+      const told = [planTemplates().map(([key]) => key).join(" "), rootsHere().join(" ")];
+      STATE.config.roots = roots;
+      return told;
+    };
+    const all = ["/etc", "/home", "/srv", "/opt", "/var/lib/docker/volumes"];
+    return [shown(all, []), shown(all, ["/var/lib/docker/volumes", "/opt"]), shown(["/etc"], []), shown(["/etc"], ["/etc"])];
+  })).toEqual([
+    ["home settings services docker", "/etc /home /srv /opt /var/lib/docker/volumes"],
+    ["home settings services", "/etc /home /srv"],
+    ["home settings services docker", "/etc"],
+    ["home settings services docker", "/etc"],
+  ]);
   await expect(folders).toHaveValue("/srv/photos\n/etc");
   // A name, a schedule somebody chose: no template touches them any more. Emptied to write
   // another one, the name stays empty; left empty, it is proposed again.

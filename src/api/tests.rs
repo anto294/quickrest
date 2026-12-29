@@ -4885,6 +4885,11 @@ async fn keys_remotes_and_helpers() {
     assert_eq!(config["protect"], true);
     assert_eq!(config["host"], "testhost");
     assert!(config["roots"]["backup"].is_array());
+    // Of the folders that may be backed up, those that are not there.
+    assert_eq!(config["roots"]["absent"], json!([]));
+    std::fs::rename(&data, format!("{data}-away")).unwrap();
+    let config = parsed(&call(socket, "GET", "/api/v1/config", &[], "").await.2);
+    assert_eq!(config["roots"]["absent"], json!([data]));
     assert!(config["snapshots_possible"].is_boolean());
     assert!(config["snapshots_problem"].is_string());
     assert!(config["podman_problem"].is_string());
