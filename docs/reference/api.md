@@ -255,7 +255,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | Method and path | Role | Does |
 |---|---|---|
 | `GET /api/v1/operations?plan=&repo=&kind=&status=&before=&limit=` | V | the history, newest first (limit 1 to 500, default 100); `before` is an operation's `id`: the next page is the one before the last `id` read. With `meta=1`: `{"operations", "total", "newer", "kinds"}`, where `total` is how many the filters let through, `newer` how many of them come before this page, `kinds` every kind the history holds |
-| `GET /api/v1/operations/{op}` | V | one operation, with its progress and log |
+| `GET /api/v1/operations/{op}` | V | one operation, with its log and, while it runs, its `progress`: what is known of `phase`, `percent_done`, `bytes_done`, `total_bytes`, `bytes_per_second` (in the last seconds) and `seconds_remaining`; `disk_out` (`{"storage", "until"}`), the storage whose disk was pulled out in the middle, and until when it waits for it |
 | `POST /api/v1/operations/{op}/cancel` | O | stop it |
 | `POST /api/v1/operations/remove` | A | remove operations from the history |
 | `GET /api/v1/logs?since=` | V | the last 2,000 lines of the log since QuickRest started, oldest first: `[{"seq", "time", "source", "text"}]`; with `since`, the `seq` of the last line read, only those after it. The numbers go on from one start to the next |

@@ -343,11 +343,13 @@ use is a copy kept away from the machine: a plan backs up to a NAS or a cloud an
 the disk (a replica), or two disks are swapped each week, each a storage of its own.
 
 1. Give the disk a filesystem first: ext4 is best (exFAT, NTFS and FAT work: restic needs no
-   permissions nor links).
+   permissions nor links). FAT and exFAT keep no journal: of a disk that is pulled out too early,
+   what was written in the last half a minute may be damaged, as the repository itself just after it
+   was made.
 2. Pick the disk in the page and the folder it is mounted at (under `REPO_ROOTS`).
 3. Add the line the page gives to `/etc/fstab` and start its automount: the system then
-   mounts the disk when QuickRest writes there and unmounts it a minute after, with
-   `nosuid,nodev,noexec`. QuickRest never mounts anything itself.
+   mounts the disk when QuickRest writes there and unmounts it soon after (once nothing has read it
+   for twenty seconds), with `nosuid,nodev,noexec`. QuickRest never mounts anything itself.
    Until the disk is mounted at that folder, QuickRest writes nothing there (the folder
    would be a plain one of the system disk): tests and backups fail, saying the disk is
    plugged in but not mounted.
@@ -360,6 +362,12 @@ late only by its recovery point objective, which says when it is time to bring t
 there waits for the next plug, and the backups of its plan go on without it. Once the disk has been away for a
 month, or as long as the plan says, the copy is [behind](plans.md#copies-3-2-1), and a notification says so. The
 prunes, the checks and the restore tests that were due there meanwhile are made after the backups.
+
+**Pulled out in the middle** of a backup or of a copy, the operation says so and waits for the disk for ten
+minutes: plug it in again, and it goes on from where it was. After that it ends, and says why. A copy is then made the
+next time that the disk is plugged in, and the notification that the disk can be unplugged counts among those done only
+the plans whose copy there is whole. In a container it is not told that the disk is out: the operation tries for up to
+half an hour, and fails.
 
 In a container, QuickRest cannot see the disks: type the filesystem's UUID (`lsblk -f`), and
 have the host mount the disk at the folder given to the container (in Docker, with
@@ -382,6 +390,7 @@ A storage's **grade** is a judgement of the backend for restic repositories (con
 | Kind | When | With | What |
 |---|---|---|---|
 | Local folder (`local`) | 2026-12-27 | ext4 | in full |
+| USB disk (`local` with `disk_uuid`) | 2026-12-29 | a stick with FAT, on a machine with GNOME; ext4, FAT and exFAT on a stick made up by the kernel | set up with the line of the page; the copy of a plan, the disk unmounted by the system, unplugged, waited for and put in again; a restore and a check from it; pulled out in the middle of a copy and put in again (the made-up one) |
 | restic REST server (`rest`) | 2026-12-27 | rest-server 0.15, with a login; over https, with an authority of its own; append-only | in full; append-only, what deletes is refused, the rest goes well |
 | SSH/SFTP (`sftp`) | 2026-12-27 | OpenSSH | in full |
 | SMB / CIFS (`smb`) | 2026-12-27 | Samba 4.22 | in full |

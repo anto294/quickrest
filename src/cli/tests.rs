@@ -1406,6 +1406,26 @@ fn answers_in_words() {
     assert!(line.chars().count() <= 78 && line.ends_with("..."), "{line}");
     let line = show::progress(&op, &Names { config: Value::Null });
     assert_eq!(line, "Backup #7 of p: Backing up, 46%, 1.5 KiB of 3 GiB, 1h 1m left");
+    let mut out = op.clone();
+    out["progress"]["disk_out"] = json!({"storage": "USB disk", "until": 1});
+    let line = show::progress(&out, &Names { config: Value::Null });
+    assert!(line.starts_with("Backup #7 of p: Waits for its disk, 46%"), "{line}");
+    // How fast, before how long; where there is no room for both, how long.
+    let mut fast = op.clone();
+    fast["progress"]["bytes_per_second"] = json!(89_128_960);
+    let line = show::progress(&fast, &Names { config: Value::Null });
+    assert_eq!(
+        line,
+        "Backup #7 of p: Backing up, 46%, 1.5 KiB of 3 GiB, 85 MiB/s, 1h 1m left"
+    );
+    let photos = Names {
+        config: json!({"plans": [{"id": "p", "name": "Photos of a summer"}]}),
+    };
+    let line = show::progress(&fast, &photos);
+    assert_eq!(
+        line,
+        "Backup #7 of Photos of a summer: Backing up, 46%, 1.5 KiB of 3 GiB, 1h 1m left"
+    );
     let zip = json!({"id": 8, "kind": "archive", "repo": "p", "status": "running", "progress": {
         "phase": "archive", "bytes_done": 1536, "from_bytes": 3_221_225_472_u64}});
     let line = show::progress(&zip, &Names { config: Value::Null });

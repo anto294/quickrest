@@ -72,7 +72,7 @@ function operationRow(op) {
   if (fraction !== null) {
     row.append(el("div", { class: "progress" }, el("i", { style: null })));
     row.querySelector(".progress i").style.width = `${Math.round(fraction * 100)}%`;
-  } else if (op.status === "running") {
+  } else if (op.status === "running" && !progress.disk_out) {
     // Running with no share known yet: a bar that sweeps.
     row.append(el("div", { class: "progress unknown", "aria-hidden": "true" }, el("i")));
   }
@@ -92,11 +92,15 @@ function operationRow(op) {
       ? t("operation.files_of", { done: number(filesDone), total: number(total) }) + (progress.total_files ? "" : " ≈")
       : t("operation.files_done", { count: filesDone, done: number(filesDone) }));
   }
+  if (typeof progress.bytes_per_second === "number") details.push(t("operation.speed", { size: bytes(progress.bytes_per_second) }));
   if (progress.seconds_remaining) details.push(t("operation.remaining", { time: duration(progress.seconds_remaining) }));
   if (progress.starts_at) details.push(t("operation.starts_at", { time: when(progress.starts_at) }));
   if (progress.retry_at) details.push(t("operation.retry_at", { time: when(progress.retry_at) }));
-  if (details.length) row.append(el("p", { class: "muted small", text: details.join(" · ") }));
+  // A line ends between two of them, never between a number and its unit.
+  if (details.length) row.append(el("p", { class: "muted small", text: details.map((one) => one.replaceAll(" ", "\u00a0")).join(" · ") }));
   if (progress.current) row.append(el("p", { class: "muted small mono ellipsis", text: progress.current }));
+  // Its disk was pulled out in the middle.
+  if (progress.disk_out) row.append(el("p", { class: "small warn-text", text: t("operation.disk_out", { name: progress.disk_out.storage, time: when(progress.disk_out.until) }) }));
   return row;
 }
 

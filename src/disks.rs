@@ -3,7 +3,7 @@
 //!
 //! The system mounts it, not QuickRest: a line of /etc/fstab with `x-systemd.automount`
 //! mounts it at the storage's folder when something reads there, and `x-systemd.idle-timeout`
-//! unmounts it once nothing has for a minute, so it can be pulled out. QuickRest only reads
+//! unmounts it once nothing has for a while (IDLE), so it can be pulled out. QuickRest only reads
 //! which disks are plugged in, from sysfs and udev's database (/run/udev/data), which the
 //! service's sandbox leaves readable: it needs no device, no CAP_SYS_ADMIN and no program.
 //!
@@ -28,13 +28,17 @@ use crate::api::Parts;
 use crate::config::{Config, Storage, within};
 use crate::consts::SOURCE_QUICKREST;
 use crate::containers::Here;
-use crate::engine::{BACKUP, SubmitError};
+use crate::engine::{BACKUP, Operation, SubmitError};
 use crate::ground::{self, Ground, Stand};
 use crate::paths::realpath;
 
 /// How often the disks are looked at.
 const POLL: Duration = Duration::from_secs(5);
-/// How long after its backups the system has to unmount a disk (its idle timeout is 1 minute).
+/// For how long nothing may read a disk before the system unmounts it. Less than a minute: GNOME, at its login screen
+/// too, and the desktops made from it look at the room of each disk of /etc/fstab every 60 seconds, and each look begins
+/// the wait again. With a minute it was never unmounted there.
+const IDLE: &str = "20s";
+/// How long after its backups the system has to unmount a disk: some have a line with a minute, as it was up to 0.3.14.
 const UNMOUNT_WAIT: Duration = Duration::from_secs(180);
 /// How often mountinfo is read while the unmount is awaited (a short read of one file).
 const UNMOUNT_POLL: Duration = if cfg!(test) {
@@ -431,11 +435,11 @@ fn fstab_type(fs_type: &str) -> &str {
 //   fstab_line
 // ---------------------------
 /// The line of /etc/fstab that mounts the disk of uuid at folder when it is read, and
-/// unmounts it a minute after: never at boot (nofail), no programs nor devices from it.
+/// unmounts it soon after (IDLE): never at boot (nofail), no programs nor devices from it.
 pub fn fstab_line(uuid: &str, fs_type: &str, folder: &str) -> String {
     let folder = folder.replace(' ', "\\040");
     format!(
-        "UUID={uuid} {folder} {} nofail,noatime,nosuid,nodev,noexec,x-systemd.automount,x-systemd.idle-timeout=1min,x-systemd.device-timeout=2s 0 0",
+        "UUID={uuid} {folder} {} nofail,noatime,nosuid,nodev,noexec,x-systemd.automount,x-systemd.idle-timeout={IDLE},x-systemd.device-timeout=2s 0 0",
         fstab_type(fs_type)
     )
 }
@@ -675,13 +679,18 @@ impl Watch {
 
     /// Whether the storage can be reached: always, unless it is on a disk that is not plugged in.
     pub fn present(&self, storage: &Storage) -> bool {
+        let out = self.out(storage);
+        storage.disk_uuid.is_empty() || !out.unwrap_or_else(|| !mounted(&self.paths, &storage.location))
+    }
+
+    /// Whether the disk of a storage is out, as far as the system says; None of a storage that is on none, and where
+    /// udev's database cannot be read: a disk that is only not mounted for a while is not told from one that is out.
+    pub fn out(&self, storage: &Storage) -> Option<bool> {
         if storage.disk_uuid.is_empty() {
-            return true;
+            return None;
         }
-        match list(&self.paths) {
-            Some(disks) => disks.iter().any(|d| d.uuid.eq_ignore_ascii_case(&storage.disk_uuid)),
-            None => mounted(&self.paths, &storage.location),
-        }
+        let there = |disks: Vec<Disk>| disks.iter().any(|disk| disk.uuid.eq_ignore_ascii_case(&storage.disk_uuid));
+        list(&self.paths).map(|disks| !there(disks))
     }
 
     /// Whether the disk of the storage is plugged in with no filesystem mounted at its
@@ -865,9 +874,22 @@ impl Watch {
             for op in ops.iter().chain(&made_up) {
                 op.finished().await;
             }
+            // One of them may have left its copies to a backup that was at work before.
+            for op in parts.engine.at_work_on(&storage.id) {
+                op.finished().await;
+            }
+            // A backup that ended with a warning is there; the copy that was to be made on this disk may not be.
+            let config = parts.store.config();
+            let copied = |op: &Operation| {
+                let plan = op.plan.as_deref().and_then(|id| config.plan(id));
+                plan.is_none_or(|plan| {
+                    let mut here = plan.replicas.iter().filter(|copy| copy.storage == storage.id);
+                    here.all(|copy| crate::copies::whole(&parts.history, &plan.id, &copy.id))
+                })
+            };
             let ok = ops
                 .iter()
-                .filter(|op| ["success", "warning"].contains(&op.status().as_str()))
+                .filter(|op| ["success", "warning"].contains(&op.status().as_str()) && copied(op))
                 .count();
             let failed = ops.len() - ok;
             let location = storage.location.clone();
@@ -1135,8 +1157,10 @@ pub mod tests {
         let line = fstab_line("ABCD-1234", "ntfs", "/srv/My disk");
         assert_eq!(
             line,
-            "UUID=ABCD-1234 /srv/My\\040disk ntfs3 nofail,noatime,nosuid,nodev,noexec,x-systemd.automount,x-systemd.idle-timeout=1min,x-systemd.device-timeout=2s 0 0"
+            "UUID=ABCD-1234 /srv/My\\040disk ntfs3 nofail,noatime,nosuid,nodev,noexec,x-systemd.automount,x-systemd.idle-timeout=20s,x-systemd.device-timeout=2s 0 0"
         );
+        // Shorter than the 60 seconds after which a desktop looks at the disk again: with as many it stays mounted.
+        assert!(IDLE.trim_end_matches('s').parse::<u32>().unwrap() <= 40, "{IDLE}");
         assert!(fstab_line("u-1", "", "/a").contains(" auto "));
         assert!(fstab_has(&format!("# mine\n{line}\n"), "abcd-1234", "/srv/My disk/"));
         assert!(fstab_has(

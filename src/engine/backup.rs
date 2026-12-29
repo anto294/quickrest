@@ -190,6 +190,7 @@ impl Engine {
         }
         .await;
         if let Err(err) = result {
+            let err = op.ended_by(err);
             if !plan.hooks.failure.is_empty() {
                 op.phase("failure_hook");
                 // After a cancel the hook still runs, briefly, with a token of its own.
@@ -870,7 +871,7 @@ impl Engine {
                 replicas.push(json!({"repo": replica_id, "ok": true, "waiting": "disk_absent"}));
                 continue;
             }
-            let result = async {
+            let made = async {
                 if let Some(name) = self.disk_not_mounted(replica_id).await {
                     return Err(OpError::failed("disk_not_mounted", &name));
                 }
@@ -934,8 +935,18 @@ impl Engine {
                 self.save_config(op, &replica, &replica_target).await?;
                 self.tested(&replica, true, "").await;
                 Ok(())
-            }
-            .await;
+            };
+            // Pulled out for good in the middle: the other copies are made, and this one the next time.
+            let result = tokio::select! {
+                result = made => result,
+                name = self.pulled_out(op, replica_id) => Err(OpError::failed("disk_unplugged", &name)),
+            };
+            // Restic may give up before that: why is the same.
+            let out = self.waits_for_disk(replica_id);
+            let result = match (result, &out) {
+                (Err(OpError::Failed { .. }), Some(name)) => Err(OpError::failed("disk_unplugged", name)),
+                (result, _) => result,
+            };
             match result {
                 Ok(()) => replicas.push(json!({"repo": replica_id, "ok": true})),
                 Err(OpError::Cancelled) => return Err(OpError::Cancelled),
@@ -943,7 +954,8 @@ impl Engine {
                     let err = self.explained(op, replica_id, err).await;
                     self.log(op, &format!("Replica {replica_id} failed: {}", err.text()), SOURCE_RESTIC);
                     replicas.push(json!({"repo": replica_id, "ok": false, "code": err.code()}));
-                    op.warn("replica_failed", err.text());
+                    let unplugged = err.code() == "disk_unplugged";
+                    op.warn(if unplugged { "copy_unplugged" } else { "replica_failed" }, err.text());
                 }
             }
         }

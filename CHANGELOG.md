@@ -6,12 +6,16 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- **How fast an operation goes**, beside the time that is left: a backup, a restore, a download from a storage and a file that is prepared, in the page and in the terminal. A restore says how much it has gone through, and how long it takes still, too.
 - **A copy that is left behind is told.** A copy on a USB disk that is away waits for it, and each backup is a success all the same: nothing said that the disk had not been brought for a year, and that the copy had the files of a year before. Now the plan's page says of each copy up to when it has the backups. When one has lacked them for a month, or as long as the plan says (**Tell me when a copy is behind**, `copy_days`), the plan is **Copy behind** on the dashboard and in `quickrest status`, and one notification goes out for all the copies on that disk. It is so for every copy, also in a cloud. The report, the API and the metrics have it too. See [Copies](docs/guide/plans.md#copies-3-2-1).
 
 ### Fixed
 
 - The details of a backup said **Success** beside a copy that had not been made, for its disk was not plugged in. They say that it waits for its disk.
 - The notices that snapshots are about to be deleted, and that somebody asks for an approval, were sent as if they were of no hurry: with a green tick on ntfy, without a sound on Telegram, with the level `ok` to a webhook. They are urgent, as the guide has always said.
+- **On a machine with GNOME, at its login screen too, a USB disk was never unmounted after its backups**, and the notification said each time that it was still mounted. GNOME looks at the disks of `/etc/fstab` every minute, and the line that the page gives waited for a minute without anybody looking. It waits for twenty seconds, and the disk can be unplugged sooner on any other machine too. A line that is there already stays as it is: [how to change it](docs/admin/troubleshooting.md#backups-and-other-operations).
+- **The notification that a USB disk can be unplugged said that a backup was done when its copy on that disk had failed.** It counts as done only the plans whose copy there is whole, and waits for whoever still writes to the disk.
+- **A disk pulled out in the middle of a copy left the backup running for half an hour**, without a word on why, and the one that the next plug started left its copies to it. The operation says that the disk is out, waits for it for ten minutes, goes on from where it was if it is back by then, and ends with the reason if not. The same goes for a plan that backs up to the disk itself. See [USB disks](docs/guide/storages.md#usb-disks).
 
 ## [0.3.14] - 2026-12-28
 

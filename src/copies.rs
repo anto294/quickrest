@@ -179,6 +179,14 @@ pub fn told(history: &History, plan: &Plan, now: f64) -> rusqlite::Result<Vec<Va
 }
 
 // ---------------------------
+//   whole
+// ---------------------------
+/// Whether a copy of a plan has all that the plan made; not when nobody can tell. Blocking.
+pub fn whole(history: &History, plan: &str, repo: &str) -> bool {
+    Copy::of(history, plan, repo).is_ok_and(|known| known.lacks.is_none())
+}
+
+// ---------------------------
 //   Change
 // ---------------------------
 /// The copies on a storage that are behind since the last look, or back.

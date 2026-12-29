@@ -519,6 +519,8 @@ fn summary_pair(key: &str, value: &Value, names: &Names) -> (String, String) {
 pub fn progress(op: &Value, names: &Names) -> String {
     let progress = &op["progress"];
     let mut parts = vec![match progress["phase"].as_str() {
+        // Its disk was pulled out: that is what somebody has to know.
+        _ if progress["disk_out"].is_object() => text("copy.waits", &[]),
         Some(phase) => text(&format!("phase.{phase}"), &[]),
         None => state(op),
     }];
@@ -537,6 +539,10 @@ pub fn progress(op: &Value, names: &Names) -> String {
     if progress["from_bytes"].as_f64().is_some_and(|n| n > 0.0) {
         parts.push(text("operation.from_bytes", &[("size", size(&progress["from_bytes"]))]));
     }
+    let speed = parts.len();
+    if progress["bytes_per_second"].is_number() {
+        parts.push(text("operation.speed", &[("size", size(&progress["bytes_per_second"]))]));
+    }
     if let Some(left) = progress["seconds_remaining"].as_f64().filter(|left| *left > 0.0) {
         parts.push(text("operation.remaining", &[("time", duration(left))]));
     }
@@ -545,7 +551,12 @@ pub fn progress(op: &Value, names: &Names) -> String {
             parts.push(text(words, &[("time", when(&progress[key]))]));
         }
     }
-    let line = format!("{}: {}", names.title(op), parts.join(", "));
+    let mut line = format!("{}: {}", names.title(op), parts.join(", "));
+    // On a line that is too long the time that is left matters more than the speed.
+    if line.chars().count() > PROGRESS_WIDTH && progress["bytes_per_second"].is_number() {
+        parts.remove(speed);
+        line = format!("{}: {}", names.title(op), parts.join(", "));
+    }
     if line.chars().count() <= PROGRESS_WIDTH {
         return line;
     }
