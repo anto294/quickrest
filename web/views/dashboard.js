@@ -92,10 +92,12 @@ function operationRow(op) {
       ? t("operation.files_of", { done: number(filesDone), total: number(total) }) + (progress.total_files ? "" : " ≈")
       : t("operation.files_done", { count: filesDone, done: number(filesDone) }));
   }
+  if (typeof progress.bytes_per_second === "number") details.push(t("operation.speed", { size: bytes(progress.bytes_per_second) }));
   if (progress.seconds_remaining) details.push(t("operation.remaining", { time: duration(progress.seconds_remaining) }));
   if (progress.starts_at) details.push(t("operation.starts_at", { time: when(progress.starts_at) }));
   if (progress.retry_at) details.push(t("operation.retry_at", { time: when(progress.retry_at) }));
-  if (details.length) row.append(el("p", { class: "muted small", text: details.join(" · ") }));
+  // A line ends between two of them, never between a number and its unit.
+  if (details.length) row.append(el("p", { class: "muted small", text: details.map((one) => one.replaceAll(" ", "\u00a0")).join(" · ") }));
   if (progress.current) row.append(el("p", { class: "muted small mono ellipsis", text: progress.current }));
   return row;
 }

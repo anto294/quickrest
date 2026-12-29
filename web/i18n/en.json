@@ -1275,6 +1275,7 @@
   "operation.removed": "{count} removed from the history.",
   "operation.removed_one": "Removed from the history.",
   "operation.retry_at": "next attempt at {time}",
+  "operation.speed": "{size}/s",
   "operation.started": "Started",
   "operation.starts_at": "starts at {time}",
   "operation.status": "Result",

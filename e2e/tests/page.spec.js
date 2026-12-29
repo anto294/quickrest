@@ -5828,6 +5828,30 @@ test("what was prepared is found from the message, the dashboard and its operati
   await expect.poll(() => asked).toEqual([["POST", { snapshot: "abcd1234", path: "/srv/photos", archive: "zip" }]]);
 });
 
+test("how fast a running operation goes is said, beside the time that is left", async ({ page }) => {
+  const MIB = 1024 ** 2;
+  let progress = { phase: "backup", percent_done: 0.45, bytes_done: 1228.8 * MIB, total_bytes: 2764.8 * MIB, files_done: 123, total_files: 456, bytes_per_second: 85 * MIB, seconds_remaining: 18 };
+  await answerWith(page, "/api/v1/status", (status) => {
+    const { id } = status.plans[0];
+    status.operations = [{ id: 779, kind: "backup", plan: id, repo: id, status: "running", queued: 1, started: 1, progress }];
+  });
+  await logIn(page);
+  const row = page.locator(".op").first();
+  await expect(row).toContainText("45% · 1.2 GiB / 2.7 GiB · File 123 of 456 · 85 MiB/s · 18s left");
+  // On a narrow screen the line does not end between a number and its unit.
+  expect(await row.locator("p").first().textContent()).toContain("· 85\u00a0MiB/s ·");
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".op")).toEqual([]);
+  // It stands still: said too, and no time is made up.
+  progress = { ...progress, bytes_per_second: 0, seconds_remaining: 0 };
+  await expect(row).toContainText("File 123 of 456 · 0 B/s");
+  await expect(row).not.toContainText("left");
+  // Too early to say, or an operation that has no bytes to count.
+  progress = { phase: "verify", percent_done: 0.5, files_done: 5, total_files: 10 };
+  await expect(row).toContainText("File 5 of 10");
+  await expect(row).not.toContainText("/s");
+});
+
 test("a file that could not be prepared is told to who waits for it, with why", async ({ page }) => {
   const op = (status, more = {}) => ({ id: 777, kind: "archive", plan: null, repo: "", status, queued: 1, started: 1, ended: 2, trigger: "manual", progress: {}, summary: { path: "/srv/photos", archive: "zip", snapshot_id: "abcd1234" }, log: [], ...more });
   let running = op("queued", { progress: { phase: "waits_archive" } });

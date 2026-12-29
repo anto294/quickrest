@@ -79,7 +79,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::FutureExt as _;
 use nix::sys::signal::Signal;
@@ -118,6 +118,7 @@ pub mod ahead;
 mod archive;
 mod backup;
 pub mod elsewhere;
+mod pace;
 mod snapshots;
 mod stands;
 #[cfg(test)]
@@ -417,6 +418,8 @@ struct OpState {
     made_again: bool,
     /// The last status line of restic.
     progress: Map<String, Value>,
+    /// How fast it goes, from one of those lines to the next.
+    pace: pace::Pace,
     /// What it is doing ("backup", "retention", "replicas", a hook...), empty before it starts.
     phase: String,
     /// Fields shown with every progress (a backup's estimate).
@@ -574,9 +577,11 @@ impl Operation {
         lock(&self.state).summary.get(key).and_then(Value::as_u64).unwrap_or(0)
     }
 
-    /// Set the progress.
-    fn progress(&self, progress: Map<String, Value>) {
-        lock(&self.state).progress = progress;
+    /// Set the progress, with how fast it goes.
+    fn progress(&self, mut progress: Map<String, Value>) {
+        let mut state = lock(&self.state);
+        state.pace.tell(Instant::now(), &mut progress);
+        state.progress = progress;
     }
 
     /// Set the phase; the progress of the one before is dropped.
@@ -585,6 +590,7 @@ impl Operation {
         if state.phase != phase {
             phase.clone_into(&mut state.phase);
             state.progress = Map::new();
+            state.pace = pace::Pace::default();
         }
     }
 
@@ -665,7 +671,7 @@ pub struct Engine {
     /// never kept after it (see keep_snapshot_list).
     pub(crate) lists: Arc<Mutex<u64>>,
     /// When each storage with Wake-on-LAN was last woken.
-    woken: Mutex<HashMap<String, std::time::Instant>>,
+    woken: Mutex<HashMap<String, Instant>>,
     /// Which disks plugged in when needed are there; unset, every storage is.
     disks: OnceLock<Arc<crate::disks::Watch>>,
     /// Looks at the containers of this machine; unset, no plan is looked after for its own.
@@ -1046,6 +1052,7 @@ impl Engine {
                 places: Vec::new(),
                 made_again: false,
                 progress: Map::new(),
+                pace: pace::Pace::default(),
                 phase: String::new(),
                 extra: Map::new(),
                 summary: Map::new(),
@@ -2171,12 +2178,18 @@ fn download_progress(stats: &Value) -> Map<String, Value> {
 // ---------------------------
 //   progress_of
 // ---------------------------
-/// The fields of a status line of restic the page shows.
+/// The fields of a status line of restic the page shows. What a restore has gone through is told under other names:
+/// the bytes written, and those of the files that were there already.
 fn progress_of(data: &Value) -> Map<String, Value> {
     let mut progress: Map<String, Value> = PROGRESS_KEYS
         .iter()
         .filter_map(|k| data.get(*k).filter(|v| v.is_number()).map(|v| ((*k).to_string(), v.clone())))
         .collect();
+    let bytes = |key: &str| data.get(key).and_then(Value::as_u64);
+    if let Some(restored) = bytes("bytes_restored") {
+        let done = restored.saturating_add(bytes("bytes_skipped").unwrap_or(0));
+        progress.insert("bytes_done".into(), json!(done));
+    }
     if let Some(current) = data.get("current_files").and_then(Value::as_array).and_then(|c| c.first()) {
         let text = current.as_str().map_or_else(|| current.to_string(), str::to_string);
         let skip = text.chars().count().saturating_sub(300);

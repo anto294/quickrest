@@ -5900,6 +5900,29 @@ async fn checks_rotate_over_slices() {
     assert!(op.row().summary.is_none());
 }
 
+/// How fast an operation goes is told with how far it is, and forgotten when it begins something else. Restic tells in
+/// words of its own how much a restore has gone through.
+#[tokio::test]
+async fn how_fast_it_goes_is_told() {
+    let status = json!({"message_type": "status", "total_bytes": 100, "bytes_restored": 30, "bytes_skipped": 20});
+    let restored = progress_of(&status);
+    assert_eq!((&restored["bytes_done"], &restored["total_bytes"]), (&json!(50), &json!(100)));
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    let told = |bytes: u64| {
+        op.progress(json!({"bytes_done": bytes}).as_object().cloned().unwrap());
+        lock(&op.state).progress.get("bytes_per_second").and_then(Value::as_u64)
+    };
+    op.phase("backup");
+    assert_eq!(told(0), None);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let speed = told(1_000_000).unwrap();
+    assert!((50_000..=480_000).contains(&speed), "{speed}");
+    op.phase("replicas");
+    assert_eq!(told(1_000_000), None);
+}
+
 /// The hour of a restore test comes while the first copy is made, for days perhaps: there is nothing to test in
 /// it yet, and that is no failure. Once a copy was made, an empty repository is one.
 #[tokio::test]
