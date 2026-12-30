@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.15] - 2026-12-30
+
 ### Added
 
 - **The containers of a plan can be stopped while their files are read**, without a program to write: in the plan's **Containers**, **While their files are read**, they are stopped or paused. An app that writes in the middle leaves no half of it in the backup, and it is down for as short as it can be: from when the backup has its turn to when the files are read, before the retention and the copies, and for some seconds with a snapshot of the filesystem. Only those that may write to what is backed up are stopped, each before what it needs, and for an hour at most unless the plan says otherwise. The first backup, that may last for days, is made while they run, and another one follows at once with them stopped. What stood still when QuickRest or the machine went down is started at the next start, and one that does not start again is told. A restore where the files were stops them too. Root forbids it with `STOP_CONTAINERS=false`. See [While their files are read](docs/guide/plans.md#while-their-files-are-read).
@@ -780,7 +782,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.14...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.15...HEAD
+[0.3.15]: https://github.com/anto294/quickrest/compare/v0.3.14...v0.3.15
 [0.3.14]: https://github.com/anto294/quickrest/compare/v0.3.13...v0.3.14
 [0.3.13]: https://github.com/anto294/quickrest/compare/v0.3.12...v0.3.13
 [0.3.12]: https://github.com/anto294/quickrest/compare/v0.3.11...v0.3.12

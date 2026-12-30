@@ -42,25 +42,33 @@ or in [docs/](docs/README.md). The copy of each release is kept at
 - **Install and go:** restic and rclone are built from source and shipped inside QuickRest
   (install script, container, `.deb`, `.rpm`, Arch, package repository).
 - **Storages**: local folders, USB disks, REST servers and every rclone backend (SFTP, S3, B2,
-  Azure, Google Cloud Storage, Swift, WebDAV, SMB, cloud drives…), set up with a guided flow.
-  A **green dot** marks what was tested successfully. → [Storages](docs/guide/storages.md),
+  Azure, Google Cloud Storage, Swift, WebDAV, SMB, cloud drives…), set up with a guided flow;
+  Google Drive, OneDrive, Dropbox and others are signed in to in the browser. A **green dot**
+  marks what was tested successfully. → [Storages](docs/guide/storages.md),
   [Google Drive and other cloud drives](docs/guide/cloud-drives.md)
 - **Plans** at a glance, each with **its own restic repository**: what, where, when, how long
   to keep, with interactive schedules, visual retention, maintenance, and copies to other
-  storages (3-2-1). → [Plans](docs/guide/plans.md), [Schedules and retention](docs/guide/schedules-and-retention.md)
+  storages (3-2-1), with a word when one is left behind. → [Plans](docs/guide/plans.md),
+  [Schedules and retention](docs/guide/schedules-and-retention.md)
 - **Back up anything**: folders of this machine, Docker and Podman containers chosen by name (and
   stopped for as long as their files are read, if you like), a folder of a cloud or a server
   (downloaded, only what changed), PostgreSQL, MySQL and MariaDB dumps (here or in a container),
   files read from ZFS or btrfs snapshots, and hooks.
   → [Plans](docs/guide/plans.md#what-the-sources), [Databases, snapshots, hooks](docs/guide/databases-snapshots-hooks.md)
+- **Careful with what is missing**: a disk that is not mounted, a NAS that is off, a folder that
+  was emptied. The backup says so, no older one is removed meanwhile, and the other plans go on.
+  → [When a disk is not mounted](docs/guide/plans.md#when-a-disk-is-not-mounted),
+  [when a share does not answer](docs/guide/plans.md#when-a-share-does-not-answer)
 - **Restore with confidence**: browse, find a lost file across every snapshot, compare two
   snapshots, download a file or a folder, at once or prepared in the background, restore into a
   new folder, or (where root allows it) into a folder you choose or back where the files were,
-  with a preview first and a rollback like a filesystem snapshot's; automatic restore tests,
-  pinned snapshots. → [Snapshots and restore](docs/guide/restore.md)
-- **Know it works**: a dashboard, the history of every operation, a compliance report of
-  recovery point objectives, notifications (ntfy, Gotify, Discord, Slack, Telegram, email,
-  webhooks), health check pings, Prometheus metrics, an audit log that can go to a SIEM.
+  with a preview first and a rollback like a filesystem snapshot's, also from a storage that is
+  full or read-only; automatic restore tests, pinned snapshots.
+  → [Snapshots and restore](docs/guide/restore.md)
+- **Know it works**: a dashboard, what runs now with how far it is and how long it takes still,
+  the history of every operation, a compliance report of recovery point objectives,
+  notifications that say why (ntfy, Gotify, Discord, Slack, Telegram, email, webhooks), health
+  check pings, Prometheus metrics, an audit log that can go to a SIEM.
   → [Monitoring](docs/guide/monitoring.md)
 - **People and roles** (viewer, operator, restorer, admin) with a second factor, **single
   sign-on** with OpenID Connect, **API tokens** kept to some plans. → [People, sign-in, tokens](docs/admin/people-and-sign-in.md)
@@ -80,11 +88,11 @@ What is planned next is in the [roadmap](docs/project/roadmap.md).
 
 <table>
   <tr>
-    <td width="50%"><img src="img/screenshots/plan.png" alt="The page of a plan: what it backs up, where, when, how long it keeps, its copy on a second storage, its last restore test and the size of its repository"><br><sub><b>A plan at a glance</b>: what, where, when and for how long, the copy on a second storage, the last restore test.</sub></td>
+    <td width="50%"><img src="img/screenshots/plan.png" alt="The page of a plan: what it backs up, where, when, how long it keeps, its copy on a second storage and up to when that has the backups, its last restore test and the size of its repository"><br><sub><b>A plan at a glance</b>: what, where, when and for how long, the copy on a second storage and how far it goes, the last restore test.</sub></td>
     <td width="50%"><img src="img/screenshots/providers.png" alt="Adding a storage: the kinds to choose from, the most used first, with a search"><br><sub><b>Storages, guided</b>: a disk, a NAS, a server or one of rclone's 50+ providers, tested before it is saved.</sub></td>
   </tr>
   <tr>
-    <td><img src="img/screenshots/schedule.png" alt="The editor of a new plan: the list of its parts, each with what it is, and beside it the schedule, every day at 03:00, with the next times it will run"><br><sub><b>Schedules you can read</b>: the next runs are shown as you choose; a cron expression only if you want one.</sub></td>
+    <td><img src="img/screenshots/schedule.png" alt="The editor of a new plan: the list of its parts, each with what it is, and beside it the schedule, every day at 03:00, with the next times it will run and the hours in which the other plans begin"><br><sub><b>Schedules you can read</b>: the next runs are shown as you choose, and when the other plans begin; a cron expression only if you want one.</sub></td>
     <td><img src="img/screenshots/retention.png" alt="The retention of a new plan, beside the list of its parts: ready-made choices and a drawing of the snapshots that are kept over a year"><br><sub><b>Retention you can see</b>: which snapshots stay, drawn over time.</sub></td>
   </tr>
   <tr>
@@ -101,7 +109,7 @@ The pictures are of a demonstration install, with made-up names and data.
 |---|---|---|
 | **Web UI** | everyday use, from any browser (installable, mobile friendly, light and dark) | [First steps](docs/getting-started/first-steps.md) |
 | **HTTP API** | scripts, CI, monitoring: everything the page does, under `/api/v1/`, with API tokens | [HTTP API](docs/reference/api.md) |
-| **Command line** | the machine itself, as root: `quickrest status`, `backup`, `find`, `restore`, `check`, `add-plan`, `config check`… (`quickrest --help`) | [Command line](docs/reference/cli.md) |
+| **Command line** | the machine itself, as root: `quickrest status`, `backup`, `find`, `restore`, `check`, `add-plan`, `allow`, `config check`… (`quickrest --help`) | [Command line](docs/reference/cli.md) |
 
 ## How it is built
 
@@ -116,7 +124,8 @@ Two processes from one binary:
   checks on every request.
 
 What the core may read and write is set by the environment, never by the page:
-`BACKUP_ROOTS`, `RESTORE_ROOTS`, `RESTORE_INPLACE_ROOTS`, `REPO_ROOTS`. More in [SECURITY.md](SECURITY.md) and
+`BACKUP_ROOTS`, `RESTORE_ROOTS`, `RESTORE_INPLACE_ROOTS`, `REPO_ROOTS`. Root adds a folder with
+[`quickrest allow`](docs/reference/cli.md#allow-a-folder). More in [SECURITY.md](SECURITY.md) and
 [Architecture](docs/internals/architecture.md).
 
 ## Install

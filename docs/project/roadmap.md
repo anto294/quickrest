@@ -37,6 +37,7 @@
   - It always shows the schedule in plain words and the **next 5 runs**.
   - **Random start delay**, so that plans do not all start in the same second.
   - Prune and check never overlap a backup in the same repository: they move after it.
+  - The hours in which the **other plans** begin are drawn beside it, for a new one to have a quiet one.
 - **Visual retention:** presets (for example 7 daily, 4 weekly, 12 monthly, 3 yearly) and a timeline of what is kept and what goes.
 - **Calendar** of every scheduled run, showing overlaps and queues.
 - **Plan page:** sources → storage, size over time, recent runs, snapshots with new, changed and removed files.
@@ -45,7 +46,7 @@
 ## 4. Restore and convenience (done)
 
 - **Find a lost file** by a part of its name across every snapshot of a plan, **compare two snapshots**, download a file, or a folder as a zip or tar archive.
-- **Exclude presets** in the plan editor, a click each: caches, downloaded packages (`node_modules` and the like), trash folders, temporary files, desktop system files.
+- **Exclude presets** in the plan editor, a click each: caches, downloaded packages (`node_modules` and the like), trash folders, temporary files, desktop system files, the snapshots that a disk keeps of itself.
 - **Dry run** of a plan before saving it: the files and the size a backup would take, folder by folder, counted with restic's own filters.
 - **Pinned snapshots** that no retention removes (for example "before the upgrade"), in the plan's repository and in its copies.
 - **Import** of a restic repository that is already in a storage: it becomes a plan, and its snapshots become the plan's when asked.
@@ -53,7 +54,7 @@
 
 ## 5. Operations (done)
 
-- **Notifications:** ntfy, Gotify, Discord, Slack, Telegram, SMTP email, JSON webhooks, health check pings; a summary of the week; a notice when a plan goes past its objective (the most hours without a good backup) and when it is back.
+- **Notifications:** ntfy, Gotify, Discord, Slack, Telegram, SMTP email, JSON webhooks, health check pings; a summary of the week; a notice when a plan goes past its objective (the most hours without a good backup) and when it is back, and when a copy is left behind, as on a USB disk that nobody brought for a month.
 - **Bandwidth limits by time of day:** upload and download, for each storage, within a window of the day.
 - **Low priority**, for each plan: its backups give way to the other programs, for the processors and the disks.
 - **Storage forecast:** "at this pace, this storage is full in about N days".
@@ -65,7 +66,7 @@
 - **Signed releases:** checksums, SBOMs and build provenance (Sigstore) for every file and for the image.
 - **Update notice** in the web UI, never an automatic install. An install from the package repository (apt, dnf or pacman) can be updated from the page, when `UPDATE_FROM_UI=true` is in the service's environment and the password is entered again.
 
-What was added beyond this plan (people and roles, single sign-on, API tokens, four-eyes approval, delayed deletions, backups of databases, of containers and from filesystem snapshots, removable disks, Wake-on-LAN, a configuration declared in a file, secrets sealed at rest, a command line, clouds signed in to from the page, downloads prepared in the background, a proxy to get out) is in the [changelog](../../CHANGELOG.md).
+What was added beyond this plan (people and roles, single sign-on, API tokens, four-eyes approval, delayed deletions, backups of databases, of containers, stopped while their files are read, and from filesystem snapshots, removable disks, Wake-on-LAN, a configuration declared in a file, secrets sealed at rest, a command line, a folder allowed with a command, clouds signed in to from the page and the terminal, downloads prepared in the background, a proxy to get out) is in the [changelog](../../CHANGELOG.md).
 
 ## After v1
 
