@@ -84,27 +84,75 @@ A plan can also [take its files from a storage](plans.md#a-folder-of-a-storage),
 in Drive somewhere else. For that it has to see them: turn on **Let it see the whole Drive** before you sign
 in. Keep it off for a storage that only holds backups.
 
+## OneDrive
+
+Nothing to prepare: a Microsoft account, and a browser.
+
+1. Open **Storages → Add a storage → Microsoft OneDrive**. Press **Sign in to Microsoft OneDrive**, then
+   **Open Microsoft OneDrive**.
+2. Sign in, and approve. The program that asks is called **rclone**: it is what QuickRest reaches the clouds
+   with. It asks for a folder of its own, and for nothing else of your OneDrive.
+3. **The page that comes after does not open**, as it should be. Copy its whole address from the top of the
+   browser (it begins with `http://localhost:53682/`), paste it in QuickRest, and press **Finish**.
+4. Press **Save and test**. "Connected" means that it works. Now [make a plan](plans.md) on it.
+
+Which drive it is, and which folder, QuickRest asks Microsoft by itself.
+
+### What to know of it
+
+- **What QuickRest sees.** Only a folder of its own, **Apps → rclone** (the first name follows the language of
+  the account). Your documents and photos stay out of its reach, and out of that of whoever took its access.
+- **Where the files go.** In that folder, under what the plan says: `Apps/rclone/QuickRest/documents`. Do not
+  move, rename or delete anything in it.
+- **Room.** What a [prune](schedules-and-retention.md) deletes leaves the room at once, without going through the
+  recycle bin (**hard delete**, on).
+- **It takes its time.** OneDrive needs some seconds for each step, so that even a small backup lasts about a minute,
+  and Microsoft slows down who sends much at once. A first backup that is large may go on over some days.
+- **To withdraw the access**, remove it in your Microsoft account, among the apps with access. The backups then
+  stop, with "The service takes this sign-in no more"; so they do when it was not used for some months. To give it
+  back: **Edit** the storage, **Sign in again**, with the same account. With another one, that does not open the
+  folder of the backups, nothing is changed.
+
+### Back up what is in your OneDrive
+
+A plan can also [take its files from a storage](plans.md#a-folder-of-a-storage), and so back up your own files in
+OneDrive somewhere else. For that it has to see them: turn on **Let it see the whole OneDrive** before you sign in.
+It is chosen when the storage is made, and stays so, for the two begin from different folders. Leave it off for a
+storage that only holds backups.
+
+### An account of work or school
+
+- When Microsoft says that an administrator has to approve, the company lets in only the programs that it knows. Ask
+  them, or use an access that they make for you: its **client id**, **client secret** and **tenant** are among the
+  advanced options.
+- When QuickRest says that the account gives a program no folder of its own, turn on **Let it see the whole
+  OneDrive**, and sign in again.
+- **For the library of a SharePoint**, write its **drive id** among the advanced options before you sign in. `rclone
+  config`, on any computer, shows it: choose the site and the library there. QuickRest asks then for every file that
+  the account sees, as rclone does.
+
+Only a personal account was tried so far. A report of one of work or school, that works or does not, is welcome.
+
 ## Dropbox, Box, pCloud and others
 
 These need no access of your own: press **Sign in**, approve on the page of the service, and bring back the
-address as above.
+address as above. The program that asks there is called **rclone**: it is what QuickRest reaches the clouds with.
 
 Box, Citrix ShareFile, Dropbox, HiDrive, Huawei Drive, Infomaniak kDrive, pCloud, premiumize.me, put.io,
 Yandex Disk.
 
-Only Google Drive was tried with a real account so far. A report of one that works, or does not, is
-welcome.
+None of these was tried with a real account so far. A report of one that works, or does not, is welcome.
 
 **Jottacloud** signs in with a personal login token, made in its security settings: paste it in the form.
 
-## OneDrive and Zoho WorkDrive
+## Zoho WorkDrive
 
-These want to know more after the sign-in: which drive, which region. For now it takes
-[rclone](https://rclone.org/downloads/) on a computer with a browser:
+It wants to know its region after the sign-in. For now it takes [rclone](https://rclone.org/downloads/) on a
+computer with a browser:
 
 1. Run `rclone config`, make a new remote of that kind, and answer its questions.
 2. Run `rclone config show NAME`, with the name that you gave it.
-3. Copy into QuickRest's form what it shows: `token`, and for OneDrive `drive_id` and `drive_type` too.
+3. Copy into QuickRest's form the `token` and the `region` that it shows.
 
 ## From the terminal
 
@@ -112,6 +160,7 @@ The same is done on a machine reached by SSH, with the browser of your own compu
 
 ```bash
 sudo quickrest add-storage Drive kind=drive --access client_secret.json
+sudo quickrest add-storage OneDrive kind=onedrive --sign-in
 sudo quickrest add-storage Dropbox kind=dropbox --sign-in
 ```
 
@@ -128,5 +177,8 @@ Each prints the address to open, and asks for the one that the browser ends on. 
 | This is not the address to bring back | copy the address after you approved, when the page does not open. It has `code=` in it |
 | The address was too old, or used already | an address works once, and for a few minutes: sign in again |
 | Another sign-in is under way on this machine | another program, or another person, is signing in: try again in a minute |
+| This account gives a program no folder of its own | turn on **Let it see the whole OneDrive**, and sign in again |
+| This account does not open the folder where the backups of this storage are | sign in with the account that the storage was made with |
+| Microsoft says that an administrator has to approve | see [An account of work or school](#an-account-of-work-or-school) |
 | The Google Drive API is off | [turn it on](#3-turn-on-the-google-drive-api). Google takes some minutes to notice |
 | The service takes this sign-in no more | the access was withdrawn, or it ended: **Edit** the storage, **Sign in again** |

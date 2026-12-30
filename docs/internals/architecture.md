@@ -37,6 +37,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `archives.rs` | The files prepared for download: their folder, how long each is kept, what a stop left halfway |
 | `single.rs` | One QuickRest for each configuration folder: the lock that the core holds while it runs |
 | `signin.rs` | Signing in to a cloud from the page: rclone's `authorize`, the address that the browser comes back to, the token until its storage is saved |
+| `onedrive.rs` | Which drive, and which folder of it, a storage on OneDrive is, asked of Microsoft once somebody signed in |
 | `restic.rs`, `rclone.rs`, `procs.rs` | Programs started without a shell, their output and their stop |
 | `counts.rs` | How far a copy, a check and a prune are, from what restic says in words |
 | `console.rs` | The restic console of a plan: the commands and flags that may run, a closed list |

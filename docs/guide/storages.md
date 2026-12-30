@@ -400,6 +400,7 @@ A storage's **grade** is a judgement of the backend for restic repositories (con
 | Azure Blob Storage (`azureblob`) | 2026-12-27 | Azurite 3.38, Microsoft's emulator | in full |
 | Google Cloud Storage (`gcs`) | 2026-12-27 | fake-gcs-server, an emulator | in full |
 | Google Drive (`drive`) | 2026-12-27 | the service | sign-in from the page with an access of one's own, backup, restore, check, restore test, prune |
+| Microsoft OneDrive (`onedrive`) | 2026-12-30 | the service, with a personal account | sign-in from the page; in full, in the folder of its own; the backup of a folder of the drive with the permission for the whole of it |
 | Jottacloud (`jottacloud`) | 2026-12-11 | the service | backup |
 
 **In full** is: the test of the storage and the list of its folders (a REST server has none); a backup
@@ -407,8 +408,8 @@ with its copy on another storage, two more after some changes; files and a folde
 prepared in the background; a file found, two snapshots compared; a restore, compared with the files; a
 check, once with all the data read, and a restore test; a snapshot deleted, the retention, a prune, and a
 check after it; a plan that makes its copy there; and, where rclone reaches it, a backup of a folder of
-the storage itself. All of it on servers of a test machine, with some hundred files and tens of MiB: how
-fast a kind is, or what a service does with a terabyte, is not in it.
+the storage itself. All of it on servers of a test machine, but for the services, with some hundred files and
+tens of MiB: how fast a kind is, or what a service does with a terabyte, is not in it.
 
 Every other kind has not been tried with QuickRest yet, and an emulator is not the service: Amazon's own
 S3, Azure and Google Cloud Storage themselves and the other clouds are still to try. A report of a kind that

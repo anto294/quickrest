@@ -14,6 +14,9 @@
 //!
 //! One at a time: rclone listens on the one port that the services know. A new one ends the one
 //! before.
+//!
+//! OneDrive has one more question after the token, which drive it is: it is asked here, of the service
+//! and not of the person (onedrive.rs).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -34,6 +37,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use crate::onedrive;
 use crate::procs::{Running, read_start};
 use crate::rclone::{Rclone, RcloneError, TOKEN};
 
@@ -54,7 +58,15 @@ const LINES_KEPT: usize = 20;
 /// The longest address taken from who signs in.
 const ADDRESS_LIMIT: usize = 16 * 1024;
 /// What a token is given for: with another of these the storage is not what was signed in to.
-const GIVEN: [&str; 5] = ["client_id", "scope", "auth_url", "token_url", "region"];
+const GIVEN: [&str; 7] = [
+    onedrive::ACCESS,
+    "auth_url",
+    "client_id",
+    "region",
+    "scope",
+    "tenant",
+    "token_url",
+];
 
 // ---------------------------
 //   Outcome
@@ -94,6 +106,8 @@ pub struct SignIn {
     kind: String,
     /// What it was begun with, of GIVEN.
     given: BTreeMap<String, String>,
+    /// Where the browser comes back to, as the service was told.
+    pub back: String,
     /// Where rclone listens.
     port: Url,
     /// What tells this one from any other in the address that the browser comes back to.
@@ -112,11 +126,6 @@ impl Drop for SignIn {
 }
 
 impl SignIn {
-    /// Where the browser comes back to, for the page to say it.
-    pub fn back(&self) -> String {
-        self.port.origin().ascii_serialization() + "/"
-    }
-
     /// How it goes now.
     pub fn now(&self) -> Outcome {
         self.outcome.borrow().clone()
@@ -142,7 +151,7 @@ impl SignIn {
     /// The options that a storage gets from it, as it is saved: refused when it is another service's, or was
     /// given for another client or permission, and when it has not ended well.
     pub fn options(&self, kind: &str, options: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, &'static str> {
-        if kind != self.kind || given(options) != self.given {
+        if kind != self.kind || given(kind, options) != self.given {
             return Err("sign_in_changed");
         }
         match self.now() {
@@ -212,20 +221,28 @@ impl SignIns {
         let Some(page) = page.filter(|page| page.scheme() == "https" || of_this_machine(page)) else {
             return Err(RcloneError::new("rclone named no page to sign in", "sign_in_failed"));
         };
-        let state = page.query_pairs().find(|(name, _)| name == "state");
-        let state = state.map(|(_, value)| value.into_owned()).unwrap_or_default();
+        let told = |wanted: &str| {
+            let mut pairs = page.query_pairs();
+            pairs.find(|(name, _)| name == wanted).map(|(_, value)| value.into_owned())
+        };
+        let state = told("state").unwrap_or_default();
+        // The same port has two names, and each service knows it by one of them.
+        let back = told("redirect_uri").filter(|back| Url::parse(back).is_ok_and(|back| of_this_machine(&back)));
+        let back = back.unwrap_or_else(|| link.origin().ascii_serialization() + "/");
         let (tell, outcome) = watch::channel(Outcome::Waiting);
         let over = CancellationToken::new();
         let sign_in = Arc::new(SignIn {
             id: crate::random::token(24),
             address: page.to_string(),
             kind: kind.to_string(),
-            given: given(options),
+            given: given(kind, options),
+            back,
             port: link,
             state,
             outcome,
             over: over.clone(),
         });
+        let asks_where = (kind == onedrive::KIND).then(|| options.clone());
         tokio::spawn(async move {
             let ended = tokio::select! {
                 ended = said.end(&mut running, stdout, &mut lines) => ended,
@@ -234,6 +251,13 @@ impl SignIns {
             };
             running.stop(Signal::SIGINT).await;
             drop(port);
+            let ended = match (ended, asks_where) {
+                (Outcome::Done(found), Some(options)) => tokio::select! {
+                    ended = placed(&options, found) => ended,
+                    () = over.cancelled() => Outcome::Failed("sign_in_over", String::new()),
+                },
+                (ended, _) => ended,
+            };
             let _ = tell.send(ended);
             tokio::select! {
                 () = tokio::time::sleep(KEPT) => {}
@@ -344,11 +368,28 @@ impl Said {
 }
 
 // ---------------------------
+//   placed
+// ---------------------------
+/// A sign-in to OneDrive with what rclone wants beside the token: where the storage with these options is.
+async fn placed(options: &BTreeMap<String, String>, mut found: BTreeMap<String, String>) -> Outcome {
+    match onedrive::place(options, found.get(TOKEN).map_or("", String::as_str)).await {
+        Ok(place) => {
+            found.extend(place);
+            Outcome::Done(found)
+        }
+        Err((code, said)) => Outcome::Failed(code, said),
+    }
+}
+
+// ---------------------------
 //   given
 // ---------------------------
-/// What a token is given for, of the options of a storage.
-fn given(options: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    let kept = |(name, value): &(&String, &String)| GIVEN.contains(&name.as_str()) && !value.is_empty();
+/// What a token is given for, of the options of a storage of a kind; and what of it was looked at with the token.
+fn given(kind: &str, options: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let place: &[&str] = if kind == onedrive::KIND { &onedrive::PLACE } else { &[] };
+    let kept = |(name, value): &(&String, &String)| {
+        (GIVEN.contains(&name.as_str()) || place.contains(&name.as_str())) && !value.is_empty()
+    };
     options
         .iter()
         .filter(kept)
@@ -472,7 +513,7 @@ pub(crate) mod tests {
         let asked: BTreeMap<String, String> = page.query_pairs().into_owned().collect();
         assert_eq!(page.host_str(), Some("accounts.example.com"));
         assert_eq!((asked["client_id"].as_str(), asked["scope"].as_str()), ("me", "drive.file"));
-        assert_eq!(asked["redirect_uri"], one.back());
+        assert_eq!(asked["redirect_uri"], one.back);
         assert_eq!(one.now().shown(), json!({"state": "waiting"}));
         assert_eq!(one.options("drive", &mine), Err("sign_in_waiting"));
         // What is no answer of the service, or is that of another sign-in: it goes on.
@@ -487,7 +528,7 @@ pub(crate) mod tests {
             assert_eq!(one.answer(pasted).await, Err(code), "{pasted}");
         }
         // A browser may leave its http:// out of what is copied.
-        let pasted = back_with(&one.address, &one.back(), "code=4%2Fabc");
+        let pasted = back_with(&one.address, &one.back, "code=4%2Fabc");
         let done = one.answer(&format!("  {}\n", &pasted["http://".len()..])).await.unwrap();
         let Outcome::Done(found) = &done else { panic!("{done:?}") };
         assert_eq!(found.len(), 1);
@@ -533,7 +574,9 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (rclone, all) = (fake_rclone(dir.path()), SignIns::default());
         let one = all.begin(&rclone, "pcloud", &BTreeMap::new()).await.unwrap();
-        let there = Url::parse(&back_with(&one.address, &one.back(), "code=1")).unwrap();
+        // What is told is what the browser shows: some services know this machine by its name.
+        assert!(one.back.starts_with("http://localhost:"), "{}", one.back);
+        let there = Url::parse(&back_with(&one.address, &one.back, "code=1")).unwrap();
         local(&there).await.unwrap();
         let mut outcome = one.outcome.clone();
         let ended = outcome.wait_for(|now| *now != Outcome::Waiting);
@@ -545,6 +588,71 @@ pub(crate) mod tests {
         let Outcome::Done(found) = ended else { panic!("{ended:?}") };
         assert_eq!(found["hostname"], "eapi.pcloud.com");
         assert!(found[TOKEN].contains("rt-shared"));
+        // One is sent on from a page elsewhere: it is here that it ends.
+        let one = all.begin(&rclone, "sharefile", &BTreeMap::new()).await.unwrap();
+        assert!(one.address.contains("oauth.rclone.org"), "{}", one.address);
+        assert!(one.back.starts_with("http://127.0.0.1:"), "{}", one.back);
+    }
+
+    /// Of OneDrive it is found which drive it is, and which folder, before it is done: the storage is saved with them, and
+    /// with no others. The browser comes back to this machine by its other name.
+    #[tokio::test]
+    async fn signs_in_to_onedrive_and_finds_the_drive() {
+        use crate::onedrive::tests::{folder, made_up_graph};
+        let dir = tempfile::tempdir().unwrap();
+        let (rclone, all) = (fake_rclone(dir.path()), SignIns::default());
+        let (graph, asked) = made_up_graph(vec![(200, folder("F!1", "D1", "personal"))]).await;
+        let mine = options(&[("access_scopes", onedrive::OWN_FOLDER), ("tenant_url", &graph)]);
+        let one = all.begin(&rclone, onedrive::KIND, &mine).await.unwrap();
+        assert!(one.back.starts_with("http://localhost:"), "{}", one.back);
+        assert!(one.address.contains("AppFolder"), "{}", one.address);
+        assert!(asked.lock().unwrap().is_empty());
+        let done = one.answer(&back_with(&one.address, &one.back, "code=1")).await.unwrap();
+        let Outcome::Done(found) = &done else { panic!("{done:?}") };
+        let place = [("drive_id", "D1"), ("drive_type", "personal"), ("root_folder_id", "F!1")];
+        for (name, value) in place {
+            assert_eq!(found[name], value);
+        }
+        assert_eq!((found.len(), done.shown()), (4, json!({"state": "done"})));
+        assert_eq!(asked.lock().unwrap()[0].1, "Bearer at-1");
+        assert_eq!(one.options(onedrive::KIND, &mine).unwrap(), *found);
+        // Another permission, or another place, is not what was signed in to.
+        for (name, value) in [
+            ("access_scopes", ""),
+            ("access_scopes", "Files.ReadWrite"),
+            ("drive_id", "D2"),
+            ("root_folder_id", "F!2"),
+            ("tenant", "a-company"),
+        ] {
+            let mut other = mine.clone();
+            other.insert(name.into(), value.into());
+            assert_eq!(one.options(onedrive::KIND, &other), Err("sign_in_changed"), "{name}");
+        }
+        // A folder that another service begins from has nothing to do with its token.
+        let one = all.begin(&rclone, "drive", &options(&[])).await.unwrap();
+        one.answer(&back_with(&one.address, &one.back, "code=1")).await.unwrap();
+        assert!(one.options("drive", &options(&[("root_folder_id", "F!2")])).is_ok());
+        assert_eq!(asked.lock().unwrap().len(), 1);
+
+        // Signed in with an account that has no such folder: it is not done, and says so.
+        let denied = json!({"error": {"code": "accessDenied", "message": "Access denied"}});
+        let (graph, _) = made_up_graph(vec![(403, denied)]).await;
+        let mine = options(&[("access_scopes", onedrive::OWN_FOLDER), ("tenant_url", &graph)]);
+        let one = all.begin(&rclone, onedrive::KIND, &mine).await.unwrap();
+        let ended = one.answer(&back_with(&one.address, &one.back, "code=1")).await.unwrap();
+        let said = "127.0.0.1: HTTP 403 Access denied".to_string();
+        assert_eq!(ended, Outcome::Failed("onedrive_no_folder", said));
+        assert_eq!(one.options(onedrive::KIND, &mine), Err("sign_in_over"));
+        // The service itself says no: nothing is asked of the drive.
+        let (graph, asked) = made_up_graph(vec![(200, json!({}))]).await;
+        let mine = options(&[("tenant_url", &graph)]);
+        let one = all.begin(&rclone, onedrive::KIND, &mine).await.unwrap();
+        let ended = one
+            .answer(&back_with(&one.address, &one.back, "error=access_denied"))
+            .await
+            .unwrap();
+        assert!(matches!(ended, Outcome::Failed("sign_in_refused", _)), "{ended:?}");
+        assert!(asked.lock().unwrap().is_empty());
     }
 
     /// Each way in which it does not go well has a code of its own.
@@ -563,7 +671,7 @@ pub(crate) mod tests {
             ),
         ] {
             let one = all.begin(&rclone, "drive", &given).await.unwrap();
-            let ended = one.answer(&back_with(&one.address, &one.back(), said)).await.unwrap();
+            let ended = one.answer(&back_with(&one.address, &one.back, said)).await.unwrap();
             let Outcome::Failed(found, text) = &ended else {
                 panic!("{ended:?}")
             };
@@ -648,11 +756,8 @@ pub(crate) mod tests {
         let one = all.begin(&rclone, "drive", &mine(&place)).await.unwrap();
         assert!(one.address.starts_with(&format!("{place}/auth?")), "{}", one.address);
         assert!(one.address.contains("client_id=me") && one.address.contains("drive.file"));
-        assert_eq!(one.back(), "http://127.0.0.1:53682/");
-        let done = one
-            .answer(&back_with(&one.address, &one.back(), "code=4%2Fabc"))
-            .await
-            .unwrap();
+        assert_eq!(one.back, "http://127.0.0.1:53682/");
+        let done = one.answer(&back_with(&one.address, &one.back, "code=4%2Fabc")).await.unwrap();
         let Outcome::Done(found) = &done else { panic!("{done:?}") };
         let kept: Value = serde_json::from_str(&found[TOKEN]).unwrap();
         assert_eq!(
@@ -668,7 +773,7 @@ pub(crate) mod tests {
 
         let one = all.begin(&rclone, "drive", &mine(&place)).await.unwrap();
         let said = one
-            .answer(&back_with(&one.address, &one.back(), "error=access_denied"))
+            .answer(&back_with(&one.address, &one.back, "error=access_denied"))
             .await
             .unwrap();
         assert!(matches!(said, Outcome::Failed("sign_in_refused", _)), "{said:?}");
@@ -677,12 +782,13 @@ pub(crate) mod tests {
         // Another one on this machine, of another program: the port is taken.
         let busy = SignIns::default().begin(&rclone, "dropbox", &BTreeMap::new()).await;
         assert_eq!(busy.err().map(|err| err.code), Some("sign_in_busy"));
-        let said = one.answer(&back_with(&one.address, &one.back(), "code=1")).await.unwrap();
+        let said = one.answer(&back_with(&one.address, &one.back, "code=1")).await.unwrap();
         assert!(
             matches!(&said, Outcome::Failed("sign_in_client", text) if text.contains("Not that one.")),
             "{said:?}"
         );
         // Each service that the page offers it for names a page of its own.
+        let mut named = Vec::new();
         for kind in crate::providers::kinds() {
             if crate::providers::find(kind).is_some_and(|provider| provider.sign_in) {
                 let one = all.begin(&rclone, kind, &BTreeMap::new()).await;
@@ -692,8 +798,19 @@ pub(crate) mod tests {
                     "{kind}: {}",
                     one.address
                 );
+                // Each knows this machine by one of its two names, and the browser shows that one.
+                let page = Url::parse(&one.address).unwrap();
+                let told = page.query_pairs().find(|(name, _)| name == "redirect_uri").unwrap().1;
+                let by_name = told == "http://localhost:53682/";
+                assert_eq!(one.back.contains("localhost"), by_name, "{kind}: {told}");
+                assert!(by_name || one.back == "http://127.0.0.1:53682/", "{kind}: {}", one.back);
+                // One goes by a page of rclone's own, that sends it on to this machine.
+                assert!(told == one.back || told == "https://oauth.rclone.org/", "{kind}: {told}");
+                by_name.then(|| named.push(kind));
             }
         }
+        println!("by name: {named:?}");
+        assert!(["dropbox", "onedrive"].iter().all(|kind| named.contains(kind)) && !named.contains(&"drive"));
         // The core stops: the port is free again, for any other program.
         let (port, state) = where_it_listens(&all);
         assert!(it_answers(&port, &state).await);

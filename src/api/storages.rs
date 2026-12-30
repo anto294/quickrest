@@ -525,7 +525,7 @@ pub(super) async fn post_sign_in(State(app): State<App>, body: Bytes) -> Respons
         return error(400, "sign_in_elsewhere");
     };
     match parts.sign_ins.begin(&parts.rclone, &kind, &options).await {
-        Ok(one) => Json(json!({"id": one.id, "address": one.address, "back": one.back()})).into_response(),
+        Ok(one) => Json(json!({"id": one.id, "address": one.address, "back": one.back})).into_response(),
         Err(err) => {
             let secrets = options.iter().filter(|(name, _)| provider.secrets().contains(&name.as_str()));
             let text = Redactor::new(secrets.map(|(_, value)| value)).apply(&err.text);
@@ -580,11 +580,7 @@ pub(super) async fn post_sign_in_answer(State(app): State<App>, Path(id): Path<S
             }
             Json(outcome.shown()).into_response()
         }
-        Err(code) => error_with(
-            400,
-            code,
-            &json!([{"field": "", "code": code, "params": {"back": one.back()}}]),
-        ),
+        Err(code) => error_with(400, code, &json!([{"field": "", "code": code, "params": {"back": one.back}}])),
     }
 }
 

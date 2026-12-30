@@ -202,6 +202,12 @@ A storage on Google Drive, Dropbox and the other services with a sign-in through
 One at a time, for half an hour at most: a new one ends the one before. A service that cannot be signed in to
 so answers `sign_in_elsewhere`.
 
+On OneDrive `options.access_scopes` says what is asked for. With `Files.ReadWrite.AppFolder offline_access`, as the page
+sends for a new storage, it is a folder of its own; without the option it is every file that the account sees. The
+storage is saved with the drive that was found (`drive_id`, `drive_type`), and with the folder (`root_folder_id`). A
+sign-in with these in the document looks for that very place: `onedrive_other` when the account does not open it,
+`onedrive_no_folder` when it gives a program no folder of its own.
+
 #### What a server shows
 
 A certificate or a host key asked of a server that does not give it answers `502`. `params` has

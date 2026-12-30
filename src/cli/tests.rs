@@ -4616,6 +4616,9 @@ static SHOWN: Mutex<String> = Mutex::new(String::new());
 /// How many times it asked for the address.
 static ASKED: Mutex<u8> = Mutex::new(0);
 
+/// Held by the test that SHOWN is of.
+static WATCHED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The terminal that SHOWN is of.
 struct Screen;
 
@@ -4638,19 +4641,121 @@ fn comes_back_with(said: &str) -> String {
     crate::signin::tests::back_with(address, back.split(',').next().unwrap(), said)
 }
 
+/// Run a command on a terminal where somebody answers so: its exit code, what it prints, and what the terminal shows.
+async fn on_the_screen(
+    bench: &Bench,
+    arguments: &[&str],
+    answer: fn(&str) -> Result<String, String>,
+    stop: &CancellationToken,
+) -> (u8, String, String) {
+    lock(&SHOWN).clear();
+    let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+    let (mut out, mut screen) = (Vec::new(), Screen);
+    let mut console = Console::new(&mut out, &mut screen, false).asking(answer, || {});
+    let code = run(&arguments, &bench.service, &mut console, stop).await;
+    (code, String::from_utf8(out).unwrap(), lock(&SHOWN).clone())
+}
+
+/// On OneDrive a new storage has a folder of its own, unless the command says what it is to see, or which drive it is;
+/// which drive and which folder is found by itself. Signed in to again it stays where it is, or is not changed.
+#[tokio::test]
+async fn somebody_signs_in_to_onedrive_from_the_terminal() {
+    use crate::onedrive::tests::{folder, made_up_graph};
+    let _alone = WATCHED.lock().await;
+    let bench = Bench::new().await;
+    let options = |name: &str| {
+        let config = bench.core.parts.store.config();
+        let one = config.storages.iter().find(|one| one.name == name);
+        one.map(|one| {
+            let mut options = one.options.clone();
+            options.remove("tenant_url");
+            json!(options)
+        })
+    };
+    let sign_in = async |arguments: &[&str], answers: Vec<(u16, Value)>| {
+        let (graph, asked) = made_up_graph(answers).await;
+        let graph = format!("options.tenant_url={graph}");
+        let words = [arguments, &["--sign-in", &graph]].concat();
+        let answered = |_: &str| Ok(comes_back_with("code=1"));
+        let told = on_the_screen(&bench, &words, answered, &CancellationToken::new()).await;
+        let asked: Vec<String> = asked.lock().unwrap().iter().map(|(path, _)| path.clone()).collect();
+        (told, asked)
+    };
+    let new = ["add-storage", "Mine", "kind=onedrive"];
+    let there = || (200, folder("F!1", "D1", "personal"));
+    let no = |status: u16| {
+        (
+            status,
+            json!({"error": {"code": "itemNotFound", "message": "Item not found"}}),
+        )
+    };
+
+    // An account without such a folder: nothing is saved, and it is said what to do.
+    let ((code, out, err), _) = sign_in(&new, vec![no(403)]).await;
+    assert_eq!((code, out.as_str(), options("Mine")), (EXIT_FAILED, "", None), "{err}");
+    let says = "Let it see the whole OneDrive, and sign in again. (127.0.0.1: HTTP 403 Item not found)\n";
+    assert!(err.ends_with(says), "{err}");
+
+    let ((_, out, err), asked) = sign_in(&new, vec![there()]).await;
+    assert!(out.starts_with("Mine is made. "), "{out}{err}");
+    for says in [
+        "It sees only a folder of its own in your OneDrive, Apps/rclone, and nothing else.\n",
+        "The program that asks there is called rclone",
+        "begins with http://localhost:",
+        "\nSigned in.\n",
+    ] {
+        assert!(err.contains(says), "{says}: {err}");
+    }
+    assert!(!format!("{out}{err}").contains("at-1"), "{out}{err}");
+    assert_eq!(asked, ["/v2.0/me/drive/special/approot"]);
+    let mine = json!({"access_scopes": crate::onedrive::OWN_FOLDER, "drive_id": "D1", "drive_type": "personal",
+        "hard_delete": "true", "root_folder_id": "F!1"});
+    assert_eq!(options("Mine"), Some(mine.clone()));
+
+    // Again: the same folder is looked for, and with an account that does not open it nothing changes.
+    let ((code, _, err), asked) = sign_in(&["change-storage", "Mine"], vec![there()]).await;
+    assert_eq!((code, options("Mine")), (0, Some(mine.clone())), "{err}");
+    assert_eq!(asked, ["/v2.0/drives/D1/items/F!1"]);
+    let conf = || std::fs::read_to_string(&bench.core.parts.store.rclone.conf).unwrap_or_default();
+    let before = conf();
+    let ((code, _, err), _) = sign_in(&["change-storage", "Mine"], vec![no(404)]).await;
+    assert_eq!((code, options("Mine")), (EXIT_FAILED, Some(mine)), "{err}");
+    assert!(
+        err.contains("Sign in with the account of before. (127.0.0.1: HTTP 404"),
+        "{err}"
+    );
+    assert_eq!(conf(), before);
+
+    // The whole of it, and the library of a SharePoint: what is written is asked for, or what rclone asks by itself.
+    let whole = "options.access_scopes=Files.ReadWrite offline_access";
+    let ((_, _, err), asked) = sign_in(&["add-storage", "Whole", "kind=onedrive", whole], vec![there()]).await;
+    assert!(err.contains("It sees every file that your account does.\n"), "{err}");
+    assert_eq!(asked, ["/v2.0/me/drive/root"]);
+    let whole = json!({"access_scopes": "Files.ReadWrite offline_access", "drive_id": "D1", "drive_type": "personal", "hard_delete": "true"});
+    assert_eq!(options("Whole"), Some(whole));
+    let library = ["add-storage", "Library", "kind=onedrive", "options.drive_id=b!lib"];
+    let ((_, _, err), asked) = sign_in(&library, vec![(200, folder("F!2", "b!lib", "documentLibrary"))]).await;
+    assert!(err.contains("It sees every file that your account does.\n"), "{err}");
+    assert_eq!(asked, ["/v2.0/drives/b!lib/root"]);
+    let library = json!({"drive_id": "b!lib", "drive_type": "documentLibrary", "hard_delete": "true"});
+    assert_eq!(options("Library"), Some(library));
+    // One that is there goes elsewhere when it is told to, and asks for no less than it did.
+    let anew = ["change-storage", "Library", "options.drive_id="];
+    let ((_, _, err), asked) = sign_in(&anew, vec![there()]).await;
+    assert_eq!(asked, ["/v2.0/me/drive/root"], "{err}");
+    let mine = json!({"drive_id": "D1", "drive_type": "personal", "hard_delete": "true"});
+    assert_eq!(options("Library"), Some(mine));
+}
+
 /// From the terminal somebody signs in to the service of a storage as from the page: in a browser that is elsewhere,
 /// whose last address is pasted, or on this machine, with nothing to paste. The access of one's own is the file that
 /// Google gives.
 #[tokio::test]
 async fn somebody_signs_in_from_the_terminal() {
+    let _alone = WATCHED.lock().await;
     let bench = Bench::new().await;
     let run = async |arguments: &[&str], answer: fn(&str) -> Result<String, String>, stop: &CancellationToken| {
-        lock(&SHOWN).clear();
-        let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
-        let (mut out, mut screen) = (Vec::new(), Screen);
-        let mut console = Console::new(&mut out, &mut screen, false).asking(answer, || {});
-        let code = run(&arguments, &bench.service, &mut console, stop).await;
-        (code, String::from_utf8(out).unwrap(), lock(&SHOWN).clone())
+        on_the_screen(&bench, arguments, answer, stop).await
     };
     let never = CancellationToken::new();
     let storage = || {
@@ -4710,6 +4815,11 @@ async fn somebody_signs_in_from_the_terminal() {
         "{err}"
     );
 
+    // Without an access of one's own the service names rclone, which is not what one looks for.
+    let shared = ["add-storage", "Box", "kind=box", "--sign-in"];
+    let (_, _, err) = run(&shared, |_| Ok(comes_back_with("error=access_denied")), &never).await;
+    assert!(err.contains("\n\nThe program that asks there is called rclone"), "{err}");
+
     // An address that is not the one, nothing at all, then the right one.
     let (_, out, err) = run(
         &add,
@@ -4734,6 +4844,8 @@ async fn somebody_signs_in_from_the_terminal() {
     ] {
         assert!(err.contains(says), "{says}: {err}");
     }
+    // It is the access of their own that Google names, and not rclone's.
+    assert!(!err.contains("is called rclone"), "{err}");
     assert!(
         conf().contains("at-abc") && !format!("{out}{err}").contains("abc") && !err.contains("s3cret"),
         "{err}"

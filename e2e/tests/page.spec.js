@@ -5868,6 +5868,9 @@ test("a person signs in to Google Drive with an access of their own, on the simp
   await part.getByRole("button", { name: "Sign in to Google Drive" }).click();
   const leads = part.getByRole("link", { name: "Open Google Drive", exact: true });
   await expect(leads).toHaveAttribute("href", "https://accounts.example.com/auth?state=one-1");
+  // It is the access of their own that Google names, and not rclone's; and it opens to the account that made it.
+  await expect(part.getByText(/is called rclone/)).toHaveCount(0);
+  await expect(part.getByText("Choose the Google account that the access is of, and approve.")).toBeVisible();
   expect(told.begun[0]).toMatchObject({ kind: "rclone", rclone_type: "drive", options: { client_id: "me.apps.googleusercontent.com", scope: "drive.file", use_trash: "false" }, secrets: { client_secret: "s3cret" } });
   expect(await overflows(page)).toEqual([]);
   // To back up what is in the Drive it is to be seen whole: another permission, so another sign-in.
@@ -5917,6 +5920,7 @@ test("a sign-in ends by itself in a browser on the same machine, or says why it 
   await expect(part.getByRole("radio")).toHaveCount(0);
   await part.getByRole("button", { name: "Sign in to Dropbox" }).click();
   await expect(part.getByRole("link", { name: "Open Dropbox" })).toBeVisible();
+  await expect(part.getByText("The program that asks there is called rclone: it is what QuickRest reaches the clouds with.")).toBeVisible();
   told.now = { state: "failed", code: "sign_in_refused", params: { text: "access_denied" } };
   await expect(wrong).toHaveText(/The access was not approved/);
   told.now = { state: "waiting" };
@@ -5941,6 +5945,8 @@ test("a storage that was signed in to keeps its sign-in, and can have another", 
   const part = page.locator(".sign-in");
   const wrong = part.locator(":scope > .error");
   await expect(part.getByText("Signed in", { exact: true })).toBeVisible();
+  // The token is nobody's choice: the simple page has no reason to show the options that nobody touched.
+  await expect(page.getByText(/^Advanced options/)).toHaveCount(0);
   // Saved as it is, the token and the secret stay, and so does the permission.
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect.poll(() => told.saved.length).toBe(1);
@@ -5959,6 +5965,96 @@ test("a storage that was signed in to keeps its sign-in, and can have another", 
   await part.getByRole("button", { name: "Sign in to Google Drive" }).click();
   await expect.poll(() => told.begun.length).toBe(2);
   expect(told.begun[1].options).toMatchObject({ client_id: "another", scope: "drive" });
+});
+
+test("a storage on OneDrive asks for a folder of its own, or for the whole when somebody says so", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => (config.settings.ui_mode = "basic"));
+  const told = await signInsAnswered(page);
+  await logIn(page);
+  await page.goto("/#/storages/new");
+  await page.getByRole("button", { name: /^Microsoft OneDrive/ }).click();
+  const part = page.locator(".sign-in");
+  const wrong = part.locator(":scope > .error");
+  const whole = part.getByRole("switch", { name: /Let it see the whole OneDrive/ });
+  await expect(whole).not.toBeChecked();
+  // Nothing to look for elsewhere, nor to write: the drive is found by itself.
+  for (const field of ["token", "drive id", "drive type", "access scopes", "region", "tenant"]) await expect(page.getByLabel(field, { exact: true })).toHaveCount(0);
+  await part.getByRole("button", { name: "Sign in to Microsoft OneDrive" }).click();
+  const leads = part.getByRole("link", { name: "Open Microsoft OneDrive" });
+  await expect(leads).toHaveAttribute("href", "https://accounts.example.com/auth?state=one-1");
+  await expect(part.getByText("Sign in on the page of Microsoft OneDrive, and approve.")).toBeVisible();
+  await expect(part.getByText(/is called rclone/)).toBeVisible();
+  expect(told.begun[0]).toMatchObject({ kind: "rclone", rclone_type: "onedrive", options: { access_scopes: "Files.ReadWrite.AppFolder offline_access", hard_delete: "true" } });
+  expect(await overflows(page)).toEqual([]);
+  // The whole is another permission, and so another sign-in.
+  await part.getByText("Let it see the whole OneDrive").click();
+  await expect(leads).toBeHidden();
+  expect(told.ended).toEqual(["one-1"]);
+  await part.getByRole("button", { name: "Sign in to Microsoft OneDrive" }).click();
+  await expect(leads).toHaveAttribute("href", "https://accounts.example.com/auth?state=one-2");
+  expect(told.begun[1].options.access_scopes).toBe("Files.ReadWrite offline_access");
+  // An account that has no such folder: what to do.
+  await part.getByText("Let it see the whole OneDrive").click();
+  await part.getByRole("button", { name: "Sign in to Microsoft OneDrive" }).click();
+  told.now = { state: "failed", code: "onedrive_no_folder", params: { text: "graph.microsoft.com: HTTP 403 Access denied" } };
+  await expect(wrong).toHaveText("This account gives a program no folder of its own. Let it see the whole OneDrive, and sign in again. (graph.microsoft.com: HTTP 403 Access denied)");
+  told.now = { state: "waiting" };
+  await part.getByRole("button", { name: "Sign in to Microsoft OneDrive" }).click();
+  told.now = { state: "done" };
+  await expect(part.getByText("Signed in. Save the storage to use it.")).toBeVisible();
+  await page.getByRole("button", { name: "Save and test" }).click();
+  await expect.poll(() => told.saved.length).toBe(1);
+  expect(told.saved[0]).toMatchObject({ sign_in: "one-4", options: { access_scopes: "Files.ReadWrite.AppFolder offline_access" } });
+  expect(told.saved[0].secrets).toEqual({});
+});
+
+test("a storage on OneDrive stays where it is, and a drive written by hand is asked for as rclone does", async ({ page }) => {
+  const place = { access_scopes: "Files.ReadWrite.AppFolder offline_access", drive_id: "d1", drive_type: "personal", hard_delete: "true", root_folder_id: "f1" };
+  const mine = { id: "onedrv00", name: "My OneDrive", kind: "rclone", rclone_type: "onedrive", location: "", options: place, secret_set: ["token"], max_concurrent: 2, rev: "r1" };
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+    config.storages.push({ ...config.storages[0], ...mine }, { ...config.storages[0], ...mine, id: "onedrv01", name: "All of it", options: { drive_id: "d2", drive_type: "business" } });
+  });
+  const told = await signInsAnswered(page);
+  await logIn(page);
+  const edit = async (name) => {
+    await page.goto("/#/storages");
+    await page.locator(".card", { hasText: name }).getByRole("button", { name: "Edit" }).click();
+  };
+  await edit("My OneDrive");
+  const part = page.locator(".sign-in");
+  await expect(part.getByText("It sees only a folder of its own in your OneDrive, Apps/rclone, and nothing else.")).toBeVisible();
+  await expect(part.getByRole("switch")).toHaveCount(0);
+  // What the sign-in set is there for who looks for it, and is no reason to open the options.
+  const more = page.locator("details.advanced", { has: page.getByLabel("drive id", { exact: true }) });
+  await expect(more).not.toHaveAttribute("open", "");
+  // What it asks for is chosen above, and is not a line to write here too.
+  await expect(page.getByLabel("access scopes", { exact: true })).toHaveCount(0);
+  await part.getByRole("button", { name: "Sign in again" }).click();
+  await expect(part.getByRole("textbox", { name: "The address" })).toBeVisible();
+  expect(told.begun[0]).toMatchObject({ storage: "onedrv00", options: place, secrets: { token: null } });
+  await part.getByRole("button", { name: "Cancel" }).click();
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => told.saved.length).toBe(1);
+  expect(told.saved[0].options).toEqual(place);
+  expect(told.saved[0].secrets).toEqual({ token: null });
+  await page.locator("#panel-close").click();
+  // Made by hand before there was a sign-in: it is not known to ask for less, and nothing is added to it.
+  await edit("All of it");
+  await expect(part.getByText("It sees every file that your account does.")).toBeVisible();
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => told.saved.length).toBe(2);
+  expect(told.saved[1].options).toEqual({ drive_id: "d2", drive_type: "business" });
+  await page.locator("#panel-close").click();
+  // The library of a SharePoint, by its ID.
+  await page.goto("/#/storages/new");
+  await page.getByRole("button", { name: /^Microsoft OneDrive/ }).click();
+  await page.getByText(/^Advanced options/).click();
+  await page.getByLabel("drive id", { exact: true }).fill("b!lib");
+  await part.getByRole("button", { name: "Sign in to Microsoft OneDrive" }).click();
+  await expect.poll(() => told.begun.length).toBe(2);
+  expect(told.begun[1].options).toMatchObject({ drive_id: "b!lib" });
+  expect(told.begun[1].options).not.toHaveProperty("access_scopes");
 });
 
 test("the state of a plan that shows once its page is scrolled stands beside the way back, and is not a line with it", async ({ page }) => {
@@ -5980,7 +6076,7 @@ test("the state of a plan that shows once its page is scrolled stands beside the
 test("what a cloud cannot do without is on the simple page", async ({ page }) => {
   await answerWith(page, "/api/v1/config", (config) => (config.settings.ui_mode = "basic"));
   await logIn(page);
-  for (const [name, fields] of [[/^Microsoft OneDrive/, ["token", "drive id", "drive type"]], [/^Google Cloud Storage/, ["service account credentials"]], [/^Zoho/, ["token"]]]) {
+  for (const [name, fields] of [[/^Google Cloud Storage/, ["service account credentials"]], [/^Zoho/, ["token"]]]) {
     await page.goto("/#/storages/new");
     await page.getByRole("button", { name }).first().click();
     for (const field of fields) await expect(page.getByLabel(field, { exact: true })).toBeVisible();
@@ -5997,12 +6093,13 @@ test("what is deleted on a new cloud storage is gone, and a bucket of Google's i
     return route.fulfill({ status: 400, json: { error: "invalid_config", problems: [] } });
   });
   await logIn(page);
-  for (const [name, choice, on] of [[/^Microsoft OneDrive/, /^hard delete/, true], [/^Google Cloud Storage/, /^bucket policy only/, true], [/^PikPak/, /^use trash/, false]]) {
+  // OneDrive is not saved before somebody signs in to it.
+  for (const [name, choice, on, saved] of [[/^Microsoft OneDrive/, /^hard delete/, true, false], [/^Mega/, /^hard delete/, true, true], [/^Google Cloud Storage/, /^bucket policy only/, true, true], [/^PikPak/, /^use trash/, false, false]]) {
     await page.goto("/#/storages/new");
     const panel = page.getByRole("dialog", { name: "New storage" });
     await panel.getByRole("button", { name }).first().click();
     await expect(panel.getByRole("switch", { name: choice })).toBeChecked({ checked: on });
-    if (on) await panel.getByRole("button", { name: "Save and test" }).click();
+    if (saved) await panel.getByRole("button", { name: "Save and test" }).click();
     await page.goto("/#/storages");
   }
   expect(sent).toEqual([{ hard_delete: "true" }, { bucket_policy_only: "true" }]);

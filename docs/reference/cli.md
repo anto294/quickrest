@@ -171,22 +171,27 @@ file. A storage that plans use cannot be deleted.
 
 ### Sign in to a cloud drive
 
-Google Drive, Dropbox, Box, pCloud and the [others of their kind](../guide/cloud-drives.md) want a person to approve in
-a browser. The browser may be on any computer:
+Google Drive, OneDrive, Dropbox, Box, pCloud and the [others of their kind](../guide/cloud-drives.md) want a person to
+approve in a browser. The browser may be on any computer:
 
 ```bash
 sudo quickrest add-storage Drive kind=drive --access client_secret.json
+sudo quickrest add-storage OneDrive kind=onedrive --sign-in
 sudo quickrest add-storage Dropbox kind=dropbox --sign-in
 ```
 
 The command prints the address of the service's page, and waits. Open it, sign in and approve: the browser ends on an
-address of `http://127.0.0.1:53682/` that does not open, as it should be. Copy it whole and paste it where the command asks
-for it; it does not show, for it holds a code that is worth your access for some minutes. Where the browser is on the machine of
-QuickRest there is nothing to paste.
+address that does not open, `http://127.0.0.1:53682/` or `http://localhost:53682/`, as it should be. Copy it whole and
+paste it where the command asks for it; it does not show, for it holds a code that is worth your access for some
+minutes. Where the browser is on the machine of QuickRest there is nothing to paste.
 
 `--access` is for Google Drive alone: the file of [an access of your own](../guide/cloud-drives.md#1-make-the-access), as
 Google gives it. A new storage sees the files that it makes, and nothing else of the Drive
 (`options.scope=drive` lets it see the whole). Delete the file once the storage works: it holds a secret.
+
+On OneDrive a new storage sees a folder of its own, and nothing else. To back up what is in your OneDrive, let it see
+the whole as you make it: `options.access_scopes='Files.ReadWrite offline_access'`. For the library of a SharePoint give
+its ID, `options.drive_id=...`.
 
 When a service takes the sign-in no more, `sudo quickrest change-storage Drive --sign-in` gives it back.
 

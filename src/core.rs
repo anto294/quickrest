@@ -857,7 +857,7 @@ mod tests {
         assert_eq!(status, 403);
         // Somebody is signing in to a storage: rclone listens for their browser, and stops with the core.
         let begun = parts.sign_ins.begin(&parts.rclone, "drive", &BTreeMap::new()).await;
-        let listens = begun.unwrap().back();
+        let listens = begun.unwrap().back.clone();
         let listens = listens.trim_start_matches("http://").trim_end_matches('/');
         assert!(std::net::TcpStream::connect(listens).is_ok());
         stop.cancel();

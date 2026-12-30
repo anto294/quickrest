@@ -6552,6 +6552,51 @@ async fn somebody_signs_in_to_a_storage() {
     assert_eq!(call(socket, "POST", begin, &viewer, &asked.to_string()).await.0, 403);
 }
 
+/// A storage on OneDrive is saved with the drive and the folder that were found as somebody signed in; and why they were
+/// not is told, and written in the log, without the token.
+#[tokio::test]
+async fn a_storage_on_onedrive_knows_its_place() {
+    use crate::onedrive::tests::{folder, made_up_graph};
+    use crate::signin::tests::back_with;
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = core.socket.as_path();
+    let begin = "/api/v1/storages/sign-in";
+    let denied = json!({"error": {"code": "accessDenied", "message": "Access denied"}});
+    // It is asked three times before it is a no.
+    let no = || (403, denied.clone());
+    let (graph, _) = made_up_graph(vec![no(), no(), no(), (200, folder("F!1", "D1", "business"))]).await;
+    let mut cloud = json!({"name": "Cloud", "kind": "rclone", "rclone_type": "onedrive",
+        "options": {"access_scopes": crate::onedrive::OWN_FOLDER, "tenant_url": graph}});
+    let sign_in = async |document: &Value| {
+        let one = parsed(&call(socket, "POST", begin, &[], &document.to_string()).await.2);
+        let (address, back) = (one["address"].as_str().unwrap(), one["back"].as_str().unwrap());
+        assert!(back.starts_with("http://localhost:"), "{one}");
+        let answer = json!({"address": back_with(address, back, "code=abc")}).to_string();
+        let path = format!("{begin}/{}", one["id"].as_str().unwrap());
+        (one["id"].clone(), call(socket, "POST", &path, &[], &answer).await.2)
+    };
+    let (_, told) = sign_in(&cloud).await;
+    let why = "127.0.0.1: HTTP 403 Access denied";
+    assert_eq!(
+        parsed(&told),
+        json!({"state": "failed", "code": "onedrive_no_folder", "params": {"text": why}})
+    );
+    let logged = |words: &str| core.parts.logs.since(0).iter().any(|line| line.text.contains(words));
+    assert!(logged(&format!("a sign-in failed: onedrive_no_folder {why}")) && !logged("at-abc"));
+
+    let (id, told) = sign_in(&cloud).await;
+    assert_eq!(parsed(&told), json!({"state": "done"}));
+    cloud["sign_in"] = id;
+    let saved = parsed(&call(socket, "POST", "/api/v1/storages", &[], &cloud.to_string()).await.2);
+    let place = json!({"access_scopes": crate::onedrive::OWN_FOLDER, "drive_id": "D1", "drive_type": "business",
+        "root_folder_id": "F!1", "tenant_url": graph});
+    assert_eq!(saved["storage"]["options"], place, "{saved}");
+    assert_eq!(saved["storage"]["secret_names"], json!(["token"]));
+    let conf = std::fs::read_to_string(&core.parts.store.rclone.conf).unwrap();
+    assert!(conf.contains("at-abc") && conf.contains("root_folder_id = F!1"), "{conf}");
+}
+
 /// A file or a folder of a snapshot is prepared on this machine, and then downloaded, whole or from where a
 /// download broke off, as many times as one likes; it goes when somebody says so, and in its time.
 #[tokio::test]

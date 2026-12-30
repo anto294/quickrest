@@ -200,21 +200,21 @@ PRESETS = {
 FOR_GOOD = {"hard_delete": "true", "use_trash": "false"}
 
 # The services that a person signs in to from the page (src/signin.rs): with the token, and what
-# rclone sets beside it, there is nothing else to ask. A client of one's own is seldom needed.
+# rclone sets beside it, there is nothing else to ask. Of OneDrive the core asks the service itself which drive
+# it is (src/onedrive.rs). A client of one's own is seldom needed.
 SIGN_IN = {
-    "box", "drive", "dropbox", "hidrive", "huaweidrive", "kdrive", "pcloud", "premiumizeme", "putio", "sharefile",
-    "yandex",
+    "box", "drive", "dropbox", "hidrive", "huaweidrive", "kdrive", "onedrive", "pcloud", "premiumizeme", "putio",
+    "sharefile", "yandex",
 }
 SIGN_IN_ADVANCED = {"client_id", "client_secret"}
 # Those whose token has to be taken with "rclone authorize" on a computer with a browser, since they
-# want to know something more after it (which drive, which region).
-AUTHORIZE = {"onedrive", "zoho"}
+# want to know something more after it (which region).
+AUTHORIZE = {"zoho"}
 
 # Options without which nothing connects, that rclone's own setup fills in: shown among the main
 # ones, or who keeps to the simple page would look for them in vain.
 NEEDED = {
     ("gcs", "service_account_credentials"),
-    ("onedrive", "token"), ("onedrive", "drive_id"), ("onedrive", "drive_type"),
     ("zoho", "token"),
 }
 
@@ -236,9 +236,25 @@ EXTRA_OPTIONS = {
 # Options the page shows among the advanced ones, since quickrest sets them itself, or restic does.
 SET_BY_QUICKREST = {("b2", "hard_delete"), ("jottacloud", "client_id"), ("jottacloud", "client_secret")}
 
+# Options that hardly anybody has to choose, shown among the advanced ones: the national cloud of a government or of
+# China, and the directory of a company, for a client of its own.
+SELDOM = {("onedrive", "region"), ("onedrive", "tenant")}
+
 # What is said of an option in the place of rclone's words, where they are not so here.
 OWN_HELP = {
     ("b2", "hard_delete"): "Without effect here: restic deletes for good on Backblaze B2, and on an append-only storage its locks are hidden.",
+    ("onedrive", "access_scopes"): "What the sign-in asks for. With the folder of its own a storage sees nothing else of the drive.",
+    ("onedrive", "drive_id"): "The ID of the drive. Empty, the sign-in finds that of who signs in; write it for the library of a SharePoint.",
+    ("onedrive", "drive_type"): "The type of the drive (personal | business | documentLibrary). The sign-in finds it.",
+    ("onedrive", "root_folder_id"): "ID of the folder that the storage begins from: the root of the drive when it is empty. The sign-in sets it, with a folder of its own.",
+}
+
+# The values that quickrest proposes for an option, before those of rclone: (value, what it means).
+OWN_EXAMPLES = {
+    ("onedrive", "access_scopes"): [
+        ("Files.ReadWrite.AppFolder offline_access", "Only a folder of its own, Apps/rclone in the drive"),
+        ("Files.ReadWrite offline_access", "Every file of the drive of who signs in"),
+    ],
 }
 
 # Defaults rclone takes from the machine that runs this script (the current user): left
@@ -303,7 +319,7 @@ def option_of(option, presets, kind):
     for key, flag in (("required", "Required"), ("advanced", "Advanced"), ("exclusive", "Exclusive")):
         if option.get(flag):
             found[key] = True
-    if option.get("Hide") or (kind, option["Name"]) in SET_BY_QUICKREST:
+    if option.get("Hide") or (kind, option["Name"]) in SET_BY_QUICKREST | SELDOM:
         found["advanced"] = True
     if option["Name"] in presets and (kind, option["Name"]) not in SET_BY_QUICKREST:
         found["preset"] = presets[option["Name"]]
@@ -318,7 +334,7 @@ def option_of(option, presets, kind):
         found["obscure"] = True
     if option.get("Provider"):
         found["provider"] = option["Provider"]
-    examples = [
+    examples = [{"value": value, "help": told} for value, told in OWN_EXAMPLES.get((kind, option["Name"]), [])] + [
         {"value": e["Value"], "help": first_paragraph(e.get("Help"))}
         for e in option.get("Examples") or []
         if isinstance(e.get("Value"), str)

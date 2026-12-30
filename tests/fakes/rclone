@@ -11,7 +11,8 @@ its address, leads from there to the page of the service (auth_url, or accounts.
 prints the token once the browser is back with a code. The code "bad" is refused, as is a client whose
 secret is "wrong", and the client "me" without one; the client "busy" finds the port taken, "silent" says nothing, "lost" names a page
 that is not one, and "plain" one that is not encrypted. The secret must not be in the command line, and a
-token that is there already must not be sent.
+token that is there already must not be sent. The services of BY_NAME send the browser back to "localhost", any other
+to 127.0.0.1, and Citrix ShareFile by a page of rclone's own, which sends it on here: as those of rclone do.
 
 FAKE_RCLONE_FAIL=1 makes lsjson fail; so does a remote that is missing, or whose name or host starts with "bad".
 A host starting with "noanswer", "refused" or "nohost" fails to connect as Go words it: no answer
@@ -38,6 +39,9 @@ import shutil
 import sys
 import time
 import urllib.parse
+
+# The services that know this machine by its name.
+BY_NAME = ("dropbox", "kdrive", "onedrive", "pcloud", "putio")
 
 
 def tops(address, path, share):
@@ -152,10 +156,12 @@ def authorize(args):
         def do_GET(self):
             """/auth leads to the service; any other brings back what it said."""
             asked = urllib.parse.urlsplit(self.path)
-            here = f"http://127.0.0.1:{self.server.server_port}/"
+            here = f"http://{'localhost' if kind in BY_NAME else '127.0.0.1'}:{self.server.server_port}/"
             if asked.path == "/auth":
                 page = given.get("auth_url", f"http{'' if client == 'plain' else 's'}://accounts.example.com/auth")
-                query = {"client_id": client, "scope": given.get("scope", ""), "redirect_uri": here, "state": state}
+                scope = given.get("access_scopes" if kind == "onedrive" else "scope", "")
+                told = "https://oauth.rclone.org/" if kind == "sharefile" else here
+                query = {"client_id": client, "scope": scope, "redirect_uri": told, "state": state}
                 self.send_response(307)
                 self.send_header("Location", "nowhere" if client == "lost" else f"{page}?{urllib.parse.urlencode(query)}")
             else:

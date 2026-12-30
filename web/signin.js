@@ -6,6 +6,9 @@
 // Google Drive wants to know which program asks, too. An access of one's own is made on one page
 // of Google's, whose file is chosen here; the one that rclone shares takes nothing to prepare, and
 // is being withdrawn.
+//
+// OneDrive has a folder for each program, and a new storage asks for that alone. Which drive it is, and
+// which folder, the core finds by itself (src/onedrive.rs).
 
 // Google's page that makes an access for the one account that opens it: no verification to pass,
 // and no end after a week, as one for others would have.
@@ -17,6 +20,9 @@ const GOOGLE_API_PAGE = "https://console.cloud.google.com/apis/library/drive.goo
 // So who begins with the shared access gets the second, and finds them again with one of their own.
 const DRIVE_OWN_FILES = "drive.file";
 const DRIVE_WHOLE = "drive";
+// What is asked of Microsoft: the folder that a program has of its own; every file of the drive.
+const ONEDRIVE_OWN_FOLDER = "Files.ReadWrite.AppFolder offline_access";
+const ONEDRIVE_WHOLE = "Files.ReadWrite offline_access";
 // How often to look whether a browser on that very machine ended the sign-in by itself.
 const SIGN_IN_LOOK_MS = 2000;
 
@@ -107,6 +113,31 @@ function driveAccess(storage, isNew, onchange) {
     before: () => (own ? steps.children.length : 0),
     // Whether it asks for what the token that is saved was given for.
     same: () => same() && scope() === (options.scope || DRIVE_WHOLE),
+    approve: "drive.approve",
+  };
+}
+
+// ---------------------------
+//   The folder in OneDrive
+// ---------------------------
+
+// What OneDrive is asked for, chosen as the storage is made: a folder of its own, or the whole. The two begin from
+// different places, and a storage that is there stays as it is: its backups would be out of sight. written gives an
+// option written by hand; onchange is told of each change.
+function oneDriveAccess(storage, isNew, onchange, written) {
+  const saved = (storage.options || {}).access_scopes || "";
+  const whole = toggle(t("onedrive.whole"), false, t("onedrive.whole_help"), onchange);
+  const now = el("p", { class: "muted small", text: t(/\bfiles\.readwrite\.appfolder\b/i.test(saved) ? "onedrive.own_now" : "onedrive.whole_now") });
+  // The drive of somebody else, or the library of a SharePoint, takes what rclone asks for by itself.
+  const asked = () => (written("drive_id") ? "" : whole.input.checked ? ONEDRIVE_WHOLE : ONEDRIVE_OWN_FOLDER);
+  return {
+    node: isNew ? whole : now,
+    options: () => ({ access_scopes: isNew ? asked() : saved }),
+    secrets: () => ({}),
+    missing: () => false,
+    before: () => 0,
+    same: () => true,
+    approve: "sign_in.approve",
   };
 }
 
@@ -115,8 +146,9 @@ function driveAccess(storage, isNew, onchange) {
 // ---------------------------
 
 // The part of a storage's form that signs in to its service. documentNow gives the storage as it
-// would be saved now. What it adds to that: value().
-function signInPart(kind, storage, isNew, documentNow) {
+// would be saved now, written one of its options as it is in its field. What it adds to that: options(),
+// secrets(), signIn().
+function signInPart(kind, storage, isNew, documentNow, written) {
   const box = el("div", { class: "stack", "aria-live": "polite" });
   const error = el("p", { class: "error", role: "alert" });
   const saved = (storage.secret_set || []).includes("token");
@@ -131,11 +163,12 @@ function signInPart(kind, storage, isNew, documentNow) {
     error.textContent = "";
     drawStart();
   };
-  const access = kind.type !== "drive" ? null : driveAccess(storage, isNew, () => {
+  const accessOf = { drive: driveAccess, onedrive: oneDriveAccess }[kind.type];
+  const access = accessOf ? accessOf(storage, isNew, () => {
     // The token that is saved is for the access that it was given to.
     signedIn = saved && access.same();
     again();
-  });
+  }, written) : null;
 
   // The outcome of a sign-in, as the core tells it: true when it is over.
   const settle = (outcome) => {
@@ -184,8 +217,10 @@ function signInPart(kind, storage, isNew, documentNow) {
     }, "", "check");
     clear(box).append(
       el("ol", { class: "steps", start: (access ? access.before() : 0) + 1 },
-        el("li", {}, el("span", { text: t(access ? "drive.approve" : "sign_in.approve", { name: kind.name }) }),
-          el("div", { class: "actions" }, outsideLink(mine.address, t("sign_in.open", { name: kind.name }), "button small"))),
+        el("li", {}, el("span", { text: t(access ? access.approve : "sign_in.approve", { name: kind.name }) }),
+          el("div", { class: "actions" }, outsideLink(mine.address, t("sign_in.open", { name: kind.name }), "button small")),
+          // With no access of one's own the service names rclone's, which is not what one is looking for.
+          documentNow().options.client_id ? "" : el("p", { class: "muted small", text: t("sign_in.as_rclone") })),
         el("li", {}, el("span", { text: t("sign_in.bring_back", { back: mine.back }) }),
           field(t("sign_in.address"), address, "", true),
           el("div", { class: "actions" }, finish, button(t("action.cancel"), again, "secondary")))));

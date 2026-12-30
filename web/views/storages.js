@@ -185,9 +185,9 @@ function storageForm(kind, existing, onsaved) {
         optionsBox.append(el("p", { class: "muted", text: t("storage.pick_provider") }));
         return;
       }
-      // An SFTP server's keys have a part of their own (hostKeyPart), not a line of text, and so has the
-      // access of Google Drive (signInPart).
-      const apart = { sftp: ["host_keys"], drive: ["client_id", "client_secret", "scope"] }[backend.type] || [];
+      // An SFTP server's keys have a part of their own (hostKeyPart), not a line of text, and so has what
+      // Google Drive and OneDrive are asked for (signInPart).
+      const apart = { sftp: ["host_keys"], drive: ["client_id", "client_secret", "scope"], onedrive: ["access_scopes"] }[backend.type] || [];
       const all = optionsFor(backend, provider).filter((o) => !apart.includes(o.name));
       // A login token (Jottacloud) signs in from the page; what has to know more than the token needs rclone authorize.
       if (all.some((o) => o.name === "login_token")) optionsBox.append(banner("info", t("storage.login_token_help")));
@@ -215,7 +215,10 @@ function storageForm(kind, existing, onsaved) {
           const wanted = filter.value.toLowerCase();
           for (const node of list.children) node.hidden = wanted && !node.textContent.toLowerCase().includes(wanted);
         });
-        const usedAdvanced = advanced.some((o) => (storage.options || {})[o.name] !== undefined || (storage.secret_set || []).includes(o.name));
+        // What a sign-in sets is nobody's choice: it is no reason to show them.
+        const bySignIn = backend.sign_in ? ["token", ...({ onedrive: ["drive_id", "drive_type", "root_folder_id"], pcloud: ["hostname"] }[backend.type] || [])] : [];
+        const chosen = advanced.filter((o) => !bySignIn.includes(o.name));
+        const usedAdvanced = chosen.some((o) => (storage.options || {})[o.name] !== undefined || (storage.secret_set || []).includes(o.name));
         details.open = usedAdvanced;
         // Basic mode leaves the advanced options at their defaults, unless some are set.
         if (shownOption(!usedAdvanced)) optionsBox.append(details);
@@ -230,7 +233,7 @@ function storageForm(kind, existing, onsaved) {
       root.append(named("options.provider", field(t("storage.provider"), providerSelect)));
     }
     if (backend.sign_in) {
-      signs = signInPart(backend, storage, !existing, () => documentNow());
+      signs = signInPart(backend, storage, !existing, () => documentNow(), (name) => (controls[name] ? controls[name].value_() : ""));
       root.append(signs.node);
     }
     root.append(optionsBox);
