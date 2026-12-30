@@ -94,6 +94,8 @@ pub struct SignIn {
     kind: String,
     /// What it was begun with, of GIVEN.
     given: BTreeMap<String, String>,
+    /// Where the browser comes back to, as the service was told.
+    pub back: String,
     /// Where rclone listens.
     port: Url,
     /// What tells this one from any other in the address that the browser comes back to.
@@ -112,11 +114,6 @@ impl Drop for SignIn {
 }
 
 impl SignIn {
-    /// Where the browser comes back to, for the page to say it.
-    pub fn back(&self) -> String {
-        self.port.origin().ascii_serialization() + "/"
-    }
-
     /// How it goes now.
     pub fn now(&self) -> Outcome {
         self.outcome.borrow().clone()
@@ -212,8 +209,14 @@ impl SignIns {
         let Some(page) = page.filter(|page| page.scheme() == "https" || of_this_machine(page)) else {
             return Err(RcloneError::new("rclone named no page to sign in", "sign_in_failed"));
         };
-        let state = page.query_pairs().find(|(name, _)| name == "state");
-        let state = state.map(|(_, value)| value.into_owned()).unwrap_or_default();
+        let told = |wanted: &str| {
+            let mut pairs = page.query_pairs();
+            pairs.find(|(name, _)| name == wanted).map(|(_, value)| value.into_owned())
+        };
+        let state = told("state").unwrap_or_default();
+        // The same port has two names, and each service knows it by one of them.
+        let back = told("redirect_uri").filter(|back| Url::parse(back).is_ok_and(|back| of_this_machine(&back)));
+        let back = back.unwrap_or_else(|| link.origin().ascii_serialization() + "/");
         let (tell, outcome) = watch::channel(Outcome::Waiting);
         let over = CancellationToken::new();
         let sign_in = Arc::new(SignIn {
@@ -221,6 +224,7 @@ impl SignIns {
             address: page.to_string(),
             kind: kind.to_string(),
             given: given(options),
+            back,
             port: link,
             state,
             outcome,
@@ -472,7 +476,7 @@ pub(crate) mod tests {
         let asked: BTreeMap<String, String> = page.query_pairs().into_owned().collect();
         assert_eq!(page.host_str(), Some("accounts.example.com"));
         assert_eq!((asked["client_id"].as_str(), asked["scope"].as_str()), ("me", "drive.file"));
-        assert_eq!(asked["redirect_uri"], one.back());
+        assert_eq!(asked["redirect_uri"], one.back);
         assert_eq!(one.now().shown(), json!({"state": "waiting"}));
         assert_eq!(one.options("drive", &mine), Err("sign_in_waiting"));
         // What is no answer of the service, or is that of another sign-in: it goes on.
@@ -487,7 +491,7 @@ pub(crate) mod tests {
             assert_eq!(one.answer(pasted).await, Err(code), "{pasted}");
         }
         // A browser may leave its http:// out of what is copied.
-        let pasted = back_with(&one.address, &one.back(), "code=4%2Fabc");
+        let pasted = back_with(&one.address, &one.back, "code=4%2Fabc");
         let done = one.answer(&format!("  {}\n", &pasted["http://".len()..])).await.unwrap();
         let Outcome::Done(found) = &done else { panic!("{done:?}") };
         assert_eq!(found.len(), 1);
@@ -533,7 +537,9 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (rclone, all) = (fake_rclone(dir.path()), SignIns::default());
         let one = all.begin(&rclone, "pcloud", &BTreeMap::new()).await.unwrap();
-        let there = Url::parse(&back_with(&one.address, &one.back(), "code=1")).unwrap();
+        // What is told is what the browser shows: some services know this machine by its name.
+        assert!(one.back.starts_with("http://localhost:"), "{}", one.back);
+        let there = Url::parse(&back_with(&one.address, &one.back, "code=1")).unwrap();
         local(&there).await.unwrap();
         let mut outcome = one.outcome.clone();
         let ended = outcome.wait_for(|now| *now != Outcome::Waiting);
@@ -545,6 +551,10 @@ pub(crate) mod tests {
         let Outcome::Done(found) = ended else { panic!("{ended:?}") };
         assert_eq!(found["hostname"], "eapi.pcloud.com");
         assert!(found[TOKEN].contains("rt-shared"));
+        // One is sent on from a page elsewhere: it is here that it ends.
+        let one = all.begin(&rclone, "sharefile", &BTreeMap::new()).await.unwrap();
+        assert!(one.address.contains("oauth.rclone.org"), "{}", one.address);
+        assert!(one.back.starts_with("http://127.0.0.1:"), "{}", one.back);
     }
 
     /// Each way in which it does not go well has a code of its own.
@@ -563,7 +573,7 @@ pub(crate) mod tests {
             ),
         ] {
             let one = all.begin(&rclone, "drive", &given).await.unwrap();
-            let ended = one.answer(&back_with(&one.address, &one.back(), said)).await.unwrap();
+            let ended = one.answer(&back_with(&one.address, &one.back, said)).await.unwrap();
             let Outcome::Failed(found, text) = &ended else {
                 panic!("{ended:?}")
             };
@@ -648,11 +658,8 @@ pub(crate) mod tests {
         let one = all.begin(&rclone, "drive", &mine(&place)).await.unwrap();
         assert!(one.address.starts_with(&format!("{place}/auth?")), "{}", one.address);
         assert!(one.address.contains("client_id=me") && one.address.contains("drive.file"));
-        assert_eq!(one.back(), "http://127.0.0.1:53682/");
-        let done = one
-            .answer(&back_with(&one.address, &one.back(), "code=4%2Fabc"))
-            .await
-            .unwrap();
+        assert_eq!(one.back, "http://127.0.0.1:53682/");
+        let done = one.answer(&back_with(&one.address, &one.back, "code=4%2Fabc")).await.unwrap();
         let Outcome::Done(found) = &done else { panic!("{done:?}") };
         let kept: Value = serde_json::from_str(&found[TOKEN]).unwrap();
         assert_eq!(
@@ -668,7 +675,7 @@ pub(crate) mod tests {
 
         let one = all.begin(&rclone, "drive", &mine(&place)).await.unwrap();
         let said = one
-            .answer(&back_with(&one.address, &one.back(), "error=access_denied"))
+            .answer(&back_with(&one.address, &one.back, "error=access_denied"))
             .await
             .unwrap();
         assert!(matches!(said, Outcome::Failed("sign_in_refused", _)), "{said:?}");
@@ -677,12 +684,13 @@ pub(crate) mod tests {
         // Another one on this machine, of another program: the port is taken.
         let busy = SignIns::default().begin(&rclone, "dropbox", &BTreeMap::new()).await;
         assert_eq!(busy.err().map(|err| err.code), Some("sign_in_busy"));
-        let said = one.answer(&back_with(&one.address, &one.back(), "code=1")).await.unwrap();
+        let said = one.answer(&back_with(&one.address, &one.back, "code=1")).await.unwrap();
         assert!(
             matches!(&said, Outcome::Failed("sign_in_client", text) if text.contains("Not that one.")),
             "{said:?}"
         );
         // Each service that the page offers it for names a page of its own.
+        let mut named = Vec::new();
         for kind in crate::providers::kinds() {
             if crate::providers::find(kind).is_some_and(|provider| provider.sign_in) {
                 let one = all.begin(&rclone, kind, &BTreeMap::new()).await;
@@ -692,8 +700,19 @@ pub(crate) mod tests {
                     "{kind}: {}",
                     one.address
                 );
+                // Each knows this machine by one of its two names, and the browser shows that one.
+                let page = Url::parse(&one.address).unwrap();
+                let told = page.query_pairs().find(|(name, _)| name == "redirect_uri").unwrap().1;
+                let by_name = told == "http://localhost:53682/";
+                assert_eq!(one.back.contains("localhost"), by_name, "{kind}: {told}");
+                assert!(by_name || one.back == "http://127.0.0.1:53682/", "{kind}: {}", one.back);
+                // One goes by a page of rclone's own, that sends it on to this machine.
+                assert!(told == one.back || told == "https://oauth.rclone.org/", "{kind}: {told}");
+                by_name.then(|| named.push(kind));
             }
         }
+        println!("by name: {named:?}");
+        assert!(["dropbox", "pcloud"].iter().all(|kind| named.contains(kind)) && !named.contains(&"drive"));
         // The core stops: the port is free again, for any other program.
         let (port, state) = where_it_listens(&all);
         assert!(it_answers(&port, &state).await);

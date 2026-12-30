@@ -180,9 +180,9 @@ sudo quickrest add-storage Dropbox kind=dropbox --sign-in
 ```
 
 The command prints the address of the service's page, and waits. Open it, sign in and approve: the browser ends on an
-address of `http://127.0.0.1:53682/` that does not open, as it should be. Copy it whole and paste it where the command asks
-for it; it does not show, for it holds a code that is worth your access for some minutes. Where the browser is on the machine of
-QuickRest there is nothing to paste.
+address that does not open, `http://127.0.0.1:53682/` or `http://localhost:53682/`, as it should be. Copy it whole and
+paste it where the command asks for it; it does not show, for it holds a code that is worth your access for some
+minutes. Where the browser is on the machine of QuickRest there is nothing to paste.
 
 `--access` is for Google Drive alone: the file of [an access of your own](../guide/cloud-drives.md#1-make-the-access), as
 Google gives it. A new storage sees the files that it makes, and nothing else of the Drive
