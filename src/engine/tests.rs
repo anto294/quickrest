@@ -809,9 +809,21 @@ async fn a_disk_that_is_not_mounted_makes_no_empty_backup() {
     mount(&[]);
     let (status, code, told) = backup().await;
     assert_eq!((status.as_str(), code.as_str()), (WARNING, "part_unmounted"), "{told}");
-    // Left out by name, or no longer there: nobody is told.
-    change(json!([base]), json!({"excludes": [nas]})).await;
-    assert_eq!(backup().await.0, SUCCESS);
+    // Left out by its path or by its name: nobody is told; but of one that is taken back.
+    for (excludes, status) in [
+        (json!([format!("{}/*", base.display()), format!("!{nas}")]), WARNING),
+        (json!(["nas"]), SUCCESS),
+        (json!([nas]), SUCCESS),
+    ] {
+        fill("nas", 40);
+        mount(&[(&nas, "nfs4", share)]);
+        change(json!([base]), json!({"excludes": []})).await;
+        assert_eq!(backup().await.0, SUCCESS);
+        fill("nas", 0);
+        mount(&[]);
+        change(json!([base]), json!({"excludes": excludes})).await;
+        assert_eq!(backup().await.0, status, "{excludes}");
+    }
 
     // The first time, as fstab says; not of a disk that is mounted when needed, or may be away.
     change(json!([nas]), json!({"excludes": []})).await;

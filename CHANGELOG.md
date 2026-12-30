@@ -29,6 +29,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- **A plan with a `!` among what it leaves out could back up its own repository**, more of it each time: with `/srv/*` and `!/srv/repos` QuickRest took the repository for left out already, which it was not. Nor did it tell what else of that part it leaves out by itself.
 - The editor of a plan asked whether to discard changes that nobody had made, for a plan made with the API or a file, whose schedules were written another way (`@weekly`).
 - A plan that could not be saved said that some fields needed a fix, and none said what, when the count of its folders ended just after.
 - For Dropbox, pCloud, kDrive and put.io the page said that the address to bring back begins with `http://127.0.0.1:53682/`, while the browser shows `http://localhost:53682/`. It says the one that is there to be seen.

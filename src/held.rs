@@ -179,14 +179,20 @@ impl<'a> Places<'a> {
 // ---------------------------
 //   left_out
 // ---------------------------
-/// Whether the exclusions of a plan leave out a path, as far as they can be read.
+/// Whether the exclusions of a plan leave out a path, as far as they can be read. One that some "!" takes back may be
+/// in the backup all the same, as only restic can tell: it is not said to be left out.
 pub fn left_out(files: &Files) -> impl Fn(&str) -> bool + use<> {
-    let patterns = |list: &[String], any_case: bool| {
-        let patterns = list.iter().filter_map(|text| Pattern::parse(text, any_case));
-        patterns.collect::<Vec<_>>()
+    let patterns = |list: &[String], any_case: bool, back: bool| {
+        let of = list.iter().filter_map(|text| match text.strip_prefix('!') {
+            Some(taken) => back.then(|| Pattern::parse(taken, any_case)).flatten(),
+            None => (!back).then(|| Pattern::parse(text, any_case)).flatten(),
+        });
+        of.collect::<Vec<_>>()
     };
-    let excluded = [patterns(&files.excludes, false), patterns(&files.iexcludes, true)].concat();
-    move |path| excluded.iter().any(|pattern| pattern.matches(path))
+    let both = |back| [patterns(&files.excludes, false, back), patterns(&files.iexcludes, true, back)].concat();
+    let (excluded, back) = (both(false), both(true));
+    let any = |patterns: &[Pattern], path: &str| patterns.iter().any(|pattern| pattern.matches(path));
+    move |path| any(&excluded, path) && !any(&back, path)
 }
 
 // ---------------------------
@@ -291,6 +297,12 @@ mod tests {
             (far.excludes, far.iexcludes) = (vec!["**/whole".into(), "!x".into()], vec!["HOME".into()]);
         });
         assert_eq!(told(&store.config(), &far, &real), []);
+        // One that "!" takes back is in the backup, as far as anybody here can tell.
+        store.edit_config(|config| {
+            let far = config.plans.iter_mut().find(|plan| plan.id == far).unwrap();
+            (far.excludes, far.iexcludes) = (vec!["disk/*".into(), "!disk/home".into()], Vec::new());
+        });
+        assert_eq!(told(&store.config(), &far, &real), [(other.into(), false)]);
         let new = Files {
             folders: vec![at("repos")],
             ..Files::default()

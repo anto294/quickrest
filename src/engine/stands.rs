@@ -25,9 +25,9 @@ use serde::{Deserialize, Serialize};
 use super::ahead::newest_first;
 use super::{Arc, EXIT_OK, Engine, Operation, Plan, SOURCE_QUICKREST, Target, Value, json};
 use crate::config::within;
-use crate::containers::left_out;
 use crate::disks::Watch;
 use crate::ground::Stand;
+use crate::held::left_out;
 use crate::history::History;
 use crate::paths::{folder_is_empty, real_folder};
 use crate::restoring::{Destination, Request};
@@ -293,11 +293,11 @@ fn on_device(stand: &Stand) -> bool {
 }
 
 /// Whether a backup of a plan gets to a folder: one of its own, or one inside them that it does not
-/// leave out by name, nor as another filesystem.
+/// leave out, nor as another filesystem.
 fn reached(plan: &Plan, folder: &str) -> bool {
     let own = plan.paths.iter().any(|path| path == folder);
     let inside = !plan.one_file_system && within(folder, &plan.paths);
-    (own || inside) && !left_out(plan, folder)
+    (own || inside) && !left_out(&plan.into())(folder)
 }
 
 /// What the folders of a plan stand on, and what is mounted in them; of the folders that hold
