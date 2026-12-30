@@ -147,12 +147,12 @@ their repositories' snapshots and operations, and nothing else.
 - `containers`: each `{"runtime", "name", "image", "state", "project", "database", "folders"}`.
   `database` is null, or `{"kind", "user", "password", "plans"}`: `password` is the name of the
   variable the container has it in, never the password, and `plans` those that make its dump. Of
-  `folders` each is `{"path", "filesystem", "volume", "inside", "holds", "problem", "plans"}`:
+  `folders` each is `{"path", "filesystem", "volume", "inside", "holds", "writes", "problem", "plans"}`:
   `path` is where it is with its links followed, since a backup follows none; `filesystem` is where
   the filesystem it is on begins, from which a plan with `one_file_system` gets to it; `volume` is
   null for a folder of the machine and `""` for a volume without a name; `inside` is where the
   container has it; `holds` is `data`, `database` (its files), `recipe` (`compose.yaml`, `.env`) or `machine`
-  (something it was lent: a socket, the time zone); `problem` is `""`, `outside` (of
+  (something it was lent: a socket, the time zone); `writes` whether the container may write there; `problem` is `""`, `outside` (of
   `BACKUP_ROOTS`), `missing`, `away` (a disk or a share that is mounted only while the container
   runs, and is not now) or `unseen` (not given to QuickRest's container); `plans` are those
   that back it up;
@@ -164,6 +164,14 @@ their repositories' snapshots and operations, and nothing else.
 A plan's `containers` (`["docker:cloud/*", "podman:wiki"]`) say whose folders its `paths` are. They
 back up nothing by themselves: each backup looks at them as it begins, and ends with a warning, its
 `error_code` `containers_uncovered`, when something of theirs is left out.
+
+With `containers_meanwhile` (`stop` or `pause`; `run` leaves them alone) those that may write to the files stand still
+[while these are read](../guide/plans.md#while-their-files-are-read), for `containers_minutes` at most. The summary of
+the backup, and that of a restore in place, has their names in `containers_stopped` or `containers_paused` and for how
+long in `containers_seconds`; `containers_next` is true in that of a first backup, made while they ran, which another
+one follows. Codes of a warning: `containers_down` (one does not run again), `containers_ran` (one could not be
+stopped), `containers_early` (their time was over). `containers_not_stopped` fails a restore in place before it writes
+anything. `containers_stop` of `GET /api/v1/config` is false where root allows none of it.
 
 ### Storages
 
@@ -217,6 +225,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `PUT /api/v1/plans/{plan}`, `DELETE` | A | change (P when it keeps fewer snapshots), delete it (its backups stay; what runs for it ends, but for a restore) |
 | `POST /api/v1/plans/dry-run` | A | count what a backup of a draft would take, folder by folder (one that is in another folder of the draft says so, `inside`, and is counted once in the total); `missing` are the folders that are not there, and `links` (`[{"path", "to"}]`) those that are links, of which a backup would have the link alone; `repositories` (`[{"path", "plan", "left_out"}]`) those of this machine that are among the folders: the draft's own is left out, with its `id`; `made_up` (paths) what is left out of [a whole machine](../guide/plans.md#the-whole-machine); with `apart: {"name": ["pattern", …]}` (up to 8 names) nothing more is left out, and each folder also says how much of it those patterns match: `apart: [{names, files, bytes}]`, a file that several names match being in the one line that has them all |
 | `POST /api/v1/plans/same-disk` | A | what the files of a draft have in common with each storage, and would take both away: `{"paths": ["/data/docs", …]}`, or `{"source": "<storage>"}` for those of a storage. The answer is `{"offsite", "storages": {"<storage>": {"same", "folders", "unknown"}}}`: `same` is `disk`, `disks` (a RAID, a pool), `server`, `storage` (the source itself), `none` or `unknown` (nobody can tell); `folders` are those of `paths` that make it so, `unknown` those of which nobody can tell; `offsite` says whether all the files are off this machine. Nothing is read of the folders. While another one is being told, or when a share does not answer in 5 seconds, `storages` is empty |
+| `GET /api/v1/plans/{plan}/written` | A | the plan to be made again elsewhere: `{"command", "yaml", "secrets"}`, the command of the terminal, a file of configuration as code with it alone, and the fields of its secrets (`password`, `db_password`, `healthcheck_url`), which are in neither |
 | `POST /api/v1/plans/{plan}/run` | O | back up now |
 | `POST /api/v1/plans/{plan}/forget` | O | apply the retention now; 409 `retention_waits` while the last backup [lacks something that older ones may have](../guide/plans.md#when-a-disk-is-not-mounted) |
 | `POST /api/v1/plans/{plan}/pause`, `POST …/resume` | A | pause it, let its schedule run again, whatever else is wrong with it: `{plan, changed, next}`, `next` when its schedule runs it (null for never) |
@@ -242,7 +251,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `GET /api/v1/repos/{repo}/diff?from=&to=` | R | compare two snapshots |
 | `GET /api/v1/repos/{repo}/download?snapshot=&path=&archive=&size=` | R | a file, or a folder as `zip` or `tar`; each one is in the audit log. `size`, of a file, is the one that `ls` has: the answer tells it (`Content-Length`), and a file that turns out shorter or longer ends as broken |
 | `GET /api/v1/archives` | R | the files that are ready, of every plan: `id`, `repo`, `snapshot`, `path`, `archive`, `name`, `size`, `made`, `ends`, `by` |
-| `POST /api/v1/repos/{repo}/archives` | R | prepare a file for download: `{"snapshot": …, "path": …, "archive": "zip"}` (`tar`, or none for a file); the operation (202), whose summary has the ID in `ready` once it is over |
+| `POST /api/v1/repos/{repo}/archives` | R | prepare a file for download: `{"snapshot": …, "path": …, "archive": "zip"}` (`tar`, or none for a file), and `"notify": true` for a notification once it is ready, whatever is notified of the rest; the operation (202), whose summary has the ID in `ready` once it is over |
 | `GET /api/v1/repos/{repo}/archives` | R | those of a repository |
 | `GET /api/v1/repos/{repo}/archives/{archive}` | R | the file, with its size; a part of it with `Range` (and `If-Range` with its `ETag`); each download is in the audit log |
 | `DELETE /api/v1/repos/{repo}/archives/{archive}` | R | delete it now; with the number of the operation, stop preparing it |
@@ -256,7 +265,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 |---|---|---|
 | `GET /api/v1/operations?plan=&repo=&kind=&status=&before=&limit=` | V | the history, newest first (limit 1 to 500, default 100); `before` is an operation's `id`: the next page is the one before the last `id` read. With `meta=1`: `{"operations", "total", "newer", "kinds"}`, where `total` is how many the filters let through, `newer` how many of them come before this page, `kinds` every kind the history holds |
 | `GET /api/v1/operations/{op}` | V | one operation, with its log and, while it runs, its `progress`: what is known of `phase`, `percent_done`, `bytes_done`, `total_bytes`, `bytes_per_second` (in the last seconds) and `seconds_remaining`; of a copy, a check and a prune `count` (`{"what", "done", "total"}`: restic counts packs, snapshots, files; `total` is `null` until it is known), where `percent_done` is the share of that count, `bytes_done` of `estimate_bytes` is what it makes in bytes (of a copy), and `step_seconds_remaining` takes the place of `seconds_remaining` when other counts come after it; `disk_out` (`{"storage", "until"}`), the storage whose disk was pulled out in the middle, and until when it waits for it |
-| `POST /api/v1/operations/{op}/cancel` | O | stop it |
+| `POST /api/v1/operations/{op}/cancel` | O, or R for a restore that they asked for | stop it. In `operations` of `GET /api/v1/status`, `yours` says of each whether it is one of these |
 | `POST /api/v1/operations/remove` | A | remove operations from the history |
 | `GET /api/v1/logs?since=` | V | the last 2,000 lines of the log since QuickRest started, oldest first: `[{"seq", "time", "source", "text"}]`; with `since`, the `seq` of the last line read, only those after it. The numbers go on from one start to the next |
 | `GET /api/v1/deletions` | V | deletions waiting |

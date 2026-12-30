@@ -40,6 +40,11 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --locked
+      - name: Stop and start real containers
+        # With the Docker of the runner, and an image made of the runner's own shell: nothing is downloaded.
+        run: |
+          tests/shell-image.sh docker quickrest-test
+          QUICKREST_TEST_DOCKER=/var/run/docker.sock QUICKREST_TEST_IMAGE=quickrest-test cargo test --locked real_daemon
 
   msrv:
     name: Oldest supported Rust

@@ -23,6 +23,14 @@ always shows the schedule in words and the **next 5 runs**.
 All the times of one day share the same minute (`0 2,14` is fine, 02:00 and 14:30 are not):
 use a cron expression otherwise, or two plans.
 
+### Beside the other plans
+
+When other plans have a schedule, the editor of a plan shows **when they begin**: a bar for each hour of the
+day by the server's clock, as high as many begin in it in the next week, with a line under the hours of this
+one. Under the bars are the names of those that begin within half an hour of it: backups, and prunes, checks and
+restore tests too. When more of them back up to the same storage than
+[it takes at once](storages.md#concurrency-and-limits), it says so: the others wait for their turn, and nothing is lost.
+
 ### Cron syntax
 
 Five fields, as in crontab(5): **minute hour day-of-month month day-of-week**.
@@ -68,9 +76,10 @@ first time only.
   and the node have room ([limits](storages.md#concurrency-and-limits)); otherwise it waits,
   queued, in order.
 - **Who waits for whom:** a backup, a copy and a restore use a repository together. A prune, a
-  check and a deletion have it alone: one that is due while others use it moves after them. Whoever
-  looks at a snapshot or restores never waits for one that has not begun; while one runs, a restore
-  says which it waits for. While a plan is restored, or somebody [downloads](restore.md#download-at-once-or-prepared-first)
+  check and a deletion have it alone: one that is due while others use it moves after them. A check may
+  last for hours and writes nothing: meanwhile you browse, search, download and restore as ever, and only
+  the backups of that repository wait for it. Whoever looks at a snapshot or restores never waits for one that
+  has not begun; while a prune or a deletion runs, a restore says which it waits for. While a plan is restored, or somebody [downloads](restore.md#download-at-once-or-prepared-first)
   from it, its backups go on, before a prune or a check that waits for the end of that; and none of its
   snapshots is removed: the retention is left to the next backup, a deletion whose delay is over to the
   hour after.

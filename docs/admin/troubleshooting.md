@@ -49,7 +49,7 @@ the service, not the page. When they do not answer either, the service is down.
 
 | Message | Meaning | Fix |
 |---|---|---|
-| `BACKUP_ROOTS` (or another root) is not set | nothing may be backed up (restored, stored locally) | set it in `/etc/quickrest/env` and restart |
+| `BACKUP_ROOTS` (or another root) is not set | nothing may be backed up (restored, stored locally) | [`sudo quickrest allow --restart FOLDER`](../reference/cli.md#allow-a-folder) |
 | *path* can be changed by others than root | QuickRest writes there as root, so that user could have it write anywhere | `chown root` and `chmod 755` the folder (and those above it) |
 | *path* cannot be written by the service | a restore over the files there fails: the disk is read-only, or it is `/etc`, `/usr` or `/boot`, which the packaged service keeps closed to itself | restore them [into a folder](../guide/restore.md#what-stays-closed) and move them by hand |
 | QuickRest does not run as root | it may not read everything it backs up | run the service as root (the packages do) |
@@ -136,9 +136,13 @@ Other common cases:
 | The history of the operations was damaged | `history.db` could not be read, as after a power cut or on a disk that is failing. QuickRest keeps it as `history.db.broken` and goes on with a new one: what is lost is the list of what ran, never a backup. Look at the health of that disk (`smartctl -a /dev/sda`), and at the plans once each has run |
 | Already queued or running | the same run is waiting or running: see Activity |
 | Waiting for a download from it to end | somebody downloads from that repository in the page, or left a download paused in the browser: a prune, a check or a deletion comes after it. The backups go on meanwhile, and a download that stands still for an hour ends by itself |
-| The repository is busy with an operation that needs it alone | a prune, a check or a console command is running on it: wait for its end, or stop it in Activity (a prune and a check are made again at their next time) |
+| The repository is busy with an operation that needs it alone | a prune, a deletion or a console command is running on it: wait for its end, or stop it in Activity (a prune is made again at its next time) |
 | The hook must be root's and not writable by others | `chown root:root` and `chmod 755` the hook and its folder ([rules](../guide/databases-snapshots-hooks.md#where-hooks-come-from)) |
 | This install cannot run a dump inside a Podman container | open Podman's socket: `sudo systemctl enable --now podman.socket` ([why](../guide/databases-snapshots-hooks.md#in-a-container)) |
+| A container that was stopped for its files does not run again | the log of the operation says which one, and what Docker answered: a port that something else took meanwhile, a network that is gone. QuickRest goes on trying, each minute at first and then each half an hour, for a day; `docker start NAME` once what was wrong is put right ends it |
+| Backed up, but some of its containers ran while their files were read | the log says why one [could not be stopped](../guide/plans.md#while-their-files-are-read): started with `--rm`, of a swarm, started by somebody in the middle, as a program that looks after them may do |
+| Backed up, but its containers went on before all of their files were read | the time that the plan gives them was over. The next backup has less to read; else give them more minutes (advanced mode), or read from a [filesystem snapshot](../guide/databases-snapshots-hooks.md#filesystem-snapshots-zfs-btrfs) |
+| Nothing was restored: a container that uses these files could not be stopped | stop it by hand (`docker stop NAME`), and restore again |
 | A plan's containers keep something that no plan backs up, or are gone | the plan's page and `quickrest containers` say what: back it up too, or leave it out by name ([how](../guide/plans.md#containers)) |
 | Backups from snapshots are not available | the service needs a drop-in ([how](../guide/databases-snapshots-hooks.md#allow-it)) |
 | The storage is append-only: nothing is deleted from here | intended: use **Maintenance with a login…** |

@@ -7,7 +7,7 @@ use crate::store::tests::{has_recovery_key, local_storage, plan_on, store_in};
 use std::os::unix::fs::PermissionsExt;
 
 /// An engine on a store in dir, with a global key, one local repository and one plan of data/.
-async fn setup(dir: &std::path::Path) -> (Arc<Engine>, String, String) {
+pub(super) async fn setup(dir: &std::path::Path) -> (Arc<Engine>, String, String) {
     let store = Arc::new(store_in(dir));
     store.set_global_key("global-key-123").await.unwrap();
     let disk = local_storage(&store, dir, "disk").await;
@@ -43,7 +43,7 @@ async fn setup(dir: &std::path::Path) -> (Arc<Engine>, String, String) {
 }
 
 /// Run an operation and wait for its end.
-async fn run(engine: &Arc<Engine>, kind: &str, repo: &str, plan: Option<&str>, params: Value) -> Arc<Operation> {
+pub(super) async fn run(engine: &Arc<Engine>, kind: &str, repo: &str, plan: Option<&str>, params: Value) -> Arc<Operation> {
     let op = engine.submit(kind, repo, plan, "manual", params).await.unwrap();
     op.finished().await;
     op
@@ -3449,7 +3449,7 @@ async fn a_backup_that_read_nothing_gives_way_to_a_restore() {
         let why = "Stopped: a restore of this plan waits, and it is made again after";
         assert!(op.with_log()["log"].to_string().contains(why), "{:?}", op.with_log());
         let again = engine
-            .status()
+            .status("")
             .into_iter()
             .find(|one| one["kind"] == BACKUP)
             .expect("made again");
@@ -3826,8 +3826,10 @@ async fn a_restore_goes_before_a_check_that_waits() {
         assert!(!told["log"].to_string().contains("Waiting for operation"), "{told}");
         assert_eq!((long.status().as_str(), check.status().as_str()), (RUNNING, QUEUED));
     }
-    std::fs::write(dir.path().join("check-waits"), "").unwrap();
-    assert!(engine.cancel(long.id).await);
+    // A prune that has it alone is waited for, whatever is asked.
+    std::fs::write(dir.path().join("prune-waits"), "").unwrap();
+    assert!(engine.cancel(check.id).await && engine.cancel(long.id).await);
+    let check = engine.submit(PRUNE, &repo, None, "schedule", Value::Null).await.unwrap();
     while check.status() != RUNNING {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -3844,7 +3846,7 @@ async fn a_restore_goes_before_a_check_that_waits() {
     std::fs::write(dir.path().join("repos/disk/docs/never-answers"), "").unwrap();
     assert!(engine.cancel(check.id).await);
     let named = format!(
-        "Waiting for operation {} (check) to end: it has the repository alone",
+        "Waiting for operation {} (prune) to end: it has the repository alone",
         check.id
     );
     for (op, phase) in waiting.iter().zip(["", "restore"]) {
@@ -3855,6 +3857,76 @@ async fn a_restore_goes_before_a_check_that_waits() {
         assert!(op.with_log()["log"].to_string().contains(&named), "{:?}", op.with_log());
         assert!(engine.cancel(op.id).await);
     }
+}
+
+/// A check reads for hours, and writes nothing: files are restored meanwhile, without a lock, which restic would
+/// not have. Whoever writes waits for it, also the backup that a restore asks for first; and a prune waits for
+/// the restore that began beside it.
+#[tokio::test]
+async fn files_are_restored_beside_a_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, [repo, _], back) = plan_with_a_copy(dir.path()).await;
+    let (restic, lines) = fake_restic(dir.path());
+    let logs = LogBuffer::new(1000, false);
+    let (store, tmp) = (Arc::clone(&engine.store), dir.path().join("tmp"));
+    let engine = Engine::new(store, Arc::new(restic), logs, "testhost", tmp, false);
+    let at = |name: &str| dir.path().join(name);
+    let restores = || -> Vec<bool> {
+        let lines = lines.lock().unwrap();
+        let of_it = lines.iter().filter(|line| line.contains(" restore "));
+        of_it.map(|line| line.contains(" restore --no-lock ")).collect()
+    };
+    let root = at("restore").to_string_lossy().into_owned();
+    let elsewhere = |name: &str| json!({"snapshot": back["snapshot"], "paths": back["paths"], "root": root, "name": name});
+    let ask = async |ask: Value| engine.submit(RESTORE, &repo, None, "manual", ask).await.unwrap();
+    std::fs::write(at("check-waits"), "").unwrap();
+    let check = engine.submit(CHECK, &repo, None, "schedule", Value::Null).await.unwrap();
+    while check.status() != RUNNING {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::write(at("data/docs/a.txt"), "changed").unwrap();
+    let mut in_place = back.clone();
+    in_place["backup_first"] = json!(false);
+    for one in [elsewhere("one"), in_place] {
+        let op = ask(one).await;
+        let (status, told) = soon(&op).await;
+        assert_eq!((status.as_str(), check.status().as_str()), (SUCCESS, RUNNING), "{told}");
+        assert!(!told["log"].to_string().contains("Waiting for"), "{told}");
+    }
+    assert_eq!(std::fs::read_to_string(at("data/docs/a.txt")).unwrap(), "hello");
+    assert!(
+        restores().len() >= 2 && restores().iter().all(|without| *without),
+        "{:?}",
+        restores()
+    );
+    // With a backup first it waits, for that one writes.
+    let after = ask(back.clone()).await;
+    while lock(&after.state).phase != "backup_first" {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!((after.status().as_str(), check.status().as_str()), (RUNNING, RUNNING));
+    // One that began beside the check goes on after it, and the prune that comes next waits for that.
+    std::fs::write(at("restore-waits"), "").unwrap();
+    let long = ask(elsewhere("long")).await;
+    while restores().len() < 3 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::remove_file(at("check-waits")).unwrap();
+    assert_eq!(soon(&check).await.0, SUCCESS);
+    let prune = engine.submit(PRUNE, &repo, None, "schedule", Value::Null).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!((prune.status().as_str(), long.status().as_str()), (QUEUED, RUNNING));
+    std::fs::remove_file(at("restore-waits")).unwrap();
+    for op in [&long, &after, &prune] {
+        let (status, told) = soon(op).await;
+        assert_eq!(status, SUCCESS, "{told}");
+    }
+    // Once it is over, with a lock again.
+    let from = restores().len();
+    let two = ask(elsewhere("two")).await;
+    assert_eq!(soon(&two).await.0, SUCCESS);
+    assert_eq!(restores()[from..], [false]);
 }
 
 /// The plan's own command, which may stop what uses the files, runs once the turn of the backup has come, and
@@ -4820,7 +4892,7 @@ async fn retries_and_cancels() {
         engine.submit(BACKUP, &repo, Some(&plan), "manual", Value::Null).await,
         Err(SubmitError::Duplicate(_))
     ));
-    assert_eq!(engine.status().len(), 1);
+    assert_eq!(engine.status("").len(), 1);
     assert_eq!(engine.active_count(), 1);
     assert!(engine.active(op.id).is_some());
     assert!(engine.cancel(op.id).await);
@@ -5733,7 +5805,7 @@ while [ -e {} ]; do sleep 0.05; done
     };
     let engine = restart(dir.path());
     engine.resume().await;
-    let ops = engine.status();
+    let ops = engine.status("");
     assert_eq!(ops.len(), 1);
     assert_eq!(ops[0]["trigger"], RESUME);
     let resumed = engine.active(ops[0]["id"].as_i64().unwrap()).unwrap();
@@ -5783,7 +5855,7 @@ while [ -e {} ]; do sleep 0.05; done
         restart(dir.path())
     };
     engine.resume().await;
-    let again = engine.status();
+    let again = engine.status("");
     let told = format!("#{} is not queued again: #{} does the same", two[1], again[0]["id"]);
     assert_eq!((again.len(), &again[0]["trigger"]), (1, &json!(RESUME)));
     assert!(engine.logs.since(0).iter().any(|line| line.text == told), "{told}");
@@ -5811,7 +5883,7 @@ while [ -e {} ]; do sleep 0.05; done
             restart(dir.path())
         };
         assert!(engine.resume().await.is_empty());
-        let again = engine.active(engine.status()[0]["id"].as_i64().unwrap()).unwrap();
+        let again = engine.active(engine.status("")[0]["id"].as_i64().unwrap()).unwrap();
         let (status, told) = soon(&again).await;
         let summary = &told["summary"];
         assert_eq!(
@@ -5878,7 +5950,7 @@ async fn a_file_being_prepared_is_prepared_again_after_a_stop() {
     let snapshot = made.row().summary.unwrap()["snapshot_id"].clone();
     let docs = dir.path().join("data/docs");
     std::fs::write(dir.path().join("dump-hangs"), "").unwrap();
-    let asked = json!({"snapshot": "latest", "path": docs, "archive": "tar", "by": "ann"});
+    let asked = json!({"snapshot": "latest", "path": docs, "archive": "tar", "by": "ann", NOTIFY: true});
     let op = engine.submit(ARCHIVE, &repo, None, "manual", asked.clone()).await.unwrap();
     while op.public()["progress"]["phase"] != "archive" {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -5895,7 +5967,9 @@ async fn a_file_being_prepared_is_prepared_again_after_a_stop() {
     engine.stop().await;
     let left = engine.history.get(op.id).unwrap().unwrap().row;
     assert_eq!(left.status, RUNNING);
-    let what = json!({"path": docs, "archive": "tar", "snapshot_id": snapshot, "by": "ann", STOPPED: true});
+    let what = json!({
+        "path": docs, "archive": "tar", "snapshot_id": snapshot, "by": "ann", NOTIFY: true, STOPPED: true,
+    });
     assert_eq!(left.summary, Some(what.clone()));
     std::fs::remove_file(dir.path().join("dump-hangs")).unwrap();
     let restart = |engine: Arc<Engine>| {
@@ -5909,7 +5983,7 @@ async fn a_file_being_prepared_is_prepared_again_after_a_stop() {
     };
     let mut engine = restart(engine);
     assert!(engine.resume().await.is_empty());
-    let under = engine.status();
+    let under = engine.status("");
     assert_eq!(
         (under.len(), &under[0]["kind"], &under[0]["trigger"]),
         (1, &json!(ARCHIVE), &json!(RESUME))
@@ -5921,6 +5995,8 @@ async fn a_file_being_prepared_is_prepared_again_after_a_stop() {
         (&told["summary"]["resumes"], &told["summary"]["resumed_from"]),
         (&json!(1), &json!(op.id))
     );
+    // Who asked to be told once it is ready is told all the same.
+    assert_eq!(told["summary"][NOTIFY], true);
     let one = &ready.of(&repo)[0];
     assert_eq!(
         (told["summary"]["ready"].as_str(), one.by.as_str()),
@@ -5951,7 +6027,7 @@ async fn a_file_being_prepared_is_prepared_again_after_a_stop() {
         // The one that was interrupted too many times is told to who waits for it.
         assert_eq!(left.len(), usize::from(resumes == MAX_RESUMES), "{resumes} {hours}");
         assert_eq!(engine.active_count(), usize::from(taken), "{resumes} {hours}");
-        for op in engine.status() {
+        for op in engine.status("") {
             let op = engine.active(op["id"].as_i64().unwrap()).unwrap();
             op.finished().await;
             // Counted on, or there would be no last time.

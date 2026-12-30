@@ -285,7 +285,7 @@ function templateChips(draft, onpick) {
   const box = el("div", { class: "chips", role: "group", "aria-label": t("template.title") });
   const said = el("p", { class: "muted small", role: "status" });
   const draw = () => {
-    clear(box).append(...PLAN_TEMPLATES.map((template) => {
+    clear(box).append(...planTemplates().map((template) => {
       const [key, iconName, values] = template;
       const allowed = foldersOf(template).some(allowedPath);
       const on = templateOn(draft, template);
@@ -347,7 +347,7 @@ function whatPart(draft, ctx) {
   };
   // The list of the containers, once it was opened.
   let containers = null;
-  const templates = ctx.fresh && !draft.like && PLAN_TEMPLATES.some((template) => foldersOf(template).some(allowedPath)) ? templateChips(draft, () => {
+  const templates = ctx.fresh && !draft.like && planTemplates().some((template) => foldersOf(template).some(allowedPath)) ? templateChips(draft, () => {
     synced();
     ctx.remake("when", "retention");
   }) : null;
@@ -375,7 +375,7 @@ function whatPart(draft, ctx) {
     : null;
   if (snapshotToggle && snapshotProblem && !draft.fs_snapshot) snapshotToggle.input.disabled = true;
   // The list labeled as a field, the button and the line of what is left out under it.
-  const roots = STATE.config.roots.backup.join(", ");
+  const roots = rootsHere().join(", ");
   const pathsHelp = () => nothingThere() || t(!roots ? "check.roots_unset" : mode === "containers" ? "containers.paths_help" : "plan.paths_help", { roots, name: "BACKUP_ROOTS" });
   const pathsField = named("paths", field(t("plan.paths"), sources, " ", true));
   const pathsNote = pathsField.querySelector("small.muted");
@@ -487,7 +487,7 @@ function whatPart(draft, ctx) {
     snapshotToggle);
   // The folders were counted: the presets say how much each is, and the fields what is wrong.
   node.counted = drawPresets;
-  node.refused = (answer) => showProblems(node, answer.ok ? {} : answer.data, null);
+  node.refused = (answer) => showProblems(node, answer.ok ? {} : answer.data, null, COUNTED);
   // What a link leads to in the place of the link, once.
   node.follow = (path, to) => {
     draft.paths = [...new Set(draft.paths.map((other) => (other.replace(/\/+$/, "") === path ? to : other)))];
@@ -678,8 +678,10 @@ function whenPart(draft) {
   // The recovery point objective: the most changes the plan may lose, watched and reported.
   const objectives = [...new Set([0, 1, 2, 4, 6, 8, 12, 24, 36, 48, 72, 168, draft.rpo_hours || 0])].sort((a, b) => a - b).map((n) => [n, rpoText(n)]);
   const rpo = select(objectives, draft.rpo_hours || 0, { onchange: (e) => (draft.rpo_hours = Number(e.target.value)) });
+  const others = othersHours(draft);
   return el("div", { class: "stack" },
-    named("schedule", el("div", {}, schedulePicker(draft.schedule, true, (cron) => (draft.schedule = cron)), el("small", { class: "field-error", role: "alert" }))),
+    named("schedule", el("div", {}, schedulePicker(draft.schedule, true, (cron) => (draft.schedule = cron), others.follow), el("small", { class: "field-error", role: "alert" }))),
+    others,
     // On by default and hardly ever turned off: basic mode shows them only once off.
     shownOption(draft.run_missed) && toggle(t("plan.run_missed"), draft.run_missed, t("plan.run_missed_help"), (e) => (draft.run_missed = e.target.checked)),
     shownOption(draft.resume) && toggle(t("plan.resume"), draft.resume, t("plan.resume_help"), (e) => (draft.resume = e.target.checked)),
@@ -805,7 +807,7 @@ function planParts() {
 // The part a problem's field belongs to; "" for the name, which stands over all of them.
 function partOf(fieldName) {
   const top = fieldName.split(".")[0];
-  const map = { name: "", paths: "what", containers: "what", source: "what", source_path: "what", source_keep: "what", excludes: "what", iexcludes: "what", exclude_larger_than: "what", exclude_caches: "what", one_file_system: "what", fs_snapshot: "what", database: "what", db_password: "what", storage: "where", path: "where", own_key: "where", password: "where", compression: "where", replicas: "where", copy_days: "where", schedule: "when", start_delay: "when", rpo_hours: "when", retention: "retention", prune_schedule: "checks", prune_budget: "checks", check_schedule: "checks", check_subset: "checks", verify_schedule: "checks" };
+  const map = { name: "", paths: "what", containers: "what", containers_meanwhile: "what", containers_minutes: "what", source: "what", source_path: "what", source_keep: "what", excludes: "what", iexcludes: "what", exclude_larger_than: "what", exclude_caches: "what", one_file_system: "what", fs_snapshot: "what", database: "what", db_password: "what", storage: "where", path: "where", own_key: "where", password: "where", compression: "where", replicas: "where", copy_days: "where", schedule: "when", start_delay: "when", rpo_hours: "when", retention: "retention", prune_schedule: "checks", prune_budget: "checks", check_schedule: "checks", check_subset: "checks", verify_schedule: "checks" };
   return map[top] ?? "advanced";
 }
 

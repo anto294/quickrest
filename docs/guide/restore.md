@@ -4,9 +4,9 @@ Browsing what the backups hold, finding a lost file, comparing two backups, down
 restoring, testing restores, pinning and deleting snapshots.
 
 Who may do what: everyone sees the list of snapshots; **restorers** (and admins) browse their
-files, download and restore (a restore over existing files asks for the password again);
-**operators** pin and keep snapshots; deleting and unpinning are for **admins**, with the
-password again.
+files, download and restore (a restore over existing files asks for the password again), and may
+stop a restore that they asked for; **operators** pin and keep snapshots, and stop any; deleting and
+unpinning are for **admins**, with the password again.
 
 ## The list of snapshots
 
@@ -58,7 +58,7 @@ A file goes at once. For a folder, or a file larger than 1 GiB, QuickRest asks h
 | | Good for | How it goes |
 |---|---|---|
 | **Download now** | what is small, or on a storage nearby | it begins at once and nothing is written on QuickRest's machine. It lasts as long as the storage takes to give it, with the browser open; of a folder there is no size to show. If the connection breaks, or it is left paused for an hour, it begins again |
-| **Prepare it** | what is large, or on a storage far away | QuickRest makes the file on its own machine, while you do something else, and tells you when it is ready. The download then has its size and the time left, and goes on from where it broke off |
+| **Prepare it** | what is large, or on a storage far away | QuickRest makes the file on its own machine, while you do something else, and tells you when it is ready: in the page, and with **Send a notification too** where the [notifications](monitoring.md#notifications) go. The download then has its size and the time left, and goes on from where it broke off |
 
 A **ZIP** opens everywhere. A **TAR** keeps owners and permissions, and is made sooner: 2.3 GB of small files
 took 18 seconds as a tar and 41 as a zip on a test machine, and the zip was less than half as large.
@@ -119,16 +119,15 @@ is a number (the UID, and the GID of the group): on another machine the same num
 else's, so make its users with the numbers they had, or change the owner afterwards.
 
 **The environment decides, not the page.** A restore over existing files is closed until root
-names the folders it may write in, in `/etc/quickrest/env` (or the container's environment),
-then restarts the service:
+allows it, folder by folder:
 
 ```bash
-# Folders where a restore may write over existing files. Unset: only new folders.
-RESTORE_INPLACE_ROOTS=/srv/documents:/home
+sudo quickrest allow --restart --in-place /srv/documents /home
 ```
 
-A choice that is closed is still shown, with the exact line to add. In a container the folders must be mounted
-without `:ro` too.
+It writes them in `RESTORE_INPLACE_ROOTS`, in `/etc/quickrest/env`, and starts QuickRest again
+([more](../reference/cli.md#allow-a-folder)). A choice that is closed is still shown, with the exact command. In a
+container the folders are written in its environment, as the page says, and must be mounted without `:ro` too.
 
 > [!IMPORTANT]
 > QuickRest writes a restore as root. Open `RESTORE_INPLACE_ROOTS` only on folders whose
@@ -228,8 +227,9 @@ it again.
 A restore begins at once, also while a backup or a copy that lasts for days goes on. It waits, and
 Activity says for which operation, only for:
 
-- a **prune** or a **check** that is running, which has the repository alone. To go on now, stop it in
-  Activity: nothing is lost, and it is made again at its next time;
+- a **prune** that is running, or a deletion of snapshots, which has the repository alone. To go on now, stop
+  it in Activity: nothing is lost, and it is made again at its next time. A **check** that is running is not
+  waited for, unless a backup is to be made first: that one is, and Activity says so;
 - with **Where they were**, a backup of the plan that is reading the same files, or that has not ended yet
   when a [command](databases-snapshots-hooks.md#hooks) comes after it, or another restore that is writing
   them.
@@ -315,7 +315,9 @@ other. The containers must not run meanwhile.
 1. **On a new machine**, install Docker, restore the folder of `compose.yaml` where it was, and make
    the containers without starting them: `docker compose create`. Their volumes are then there,
    empty.
-2. **Stop them**, if they run: `docker compose stop`.
+2. **Stop them**, if they run: `docker compose stop`. For a restore where the files were, a plan that
+   [has them stand still](plans.md#while-their-files-are-read) for its backups stops them by itself, those that
+   write there, and starts them again after.
 3. **Restore each folder where it was**: a volume is `/var/lib/docker/volumes/NAME/_data`. In place,
    where [`RESTORE_INPLACE_ROOTS`](#restore) allows it; else into a new folder, then copied with its
    owners: `sudo cp -a /srv/quickrest/restore/…/_data/. /var/lib/docker/volumes/NAME/_data/`.

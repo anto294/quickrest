@@ -37,6 +37,14 @@ function settingRow(label, help, control, name = "") {
   return row;
 }
 
+// A switch as the control of a row, alone on the right as every other: its name is the row's.
+function rowSwitch(name, checked) {
+  const node = toggle("", checked);
+  node.input.setAttribute("aria-label", name);
+  node.querySelector(".toggle-text").remove();
+  return node;
+}
+
 // A group of settings under a title with an icon.
 function settingGroup(iconName, title, ...rows) {
   return el("section", { class: "setting-group" }, el("h3", {}, icon(iconName), el("span", { text: title })), ...rows);
@@ -363,7 +371,7 @@ function showRecoveryKit() {
 function settingsBody(changes) {
   const s = STATE.config.settings;
   return {
-    instance_name: s.instance_name || "", max_concurrent: s.max_concurrent, notify_format: s.notify_format, notify_on: s.notify_on, notify_language: s.notify_language,
+    instance_name: s.instance_name || "", max_concurrent: s.max_concurrent, notify_format: s.notify_format, notify_on: s.notify_on, notify_language: s.notify_language, notify_details: s.notify_details,
     email_host: s.email_host || "", email_port: s.email_port || 465, email_security: s.email_security || "tls",
     email_user: s.email_user || "", email_from: s.email_from || "", email_to: s.email_to || [],
     state_copy_schedule: s.state_copy_schedule ?? "15 0 * * *", state_copies: s.state_copies ?? 14, ui_mode: s.ui_mode || "",
@@ -417,8 +425,7 @@ function notifySummary() {
   const s = STATE.config.settings;
   if (s.notify_on === "never") return t("settings.notify_on_never");
   const service = (NOTIFY_SERVICES.find(([f]) => f === s.notify_format) || [, s.notify_format])[1];
-  const ready = s.notify_format === "email" ? s.email_host && (s.email_to || []).length : s.notify_set;
-  if (!ready) return t("settings.notify_none");
+  if (!notifyReady()) return t("settings.notify_none");
   const where = s.notify_format === "email" ? (s.email_to || []).join(", ") : service;
   return `${where} · ${t(`settings.notify_on_${s.notify_on}`)}`;
 }
@@ -429,6 +436,7 @@ function notificationsPane(pane) {
   const s = STATE.config.settings;
   let format = s.notify_format;
   const on = select(["failure", "always", "never"].map((x) => [x, t(`settings.notify_on_${x}`)]), s.notify_on);
+  const details = rowSwitch(t("settings.notify_details"), s.notify_details);
   const summary = select(summaryChoices(s.summary_schedule ?? SUMMARY_DEFAULT), s.summary_schedule ?? SUMMARY_DEFAULT);
   let url = null;
   // Telegram: the bot's token and the chat, put together into the address at save.
@@ -442,14 +450,14 @@ function notificationsPane(pane) {
   const password = secretField(t("security.password"), s.email_password_set, { help: t("help.secret_keep") });
   const from = textInput(s.email_from || "", { type: "email", placeholder: "backup@example.com", spellcheck: "false" });
   const to = listInput(s.email_to || [], { placeholder: "me@example.com", rows: 2 });
-  const details = el("div", { class: "stack" });
+  const fields = el("div", { class: "stack" });
   const error = el("p", { class: "error", role: "alert" });
   const root = el("div", { class: "stack" });
   // The fields of the service chosen.
   const draw = () => {
-    clear(details);
+    clear(fields);
     if (format === "email") {
-      details.append(
+      fields.append(
         el("div", { class: "host-port" },
           named("email_host", field(t("settings.email_host"), host, t("settings.email_host_help"))),
           named("email_port", field(t("settings.email_port"), port))),
@@ -465,7 +473,7 @@ function notificationsPane(pane) {
         named("email_from", field(t("settings.email_from"), from)),
         named("email_to", field(t("settings.email_to"), to, t("settings.email_to_help"), true)));
     } else if (format === "telegram") {
-      details.append(named("notify_url", el("div", { class: "stack" },
+      fields.append(named("notify_url", el("div", { class: "stack" },
         el("div", { class: "grid-fields" },
           token,
           field(t("settings.telegram_chat"), chat, t("settings.telegram_chat_help"))))));
@@ -474,12 +482,12 @@ function notificationsPane(pane) {
       const typed = url ? url.input.value : "";
       url = secretField(t("settings.notify_url"), s.notify_set, { help: t(`settings.notify_url_help_${format}`), wide: true });
       url.input.value = typed;
-      details.append(named("notify_url", url));
+      fields.append(named("notify_url", url));
     }
   };
   draw();
   const save = async () => {
-    const changes = { notify_format: format, notify_on: on.value, summary_schedule: summary.value };
+    const changes = { notify_format: format, notify_on: on.value, notify_details: details.input.checked, summary_schedule: summary.value };
     if (format === "email") {
       Object.assign(changes, { email_host: host.value.trim(), email_port: Number(port.value) || 465, email_security: security, email_user: user.value.trim(), email_from: from.value.trim(), email_to: to.values() });
       changes.email_password = password.value_();
@@ -499,9 +507,10 @@ function notificationsPane(pane) {
         format = e.target.value;
         draw();
       } }))),
-      details)),
+      fields)),
     settingGroup("calendar", t("settings.notify_when"),
       settingRow(t("settings.notify_on"), "", on, "notify_on"),
+      settingRow(t("settings.notify_details"), t("settings.notify_details_help"), details, "notify_details"),
       settingRow(t("settings.summary_schedule"), t("settings.summary_schedule_help"), summary, "summary_schedule")),
     error,
     el("div", { class: "actions" },
@@ -1646,10 +1655,7 @@ function fourEyesDialog(on, redraw) {
 // The group of four-eyes approval in the safeguards' tab: what it does, whether it is on, and
 // whether a second admin exists to approve.
 function fourEyesGroup(data, redraw) {
-  const state = toggle("", data.enabled);
-  state.input.setAttribute("aria-label", t("four_eyes.toggle"));
-  // Its name is the row's: the switch alone on the right, as every other control.
-  state.querySelector(".toggle-text").remove();
+  const state = rowSwitch(t("four_eyes.toggle"), data.enabled);
   state.input.disabled = data.forced || (!data.enabled && data.admins < 2);
   state.input.addEventListener("change", () => {
     state.input.checked = data.enabled;
@@ -1690,7 +1696,7 @@ function settingsTabs() {
 // to its part and lights it up (settingsPage).
 const SETTINGS_INDEX = [
   ["general", ["settings.instance_name", "mode.title", "settings.max_concurrent", "archive.setting", "settings.updates", "settings.environment"]],
-  ["notifications", ["settings.notify_format", "settings.notify_url", "settings.email_host", "settings.notify_on", "settings.summary_schedule"]],
+  ["notifications", ["settings.notify_format", "settings.notify_url", "settings.email_host", "settings.notify_on", "settings.notify_details", "settings.summary_schedule"]],
   ["backup", ["selfbackup.copies_title", "selfbackup.export_title", "selfbackup.import_title", "bring_back.title", "declared.title"]],
   ["system", ["system.programs", "system.server", "system.space"]],
   ["security", ["security.credentials", "security.totp", "density.title"]],

@@ -1,7 +1,8 @@
 // @ts-check
 // The containers of the machine, from the page to the repository, with a stand-in for Docker
 // (docker.js): a project is chosen whole and backed up, the dump of its database gets a plan of its
-// own, and what a container keeps since is told by the next backup and by the page.
+// own, what a container keeps since is told by the next backup and by the page, and those that write
+// are stopped while their files are read.
 const fs = require("node:fs");
 const path = require("node:path");
 const { test, expect } = require("@playwright/test");
@@ -80,14 +81,28 @@ test("the containers of a project are backed up, and what they keep since is tol
   await expect(panel.getByRole("radio", { name: "Containers", exact: true })).toHaveAttribute("aria-checked", "true");
   await panel.getByRole("button", { name: "Back it up too" }).click();
   await expect(panel.getByLabel("What to back up")).toHaveValue(`${html}\n${config}\n${photos}`);
+  // From now on it is stopped while its files are read; the database is not, for its files are not backed up.
+  await panel.getByLabel("While their files are read").selectOption("stop");
+  await expect(panel.locator(".container-row", { hasText: "stopped while its files are read" }).locator("strong")).toHaveText(["shop-app-1"]);
   await panel.getByRole("button", { name: "Save", exact: true }).first().click();
   await expect(panel).toBeHidden();
   await expect(left).toHaveCount(0);
+  await expect(page.getByText("its containers stopped meanwhile")).toBeVisible();
+  // A folder that no backup had yet: the first backup is made while it runs, and one with it stopped follows.
+  const asked = () => (fs.existsSync(path.join(root, "docker.log")) ? fs.readFileSync(path.join(root, "docker.log"), "utf8") : "");
+  expect(asked()).toBe("");
+  await page.getByRole("button", { name: "Run it", exact: true }).click();
+  await expect.poll(asked, { timeout: 90_000 }).toBe("stop shop-app-1\nstart shop-app-1\n");
 
   // What the plans say, and what is in the repository of the dump.
   const { plans } = await (await page.request.get("/api/v1/config")).json();
   const shop = plans.find((plan) => plan.name === "Shop");
-  expect(shop).toMatchObject({ containers: ["docker:shop/*"], paths: [html, config, photos] });
+  expect(shop).toMatchObject({ containers: ["docker:shop/*"], paths: [html, config, photos], containers_meanwhile: "stop", containers_minutes: 60 });
+  await expect.poll(async () => {
+    const runs = await (await page.request.get(`/api/v1/operations?plan=${shop.id}&limit=2`)).json();
+    // One that is under way has no summary yet.
+    return runs.map(({ trigger, status, summary }) => [trigger, status, summary && (summary.containers_next || summary.containers_stopped)]);
+  }, { timeout: 90_000 }).toEqual([["auto", "success", ["shop-app-1"]], ["manual", "success", true]]);
   const dump = plans.find((plan) => plan.name === "Shop-db-1");
   expect(dump.database).toMatchObject({ kind: "postgresql", runtime: "docker", container: "shop-db-1", user: "shop", os_user: "" });
   const { snapshots } = await (await page.request.get(`/api/v1/repos/${dump.id}/snapshots?meta=1`)).json();

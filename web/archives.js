@@ -40,9 +40,12 @@ function downloadDialog(repo, snapshot, entry, over) {
     archive = chosen;
     draw();
   }), t("archive.format_help"));
+  // For who closes the page meanwhile; not where the notifications tell of every operation.
+  const notify = notifyReady() && STATE.config.settings.notify_on !== "always" ? toggle(t("archive.notify"), false, t("archive.notify_help")) : null;
   const prepare = button(t("archive.prepare"), async () => {
     error.textContent = "";
-    const answer = await api("POST", `/api/v1/repos/${repo}/archives`, { snapshot, path: entry.path, archive });
+    const asked = { snapshot, path: entry.path, archive, ...(notify && notify.input.checked ? { notify: true } : {}) };
+    const answer = await api("POST", `/api/v1/repos/${repo}/archives`, asked);
     if (!answer.ok) {
       error.textContent = errorText(answer.data);
       return;
@@ -51,11 +54,11 @@ function downloadDialog(repo, snapshot, entry, over) {
     toast(t("archive.preparing", { name }), "ok", [t("action.open"), () => showOperation(answer.data.id)]);
     await loadStatus();
   }, "", "storage");
-  const way = (title, help, control) => el("section", { class: "way" }, el("div", { class: "way-text" }, el("strong", { text: title }), el("small", { class: "muted", text: help })), control);
+  const way = (title, help, control, more = null) => el("section", { class: "way" }, el("div", { class: "way-text" }, el("strong", { text: title }), el("small", { class: "muted", text: help }), more), control);
   openDialog(t("archive.title", { name }), el("div", { class: "stack" },
     entry.size ? el("p", { class: "muted", text: bytes(entry.size) }) : null,
     kinds,
-    way(t("archive.prepare_title"), t("archive.prepare_help", { count: hours, n: number(hours) }), prepare),
+    way(t("archive.prepare_title"), t("archive.prepare_help", { count: hours, n: number(hours) }), prepare, notify),
     way(t("archive.now_title"), t(folder ? "archive.now_help" : "archive.now_help_file"), now),
     error,
     el("div", { class: "actions" }, button(t("action.cancel"), over, "secondary"))));

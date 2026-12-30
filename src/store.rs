@@ -395,6 +395,7 @@ impl Store {
             ca_cert: storage.map(|s| self.ca_file(s)).unwrap_or_default(),
             low_priority: false,
             asked: false,
+            unlocked: false,
             hides: storage.is_some_and(config::Storage::hides),
         }
     }
@@ -1157,6 +1158,11 @@ impl Store {
             if !problem.is_empty() {
                 problems.push(Problem::new("fs_snapshot", problem, Value::Null));
             }
+        }
+        // What root does not let a plan do.
+        let stops = |plan: &Plan| plan.containers_meanwhile != config::RUN;
+        if plan.as_ref().is_some_and(stops) && self.sockets().no_stop {
+            problems.push(Problem::new("containers_meanwhile", "containers_stop_off", Value::Null));
         }
         // A dump inside a Podman container needs what the service's sandbox may forbid: said
         // now, not at the first backup.

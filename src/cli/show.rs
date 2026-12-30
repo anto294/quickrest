@@ -35,6 +35,7 @@ const SUMMARY_HIDDEN: &[&str] = &[
     "cuts",
     "stopped",
     "ready",
+    "notify",
 ];
 /// The fields of a summary shown at the end of a command, in this order: `log` has all.
 const SUMMARY_SHORT: &[&str] = &[
@@ -46,6 +47,11 @@ const SUMMARY_SHORT: &[&str] = &[
     "data_added",
     "file_errors",
     "missing_paths",
+    "containers_stopped",
+    "containers_paused",
+    "containers_seconds",
+    "containers_next",
+    "containers_down",
     "replicas",
     "forgot",
     "delayed",
@@ -482,7 +488,11 @@ fn summary_pair(key: &str, value: &Value, names: &Names) -> (String, String) {
         .iter()
         .any(|part| key.contains(part));
     let shown = match (key, value) {
-        ("total_duration", Value::Number(_)) => duration(value.as_f64().unwrap_or_default()),
+        ("total_duration" | "containers_seconds", Value::Number(_)) => duration(value.as_f64().unwrap_or_default()),
+        ("containers_next", _) => text("containers.next", &[]),
+        ("containers_stopped" | "containers_paused", Value::Array(names)) => {
+            names.iter().map(|name| clean(&plain(name))).collect::<Vec<_>>().join(", ")
+        }
         (_, Value::Number(_)) if sized => size(value),
         (_, Value::Number(_)) => number(value),
         ("backup_start" | "backup_end", Value::String(_)) => when_text(value),
@@ -1776,9 +1786,9 @@ pub fn not_saved(data: &Value, names: &Names) -> String {
     for path in problems.iter().filter_map(|problem| problem["params"]["path"].as_str()) {
         let _ = write!(why, "\n  {}", clean(path));
     }
-    for (variable, roots, there) in [
-        ("BACKUP_ROOTS", "backup", any("path_outside_roots")),
-        ("REPO_ROOTS", "repo", why.contains("REPO_ROOTS")),
+    for (variable, roots, how, there) in [
+        ("BACKUP_ROOTS", "backup", "", any("path_outside_roots")),
+        ("REPO_ROOTS", "repo", " --storage", why.contains("REPO_ROOTS")),
     ] {
         if there {
             let open: Vec<String> = list(&names.config["roots"][roots]).iter().map(plain).collect();
@@ -1789,7 +1799,7 @@ pub fn not_saved(data: &Value, names: &Names) -> String {
             };
             let _ = write!(
                 why,
-                "\n{variable} is {open} (set in /etc/quickrest/env, or for the container)"
+                "\n{variable} is {open}. To let a folder in: quickrest allow{how} --restart FOLDER"
             );
         }
     }

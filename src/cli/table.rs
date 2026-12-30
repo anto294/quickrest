@@ -163,6 +163,42 @@ pub const IN_PLACE: Choice = Choice {
     value: "",
     does: "put the files back where they were (inside RESTORE_INPLACE_ROOTS)",
 };
+/// --restore of allow.
+pub const RESTORES: Choice = Choice {
+    name: "restore",
+    value: "",
+    does: "for restores to make new folders in it (RESTORE_ROOTS)",
+};
+/// --in-place of allow.
+pub const OVER: Choice = Choice {
+    name: "in-place",
+    value: "",
+    does: "for restores to write over the files that are there (RESTORE_INPLACE_ROOTS)",
+};
+/// --storage of allow.
+pub const STORAGES: Choice = Choice {
+    name: "storage",
+    value: "",
+    does: "for a storage of this machine to be in it (REPO_ROOTS)",
+};
+/// --command.
+pub const AS_COMMAND: Choice = Choice {
+    name: "command",
+    value: "",
+    does: "the command that makes it again, here or on another machine with the same storages",
+};
+/// --yaml.
+pub const AS_YAML: Choice = Choice {
+    name: "yaml",
+    value: "",
+    does: "a file of configuration as code with this plan alone",
+};
+/// --restart.
+pub const RESTART: Choice = Choice {
+    name: "restart",
+    value: "",
+    does: "start QuickRest again at once, for it to have the folder now; not in the middle of a restore",
+};
 /// --existing.
 pub const EXISTING: Choice = Choice {
     name: "existing",
@@ -258,6 +294,18 @@ pub const KEY: Choice = Choice {
     name: "key",
     value: "@FILE",
     does: "take the key of the repository from this file (default: ask it)",
+};
+/// --sign-in.
+pub const SIGN_IN: Choice = Choice {
+    name: "sign-in",
+    value: "",
+    does: "sign in to the service with a browser, on any computer (Google Drive, Dropbox, Box, pCloud...)",
+};
+/// --access.
+pub const ACCESS: Choice = Choice {
+    name: "access",
+    value: "FILE",
+    does: "sign in to Google Drive with an access of your own: the file that Google gives, with its ID and its secret",
 };
 /// --all of the fields.
 pub const EVERY: Choice = Choice {
@@ -362,6 +410,16 @@ pub const COMMANDS: &[Command] = &[
         choices: &[&JSON],
         does: "versions, time zone, the room left on the disks, and what is missing",
         more: "",
+    },
+    Command {
+        name: "health",
+        group: "",
+        takes: "",
+        words: (0, 0),
+        choices: &[],
+        does: "whether QuickRest answers, for a script or a container",
+        more: "The exit code is 0 when both of its parts do, the service and the one that has the page, and 1 when one of them\n\
+               does not, which is said. It says nothing of the backups: quickrest status does.",
     },
     Command {
         name: "backup",
@@ -590,9 +648,10 @@ pub const COMMANDS: &[Command] = &[
         group: "Plans and storages",
         takes: "PLAN",
         words: (1, 1),
-        choices: &[&EVERY, &JSON],
+        choices: &[&EVERY, &AS_COMMAND, &AS_YAML, &JSON],
         does: "a plan with its fields",
-        more: "Each line is a field as quickrest change-plan takes it.",
+        more: "Each line is a field as quickrest change-plan takes it. With --command, or --yaml, it is written to be made\n\
+               again; its secrets are not in it, and which it has is said.",
     },
     Command {
         name: "add-plan",
@@ -664,7 +723,7 @@ pub const COMMANDS: &[Command] = &[
         group: "",
         takes: "NAME FIELD=VALUE...",
         words: (2, WORDS_MAX),
-        choices: &[&JSON],
+        choices: &[&SIGN_IN, &ACCESS, &JSON],
         does: "make a storage, and test it",
         more: "A folder of this machine, a REST server, or one of rclone's kinds with its options:\n\
                \n\
@@ -674,6 +733,7 @@ pub const COMMANDS: &[Command] = &[
                \u{20} quickrest add-storage Cloud kind=b2 options.account=0012ab secrets.key=@/root/b2-key\n\
                \u{20} quickrest add-storage NAS kind=sftp options.host=nas.example.com options.user=backup \\\n\
                \u{20}     options.host_keys=@nas.keys secrets.pass=@/root/nas-password\n\
+               \u{20} quickrest add-storage Drive kind=drive --access client_secret.json\n\
                \n\
                A secret is never written here, where every user of the machine can read it: @FILE takes it from a\n\
                file, and @- from another program (systemd-ask-password | quickrest add-storage ...).",
@@ -681,12 +741,13 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "change-storage",
         group: "",
-        takes: "STORAGE FIELD=VALUE...",
-        words: (2, WORDS_MAX),
-        choices: &[&JSON],
+        takes: "STORAGE [FIELD=VALUE...]",
+        words: (1, WORDS_MAX),
+        choices: &[&SIGN_IN, &ACCESS, &JSON],
         does: "change fields of a storage, and nothing else of it",
         more: "quickrest storage STORAGE --all shows its fields. A secret is taken from a file (secrets.key=@FILE), and is\n\
-               removed by secrets.key= alone. One for another server is asked again: it is not sent there.",
+               removed by secrets.key= alone. One for another server is asked again: it is not sent there. With --sign-in\n\
+               alone it signs in again, where the service does not let it in any more.",
     },
     Command {
         name: "delete-storage",
@@ -696,6 +757,19 @@ pub const COMMANDS: &[Command] = &[
         choices: &[&YES, &JSON],
         does: "take a storage that no plan uses out of QuickRest; what is in it stays",
         more: "",
+    },
+    Command {
+        name: "allow",
+        group: "",
+        takes: "[FOLDER...]",
+        words: (0, 20),
+        choices: &[&RESTORES, &OVER, &STORAGES, &RESTART, &JSON],
+        does: "let QuickRest use one more folder of this machine; without one, those that it may use",
+        more: "Which folders it may read and write is root's to say, in /etc/quickrest/env, where the page cannot reach.\n\
+               This adds the folder to the right line of that file, and leaves the rest as it is: for plans to back it\n\
+               up, or for one of the options.\n\
+               \n\
+               \u{20} sudo quickrest allow --restart /mnt/photos",
     },
     Command {
         name: "folders",

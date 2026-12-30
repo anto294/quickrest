@@ -23,6 +23,8 @@ function newPlanDocument(on = "") {
     pack_size: 0,
     paths: [],
     containers: [],
+    containers_meanwhile: "run",
+    containers_minutes: 60,
     source: "",
     source_path: "",
     source_keep: true,
@@ -65,6 +67,20 @@ const PLAN_TEMPLATES = [
   ["docker", "storage", { paths: ["/var/lib/docker/volumes"], excludes: [], schedule: "0 3 * * *", retention: RETENTION_PRESETS[1][1] }],
 ];
 
+// The templates that make sense on this machine: not one of a folder that may be backed up and is not there, as the
+// volumes of Docker where there is no Docker.
+function planTemplates() {
+  const { absent } = STATE.config.roots;
+  return PLAN_TEMPLATES.filter((template) => foldersOf(template).some((path) => !absent.includes(path)) || !foldersOf(template).length);
+}
+
+// The folders that may be backed up and are there; all of them where none is.
+function rootsHere() {
+  const { backup, absent } = STATE.config.roots;
+  const here = backup.filter((root) => !absent.includes(root));
+  return here.length ? here : backup;
+}
+
 // Whether BACKUP_ROOTS lets a plan back up path: it is a root or inside one.
 function allowedPath(path) {
   return STATE.config.roots.backup.some((root) => path === root || path.startsWith(root.endsWith("/") ? root : `${root}/`));
@@ -85,6 +101,7 @@ const EXCLUDE_PRESETS = [
   ["trash", ["**/.local/share/Trash", "**/.Trash-*", "**/.Trashes", "**/$RECYCLE.BIN", "**/#recycle", "**/.recycle"]],
   ["temporary", ["**/*.tmp", "**/*.temp", "**/*.swp", "**/*~"]],
   ["desktop", ["**/.DS_Store", "**/Thumbs.db", "**/desktop.ini"]],
+  ["snapshots", ["**/.snapshots", "**/.zfs", "**/.snapshot", "**/#snapshot", "**/timeshift/snapshots", "**/timeshift-btrfs/snapshots"]],
 ];
 
 // A new plan's document for a repository that is already there (what the import page
@@ -581,8 +598,8 @@ function dumpPlan(plan, one) {
 
 // Its document: like a duplicate, of nothing that is about files. The name comes from the container.
 function dumpDocument(plan, one) {
-  const { paths, containers, excludes, iexcludes, exclude_larger_than, fs_snapshot, hooks } = newPlanDocument();
-  const its = { paths, containers, excludes, iexcludes, exclude_larger_than, fs_snapshot, hooks, database: databaseOf(one) };
+  const { paths, containers, containers_meanwhile, containers_minutes, excludes, iexcludes, exclude_larger_than, fs_snapshot, hooks } = newPlanDocument();
+  const its = { paths, containers, containers_meanwhile, containers_minutes, excludes, iexcludes, exclude_larger_than, fs_snapshot, hooks, database: databaseOf(one) };
   return Object.assign(duplicateDocument(plan, proposedName(its)), its);
 }
 

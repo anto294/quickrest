@@ -519,6 +519,27 @@ pub async fn plan_deleted(parts: &Arc<Parts>, id: &str) -> Result<(), StoreError
 }
 
 // ---------------------------
+//   get_written
+// ---------------------------
+/// A plan to be made again somewhere else: {command: the one of the terminal, yaml: its file of configuration as code,
+/// secrets: the fields of those it has, which are in neither}.
+pub(super) async fn get_written(State(app): State<App>, Path(id): Path<String>) -> Response {
+    let store = Arc::clone(&app.parts.store);
+    let written = blocking(move || {
+        let config = store.config();
+        let plan = config.plan(&id)?;
+        let (command, secrets) = crate::cli::plan_as_command(store.public(), &id)?;
+        let yaml = crate::declared::export_plan(&config, plan);
+        Some(json!({"command": command, "yaml": yaml, "secrets": secrets}))
+    });
+    match written.await {
+        Ok(Some(written)) => Json(written).into_response(),
+        Ok(None) => error(404, "not_found"),
+        Err(response) => response,
+    }
+}
+
+// ---------------------------
 //   plan_operation
 // ---------------------------
 /// Run a plan's backup now, its retention alone, or a command of the restic console

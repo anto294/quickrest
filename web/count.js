@@ -18,6 +18,8 @@ const COUNT_WAITS = 45;
 const COUNT_WATCH_MS = 500;
 // How many of the folders that the system makes up are named.
 const MADE_UP_NAMED = 5;
+// The fields that a count says what is wrong with.
+const COUNTED = ["paths", "excludes", "iexcludes", "exclude_larger_than"];
 
 // ---------------------------
 //   What is asked, what is left

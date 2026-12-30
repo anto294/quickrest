@@ -91,8 +91,8 @@ use self::metrics::get_metrics;
 #[cfg(test)]
 use self::metrics::labels;
 use self::plans::{
-    delete_plan, plan_operation, plan_write_command, post_plan_dry_run, post_plan_same_disk, post_use_copy, save_new_plan,
-    save_plan,
+    delete_plan, get_written, plan_operation, plan_write_command, post_plan_dry_run, post_plan_same_disk, post_use_copy,
+    save_new_plan, save_plan,
 };
 pub use self::plans::{plan_deleted, plan_saved};
 use self::snapshots::{
@@ -147,7 +147,7 @@ const FIND_BATCH: usize = 10;
 const FIND_TIME: Duration = Duration::from_secs(90);
 /// The longest value of a maintenance's login.
 const MAX_LOGIN_VALUE: usize = 1024;
-/// How long a read of the page waits for a repository held alone (a prune, a check, a
+/// How long a read of the page waits for a repository held alone (a prune, a deletion, a
 /// console command that writes) before answering repo_busy, well under CORE_TIMEOUT.
 const READ_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 /// How long the answer to a key change waits for its end, under CORE_TIMEOUT: past it the
@@ -575,12 +575,11 @@ fn as_command(headers: &mut HeaderMap) {
 /// Whether a command may make a request that its roles do not allow (an administrator's): make,
 /// change and delete plans and storages, let a copy take the place of a repository, pause a plan and
 /// let it run again, count what a backup would hold, run a command of restic's that only reads, look
-/// into a storage, at a repository there and at the containers of the machine, change the settings, send
-/// a test notification, list
-/// and make the copies of the state, note that the recovery kit was put away, look for an update,
-/// take operations out of the history, and check and apply the configuration as code. One by one,
-/// so that a command does what quickrest has a word for, and no more. What the page asks the
-/// password for is refused all the same: a command has none.
+/// into a storage, at a repository there and at the containers of the machine, tell a plan as the command that
+/// makes it, sign in to the service of a storage, change the settings, send a test notification, list and make the
+/// copies of the state, note that the recovery kit was put away, look for an update, take operations out of the
+/// history, and check and apply the configuration as code. One by one, so that a command does what quickrest has a
+/// word for, and no more. What the page asks the password for is refused all the same: a command has none.
 fn command_may(method: &Method, template: &str, path: &str) -> bool {
     let last = path.rsplit('/').next().unwrap_or_default();
     match (method.as_str(), template) {
@@ -590,6 +589,7 @@ fn command_may(method: &Method, template: &str, path: &str) -> bool {
             | DECLARED_CHECK_PATH
             | "/api/v1/plans"
             | "/api/v1/storages"
+            | "/api/v1/storages/sign-in"
             | "/api/v1/plans/dry-run"
             | "/api/v1/notify/test"
             | "/api/v1/state/copies"
@@ -599,7 +599,14 @@ fn command_may(method: &Method, template: &str, path: &str) -> bool {
             | "/api/v1/operations/remove"
             | "/api/v1/update/check",
         )
-        | ("GET", "/api/v1/state/copies" | "/api/v1/storages/{storage}/folders" | "/api/v1/containers")
+        | (
+            "GET",
+            "/api/v1/state/copies"
+            | "/api/v1/storages/{storage}/folders"
+            | "/api/v1/containers"
+            | "/api/v1/plans/{plan}/written",
+        )
+        | ("GET" | "POST" | "DELETE", "/api/v1/storages/sign-in/{id}")
         | ("PUT", "/api/v1/settings")
         | ("PUT" | "DELETE", "/api/v1/plans/{plan}" | "/api/v1/storages/{storage}") => true,
         ("POST", "/api/v1/plans/{plan}/{op}") => matches!(last, "pause" | "resume" | "command"),
@@ -610,9 +617,11 @@ fn command_may(method: &Method, template: &str, path: &str) -> bool {
 // ---------------------------
 //   Caller
 // ---------------------------
-/// Who sent a request, as the gateway says: the roles, and the plans of a token kept to some.
+/// Who sent a request, as the gateway says: the name, the roles, and the plans of a token kept to some.
 #[derive(Debug, Clone)]
 pub struct Caller {
+    /// The name (header_name).
+    pub user: String,
     /// The roles (roles.rs).
     pub roles: Vec<String>,
     /// The plans a token is kept to; None: every plan.
@@ -641,7 +650,8 @@ impl Caller {
                 .map(str::to_string)
                 .collect()
         });
-        Self { roles, plans }
+        let user = header_name(headers, HEADER_USER);
+        Self { user, roles, plans }
     }
 
     /// Whether the caller may see the repository's operations: always, unless it is a token
@@ -743,6 +753,7 @@ fn routes(parts: Arc<Parts>, peers: Option<Vec<u32>>, commands: bool) -> (Router
         .route("/api/v1/plans/dry-run", post(post_plan_dry_run))
         .route("/api/v1/plans/same-disk", post(post_plan_same_disk))
         .route("/api/v1/plans/{plan}", put(save_plan).delete(delete_plan))
+        .route("/api/v1/plans/{plan}/written", get(get_written))
         .route("/api/v1/plans/{plan}/{op}", post(plan_operation))
         .route("/api/v1/plans/{plan}/command/write", post(plan_write_command))
         .route("/api/v1/operations", get(get_operations))
@@ -821,7 +832,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 //   get_status
 // ---------------------------
 /// The operations under way, the last backup and next run of each plan, the problems found at the start.
-async fn get_status(State(app): State<App>) -> Response {
+async fn get_status(State(app): State<App>, Extension(caller): Extension<Caller>) -> Response {
     let parts = Arc::clone(&app.parts);
     let config = parts.store.config();
     let history = Arc::clone(&parts.history);
@@ -829,7 +840,7 @@ async fn get_status(State(app): State<App>) -> Response {
     // Before the history is read: a backup that ends meanwhile is still told as running, and the
     // next time as ended, with the plan's last backup. The other way round it could be told as
     // ended with the backup before: a page draws the plan at that end, and would go on showing it.
-    let operations = parts.engine.status();
+    let operations = parts.engine.status(&caller.user);
     // Everything that reads a file or the history waits off the event loop: a copy of the
     // history (VACUUM INTO) can hold the database for seconds.
     let (updates, store, host) = (Arc::clone(&parts.updates), Arc::clone(&parts.store), parts.host.clone());
@@ -949,6 +960,7 @@ async fn get_config(State(app): State<App>) -> Response {
         data["roots"] = json!({
             "backup": of_roots.backup, "restore": of_roots.restore, "inplace": of_roots.inplace, "repo": of_roots.repo,
             "inside": inside.collect::<std::collections::BTreeSet<_>>(), "usual": disks.usual(&of_roots.backup),
+            "absent": of_roots.backup.iter().filter(|root| !std::path::Path::new(root).is_dir()).collect::<Vec<_>>(),
         });
         // The repositories among the files of each plan: its own, which it leaves out, and others.
         let real = |path: &str| PathBuf::from(disks.real(path));
@@ -976,6 +988,8 @@ async fn get_config(State(app): State<App>) -> Response {
     .unwrap_or((false, ""));
     data["snapshots_possible"] = json!(possible);
     data["snapshots_problem"] = json!(problem);
+    // Whether a plan may have its containers stopped.
+    data["containers_stop"] = json!(!parts.store.sockets().no_stop);
     // What this install lacks to dump a database inside a Podman container, "" when nothing.
     data["podman_problem"] = json!(crate::dbdump::podman_problem(&parts.store.sockets(), false));
     // Where the local copies of storage folders go, and the room there, for the plan editor.
@@ -1387,18 +1401,19 @@ fn append_only(config: &crate::config::Config, repo: &str) -> bool {
 // ---------------------------
 //   read_repo
 // ---------------------------
-/// Share a repository before the operations that wait to have it alone, waiting at most READ_WAIT for
-/// one that has it; else repo_busy, rather than the gateway's timeout. target then has
+/// Share a repository, to read it, before the operations that wait to have it alone, and beside a check that has it;
+/// any other one is waited for, READ_WAIT at most: else repo_busy, rather than the gateway's timeout. target then has
 /// the key of now: the operation waited for may have changed it. And it is asked: a lock that
 /// another machine, or a run that did not end, left in the repository is told in seconds too.
 async fn read_repo(parts: &Parts, id: &str, target: &mut Target) -> Result<Shared, Response> {
-    let shared = tokio::time::timeout(READ_WAIT, parts.engine.turns(id).share_first())
+    let shared = tokio::time::timeout(READ_WAIT, parts.engine.turns(id).read_first())
         .await
         .map_err(|_| error(409, "repo_busy"))?;
     if let Some(key) = parts.store.key_now(id) {
         target.password = key;
     }
     target.asked = true;
+    target.unlocked = shared.is_beside();
     Ok(shared)
 }
 

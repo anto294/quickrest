@@ -164,8 +164,83 @@ function minuteInput(minute, onchange) {
   return el("div", { class: "time-input" }, list);
 }
 
-// A schedule picker for an expression; allowOff offers "off". The node's value() gives the expression.
-function schedulePicker(expression, allowOff = true, onchange = null) {
+// ---------------------------
+//   The other plans
+// ---------------------------
+
+// How near two runs begin that are said to do so together, in seconds.
+const NEAR_SECONDS = 1800;
+// For how many days from now the runs of the others are counted.
+const OTHERS_DAYS = 7;
+// The hours written under the bars.
+const HOURS_WRITTEN = [0, 6, 12, 18];
+
+// The hour of the server's clock at a time, in which the schedules are written.
+function serverHour(seconds) {
+  const { offset = "+00:00" } = (STATE.status && STATE.status.zone) || {};
+  const [, sign, hours, minutes] = /^([+-])(\d\d):(\d\d)$/.exec(offset) || ["", "+", "0", "0"];
+  const ahead = (Number(hours) * 3600 + Number(minutes) * 60) * (sign === "-" ? -1 : 1);
+  return Math.floor((((seconds + ahead) % 86400) + 86400) % 86400 / 3600);
+}
+
+// The names of what some runs of the calendar are of, each once, with what they are when it is no backup.
+function runNames(runs) {
+  return [...new Set(runs.map((run) => (run.kind === "backup" ? planName(run.plan) : t("calendar.kind_of", { kind: t(`kind.${run.kind}`), name: planName(run.plan) }))))];
+}
+
+// When the other plans begin, beside the schedule of a draft: a bar for each hour of the day, as high as many begin
+// in it in the next week, and under them who begins together with this one. follow(runs) is told when that is to run.
+function othersHours(draft) {
+  const bars = el("div", { class: "hours", role: "img" });
+  const said = el("p", { class: "small", role: "status" });
+  const node = el("div", { class: "field wide", hidden: true },
+    el("span", { text: t("schedule.others") }),
+    bars,
+    el("div", { class: "hours-axis", "aria-hidden": "true" }, HOURS_WRITTEN.map((hour) => el("span", { text: clock(hour, 0) }))),
+    said);
+  let asked = 0;
+  const draw = (own, others, week) => {
+    const hours = Array.from({ length: 24 }, (_, hour) => others.filter((run) => run.at < week && serverHour(run.at) === hour));
+    const counts = hours.map((runs) => runNames(runs).length);
+    const most = Math.max(1, ...counts);
+    const mine = new Set(own.map(serverHour));
+    clear(bars).append(...hours.map((runs, hour) => {
+      const names = runNames(runs);
+      const bar = el("i", { class: `hour${mine.has(hour) ? " own" : ""}`, title: [clock(hour, 0), ...names].join("\n") }, el("b"));
+      bar.firstChild.style.height = `${Math.round((names.length / most) * 100)}%`;
+      return bar;
+    }));
+    bars.setAttribute("aria-label", counts.map((count, hour) => (count ? `${clock(hour, 0)}: ${count}` : "")).filter(Boolean).join(", "));
+    const near = others.filter((run) => own.some((at) => Math.abs(at - run.at) < NEAR_SECONDS));
+    // Of those that back up to the same storage some wait, when they are more than it takes at once.
+    const storage = storageOf(draft.storage);
+    const same = new Set(near.filter((run) => run.kind === "backup" && storage && (planOf(run.plan) || {}).storage === storage.id).map((run) => run.plan));
+    const waits = storage && same.size + 1 > storage.max_concurrent;
+    said.textContent = !own.length ? "" : near.length
+      ? [t("schedule.others_near", { names: runNames(near).join(", ") }), waits ? t("schedule.others_wait", { name: storage.name, count: storage.max_concurrent, n: storage.max_concurrent }) : ""].filter(Boolean).join(" ")
+      : t("schedule.others_none");
+    said.classList.toggle("muted", !waits);
+    node.hidden = !others.length;
+  };
+  node.follow = async (runs) => {
+    asked += 1;
+    const mine = asked;
+    const from = Math.floor(Date.now() / 1000);
+    const week = from + OTHERS_DAYS * 86400;
+    const answer = await api("GET", `/api/v1/calendar?from=${from}&to=${Math.max(week, ...runs.map((at) => at + NEAR_SECONDS))}`);
+    if (mine === asked && answer.ok) draw(runs, answer.data.runs.filter((run) => run.plan !== draft.id), week);
+  };
+  return node;
+}
+
+// ---------------------------
+//   The picker itself
+// ---------------------------
+
+// A schedule picker for an expression; allowOff offers "off". The node's value() gives the expression. onchange is told
+// what somebody chooses: not the expression that there was, though it is written another way here ("@weekly"). onruns is
+// told the next runs, none when there is no schedule.
+function schedulePicker(expression, allowOff = true, onchange = null, onruns = null) {
   let state = parseSchedule(expression);
   if (state.mode === "off" && !allowOff) state = { mode: "daily", hours: [3], minute: 0 };
   const defaults = {
@@ -182,12 +257,18 @@ function schedulePicker(expression, allowOff = true, onchange = null) {
   const words = el("p", { class: "schedule-words" });
   const runs = el("ul", { class: "schedule-runs" });
   let timer = 0;
-  const changed = () => {
+  const show = () => {
     const cron = scheduleCron(state);
     words.textContent = describeSchedule(cron);
     clearTimeout(timer);
-    timer = setTimeout(() => nextRuns(cron, runs), 250);
-    if (onchange) onchange(cron);
+    timer = setTimeout(async () => {
+      const next = await nextRuns(cron, runs);
+      if (next && onruns) onruns(next);
+    }, 250);
+  };
+  const changed = () => {
+    show();
+    if (onchange) onchange(scheduleCron(state));
   };
   const draw = () => {
     clear(body);
@@ -319,7 +400,7 @@ function schedulePicker(expression, allowOff = true, onchange = null) {
   }));
   box.append(modes, body, el("div", { class: "schedule-preview" }, words, runs, zoneNote()));
   draw();
-  changed();
+  show();
   box.value = () => scheduleCron(state);
   return box;
 }
@@ -336,18 +417,19 @@ function zoneNote() {
   ].filter(Boolean).join(" ") });
 }
 
-// Fill list with the next runs of an expression, or its error. The answer for an expression
-// changed meanwhile is not shown.
+// Fill list with the next runs of an expression, or its error, and give them. The answer for an expression
+// changed meanwhile is not shown, and gives null.
 async function nextRuns(cron, list) {
   clear(list);
   list.dataset.cron = cron;
-  if (!cron) return;
+  if (!cron) return [];
   const answer = await api("GET", `/api/v1/cron?expr=${encodeURIComponent(cron)}`);
-  if (list.dataset.cron !== cron) return;
+  if (list.dataset.cron !== cron) return null;
   clear(list);
   if (!answer.ok) {
     list.append(el("li", { class: "error", text: t(`error.${answer.data.error}`, answer.data.params || {}) }));
-    return;
+    return [];
   }
   for (const run of answer.data.runs) list.append(el("li", { text: when(run) }));
+  return answer.data.runs;
 }

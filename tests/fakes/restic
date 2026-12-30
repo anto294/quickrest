@@ -458,6 +458,17 @@ def main():
     until = time.monotonic() + 120
     if waits.exists() and waits.read_text():
         print(waits.read_text(), file=sys.stderr, flush=True)
+    if command == "check" and waits.exists() and Path(url).is_dir():
+        # As restic, a check locks the repository for itself, and whoever asks for a lock meanwhile is refused.
+        locks = Path(url) / "locks"
+        locks.mkdir(exist_ok=True)
+        lock = locks / secrets.token_hex(32)
+        lock.write_text(json.dumps({"pid": os.getpid(), "hostname": "testhost", "exclusive": True}))
+        try:
+            while waits.exists() and time.monotonic() < until:
+                time.sleep(0.02)
+        finally:
+            lock.unlink()
     while waits.exists() and time.monotonic() < until:
         time.sleep(0.02)
     folder, data = load(url, password)
@@ -558,6 +569,10 @@ def main():
         slow = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "backup-slow"
         if slow.exists():
             time.sleep(float(slow.read_text()))
+        # With a file held-in there it stays here until that is gone, in the repository whose path has its words.
+        held, until = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "held-in", time.monotonic() + 60
+        while held.exists() and held.read_text() in str(folder) and time.monotonic() < until:
+            time.sleep(0.02)
         # The files named in a file stored-again: the repository had lost parts of them.
         lost = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "stored-again"
         for name in lost.read_text().split() if lost.exists() else []:

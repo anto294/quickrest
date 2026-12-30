@@ -4057,7 +4057,7 @@ async fn a_backup_follows_its_plan() {
     document["path"] = json!("docs");
     document["enabled"] = json!(false);
     ask("PUT", put, &document).await;
-    let backups = engine.status().iter().filter(|op| op["kind"] == "backup").count();
+    let backups = engine.status("").iter().filter(|op| op["kind"] == "backup").count();
     assert_eq!((op.status().as_str(), backups), ("cancelled", 0));
     std::fs::remove_file(waits).unwrap();
 }
@@ -4364,6 +4364,60 @@ async fn a_locked_repository_is_told_to_who_asks() {
     let (status, _, body) = call(socket, "GET", &file, &[], "").await;
     assert_eq!((status, String::from_utf8(body).unwrap().as_str()), (200, "one"));
     assert!(!held.exists());
+    core.stop.cancel();
+}
+
+/// A check that goes on for hours keeps nobody from looking into the backups, nor from taking files out of them:
+/// what only reads goes on beside it, without the lock that restic would not give.
+#[tokio::test]
+async fn a_check_keeps_nobody_from_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let socket = &core.socket;
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("a.txt"), "one").unwrap();
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [data]}).to_string();
+    let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+    assert_eq!(status, 201, "{}", parsed(&body));
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    for _ in 0..2 {
+        idle(&core).await;
+        let run = format!("/api/v1/plans/{id}/run");
+        assert_eq!(call(socket, "POST", &run, &[], "").await.0, 202);
+    }
+    idle(&core).await;
+    let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
+    let ids: Vec<String> = (0..2).map(|n| parsed(&body)[n]["id"].as_str().unwrap().to_string()).collect();
+    let back = json!({"snapshot": "latest", "paths": [data], "into": "in_place", "existing": "rollback"}).to_string();
+    let reads = [
+        ("GET", "snapshots?refresh=1".to_string(), ""),
+        ("GET", "find?pattern=a.txt".to_string(), ""),
+        ("GET", "ls?snapshot=latest&path=/".to_string(), ""),
+        ("GET", format!("diff?from={}&to={}", ids[1], ids[0]), ""),
+        ("GET", format!("download?snapshot=latest&path={}/a.txt", data.display()), ""),
+        ("POST", "restore/preview".to_string(), back.as_str()),
+    ];
+    let waits = dir.path().join("check-waits");
+    std::fs::write(&waits, "").unwrap();
+    let (_, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/check"), &[], "").await;
+    let check = core.parts.engine.active(parsed(&body)["id"].as_i64().unwrap()).unwrap();
+    // The made-up restic locks the repository meanwhile, as restic does.
+    let locks = dir.path().join("repos/disk/docs/locks");
+    while std::fs::read_dir(&locks).map_or(0, Iterator::count) == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for over in [false, true] {
+        for (method, path, body) in &reads {
+            let (status, _, body) = call(socket, method, &format!("/api/v1/repos/{id}/{path}"), &[], body).await;
+            assert_eq!(status, 200, "{path}: {}", String::from_utf8_lossy(&body));
+        }
+        assert_eq!(check.status() == "running", !over);
+        let _ = std::fs::remove_file(&waits);
+        check.finished().await;
+        assert_eq!(check.status(), "success");
+    }
     core.stop.cancel();
 }
 
@@ -4831,6 +4885,11 @@ async fn keys_remotes_and_helpers() {
     assert_eq!(config["protect"], true);
     assert_eq!(config["host"], "testhost");
     assert!(config["roots"]["backup"].is_array());
+    // Of the folders that may be backed up, those that are not there.
+    assert_eq!(config["roots"]["absent"], json!([]));
+    std::fs::rename(&data, format!("{data}-away")).unwrap();
+    let config = parsed(&call(socket, "GET", "/api/v1/config", &[], "").await.2);
+    assert_eq!(config["roots"]["absent"], json!([data]));
     assert!(config["snapshots_possible"].is_boolean());
     assert!(config["snapshots_problem"].is_string());
     assert!(config["podman_problem"].is_string());
@@ -5262,7 +5321,7 @@ async fn disk_plugged_in_when_needed() {
     let (_, _, body) = call(socket, "POST", &format!("/api/v1/plans/{mail}/run"), &[], "").await;
     let before = parsed(&body)["id"].clone();
     let phase = || {
-        let under_way = core.parts.engine.status();
+        let under_way = core.parts.engine.status("");
         let before = under_way.iter().find(|op| op["id"] == before);
         before.map(|op| op["progress"]["phase"].clone())
     };
@@ -5422,6 +5481,74 @@ async fn roles_and_scopes() {
             .iter()
             .any(|l| l.source == SOURCE_AUDIT && l.text.contains("\"token:ci\""))
     );
+}
+
+/// Who may only restore may stop a restore that they asked for: not the one of somebody else, nor anything else that
+/// runs. An operator stops any.
+#[tokio::test]
+async fn a_restorer_stops_a_restore_of_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let (data, root) = (dir.path().join("data"), dir.path().join("restore"));
+    std::fs::write(data.join("a.txt"), "one").unwrap();
+    let document = json!({"name": "Docs", "storage": disk, "path": "docs", "paths": [data]}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+    let plan = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    idle(&core).await;
+    let ask = async |path: String, roles: &str, who: &str, body: Value| {
+        let headers = [(HEADER_ROLES, roles), (HEADER_USER, who)];
+        let (status, _, body) = call(socket, "POST", &path, &headers, &body.to_string()).await;
+        assert_eq!(status, 202, "{path}: {}", String::from_utf8_lossy(&body));
+        parsed(&body)["id"].as_i64().unwrap()
+    };
+    let restore = async |who: &str, name: &str| {
+        let what = json!({"snapshot": "latest", "paths": [data], "root": root, "name": name});
+        ask(format!("/api/v1/repos/{plan}/restore"), "restorer", who, what).await
+    };
+    let stop = async |id: i64, roles: &str, who: &str| {
+        let headers = [(HEADER_ROLES, roles), (HEADER_USER, who)];
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/operations/{id}/cancel"), &headers, "").await;
+        (status, parsed(&body)["error"].clone())
+    };
+    let theirs = async |who: &str| {
+        let headers = [(HEADER_ROLES, "restorer"), (HEADER_USER, who)];
+        let (_, _, body) = call(socket, "GET", "/api/v1/status", &headers, "").await;
+        let told = parsed(&body)["operations"].as_array().unwrap().clone();
+        told.iter().map(|op| op["yours"].clone()).collect::<Vec<_>>()
+    };
+    let refused = (403, json!("role_forbidden"));
+    let run = format!("/api/v1/plans/{plan}/run");
+    ask(run.clone(), "operator", "ann", Value::Null).await;
+    idle(&core).await;
+
+    let held = |command: &str| dir.path().join(format!("{command}-waits"));
+    std::fs::write(held("restore"), "").unwrap();
+    let one = restore("ann", "one").await;
+    assert_eq!(
+        (theirs("ann").await, theirs("bob").await),
+        (vec![json!(true)], vec![json!(false)])
+    );
+    for (roles, who) in [("restorer", "bob"), ("viewer", "ann"), ("restorer", "Ann")] {
+        assert_eq!(stop(one, roles, who).await, refused, "{roles} {who}");
+    }
+    assert!(core.parts.engine.active(one).is_some());
+    assert_eq!(stop(one, "restorer", "ann").await, (200, Value::Null));
+    let ended = |id: i64| core.parts.history.get(id).unwrap().unwrap().row.status;
+    assert_eq!(ended(one), "cancelled");
+    // Of somebody who only restores, by who runs the backups.
+    let two = restore("bob", "two").await;
+    assert_eq!(stop(two, "operator", "cid").await, (200, Value::Null));
+    assert_eq!(ended(two), "cancelled");
+    // A backup is not theirs to stop, though they had asked for it when they could.
+    std::fs::write(held("backup"), "").unwrap();
+    let backup = ask(run, "operator", "ann", Value::Null).await;
+    assert_eq!(theirs("ann").await, [json!(false)]);
+    assert_eq!(stop(backup, "restorer", "ann").await, refused);
+    assert_eq!(stop(backup, "operator", "ann").await, (200, Value::Null));
+    // One that is over, or never was, is not there for anybody.
+    assert_eq!(stop(one, "restorer", "ann").await, (404, json!("not_found")));
 }
 
 /// An operation is told as ended once the history has it: what is asked next, how its plan is or
@@ -6277,7 +6404,7 @@ async fn containers_are_told() {
         json!({
             "runtime": "docker", "name": "app", "image": "nginx:alpine", "state": "running", "project": "cloud", "database": null,
             "folders": [{"path": data, "filesystem": told["containers"][0]["folders"][0]["filesystem"], "volume": "html",
-                "inside": "/html", "holds": "data", "problem": "", "plans": [plan_id]}],
+                "inside": "/html", "holds": "data", "writes": true, "problem": "", "plans": [plan_id]}],
         })
     );
     assert_eq!(told["leads"], json!({}));
@@ -6379,7 +6506,7 @@ async fn somebody_signs_in_to_a_storage() {
     // Taken once.
     assert_eq!(call(socket, "GET", &mine, &[], "").await.0, 404);
     let logged = |words: &str| core.parts.logs.since(0).iter().any(|line| line.text.contains(words));
-    assert!(logged("Drive: somebody signed in to it from the page"));
+    assert!(logged("Drive: somebody signed in to its service"));
     assert!(!logged("abc") && !logged("s3cret"));
 
     // Again, to the one that is there: its secret is not typed.
@@ -6463,8 +6590,8 @@ async fn files_are_prepared_for_download() {
 
     let done = prepare(&format!("{data}/a.txt"), "").await;
     assert_eq!(
-        (&done["status"], &done["summary"]["size"]),
-        (&json!("success"), &json!(10)),
+        (&done["status"], &done["summary"]["size"], &done["summary"]["notify"]),
+        (&json!("success"), &json!(10), &Value::Null),
         "{done}"
     );
     let ready = list().await[0].clone();
@@ -6544,8 +6671,22 @@ async fn files_are_prepared_for_download() {
         );
     }
     assert_eq!(list().await.as_array().unwrap().len(), 2);
-    let wrong = json!({"snapshot": "latest", "path": data, "archive": "rar"}).to_string();
-    assert_eq!(call(socket, "POST", &place, &anna, &wrong).await.0, 400);
+    for wrong in [
+        json!({"snapshot": "latest", "path": data, "archive": "rar"}),
+        json!({"snapshot": "latest", "path": data, "archive": "zip", "notify": "yes"}),
+    ] {
+        assert_eq!(
+            call(socket, "POST", &place, &anna, &wrong.to_string()).await.0,
+            400,
+            "{wrong}"
+        );
+    }
+    // One that is to be notified once it is ready says so in its summary, where the notifications look.
+    let asked = json!({"snapshot": "latest", "path": format!("{data}/none"), "notify": true}).to_string();
+    let op = parsed(&call(socket, "POST", &place, &anna, &asked).await.2);
+    idle(&core).await;
+    let (_, _, body) = call(socket, "GET", &format!("/api/v1/operations/{}", op["id"]), &[], "").await;
+    assert_eq!(parsed(&body)["summary"]["notify"], true);
 
     // For who may take files out of the backups alone, and in the repository that it is of.
     let viewer = [("x-quickrest-roles", "viewer,operator")];

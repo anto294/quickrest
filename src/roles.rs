@@ -44,6 +44,8 @@ pub enum Need {
     Run,
     /// restorer or admin.
     Restore,
+    /// operator, restorer or admin: of what a restorer may stop, the handler has the last word.
+    Stop,
     /// admin.
     Admin,
 }
@@ -89,6 +91,7 @@ pub fn allows(roles: &[String], need: Need) -> bool {
         Need::View => ROLES.iter().any(|r| has(r)),
         Need::Run => has(OPERATOR),
         Need::Restore => has(RESTORER),
+        Need::Stop => has(OPERATOR) || has(RESTORER),
         Need::Admin => false,
     }
 }
@@ -148,10 +151,10 @@ pub fn need(method: &Method, template: &str, path: &str) -> Need {
             "POST",
             "/api/v1/storages/{storage}/test"
             | "/api/v1/repos/{repo}/test"
-            | "/api/v1/operations/{op}/cancel"
             | "/api/v1/deletions/keep"
             | "/api/v1/repos/{repo}/snapshots/pin",
         ) => Need::Run,
+        ("POST", "/api/v1/operations/{op}/cancel") => Need::Stop,
         // A backup now and the plan's retention; the console is for admins (it reads files).
         ("POST", "/api/v1/plans/{plan}/{op}") if matches!(last, "run" | "forget") => Need::Run,
         // A new recovery key changes the keys of the repository.
@@ -201,6 +204,9 @@ mod tests {
         assert!(!allows(&roles(&[OPERATOR]), Need::Restore));
         assert!(allows(&roles(&[RESTORER]), Need::Restore));
         assert!(!allows(&roles(&[RESTORER, OPERATOR]), Need::Admin));
+        for (role, may) in [(VIEWER, false), (OPERATOR, true), (RESTORER, true), (ADMIN, true)] {
+            assert_eq!(allows(&roles(&[role]), Need::Stop), may, "{role}");
+        }
         assert!(allows(&roles(&[ADMIN]), Need::Admin));
         assert!(!allows(&[], Need::View));
         assert!(!allows(&roles(&["nobody"]), Need::View));
@@ -211,6 +217,10 @@ mod tests {
         assert_eq!(need(&post, "/api/v1/status", "/api/v1/status"), Need::Admin);
         assert_eq!(need(&get, "/api/v1/browse", "/api/v1/browse"), Need::Admin);
         assert_eq!(need(&get, "/api/v1/calendar/past", "/api/v1/calendar/past"), Need::View);
+        assert_eq!(
+            need(&post, "/api/v1/operations/{op}/cancel", "/api/v1/operations/12/cancel"),
+            Need::Stop
+        );
         // A restore and its preview, and the folders it may be sent to, are a restorer's.
         for route in ["/api/v1/repos/{repo}/restore", "/api/v1/repos/{repo}/restore/preview"] {
             assert_eq!(need(&post, route, "/api/v1/repos/abcd1234/restore"), Need::Restore);

@@ -35,6 +35,7 @@ The commands ask the service that runs on the machine, so they need it running, 
 | `quickrest calendar [PLAN]` | what is scheduled in the next days (`--days N`, 7 unless set, at most 62) |
 | `quickrest report` | the [report](../guide/monitoring.md#compliance-report): how each plan kept its objective, with its backups, restore tests, checks and copies (`--days N`, 30 unless set, at most 365) |
 | `quickrest system` | versions, time zone, the room left on the disks, and what is missing |
+| `quickrest health` | whether QuickRest answers, both of its parts: the exit code is 0, or 1 when one does not. It says nothing of the backups |
 
 ### Back up
 
@@ -94,10 +95,12 @@ link, when something cannot be read, and when the count was cut.
 | Command | Does |
 |---|---|
 | `quickrest plan PLAN`, `quickrest storage STORAGE` | shows its fields, a `FIELD=VALUE` a line; with `--all` also those that are as in a new one. Of the secrets, only the names |
-| `quickrest add-storage NAME FIELD=VALUE...` | makes a storage, and tests it |
+| `quickrest plan PLAN --command`, `--yaml` | the plan to be made again, here or on another machine: the command that does it, or a file of [configuration as code](../admin/config-as-code.md). Its secrets are not in it, and which it has is said on the standard error |
+| `quickrest add-storage NAME FIELD=VALUE...` | makes a storage, and tests it. With `--sign-in` or `--access FILE` it [signs in](#sign-in-to-a-cloud-drive) to a service that wants a browser |
 | `quickrest add-plan NAME FIELD=VALUE...` | makes a plan, and its repository |
-| `quickrest change-plan PLAN FIELD=VALUE...`, `quickrest change-storage STORAGE FIELD=VALUE...` | changes the fields written, and nothing else |
+| `quickrest change-plan PLAN FIELD=VALUE...`, `quickrest change-storage STORAGE FIELD=VALUE...` | changes the fields written, and nothing else. `quickrest change-storage STORAGE --sign-in` signs in again |
 | `quickrest use-copy PLAN STORAGE` | lets the copy of a plan on that storage take the place of its repository, when [the storage of that one is lost](../admin/troubleshooting.md#a-storage-that-is-lost). The repository of before stays as a copy, or with `--no-copy` is left out of the plan. Nothing is deleted |
+| `quickrest allow [FOLDER...]` | lets QuickRest use [one more folder of this machine](#allow-a-folder); without one, says which it may use |
 | `quickrest folders STORAGE [PATH]` | the folders in a storage, and whether one is a repository |
 | `quickrest repository STORAGE PATH` | looks at a repository that is there already, made by restic or by another install, and says the command that makes a plan of it |
 | `quickrest delete-plan PLAN`, `quickrest delete-storage STORAGE` | says what would go and what would stay, and does it only with `--yes`. The backups stay |
@@ -165,6 +168,51 @@ and `options.port=2222`.
 Keeping fewer snapshots than a plan does now asks for [the password](#with-the-password-of-an-admin),
 as the page does. A plan or a storage that the file of `CONFIG_AS_CODE` names is changed in that
 file. A storage that plans use cannot be deleted.
+
+### Sign in to a cloud drive
+
+Google Drive, Dropbox, Box, pCloud and the [others of their kind](../guide/cloud-drives.md) want a person to approve in
+a browser. The browser may be on any computer:
+
+```bash
+sudo quickrest add-storage Drive kind=drive --access client_secret.json
+sudo quickrest add-storage Dropbox kind=dropbox --sign-in
+```
+
+The command prints the address of the service's page, and waits. Open it, sign in and approve: the browser ends on an
+address of `http://127.0.0.1:53682/` that does not open, as it should be. Copy it whole and paste it where the command asks
+for it; it does not show, for it holds a code that is worth your access for some minutes. Where the browser is on the machine of
+QuickRest there is nothing to paste.
+
+`--access` is for Google Drive alone: the file of [an access of your own](../guide/cloud-drives.md#1-make-the-access), as
+Google gives it. A new storage sees the files that it makes, and nothing else of the Drive
+(`options.scope=drive` lets it see the whole). Delete the file once the storage works: it holds a secret.
+
+When a service takes the sign-in no more, `sudo quickrest change-storage Drive --sign-in` gives it back.
+
+### Allow a folder
+
+Which folders of the machine QuickRest may read and write is root's to say, [in `/etc/quickrest/env`](environment.md#folders-and-roots),
+where the page cannot reach. `quickrest allow` adds one to the right line of that file, and leaves the rest as it is:
+
+```bash
+sudo quickrest allow --restart /mnt/photos             # for plans to back it up
+sudo quickrest allow --restart --storage /mnt/disk     # for a storage to be in it
+sudo quickrest allow --restart --in-place /srv/www     # for a restore to write over the files there
+sudo quickrest allow --restart --restore /mnt/restore  # for restores to make new folders in it
+sudo quickrest allow                                   # which ones it has now
+```
+
+- **It holds from the next start** of QuickRest, which `--restart` makes at once: a backup that runs goes on
+  after it from where it was. A restore would not, so while one is under way QuickRest is not started again, and
+  the command says so.
+- **The folder has to be there.** One in `/tmp` is refused: the service has a `/tmp` of its own. So is, where
+  QuickRest is to write, one in `/etc`, `/usr` or `/boot`, that systemd keeps read-only for it, and the whole machine.
+  One with a space in its name cannot be written in that file: allow the folder it is in.
+- **When others could change a folder** where QuickRest writes as root, that is said:
+  [why it matters](environment.md#folders-and-roots).
+- **To take one away**, take it out of its line in `/etc/quickrest/env`, and restart.
+- **In a container** there is no such file: the command says what to add to `compose.yaml`.
 
 ### Settings, notifications, copies
 

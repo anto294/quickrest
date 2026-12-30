@@ -84,7 +84,8 @@ plans:
 ```
 
 - **Field names are the page's**: `quickrest config export` writes every field of every plan
-  and storage, with its value. A mistyped field is refused with its name, never ignored.
+  and storage, with its value; `quickrest plan PLAN --yaml`, or **More → Copy as a command or a file** on its page,
+  writes one plan. A mistyped field is refused with its name, never ignored.
 - **Plans and storages are found by name**, storages named by plans too; the IDs stay
   QuickRest's. A name changed in the file is a new plan or storage: to rename one, take it
   out of the file and reload, rename it in the page, then put it back under its new name.
@@ -96,7 +97,8 @@ plans:
   an alias, and refused.
 - **`containers`** say whose folders the `paths` of a plan are (`containers: ["docker:cloud/*"]`), and
   each backup [looks at them](../guide/plans.md#containers): the folders are written in `paths` all
-  the same.
+  the same. With `containers_meanwhile: stop` they are
+  [stopped while their files are read](../guide/plans.md#while-their-files-are-read).
 - **Settings** not named in the file are left alone; those named can no longer be changed
   from the page.
 - Anchors and aliases (`&`, `*`), several documents in a file and files over 1 MiB are

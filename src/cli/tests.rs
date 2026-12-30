@@ -2,10 +2,10 @@
 use super::table::{SETUP, usage};
 use super::*;
 use crate::api::tests::Core;
-
+use crate::procs::lock;
 use crate::store::tests::{local_storage, plan_on};
 use std::os::unix::fs::PermissionsExt as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// A core with a plan called Data that backs up data/ to a storage called disk, its repository
 /// made, and the command line's socket served beside it.
@@ -42,6 +42,11 @@ impl Bench {
             socket: dir.path().join(COMMAND_SOCKET),
             gateway: dir.path().join(WEB_DIR).join(COMMAND_SOCKET),
             who: "root (sudo, anna)".into(),
+            place: Place {
+                settings: dir.path().join("env"),
+                systemctl: dir.path().join("systemctl"),
+                kind: "apt",
+            },
         };
         let bench = Self {
             dir,
@@ -431,6 +436,7 @@ async fn help_needs_no_service() {
         socket: "/nonexistent/cli.sock".into(),
         gateway: "/nonexistent/web/cli.sock".into(),
         who: "root".into(),
+        place: Place::here(),
     };
     let run = async |arguments: &[&str]| {
         let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
@@ -873,6 +879,51 @@ async fn leaving_and_cancelling() {
     std::fs::remove_file(&hold).unwrap();
 }
 
+/// Whether QuickRest answers is asked of both its parts: the one that has the page, and through it the service. That is
+/// what the image tells docker ps.
+#[tokio::test]
+async fn whether_it_answers() {
+    let bench = Bench::new().await;
+    let (code, _, err) = bench.run(&["health"]).await;
+    assert_eq!(code, EXIT_FAILED);
+    assert!(
+        err.contains("the part of QuickRest that has the page does not answer"),
+        "{err}"
+    );
+    let _gateway = bench.gateway(&[]);
+    assert_eq!(bench.ok(&["health"]).await, "QuickRest answers.\n");
+    // The service behind it is gone.
+    std::fs::remove_file(&bench.core.socket).unwrap();
+    let (code, out, err) = bench.run(&["health"]).await;
+    assert_eq!((code, out.as_str()), (EXIT_FAILED, ""));
+    assert!(
+        err.contains("the service does not answer the part of QuickRest that has the page"),
+        "{err}"
+    );
+    // One that is there and says nothing is not waited for: neither the service nor the other one.
+    let silent = bench.path("silent.sock");
+    let _held = tokio::net::UnixListener::bind(&silent).unwrap();
+    let mut other = Bench::new().await;
+    let why = async |service: &Service, limit: u64| match answers(service, Duration::from_secs(limit)).await {
+        Err(Halt::Failed(why)) => why,
+        _ => String::new(),
+    };
+    let socket = std::mem::replace(&mut other.service.socket, silent.clone().into());
+    assert_eq!(why(&other.service, 1).await, "the service did not answer in 1 seconds");
+    (other.service.socket, other.service.gateway) = (socket, silent.into());
+    assert_eq!(
+        why(&other.service, 2).await,
+        "the part of QuickRest that has the page did not answer in 2 seconds"
+    );
+    // The one of a container is this command, by the path that the image has it at.
+    let image = include_str!("../../packaging/Dockerfile");
+    let check = image.lines().find(|line| line.starts_with("HEALTHCHECK")).unwrap();
+    let (_, words) = check.split_once("CMD ").unwrap();
+    let words: Vec<String> = serde_json::from_str(words).unwrap();
+    assert!(image.contains(&format!("ENTRYPOINT [\"{}\"]", words[0])));
+    assert!(COMMANDS.iter().any(|command| command.name == words[1] && words.len() == 2));
+}
+
 /// Ctrl+C says what goes on also while the service has not answered yet.
 #[tokio::test]
 async fn leaving_before_an_answer() {
@@ -881,6 +932,7 @@ async fn leaving_before_an_answer() {
         socket: dir.path().join(COMMAND_SOCKET),
         gateway: "/nonexistent/web/cli.sock".into(),
         who: "root".into(),
+        place: Place::here(),
     };
     // It takes the connection, and says nothing.
     let silent = tokio::net::UnixListener::bind(&service.socket).unwrap();
@@ -1205,6 +1257,7 @@ async fn a_configuration_checked_by_the_service() {
         socket: "/nonexistent/cli.sock".into(),
         gateway: "/nonexistent/web/cli.sock".into(),
         who: "root".into(),
+        place: Place::here(),
     };
     assert!(config_check(&nobody, Path::new("x"), &json!({})).await.is_none());
 }
@@ -2519,6 +2572,96 @@ async fn secrets_of_a_storage_from_the_terminal() {
     );
 }
 
+/// A plan written as a command, or as a file, makes one that is the same but for its name and its place, whatever is
+/// in it: words that a shell would take apart, what is off and is on in a new one. Its secrets are named, and not told.
+#[tokio::test]
+async fn a_plan_written_is_the_same_plan() {
+    let bench = Bench::new().await;
+    let far = local_storage(&bench.core.parts.store, bench.dir.path(), "Far away").await;
+    for folder in ["data/docs/it's $HOME", "data/more"] {
+        std::fs::create_dir_all(bench.path(folder)).unwrap();
+    }
+    bench.hook("before.sh", "exit 0");
+    let at = |name: &str| bench.path(name);
+    let document = json!({
+        "name": "Bob's \"docs\"", "storage": bench.disk, "path": "one", "paths": [at("data/docs/it's $HOME"), at("data/more")],
+        "containers": ["docker:cloud/*"], "containers_meanwhile": "stop", "containers_minutes": 15,
+        "excludes": ["*.iso", "a b/*", "it's"], "iexcludes": ["*.BAK"], "exclude_larger_than": "2G", "exclude_caches": false,
+        "tags": ["x", "y"], "schedule": "", "start_delay": 5, "rpo_hours": 24, "copy_days": 7, "run_missed": false,
+        "retention": {"keep_last": 5, "keep_within": "1m"}, "prune_schedule": "", "check_schedule": "0 5 * * 0", "check_subset": "",
+        "verify_schedule": "", "retries": 0, "retry_delay": 3, "compression": "max", "pack_size": 64, "resume": false,
+        "hooks": {"before": "before.sh"}, "replicas": [{"storage": far, "path": "one"}], "enabled": false,
+        "healthcheck_url": "https://hc.example.com/secret-word",
+    });
+    let store = &bench.core.parts.store;
+    let plain = json!({"name": "Plain", "storage": bench.disk, "path": "plain", "paths": [at("data/more")]});
+    for (nth, document) in [document, plain].into_iter().enumerate() {
+        let plan = store.save_plan(None, &document).await.unwrap();
+        let read = |name: &str| {
+            let plan = store.config().plans.iter().find(|one| one.name == name).cloned().expect(name);
+            let mut told = serde_json::to_value(plan).unwrap();
+            for its_own in ["id", "name", "path"] {
+                told.as_object_mut().unwrap().remove(its_own);
+            }
+            for copy in told["replicas"].as_array_mut().unwrap() {
+                (copy["id"], copy["path"]) = (Value::Null, Value::Null);
+            }
+            told
+        };
+        let (code, command, said) = bench.run(&["plan", &plan.id, "--command"]).await;
+        assert_eq!(code, EXIT_OK, "{said}");
+        assert_eq!(
+            said,
+            if nth == 0 {
+                "Its secrets are not in it: healthcheck_url. Add them where it is made.\n"
+            } else {
+                ""
+            }
+        );
+        assert!(
+            command.starts_with("sudo quickrest add-plan ") && !command.contains("secret-word"),
+            "{command}"
+        );
+        // Read by a shell, as when it is pasted in a terminal.
+        let script = format!("sudo() {{ shift; printf '%s\\0' \"$@\"; }}\nHOME=/nobody\n{command}");
+        let ran = std::process::Command::new("/bin/sh").arg("-c").arg(script).output().unwrap();
+        let words = String::from_utf8(ran.stdout).unwrap();
+        let mut words: Vec<String> = words.split_terminator('\0').map(str::to_string).collect();
+        assert_eq!(words[1], plan.name);
+        words[1] = format!("Again {nth}");
+        for word in &mut words {
+            *word = word
+                .replace("path=one", "path=two")
+                .replace("path=plain", "path=two-plain")
+                .replace(":one", ":two");
+        }
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let (code, out, err) = bench.run(&words).await;
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert_eq!(read(&plan.name), read(&format!("Again {nth}")), "{command}");
+        // And as a file of configuration as code, which names the others not at all, and leaves them alone.
+        let yaml = bench.ok(&["plan", &plan.id, "--yaml"]).await;
+        assert!(!yaml.contains("secret-word"), "{yaml}");
+        let place = if nth == 0 { "path: one" } else { "path: plain" };
+        let name = yaml.lines().find(|line| line.starts_with("  - name: ")).unwrap().to_string();
+        let yaml = yaml
+            .replace(&name, &format!("  - name: File {nth}"))
+            .replace(place, &format!("path: file-{nth}"));
+        let file = bench.path("plan.yaml");
+        std::fs::write(&file, yaml).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let before = store.config().plans.len();
+        let (code, out, err) = bench.run(&["config", "apply", &file]).await;
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert_eq!(
+            (store.config().plans.len(), read(&format!("File {nth}"))),
+            (before + 1, read(&plan.name))
+        );
+    }
+    let (code, _, err) = bench.run(&["storage", "disk", "--yaml"]).await;
+    assert!(code == EXIT_USAGE && err.contains("no option --yaml"), "{err}");
+}
+
 /// What is said to do for a server that is not trusted yet is done as it is said, with what
 /// ssh-keyscan prints: its keys are kept, and told by the fingerprints a person compares.
 #[tokio::test]
@@ -2794,7 +2937,8 @@ async fn a_plan_needs_the_key_of_the_backups() {
         "{told}"
     );
     let told = show::not_saved(&refused("path_outside_roots", "paths"), &names);
-    assert!(told.contains("\nBACKUP_ROOTS is not set (set in "), "{told}");
+    let how = "\nBACKUP_ROOTS is not set. To let a folder in: quickrest allow --restart FOLDER";
+    assert!(told.contains(how), "{told}");
 }
 
 /// A new plan of the terminal is that of the page: what is written in one place is in the other.
@@ -2876,7 +3020,14 @@ fn made_up(dir: &Path, answers: Answers, gone_after: usize) -> (Service, Arc<std
     tokio::spawn(async move { axum::serve(listener, router).await });
     let who = "root".to_string();
     let gateway = "/nonexistent/web/cli.sock".into();
-    (Service { socket, gateway, who }, sent)
+    let place = Place::here();
+    let service = Service {
+        socket,
+        gateway,
+        who,
+        place,
+    };
+    (service, sent)
 }
 
 /// Change the schedule of the plan of a made up service: the exit code, what was printed, the errors.
@@ -3254,6 +3405,7 @@ async fn settings_changed_meanwhile_are_kept() {
             socket,
             gateway: "/nonexistent/web/cli.sock".into(),
             who: "root".into(),
+            place: Place::here(),
         };
         let ask = async |words: &[&str]| {
             let words: Vec<String> = words.iter().map(ToString::to_string).collect();
@@ -3558,7 +3710,7 @@ impl Bench {
     async fn run_with(&self, arguments: &[&str], answer: fn(&str) -> Result<String, String>) -> (u8, String, String) {
         let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let mut console = Console::new(&mut out, &mut err, false).asking(answer);
+        let mut console = Console::new(&mut out, &mut err, false).asking(answer, || {});
         let code = run(&arguments, &self.service, &mut console, &CancellationToken::new()).await;
         (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     }
@@ -4456,4 +4608,186 @@ async fn containers_from_the_terminal() {
     assert!(err.contains("Docker did not tell its containers: not today"), "{err}");
     let (_, _, err) = bench.run(&["add-plan", "Other", "containers=wiki"]).await;
     assert!(err.contains("there is no container wiki"), "{err}");
+}
+
+/// What a terminal shows, for who answers there to read it.
+static SHOWN: Mutex<String> = Mutex::new(String::new());
+
+/// How many times it asked for the address.
+static ASKED: Mutex<u8> = Mutex::new(0);
+
+/// The terminal that SHOWN is of.
+struct Screen;
+
+impl std::io::Write for Screen {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        lock(&SHOWN).push_str(&String::from_utf8_lossy(bytes));
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The address that a browser ends on, from what the terminal shows of the sign-in under way: the service said this.
+fn comes_back_with(said: &str) -> String {
+    let shown = lock(&SHOWN).clone();
+    let address = shown.lines().rfind(|line| line.starts_with("https://accounts.")).unwrap();
+    let back = shown.rsplit_once("begins with ").unwrap().1;
+    crate::signin::tests::back_with(address, back.split(',').next().unwrap(), said)
+}
+
+/// From the terminal somebody signs in to the service of a storage as from the page: in a browser that is elsewhere,
+/// whose last address is pasted, or on this machine, with nothing to paste. The access of one's own is the file that
+/// Google gives.
+#[tokio::test]
+async fn somebody_signs_in_from_the_terminal() {
+    let bench = Bench::new().await;
+    let run = async |arguments: &[&str], answer: fn(&str) -> Result<String, String>, stop: &CancellationToken| {
+        lock(&SHOWN).clear();
+        let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+        let (mut out, mut screen) = (Vec::new(), Screen);
+        let mut console = Console::new(&mut out, &mut screen, false).asking(answer, || {});
+        let code = run(&arguments, &bench.service, &mut console, stop).await;
+        (code, String::from_utf8(out).unwrap(), lock(&SHOWN).clone())
+    };
+    let never = CancellationToken::new();
+    let storage = || {
+        let config = bench.core.parts.store.config();
+        config.storages.iter().find(|one| one.name == "Drive").cloned()
+    };
+    let sees = || storage().unwrap().options.get("scope").cloned().unwrap_or_default();
+    let conf = || std::fs::read_to_string(&bench.core.parts.store.rclone.conf).unwrap_or_default();
+    let access = |name: &str, kind: &str, id: &str| {
+        let file = json!({kind: {"client_id": id, "client_secret": "s3cret", "project_id": "p"}});
+        std::fs::write(bench.path(name), file.to_string()).unwrap();
+        bench.path(name)
+    };
+    let mine = access("mine.json", "installed", "me");
+    let add = ["add-storage", "Drive", "kind=drive", "--access", &mine];
+
+    // Nobody can paste it, the file is of something else, or the storage has a password: nothing is saved.
+    let web = access("web.json", "web", "me");
+    let nas = ["add-storage", "NAS", "kind=sftp", "options.host=nas.lan"];
+    for (words, expected, says) in [
+        (
+            &add[..],
+            EXIT_FAILED,
+            "nothing was saved: the address is pasted by who signs in, and there is no terminal",
+        ),
+        (
+            &["add-storage", "Drive", "kind=drive", "--access", &web],
+            EXIT_FAILED,
+            "not the file of an access for a Desktop app",
+        ),
+        (
+            &[&nas[..], &["--sign-in"]].concat(),
+            EXIT_USAGE,
+            "not signed in to with a browser",
+        ),
+        (
+            &[&nas[..], &["--access", &mine]].concat(),
+            EXIT_USAGE,
+            "--access is for a storage of Google Drive",
+        ),
+        (
+            &["change-storage", "disk"],
+            EXIT_USAGE,
+            "what is to change? quickrest storage STORAGE --all shows its fields",
+        ),
+    ] {
+        let (code, out, err) = bench.run(words).await;
+        assert_eq!((code, out.as_str()), (expected, ""), "{err}");
+        assert!(err.contains(says), "{err}");
+    }
+    assert_eq!((storage(), conf().contains("s3cret")), (None, false));
+    // Not approved.
+    let (code, _, err) = run(&add, |_| Ok(comes_back_with("error=access_denied")), &never).await;
+    assert_eq!((code, storage()), (EXIT_FAILED, None));
+    assert!(
+        err.ends_with("quickrest: The access was not approved on the page of the service. (No code returned by remote server: access_denied)\n"),
+        "{err}"
+    );
+
+    // An address that is not the one, nothing at all, then the right one.
+    let (_, out, err) = run(
+        &add,
+        |question| {
+            assert_eq!(question, "The address (what you paste does not show): ");
+            let mut asked = lock(&ASKED);
+            *asked += 1;
+            Ok(match *asked {
+                1 => "http://127.0.0.1/".into(),
+                2 => " ".into(),
+                _ => comes_back_with("code=abc"),
+            })
+        },
+        &never,
+    )
+    .await;
+    assert!(out.starts_with("Drive is made. "), "{out}{err}");
+    for says in [
+        "\n\nhttps://accounts.example.com/auth?",
+        "This is not the address to bring back",
+        "\nSigned in.\n",
+    ] {
+        assert!(err.contains(says), "{says}: {err}");
+    }
+    assert!(
+        conf().contains("at-abc") && !format!("{out}{err}").contains("abc") && !err.contains("s3cret"),
+        "{err}"
+    );
+    assert_eq!(
+        (storage().unwrap().options["client_id"].as_str(), sees().as_str()),
+        ("me", "drive.file")
+    );
+
+    // Again, on this machine: the browser brings it back by itself, and the question is left there.
+    let (_, out, err) = run(
+        &["change-storage", "Drive", "--sign-in"],
+        |_| {
+            let there = url::Url::parse(&comes_back_with("code=second")).unwrap();
+            let mut port = std::net::TcpStream::connect(("127.0.0.1", there.port().unwrap())).unwrap();
+            let asks = format!("GET /?{} HTTP/1.0\r\n\r\n", there.query().unwrap());
+            std::io::Write::write_all(&mut port, asks.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+            Err("nobody".into())
+        },
+        &never,
+    )
+    .await;
+    assert!(out.starts_with("~ secrets.token: changed\nDrive is changed."), "{out}{err}");
+    assert!(conf().contains("at-second") && !conf().contains("at-abc"), "{}", conf());
+    // With another access the files made before are seen only with the whole Drive.
+    let other = access("other.json", "installed", "other");
+    let change = ["change-storage", "Drive", "--access", &other];
+    let (_, out, err) = run(&change, |_| Ok(comes_back_with("code=third")), &never).await;
+    assert!(out.contains("~ secrets.client_secret: changed\n"), "{out}{err}");
+    assert_eq!(
+        (storage().unwrap().options["client_id"].as_str(), sees().as_str()),
+        ("other", "drive")
+    );
+
+    // Ctrl+C gives it up: rclone listens no more.
+    let stop = CancellationToken::new();
+    let leaves = async {
+        while !lock(&SHOWN).contains("https://accounts.") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stop.cancel();
+    };
+    let waits = |_: &str| {
+        std::thread::sleep(Duration::from_secs(60));
+        Err("nobody".into())
+    };
+    let ((code, ..), ()) = tokio::join!(run(&["change-storage", "Drive", "--sign-in"], waits, &stop), leaves);
+    assert_eq!(code, EXIT_LEFT);
+    let there = url::Url::parse(&comes_back_with("code=late")).unwrap();
+    let since = std::time::Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", there.port().unwrap())).is_ok() {
+        assert!(since.elapsed() < Duration::from_secs(8), "it listens still");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!conf().contains("at-late"));
 }

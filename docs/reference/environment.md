@@ -6,7 +6,7 @@ effect at the next restart (`systemctl restart quickrest`). The page shows what 
 environment sets and cannot change it.
 
 Values set here are **limits the page cannot widen**: a gateway taken over cannot change them
-either.
+either. A folder more is let in with [`quickrest allow`](cli.md#allow-a-folder), which writes it here.
 
 How a value is read:
 
@@ -26,7 +26,7 @@ which when they do. A sample file with comments: [packaging/env.example](../../p
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `BACKUP_ROOTS` | none (packages: `/etc:/home:/root:/srv:/opt`; image: `/source`) | folders a plan may back up, separated by `:`, spaces or commas. Unset: nothing |
+| `BACKUP_ROOTS` | none (packages: `/etc:/home:/root:/srv:/opt`, and the volumes of Docker and Podman, `/var/lib/docker/volumes:/var/lib/containers/storage/volumes`; image: `/source`) | folders a plan may back up, separated by `:`, spaces or commas. Unset: nothing |
 | `RESTORE_ROOTS` | none (packages: `/srv/quickrest/restore`; image: `/restore`) | folders a restore may make a new folder in: nothing existing is written over there |
 | `RESTORE_INPLACE_ROOTS` | none | folders where a restore may write over existing files: into a folder of one's choice inside them, or back where the files were. Unset: only new folders. See [Restore](../guide/restore.md#restore) |
 | `REPO_ROOTS` | none (packages: `/srv/quickrest/repositories`; image: `/repositories`) | folders a local storage may be in |
@@ -109,6 +109,7 @@ read only. See [People, sign-in, tokens](../admin/people-and-sign-in.md#single-s
 | `PROTECT_SNAPSHOTS` | `false` | refuse every deletion of snapshots from QuickRest |
 | `DELETE_DELAY_HOURS` | unset | hours a deletion of snapshots waits (0 to 720), fixed; a value that is not a number makes them wait 24 hours. Unset: Settings → Safeguards decides |
 | `FOUR_EYES` | unset | `true`: protected operations always need another admin's approval; `false`: never. Unset: the page decides |
+| `STOP_CONTAINERS` | `true` | `false`: no plan has its [containers](../guide/plans.md#while-their-files-are-read) stopped or paused |
 
 ## Secrets at rest
 

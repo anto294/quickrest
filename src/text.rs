@@ -133,17 +133,36 @@ pub fn telling(said: &str) -> &str {
     logged.or_else(fatal).or(lines.last()).copied().unwrap_or_default()
 }
 
-/// Why something failed, as rclone or restic say it (telling), in one short line for a person.
-pub fn reason(said: &str) -> String {
-    let line = ANSWER
-        .replace_all(BEFORE.replace(telling(said), "").as_ref(), "$1, ")
-        .into_owned();
-    let line = one_line(line.trim());
-    let mut short = clip(&line, REASON_MAX);
+/// What matters of a line of rclone's or restic's.
+fn matters(line: &str) -> String {
+    ANSWER.replace_all(BEFORE.replace(line, "").as_ref(), "$1, ").into_owned()
+}
+
+/// A text on one line, of so many characters at most: one that was longer says so.
+fn shortened(text: &str, limit: usize) -> String {
+    let line = one_line(text.trim());
+    let mut short = clip(&line, limit);
     if short.len() < line.len() {
         short.push('…');
     }
     short
+}
+
+/// Why something failed, as rclone or restic say it (telling), in one short line for a person.
+pub fn reason(said: &str) -> String {
+    shortened(&matters(telling(said)), REASON_MAX)
+}
+
+/// Why an operation ended as it did, in one line of so many characters at most: what matters of what rclone or restic
+/// wrote, and what QuickRest says itself as it is, where "data: " is the name of a container and no part of a repository.
+pub fn why(said: &str, limit: usize) -> String {
+    let theirs = |line: &str| line.starts_with("Fatal: ") || LOGGED.is_match(line);
+    let line = telling(said);
+    if said.lines().any(|line| theirs(line.trim())) {
+        shortened(&matters(line), limit)
+    } else {
+        shortened(line, limit)
+    }
 }
 
 // ---------------------------
@@ -278,6 +297,22 @@ mod tests {
         ] {
             assert_eq!(reason(said), why);
         }
+        for (said, told) in [
+            (
+                "data: port is already allocated; db: gone",
+                "data: port is already allocated; db: gone",
+            ),
+            ("Missing: /srv/docs\n", "Missing: /srv/docs"),
+            (
+                "locks: denied\nFatal: keys/0a1b: open /srv/x: no space left",
+                "open /srv/x: no space left",
+            ),
+            ("rclone: 2026/12/29 10:00:00 ERROR : a.txt: denied\nand more", "a.txt: denied"),
+            ("", ""),
+        ] {
+            assert_eq!(why(said, 100), told);
+        }
+        assert_eq!(why(&"é".repeat(400), 9), format!("{}…", "é".repeat(9)));
         let long = reason(&"é".repeat(400));
         assert_eq!((long.chars().count(), long.ends_with("é…")), (REASON_MAX + 1, true));
         assert_eq!(reason("a tab\there"), "a tab\\there");

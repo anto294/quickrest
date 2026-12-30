@@ -48,9 +48,10 @@ or in [docs/](docs/README.md). The copy of each release is kept at
 - **Plans** at a glance, each with **its own restic repository**: what, where, when, how long
   to keep, with interactive schedules, visual retention, maintenance, and copies to other
   storages (3-2-1). → [Plans](docs/guide/plans.md), [Schedules and retention](docs/guide/schedules-and-retention.md)
-- **Back up anything**: folders of this machine, Docker and Podman containers chosen by name, a
-  folder of a cloud or a server (downloaded, only what changed), PostgreSQL, MySQL and MariaDB dumps
-  (here or in a container), files read from ZFS or btrfs snapshots, and hooks.
+- **Back up anything**: folders of this machine, Docker and Podman containers chosen by name (and
+  stopped for as long as their files are read, if you like), a folder of a cloud or a server
+  (downloaded, only what changed), PostgreSQL, MySQL and MariaDB dumps (here or in a container),
+  files read from ZFS or btrfs snapshots, and hooks.
   → [Plans](docs/guide/plans.md#what-the-sources), [Databases, snapshots, hooks](docs/guide/databases-snapshots-hooks.md)
 - **Restore with confidence**: browse, find a lost file across every snapshot, compare two
   snapshots, download a file or a folder, at once or prepared in the background, restore into a

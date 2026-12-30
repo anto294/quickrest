@@ -58,11 +58,11 @@ function operationRow(op) {
       // Together, also where they go on a line of their own.
       el("span", { class: "op-actions" },
         button(t("action.details"), () => showOperation(op.id), "link"),
-        // Who may have a file prepared may give it up, without being an operator.
-        !can("run") && !(op.kind === "archive" && can("restore")) ? null : iconButton("close", t("action.cancel"), async () => {
+        // Who is no operator may give up a file being prepared, and stop a restore that they asked for.
+        !can("run") && !op.yours && !(op.kind === "archive" && can("restore")) ? null : iconButton("close", t("action.cancel"), async () => {
           const text = [t("operation.cancel_text", { kind: t(`kind.${op.kind}`), target }), ...(op.kind === "restore" ? [t("operation.cancel_restore")] : [])].join(" ");
           if (!(await confirmDialog(t("operation.cancel_title"), text, t("action.cancel_operation"), true))) return;
-          const answer = can("run") ? await api("POST", `/api/v1/operations/${op.id}/cancel`) : await api("DELETE", archiveAddress(op.repo, String(op.id)));
+          const answer = can("run") || op.yours ? await api("POST", `/api/v1/operations/${op.id}/cancel`) : await api("DELETE", archiveAddress(op.repo, String(op.id)));
           if (!answer.ok) toast(errorText(answer.data), "error");
           await loadStatus();
         }, "ghost"))));
@@ -129,7 +129,7 @@ function runningCard(filter) {
 // ---------------------------
 
 // The fields of a summary not shown: they say how it ran, not what it did.
-const SUMMARY_HIDDEN = ["message_type", "dry_run", "phase", "percent_done", "current", "lacks", "cuts", "stopped", "ready"];
+const SUMMARY_HIDDEN = ["message_type", "dry_run", "phase", "percent_done", "current", "lacks", "cuts", "stopped", "ready", "notify"];
 
 // A field of an operation's summary in words: its name and its value, read for a person (a
 // size, a duration, a time, the copies made).
@@ -138,7 +138,9 @@ function summaryPair(key, value) {
   const label = named || key.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
   let shown;
   if (typeof value === "number" && /bytes|size|data_added|uncompressed/.test(key)) shown = bytes(value);
-  else if (typeof value === "number" && key === "total_duration") shown = duration(value);
+  else if (typeof value === "number" && ["total_duration", "containers_seconds"].includes(key)) shown = duration(value);
+  else if (/^containers_(stopped|paused)$/.test(key) && Array.isArray(value)) shown = value.join(", ");
+  else if (key === "containers_next") shown = t("containers.next");
   else if (typeof value === "string" && /^backup_(start|end)$/.test(key)) shown = when(Date.parse(value) / 1000);
   else if (key === "resumed_from" || key === "backup_operation") shown = `#${value}`;
   else if (key === "backup_snapshot" && typeof value === "string") shown = value.slice(0, 8);

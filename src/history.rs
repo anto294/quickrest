@@ -88,6 +88,8 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 /// The backups to go back to: a success, or a warning that lacks nothing the older ones have (LACKS).
 const GOOD: &str = "(status = 'success' OR status = 'warning' AND instr(COALESCE(summary, ''), '\"lacks\":true') = 0)";
+/// Sets a meta value, whether it is there or not.
+const SET_META: &str = "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value";
 /// The columns of a row, without the log.
 const COLUMNS: &str =
     "id, kind, plan, repo, trigger, status, queued, started, ended, attempt, summary, error, error_code, progress";
@@ -707,11 +709,18 @@ impl History {
 
     /// Set a meta value.
     pub fn set_meta(&self, key: &str, value: &str) -> rusqlite::Result<()> {
-        self.db().execute(
-            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        )?;
+        self.db().execute(SET_META, params![key, value])?;
         Ok(())
+    }
+
+    /// Set a meta value that is on the disk when this returns: any other is there some seconds later, and is lost
+    /// when the power goes away before.
+    pub fn keep_meta(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+        let db = self.db();
+        db.pragma_update(None, "synchronous", "FULL")?;
+        let written = db.execute(SET_META, params![key, value]);
+        db.pragma_update(None, "synchronous", "NORMAL")?;
+        written.map(|_| ())
     }
 
     /// Set a meta value that is not there: one that is stays as it is.
@@ -1268,6 +1277,22 @@ mod tests {
         assert_eq!(history.list(&Filter::default(), None, 100).unwrap().len(), 1);
         assert_eq!(history.purge(now()).unwrap(), 0);
         assert_eq!(history.take_damage(), None);
+    }
+
+    /// One that is to be on the disk at once is there as any other, and what is written after it goes as before.
+    #[test]
+    fn a_meta_value_that_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(&dir.path().join("h.db")).unwrap();
+        let waits = || {
+            let level: i64 = history.db().query_row("PRAGMA synchronous", [], |row| row.get(0)).unwrap();
+            level
+        };
+        assert_eq!(waits(), 1);
+        for value in ["1", "2"] {
+            history.keep_meta("k", value).unwrap();
+            assert_eq!((history.get_meta("k").unwrap().as_deref(), waits()), (Some(value), 1));
+        }
     }
 
     #[test]

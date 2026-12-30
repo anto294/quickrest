@@ -8,6 +8,7 @@
 //! What a command prints goes through Console, which writes by escape whatever could act on the
 //! terminal: the names of files come from the backups, and who made a file chose its name.
 
+mod allow;
 mod fields;
 mod items;
 pub mod keyboard;
@@ -16,6 +17,7 @@ mod person;
 mod protected;
 mod settings;
 mod show;
+mod signin;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -31,6 +33,7 @@ use hyper::body::Incoming;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use self::allow::Place;
 use self::fields::Kind;
 use self::person::Person;
 use self::show::Names;
@@ -71,6 +74,10 @@ const BODY_TIME: Duration = Duration::from_secs(120);
 /// How long the configuration as code may take to be applied: each storage and each repository it
 /// changes is tested, one plan after the other.
 const APPLY_TIME: Duration = Duration::from_secs(3600);
+/// How long each part of QuickRest has to say that it is well: both fit in the time that the image gives to its check.
+const HEALTH_TIME: Duration = Duration::from_secs(7);
+/// How long a command that is left waits for the service to give up what it had begun for it alone.
+const LEAVE_TIME: Duration = Duration::from_secs(5);
 /// The operations listed unless --limit says otherwise.
 const OPERATIONS: u32 = 20;
 /// The most operations the core gives at once.
@@ -135,6 +142,10 @@ pub struct Console<'a> {
     input: Input,
     /// Asks for a password where a person can answer; else why it cannot.
     secret: Secret,
+    /// Puts the terminal right when what was asked is left without an answer.
+    leave: fn(),
+    /// The path of what the service began for this command alone, to be given up when it ends without: Ctrl+C included.
+    begun: Option<String>,
 }
 
 /// What reads the standard input for a command that takes a value from there: at most so many bytes.
@@ -157,13 +168,16 @@ impl<'a> Console<'a> {
             reader: Reader::There,
             input: |_| Err("there is no standard input to read".into()),
             secret: |_| Err("there is no terminal to ask it on".into()),
+            leave: || {},
+            begun: None,
         }
     }
 
-    /// Say what asks for a password.
+    /// Say what asks for a password, and what puts the terminal right when the question is left.
     #[must_use]
-    pub fn asking(mut self, secret: Secret) -> Self {
+    pub fn asking(mut self, secret: Secret, leave: fn()) -> Self {
         self.secret = secret;
+        self.leave = leave;
         self
     }
 
@@ -280,6 +294,17 @@ enum Halt {
 type Step<T> = Result<T, Halt>;
 
 // ---------------------------
+//   plan_as_command
+// ---------------------------
+/// The command that makes the plan with an ID, from the configuration as the API gives it, and the secrets that are not in
+/// it; None when there is no such plan.
+pub fn plan_as_command(config: Value, id: &str) -> Option<(String, Vec<&'static str>)> {
+    let names = Names { config };
+    let plan = names.config["plans"].as_array()?.iter().find(|plan| plan["id"] == id)?;
+    Some((fields::command_of(plan, &names), fields::secrets_of(plan)))
+}
+
+// ---------------------------
 //   Service
 // ---------------------------
 /// The service that runs on this machine.
@@ -290,6 +315,8 @@ pub struct Service {
     pub gateway: PathBuf,
     /// Who asks, for the audit log.
     pub who: String,
+    /// Where its settings are, and what starts it again.
+    pub place: Place,
 }
 
 // ---------------------------
@@ -302,6 +329,7 @@ impl Service {
             socket: config_dir(env).join(COMMAND_SOCKET),
             gateway: config_dir(env).join(WEB_DIR).join(COMMAND_SOCKET),
             who: who(env),
+            place: Place::here(),
         }
     }
 
@@ -551,6 +579,9 @@ pub async fn run(arguments: &[String], service: &Service, console: &mut Console<
         done = command(&asked, service, console, stop) => done,
         () = stop.cancelled() => Err(Halt::Left),
     };
+    if let Some(path) = console.begun.take() {
+        let _ = tokio::time::timeout(LEAVE_TIME, service.send("DELETE", &path, None)).await;
+    }
     if let Reader::Lost(err) = std::mem::replace(&mut console.reader, Reader::There) {
         console.complain(&format!("cannot write the answer: {err}"));
         // An answer cut short is no answer. A backup that was made stays one.
@@ -572,6 +603,31 @@ pub async fn run(arguments: &[String], service: &Service, console: &mut Console<
             console.complain(&text);
             EXIT_USAGE
         }
+    }
+}
+
+// ---------------------------
+//   answers
+// ---------------------------
+/// Whether both parts of QuickRest answer, each in so long; else which does not. The service first: without it nothing
+/// else is there either. Then the part that has the page, and through that the service again.
+async fn answers(service: &Service, limit: Duration) -> Step<()> {
+    let late = |part: &str| Halt::Failed(format!("{part} did not answer in {} seconds", limit.as_secs()));
+    tokio::time::timeout(limit, service.ask("GET", "/healthz", None))
+        .await
+        .map_err(|_| late("the service"))??;
+    let page = "the part of QuickRest that has the page";
+    let asked = async {
+        if tokio::net::UnixStream::connect(&service.gateway).await.is_err() {
+            return Err(Halt::Failed(format!(
+                "{page} does not answer: quickrest log --source gateway says why"
+            )));
+        }
+        service.send_to_gateway(None, "GET", "/healthz", None).await
+    };
+    match tokio::time::timeout(limit, asked).await.map_err(|_| late(page))?? {
+        (200, _) => Ok(()),
+        _ => Err(Halt::Failed(format!("the service does not answer {page}"))),
     }
 }
 
@@ -726,6 +782,10 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
                 console.say(&show::system(&system));
             }
         }
+        "health" => {
+            answers(service, HEALTH_TIME).await?;
+            console.say("QuickRest answers.\n");
+        }
         "deletions" => {
             let waiting = service.ask("GET", "/api/v1/deletions", None).await?;
             if json {
@@ -754,6 +814,7 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
         "delete-token" => return people::delete_token(asked, service, console).await,
         "approvals" => return people::approvals(asked, service, console).await,
         "approve" | "deny" => return people::decide(asked, service, console).await,
+        "allow" => return allow::allow(asked, service, console).await,
         "folders" => return items::folders(asked, service, console).await,
         "repository" => return items::repository(asked, service, console).await,
         "check-update" => return settings::check_update(asked, service, console).await,

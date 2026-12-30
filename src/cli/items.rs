@@ -2,13 +2,15 @@
 //! are the page's own (api::command_may lets a command make them), so a plan is checked, saved
 //! and tested here as there.
 
+use std::fmt::Write as _;
+
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::fields::{self, Given, Kind};
 use super::show::{self, Names, clean};
-use super::table::{Asked, EVERY, JSON, KEY, NO_COPY, PASSWORD, YES};
-use super::{Console, EXIT_OK, EXIT_WARNING, Halt, Service, Step, escaped, item, names, people, person, protected};
+use super::table::{ACCESS, AS_COMMAND, AS_YAML, Asked, EVERY, JSON, KEY, NO_COPY, PASSWORD, SIGN_IN, YES};
+use super::{Console, EXIT_OK, EXIT_WARNING, Halt, Service, Step, escaped, item, names, people, person, protected, signin};
 use crate::config::within;
 use crate::declared::MAX_SECRET_FILE;
 use crate::providers;
@@ -42,6 +44,8 @@ const COUNTED: [&str; 6] = [
     "exclude_larger_than",
     "one_file_system",
 ];
+/// The field that says what an access to Google Drive sees.
+const SCOPE: &str = "options.scope";
 /// The most letters of a folder made from a plan's name (editor.js, pathOfName).
 const FOLDER_MAX: usize = 60;
 
@@ -51,7 +55,26 @@ const FOLDER_MAX: usize = 60;
 /// A plan or a storage with its fields, as change-plan and change-storage take them.
 pub(super) async fn one(kind: Kind, asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
     let names = names(service).await?;
-    let (_, document) = found(kind, asked, &names)?;
+    let (id, document) = found(kind, asked, &names)?;
+    if asked.has(&AS_COMMAND) || asked.has(&AS_YAML) {
+        let written = service.ask("GET", &format!("/api/v1/plans/{id}/written"), None).await?;
+        let form = if asked.has(&AS_COMMAND) { "command" } else { "yaml" };
+        console.say(&format!("{}\n", written[form].as_str().unwrap_or_default().trim_end()));
+        // Beside it, for what is sent to a file to be the command alone.
+        let secrets: Vec<&str> = written["secrets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !secrets.is_empty() {
+            console.note(&format!(
+                "Its secrets are not in it: {}. Add them where it is made.",
+                secrets.join(", ")
+            ));
+        }
+        return Ok(EXIT_OK);
+    }
     if asked.has(&JSON) {
         console.say_json(&document);
     } else {
@@ -148,6 +171,10 @@ pub(super) async fn add(
     if kind == Kind::Plan && !taken.is_empty() && document["paths"].as_array().is_none_or(Vec::is_empty) {
         return Err(Halt::Failed(taken.join("\n")));
     }
+    if kind == Kind::Storage {
+        signin::with_access(&mut document, None, fields::has(&given, SCOPE), asked)?;
+        signin::signed_in(None, &mut document, asked, &names, service, console, stop).await?;
+    }
     let path = format!("/api/v1/{}", kind.list());
     match save(asked, service, "POST", &path, &document, SAVING, console, stop).await? {
         (201, answer) => {
@@ -157,7 +184,10 @@ pub(super) async fn add(
             }
             code
         }
-        (_, data) => Err(Halt::Failed(show::not_saved(&data, &names))),
+        (_, data) => {
+            signin::given_up(&document["sign_in"], service).await;
+            Err(Halt::Failed(show::not_saved(&data, &names)))
+        }
     }
 }
 
@@ -348,10 +378,7 @@ fn take_folders(one: &Value, paths: &mut Vec<String>, alone: bool, held: &dyn Fn
     said
 }
 
-/// A new plan as the page proposes it (editor.js, newPlanDocument): every night at three, a week
-/// of days, a month of weeks and a year of months kept, its repository pruned and a restore
-/// tested every week, and the repository checked every month; on the storage there is, when
-/// there is one alone.
+/// A new plan as the page proposes it (fields::proposed), on the storage there is, when there is one alone.
 fn new_plan(name: &str, names: &Names) -> Value {
     let storages = names.list("storages");
     let storage = if let [(id, _)] = storages.as_slice() {
@@ -359,17 +386,12 @@ fn new_plan(name: &str, names: &Names) -> Value {
     } else {
         ""
     };
-    let mut plan = Kind::Plan.model().clone();
+    let mut plan = fields::proposed();
     for (field, value) in [
         ("name", json!(name)),
         ("path", json!(folder_of(name))),
         ("storage", json!(storage)),
         ("paths", json!([])),
-        ("schedule", json!("0 3 * * *")),
-        ("prune_schedule", json!("0 4 * * 0")),
-        ("check_schedule", json!("0 5 1 * *")),
-        ("check_subset", json!("*/12")),
-        ("verify_schedule", json!("0 6 * * 0")),
     ] {
         plan[field] = value;
     }
@@ -410,7 +432,15 @@ pub(super) async fn change(
             "password is the key of a new plan. That of one there is, is changed in the page: it asks for the password".into(),
         ));
     }
+    if given.is_empty() && !asked.has(&SIGN_IN) && !asked.has(&ACCESS) {
+        return Err(Halt::Usage(format!(
+            "what is to change? quickrest {} STORAGE --all shows its fields",
+            kind.word()
+        )));
+    }
     let mut again = false;
+    // Once, also when the storage is read again.
+    let mut sign_in = Value::Null;
     loop {
         let names = names(service).await?;
         let (id, before) = found(kind, asked, &names)?;
@@ -421,13 +451,27 @@ pub(super) async fn change(
         if kind == Kind::Storage {
             document["secrets"] = kept_secrets(&before);
         }
-        let secrets = fields::apply(kind, &mut document, &given, &names).map_err(Halt::Failed)?;
+        let mut secrets = fields::apply(kind, &mut document, &given, &names).map_err(Halt::Failed)?;
         let taken = take_containers(&mut document, &given, service, &names).await?;
         // The secrets of a kind of storage are not those of another.
         if ["kind", "rclone_type"].iter().any(|field| before[*field] != document[*field])
             && let Some(secrets) = document["secrets"].as_object_mut()
         {
             secrets.retain(|_, value| !value.is_null());
+        }
+        if kind == Kind::Storage {
+            if signin::with_access(&mut document, Some(&before), fields::has(&given, SCOPE), asked)? {
+                secrets.push("~ secrets.client_secret: changed".into());
+            }
+            if sign_in.is_null() {
+                signin::signed_in(Some(&id), &mut document, asked, &names, service, console, stop).await?;
+                sign_in = document["sign_in"].clone();
+            } else {
+                document["sign_in"] = sign_in.clone();
+            }
+            if !sign_in.is_null() {
+                secrets.push("~ secrets.token: changed".into());
+            }
         }
         let nothing = secrets.is_empty() && fields::changes(kind, &before, &document, &names).is_empty();
         let (status, answer) = if nothing {
@@ -455,6 +499,7 @@ pub(super) async fn change(
         }
         // Changed by somebody else between the two requests: what was written holds for it too.
         if answer["error"] != "changed_elsewhere" || std::mem::replace(&mut again, true) {
+            signin::given_up(&sign_in, service).await;
             return Err(Halt::Failed(show::not_saved(&answer, &names)));
         }
     }
@@ -556,6 +601,9 @@ async fn saved(
             names.name("repos", &repo)
         };
         told.push_str(&show::unusable(&name, tested));
+        if let Some(how) = signin::how_to(one, tested) {
+            let _ = writeln!(told, "{how}");
+        }
     }
     if unmade {
         told.push_str(show::CREATE_LATER);

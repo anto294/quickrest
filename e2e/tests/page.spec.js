@@ -343,9 +343,15 @@ test("a notice keeps a long setting inside its box", async ({ page }) => {
   }
   await snapshot.getByRole("radio", { name: "Where they were" }).click();
   const notice = snapshot.locator(".banner");
+  await expect(notice).toContainText(`sudo quickrest allow --restart --in-place ${root}/data`);
+  expect(await overflows(page)).toEqual([]);
+  // One that was not installed with that file has a line for whatever gives it its environment.
+  kind = "other";
+  await page.evaluate(() => refresh());
+  await snapshot.getByRole("radio", { name: "A new folder" }).click();
+  await snapshot.getByRole("radio", { name: "Where they were" }).click();
   await expect(notice).toContainText(`RESTORE_INPLACE_ROOTS=${LONG_ROOT}`);
   await expect(notice).toContainText("/etc/quickrest/env");
-  expect(await overflows(page)).toEqual([]);
   // In a container the folders are read only as well, as its compose file has them.
   kind = "docker";
   await page.evaluate(() => refresh());
@@ -2716,9 +2722,25 @@ test("a new plan is saved as soon as it says what to back up, and nothing writte
   await start.getByRole("button", { name: "Home folders" }).click();
   await expect(folders).toHaveValue("/srv/photos\n/etc");
   await expect.poll(() => outline(page)).toMatchObject({ What: "/srv/photos, /etc", When: "Every day at 02:30 AM", Retention: "7 daily · 4 weekly · 12 monthly · 3 yearly" });
-  // One that this machine may not back up says why, and changes nothing.
+  // One that this machine may not back up says why, and changes nothing; one of a folder that is not there is not shown.
   await start.getByRole("button", { name: "Docker volumes" }).click({ force: true });
   await expect(view.getByText("Docker volumes: Needs /var/lib/docker/volumes in BACKUP_ROOTS.")).toBeVisible();
+  expect(await page.evaluate(() => {
+    const { roots } = STATE.config;
+    const shown = (backup, absent) => {
+      STATE.config.roots = { ...roots, backup, absent };
+      const told = [planTemplates().map(([key]) => key).join(" "), rootsHere().join(" ")];
+      STATE.config.roots = roots;
+      return told;
+    };
+    const all = ["/etc", "/home", "/srv", "/opt", "/var/lib/docker/volumes"];
+    return [shown(all, []), shown(all, ["/var/lib/docker/volumes", "/opt"]), shown(["/etc"], []), shown(["/etc"], ["/etc"])];
+  })).toEqual([
+    ["home settings services docker", "/etc /home /srv /opt /var/lib/docker/volumes"],
+    ["home settings services", "/etc /home /srv"],
+    ["home settings services docker", "/etc"],
+    ["home settings services docker", "/etc"],
+  ]);
   await expect(folders).toHaveValue("/srv/photos\n/etc");
   // A name, a schedule somebody chose: no template touches them any more. Emptied to write
   // another one, the name stays empty; left empty, it is proposed again.
@@ -2770,6 +2792,7 @@ test("the folders chosen are counted once, and each click on what is left out sa
   await expect(chip("Caches")).toHaveText("Caches6 GiB");
   await expect(chip("Downloaded packages")).toHaveText("Downloaded packages8 GiB");
   await expect(chip("Trash")).toHaveText("Trash");
+  await expect(chip("Snapshots of the disk")).toHaveAttribute("title", /^\*\*\/\.snapshots\n\*\*\/\.zfs\n/);
   // Each click only sums again: nothing more is asked.
   await chip("Caches").click();
   await expect(box.locator(".total")).toHaveText("A backup would take95 files, 24 GiB");
@@ -2781,7 +2804,7 @@ test("the folders chosen are counted once, and each click on what is left out sa
   await page.waitForTimeout(1500);
   expect(asked).toHaveLength(1);
   expect(asked[0]).toMatchObject({ paths: ["/srv/a", "/srv/b", "/srv/gone"], excludes: [] });
-  expect(Object.keys(asked[0].apart)).toEqual(["caches", "packages", "trash", "temporary", "desktop"]);
+  expect(Object.keys(asked[0].apart)).toEqual(["caches", "packages", "trash", "temporary", "desktop", "snapshots"]);
   expect(await overflows(page)).toEqual([]);
   // A pattern of one's own changes the question; one that takes others back wants all of them.
   await page.locator("summary", { hasText: "Filters" }).click();
@@ -3514,6 +3537,33 @@ test("an answer that comes once a plan's editor is closed does not touch the nex
   await expect(panel).not.toHaveAttribute("data-dirty");
 });
 
+test("a schedule that is written another way is not changed by looking at it", async ({ page }) => {
+  // As the terminal, a file of configuration as code or the API may have written them.
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+    Object.assign(config.plans[0], { schedule: "@daily", verify_schedule: "@weekly", prune_schedule: "0 4 * * SUN" });
+  });
+  await logIn(page);
+  await openPlan(page);
+  const panel = page.locator("#panel");
+  const edit = page.getByRole("button", { name: "Edit", exact: true }).first();
+  await edit.click();
+  await openPart(panel, "When");
+  await expect(panel.locator(".schedule-words").first()).toHaveText("Every day at 12:00 AM");
+  await page.waitForTimeout(500);
+  await expect(panel).not.toHaveAttribute("data-dirty");
+  await expect(panel.locator(".changes-link")).toBeHidden();
+  await panel.getByRole("button", { name: "Close" }).click();
+  await expect(panel).toBeHidden();
+  // What somebody chooses is a change.
+  await edit.click();
+  await openPart(panel, "When");
+  await panel.getByRole("radio", { name: "Every week" }).click();
+  await expect(panel).toHaveAttribute("data-dirty", "1");
+  await panel.getByRole("button", { name: "Close" }).click();
+  await page.getByRole("dialog", { name: "Discard the changes?" }).getByRole("button", { name: "Discard" }).click();
+});
+
 test("among many storages one is found by its name or its kind", async ({ page }) => {
   await answerWith(page, "/api/v1/config", (config) => {
     config.storages[0].name = "Attic";
@@ -3548,7 +3598,7 @@ test("among many storages one is found by its name or its kind", async ({ page }
  * their own. more changes the answer; asked counts the questions. */
 async function someContainers(page, more = () => {}) {
   const one = (runtime, project, name, image, folders, database = null) => ({ runtime, project, name, image, state: "running", database: database && { password: "", plans: [], ...database },
-    folders: folders.map(([path, volume, holds = "data", problem = ""]) => ({ path, volume, inside: "/inside", holds, problem, plans: [] })) });
+    folders: folders.map(([path, volume, holds = "data", problem = ""]) => ({ path, volume, inside: "/inside", holds, writes: holds !== "recipe", problem, plans: [] })) });
   const state = { asked: 0 };
   await page.route("**/api/v1/containers", (route) => {
     state.asked += 1;
@@ -3664,6 +3714,120 @@ test("containers are chosen by name, and what they keep goes into the plan", asy
     paths: ["/srv/volumes/abc/_data", "/srv/shop/compose.yaml", "/srv/more", "/srv/volumes/shop_html/_data"],
     excludes: ["/srv/shop/config"],
   });
+});
+
+test("the containers of a plan stand still while their files are read, when it says so", async ({ page }) => {
+  let mode = "basic";
+  let may = true;
+  await someContainers(page, (told) => {
+    // One that may only read what is backed up, and one that does not run.
+    const [app, , , wiki] = told.containers;
+    told.containers.push({ ...app, name: "shop-web-1", folders: [{ ...app.folders[1], writes: false }] });
+    wiki.state = "exited";
+  });
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = mode;
+    config.roots.backup = ["/srv"];
+    config.containers_stop = may;
+  });
+  const sent = [];
+  await page.route("**/api/v1/plans", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({ status: 400, json: { error: "invalid_config", problems: [{ field: "containers_meanwhile", code: "containers_stop_off", params: {} }] } });
+  });
+  await logIn(page);
+  const view = page.locator("#view");
+  const meanwhile = view.getByLabel("While their files are read");
+  const limit = view.getByLabel("For at most (minutes)");
+  const field = view.locator('[data-field="containers_meanwhile"]');
+  const still = view.locator(".container-row", { hasText: /(stopped|paused) while its files are read/ }).locator("strong");
+  const open = async () => {
+    await page.goto("/#/plans/new");
+    await page.reload();
+    await view.getByRole("radio", { name: "Containers", exact: true }).click();
+    await expect(view.getByRole("checkbox", { name: /^shop / })).toBeVisible();
+  };
+  await open();
+  // Of a plan of no container there is nothing to say; once some are chosen they run on, unless it is said otherwise.
+  await expect(meanwhile).toBeHidden();
+  for (const name of [/^shop /, /^wiki /]) await view.getByRole("checkbox", { name }).check();
+  await expect(meanwhile).toHaveValue("run");
+  await expect(field).toContainText("One that keeps a database in files (SQLite) is safer stopped.");
+  await expect(still).toHaveCount(0);
+  await meanwhile.selectOption("stop");
+  // Neither the one that only reads, nor the database whose files are not backed up, nor one that does not run.
+  await expect(still).toHaveText(["shop-app-1"]);
+  await expect(field).toContainText("After 1 h they go on, whatever is left to read, and the backup says so.");
+  await expect(limit).toBeHidden();
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, '[data-field="containers"]')).toEqual([]);
+  await meanwhile.selectOption("pause");
+  await expect(field).toContainText("The files are as after a power cut");
+  await expect(view.getByText("paused while its files are read")).toHaveCount(1);
+
+  // In advanced mode the time is a field, and the words leave it to that.
+  mode = "advanced";
+  await open();
+  await view.getByRole("checkbox", { name: /^shop / }).check();
+  await expect(limit).toBeHidden();
+  await meanwhile.selectOption("stop");
+  await expect(limit).toHaveValue("60");
+  await expect(field).not.toContainText("After 1 h");
+  await limit.fill("15");
+  expect(await overflows(page)).toEqual([]);
+  await openList(view);
+  await view.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]).toMatchObject({ containers: ["docker:shop/*"], containers_meanwhile: "stop", containers_minutes: 15 });
+  // What the service says of it is beside it.
+  await expect(field.locator(".field-error")).toHaveText("Root lets no plan stop a container of this machine (STOP_CONTAINERS).");
+
+  // Where root forbids it, it is said, and cannot be chosen.
+  may = false;
+  await open();
+  await view.getByRole("checkbox", { name: /^shop / }).check();
+  await expect(field).toContainText("Root lets no plan stop a container of this machine (STOP_CONTAINERS).");
+  expect(await meanwhile.locator("option").evaluateAll((all) => all.map((one) => [one.value, one.disabled]))).toEqual([["run", false], ["stop", true], ["pause", true]]);
+});
+
+test("what a save says of a field stays when the count of the folders ends after it", async ({ page }) => {
+  await someContainers(page);
+  let count = null;
+  await page.route("**/api/v1/plans/dry-run", (route) => (count = route));
+  await page.route("**/api/v1/plans", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    return route.fulfill({ status: 400, json: { error: "invalid_config", problems: [{ field: "containers_meanwhile", code: "containers_stop_off", params: {} }] } });
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  await view.getByRole("radio", { name: "Containers", exact: true }).click();
+  await view.getByRole("checkbox", { name: /^shop / }).check();
+  await view.getByLabel("While their files are read").selectOption("stop");
+  // The folders are being counted when the plan is saved, and refused.
+  await expect.poll(() => count !== null).toBe(true);
+  await openList(view);
+  await view.getByRole("button", { name: "Save", exact: true }).click();
+  const error = (field) => view.locator(`[data-field="${field}"] > .field-error`);
+  const said = "Root lets no plan stop a container of this machine (STOP_CONTAINERS).";
+  await expect(error("containers_meanwhile")).toHaveText(said);
+  await count.fulfill({ json: { files: 6, dirs: 0, others: 0, bytes: 6144, folders: [{ path: "/srv/shop/config", files: 6, dirs: 0, others: 0, bytes: 6144 }], missing: [], errors: 0, unreadable: [], truncated: false } });
+  await expect(view.locator(".folder-count .total")).toBeVisible();
+  await expect(error("containers_meanwhile")).toHaveText(said);
+  // Of the folders the count says what is wrong, and takes it back.
+  const paths = view.getByLabel("What to back up");
+  const again = async (folders, answer) => {
+    count = null;
+    await paths.fill(folders);
+    await expect.poll(() => count !== null).toBe(true);
+    await count.fulfill(answer);
+  };
+  await again("/opt/x", { status: 400, json: { error: "invalid_config", problems: [{ field: "paths", code: "path_outside_roots", params: { path: "/opt/x" } }] } });
+  await expect(error("paths")).toHaveText("Outside the allowed folders. (/opt/x)");
+  await expect(error("containers_meanwhile")).toHaveText(said);
+  await again("/srv/more", { json: { files: 1, dirs: 0, others: 0, bytes: 1, folders: [{ path: "/srv/more", files: 1, dirs: 0, others: 0, bytes: 1 }], missing: [], errors: 0, unreadable: [], truncated: false } });
+  await expect(error("paths")).toHaveText("");
 });
 
 test("the page of a plan says why its last backup ended with a warning", async ({ page }) => {
@@ -4050,7 +4214,110 @@ test("what is written while the page is still being drawn stays, when it was to 
   expect(again).toBe(1);
 });
 
-test("a folder that may not be backed up, or have backups in it, comes with the line that allows it", async ({ page }) => {
+test("the editor shows when the other plans begin, and which do so together with this one", async ({ page }) => {
+  // The server's clock is five hours ahead of UTC: the hours are those of its schedules, whatever the browser's are.
+  const ahead = 5 * 3600;
+  const midnight = Math.ceil((Date.now() / 1000 + ahead) / 86400) * 86400 - ahead;
+  const at = (hour, minute = 0, day = 0) => midnight + day * 86400 + hour * 3600 + minute * 60;
+  let others = [];
+  let own = [at(3), at(3, 0, 1)];
+  const asked = [];
+  await answerWith(page, "/api/v1/status", (status) => (status.zone = { name: "Asia/Tashkent", offset: "+05:00" }));
+  await answerWith(page, "/api/v1/config", (config) => {
+    const [plan] = config.plans;
+    config.storages[0].max_concurrent = 2;
+    const other = (id, name, storage) => ({ ...plan, id, name, storage: storage || plan.storage });
+    config.plans.push(other("photos00", "Photos"), other("musics00", "Music"), other("mails000", "Mail", "elsewhere"));
+  });
+  await page.route("**/api/v1/cron?*", (route) => route.fulfill({ json: { runs: own } }));
+  await page.route("**/api/v1/calendar?*", (route) => {
+    asked.push(new URL(route.request().url()).searchParams);
+    return route.fulfill({ json: { from: 0, to: 0, runs: others, truncated: false } });
+  });
+  await logIn(page);
+  const plan = (await (await page.request.get("/api/v1/config")).json()).plans.find((one) => one.name === "Documents");
+  const editor = page.locator("#panel");
+  const said = editor.getByRole("status").filter({ hasText: "half an hour" });
+  const bars = editor.locator(".hours");
+  const heights = () => bars.locator(".hour").evaluateAll((all) => Object.fromEntries(all.map((one, hour) => [hour, one.firstChild.style.height]).filter(([, height]) => height !== "0%")));
+  const open = async () => {
+    await page.goto("/#/plans");
+    await page.reload();
+    await page.getByText("Documents", { exact: true }).first().click();
+    await page.locator(".fact", { has: page.getByText("Schedule", { exact: true }) }).getByRole("button", { name: "Change" }).click();
+    await expect(editor.locator(".schedule")).toBeVisible();
+  };
+  // With no other plan there is nothing to show.
+  others = [{ at: at(3), kind: "backup", plan: plan.id, repo: plan.id }];
+  await open();
+  await expect.poll(() => asked.length).toBeGreaterThan(0);
+  await expect(bars).toBeHidden();
+  // Each hour as high as many begin in it, each plan once: this one is not among them, but has its own marked.
+  const run = (kind, id, time) => ({ at: time, kind, plan: id, repo: id });
+  others.push(run("backup", "photos00", at(3, 10)), run("backup", "photos00", at(3, 10, 1)), run("prune", "mails000", at(3, 20)), run("backup", "musics00", at(23)));
+  // Later than the week that is shown, and together with a run of this one all the same.
+  others.push(run("check", "musics00", at(3, 5, 9)));
+  own = [at(3), at(3, 0, 9)];
+  await open();
+  await expect(bars).toBeVisible();
+  await expect.poll(heights).toEqual({ 3: "100%", 23: "50%" });
+  await expect(bars.locator(".hour.own")).toHaveCount(1);
+  await expect(bars.locator(".hour").nth(3)).toHaveClass("hour own");
+  await expect(bars.locator(".hour").nth(3)).toHaveAttribute("title", /\nPhotos\nMail \(Prune\)$/);
+  await expect(bars).toHaveAttribute("aria-label", /: 2, .*: 1$/);
+  await expect(said).toHaveText("Within half an hour of this one begin too: Photos, Mail (Prune), Music (Check).");
+  expect(Number(asked.at(-1).get("to"))).toBeGreaterThan(at(3, 5, 9));
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, "#panel .field")).toEqual([]);
+  // More of them than the storage takes at once: some wait.
+  others.push(run("backup", "musics00", at(3, 15)));
+  await open();
+  await expect(said).toContainText("Disk takes 2 at a time: the others wait for their turn.".replace("Disk", (await page.evaluate(() => STATE.config.storages[0].name))));
+  await expect(said).not.toHaveClass(/muted/);
+  // Alone at its hour; and without a schedule there is nothing to say of it.
+  own = [at(12)];
+  await open();
+  await expect(said).toHaveText("No other plan begins within half an hour of this one.");
+  await expect(bars.locator(".hour").nth(12)).toHaveClass("hour own");
+  await editor.getByRole("radio", { name: "Off", exact: true }).click();
+  await expect(bars.locator(".hour.own")).toHaveCount(0);
+  await expect(said).toHaveCount(0);
+  await expect(bars).toBeVisible();
+});
+
+test("a plan is copied as the command that makes it, or as a file", async ({ page }) => {
+  await logIn(page);
+  await openPlan(page);
+  const more = async () => {
+    await page.getByRole("button", { name: "More", exact: true }).first().click();
+    await page.getByRole("menuitem", { name: "Copy as a command or a file" }).click();
+  };
+  await more();
+  const dialog = page.getByRole("dialog");
+  const text = dialog.locator("pre");
+  await expect(dialog.getByRole("heading", { name: "Documents, to be made again" })).toBeVisible();
+  await expect(text).toContainText("sudo quickrest add-plan Documents \\\n    paths=");
+  await expect(dialog.getByRole("button", { name: "Download" })).toBeHidden();
+  await expect(dialog.getByText("for it is a secret")).toHaveCount(0);
+  expect(await overflows(page)).toEqual([]);
+  await dialog.getByRole("radio", { name: "File", exact: true }).click();
+  await expect(text).toContainText("mode: merge\nplans:\n  - name: Documents\n");
+  const [download] = await Promise.all([page.waitForEvent("download"), dialog.getByRole("button", { name: "Download" }).click()]);
+  expect(download.suggestedFilename()).toBe("Documents.yaml");
+  expect(fs.readFileSync(await download.path(), "utf8")).toBe(await text.textContent());
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, "#dialog")).toEqual([]);
+  await page.keyboard.press("Escape");
+  // What it has and does not tell is said, by its name.
+  await page.route("**/written", async (route) => {
+    const answer = await route.fetch();
+    return route.fulfill({ json: { ...(await answer.json()), secrets: ["password", "healthcheck_url"] } });
+  });
+  await more();
+  await expect(dialog.getByText("Not in it, for it is a secret: a key of its own, the address that its backups call.")).toBeVisible();
+});
+
+test("a folder that may not be backed up, or have backups in it, comes with what allows it", async ({ page }) => {
   let kind = "package";
   await answerWith(page, "/api/v1/status", (status) => (status.update.kind = kind));
   await answerWith(page, "/api/v1/config", (config) => (config.roots = { ...config.roots, backup: ["/etc", "/srv"], repo: ["/srv/repos"] }));
@@ -4060,14 +4327,23 @@ test("a folder that may not be backed up, or have backups in it, comes with the 
     await page.goto("/#/plans/new");
     await page.getByLabel("What to back up").fill(folders);
   };
-  await inPlan("/srv/docs\n/mnt/photos/\n/etcetera");
-  await expect(line).toHaveText("BACKUP_ROOTS=/etc:/srv:/mnt/photos:/etcetera");
-  await expect(page.locator(".source-how")).toContainText("This server may not back up /mnt/photos, /etcetera.");
+  await inPlan("/srv/docs\n/mnt/photos/\n/etcetera\n/mnt/photos/old\n/mnt/a (b)");
+  await expect(line).toHaveText("sudo quickrest allow --restart /mnt/photos /etcetera '/mnt/a (b)'");
+  await expect(page.locator(".source-how")).toContainText("This server may not back up /mnt/photos, /etcetera, /mnt/photos/old, /mnt/a (b). To allow it, root runs this on the machine");
   expect(await overflows(page)).toEqual([]);
   expect(await faintWords(page, ".source-how")).toEqual([]);
   // All of the machine, that holds the others.
   await page.getByLabel("What to back up").fill("/");
+  await expect(line).toHaveText("sudo quickrest allow --restart /");
+  // Without a file that the command writes it is a line, with what there is.
+  kind = "other";
+  await page.evaluate(() => refresh());
+  await inPlan("/srv/docs\n/mnt/photos\n/etcetera");
+  await expect(line).toHaveText("BACKUP_ROOTS=/etc:/srv:/mnt/photos:/etcetera");
+  await page.getByLabel("What to back up").fill("/");
   await expect(line).toHaveText("BACKUP_ROOTS=/");
+  kind = "apt";
+  await page.evaluate(() => refresh());
   // Nothing of it once every folder is one that may.
   await page.getByLabel("What to back up").fill("/srv/docs");
   await expect(line).toHaveCount(0);
@@ -4083,7 +4359,7 @@ test("a folder that may not be backed up, or have backups in it, comes with the 
     return panel;
   };
   const panel = await inStorage();
-  await expect(line).toHaveText("REPO_ROOTS=/srv/repos:/mnt/nas/backups");
+  await expect(line).toHaveText("sudo quickrest allow --restart --storage /mnt/nas/backups");
   expect(await overflows(page)).toEqual([]);
   // In a container the folder is not there at all: it is to be given to it.
   await panel.getByRole("button", { name: "Cancel" }).click();
@@ -5382,6 +5658,36 @@ test("a test notification that was not sent says why", async ({ page }) => {
   expect(await overflows(page)).toEqual([]);
 });
 
+test("whether a notification says why in full is a choice, and is saved with the others", async ({ page }) => {
+  let now = true;
+  const sent = [];
+  await answerWith(page, "/api/v1/config", (config) => (config.settings.notify_details = now));
+  await page.route("**/api/v1/settings", (route) => {
+    if (route.request().method() !== "PUT") return route.continue();
+    sent.push(route.request().postDataJSON());
+    now = sent.at(-1).notify_details;
+    return route.fulfill({ json: {} });
+  });
+  await logIn(page);
+  await page.goto("/#/settings/notifications");
+  const row = page.locator('[data-field="notify_details"]');
+  const choice = row.getByRole("switch", { name: "Say why in full", exact: true });
+  const save = page.locator(".settings-body").getByRole("button", { name: "Save", exact: true });
+  await expect(choice).toBeChecked();
+  await expect(row).toContainText("These names go to the service above");
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".settings-body")).toEqual([]);
+  await row.locator(".toggle").click();
+  await expect(choice).not.toBeChecked();
+  await save.click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]).toMatchObject({ notify_details: false, notify_on: "failure" });
+  // Read again, it is as it was saved; and the settings of another part leave it so.
+  await page.reload();
+  await expect(choice).not.toBeChecked();
+  expect(await page.evaluate(() => settingsBody({}).notify_details)).toBe(false);
+});
+
 test("the name proposed for a folder of what is restored has no dash too many", async ({ page }) => {
   await logIn(page);
   // The plan's name is cut where a space was.
@@ -5767,6 +6073,45 @@ test("a folder is downloaded at once or prepared first, and what is ready says f
   expect(asked.at(-1)[0]).toBe("DELETE");
 });
 
+test("who has a file prepared may have a notification once it is ready, where notifications go somewhere", async ({ page }) => {
+  const settings = { notify_on: "failure", notify_format: "ntfy", notify_set: true, email_host: "", email_to: [] };
+  await answerWith(page, "/api/v1/config", (config) => Object.assign(config.settings, settings));
+  const asked = [];
+  await page.route("**/api/v1/repos/abcdefgh/archives", (route) => {
+    asked.push(route.request().postDataJSON());
+    return route.fulfill({ status: 202, json: { id: 1, kind: "archive" } });
+  });
+  await logIn(page);
+  const dialog = page.getByRole("dialog", { name: "Download films" });
+  const choice = dialog.getByRole("switch", { name: /^Send a notification too/ });
+  const open = async () => {
+    await page.evaluate(() => refresh());
+    await page.evaluate(() => downloadDialog("abcdefgh", "abcd1234", { path: "/srv/films", type: "dir" }, closeDialog));
+    await expect(dialog.getByRole("button", { name: "Prepare it" })).toBeVisible();
+  };
+  await open();
+  await expect(choice).not.toBeChecked();
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, "#dialog")).toEqual([]);
+  await dialog.getByRole("button", { name: "Prepare it" }).click();
+  await expect(dialog).toBeHidden();
+  await open();
+  await dialog.locator(".toggle").click();
+  await expect(choice).toBeChecked();
+  await dialog.getByRole("button", { name: "Prepare it" }).click();
+  await expect(dialog).toBeHidden();
+  expect(asked).toEqual([{ snapshot: "abcd1234", path: "/srv/films", archive: "zip" }, { snapshot: "abcd1234", path: "/srv/films", archive: "zip", notify: true }]);
+  // Not where nobody would be told, nor where every operation is told anyway.
+  for (const other of [{ notify_on: "never" }, { notify_on: "always" }, { notify_on: "failure", notify_set: false }, { notify_format: "email", notify_set: true }]) {
+    Object.assign(settings, other);
+    await open();
+    await expect(choice).toHaveCount(0);
+  }
+  Object.assign(settings, { email_host: "mail.example.com", email_to: ["ann@example.com"] });
+  await open();
+  await expect(choice).toHaveCount(1);
+});
+
 test("a large file is asked about too, and at once has its size", async ({ page }) => {
   await logIn(page);
   await page.evaluate(() => downloadDialog("abcdefgh", "abcd1234", { path: "/srv/a film.mkv", type: "file", size: 5000000000 }, closeDialog));
@@ -5929,28 +6274,37 @@ test("a file that could not be prepared is told to who waits for it, with why", 
   await expect(dialog.getByRole("button", { name: "Prepare it again" })).toBeVisible();
 });
 
-test("who may only restore gives up a file that is being prepared", async ({ page }) => {
+test("who may only restore gives up a file that is being prepared, and stops a restore of their own", async ({ page }) => {
   const sent = [];
-  let running = true;
+  const running = new Map([[777, ["archive", { summary: { path: "/srv/photos" } }]], [778, ["check", {}]], [779, ["restore", { yours: false }]], [780, ["restore", { yours: true, progress: { percent_done: 0.4 } }]]]);
   await answerWith(page, "/api/v1/auth", (auth) => (auth.roles = ["restorer"]));
   await answerWith(page, "/api/v1/status", (status) => {
-    const under = (id, kind, more = {}) => ({ id, kind, plan: null, repo: status.plans[0].id, status: "running", queued: 1, started: 1, progress: {}, ...more });
-    status.operations = running ? [under(777, "archive", { summary: { path: "/srv/photos" } }), under(778, "check")] : [];
+    status.operations = [...running].map(([id, [kind, more]]) => ({ id, kind, plan: null, repo: status.plans[0].id, status: "running", queued: 1, started: 1, progress: {}, yours: false, ...more }));
   });
   await readyToDownload(page, () => [], (method, route) => {
     sent.push([method, route.request().url().split("/").pop()]);
-    running = false;
+    running.delete(777);
     return route.fulfill({ json: { stopped: 777 } });
   });
+  await page.route("**/api/v1/operations/*/cancel", (route) => {
+    sent.push([route.request().method(), route.request().url().split("/").at(-2)]);
+    running.delete(780);
+    return route.fulfill({ json: { ok: true } });
+  });
   await logIn(page);
-  // A check is not theirs to stop.
+  // A check is not theirs to stop, nor the restore of somebody else.
   const rows = page.locator(".op");
-  await expect(rows).toHaveCount(2);
-  await expect(rows.filter({ hasText: "Check" }).getByRole("button", { name: "Cancel" })).toHaveCount(0);
+  await expect(rows).toHaveCount(4);
+  await expect(rows.getByRole("button", { name: "Cancel" })).toHaveCount(2);
   await rows.filter({ hasText: "/srv/photos" }).getByRole("button", { name: "Cancel" }).click();
   await page.getByRole("dialog").getByRole("button", { name: "Stop it" }).click();
-  await expect(rows).toHaveCount(0);
-  expect(sent).toEqual([["DELETE", "777"]]);
+  await expect(rows).toHaveCount(3);
+  await rows.filter({ hasText: "40%" }).getByRole("button", { name: "Cancel" }).click();
+  await expect(page.getByRole("dialog")).toContainText("The files it has written so far stay");
+  await page.getByRole("dialog").getByRole("button", { name: "Stop it" }).click();
+  await expect(rows).toHaveCount(2);
+  await expect(rows.getByRole("button", { name: "Cancel" })).toHaveCount(0);
+  expect(sent).toEqual([["DELETE", "777"], ["POST", "780"]]);
 });
 
 test("a link or a pipe in a backup is not offered for download, for it holds nothing", async ({ page }) => {

@@ -125,7 +125,7 @@ updates are made with the script.
 - The service's sandbox (`PrivateTmp`, `ProtectSystem`, …) needs **nesting** on in the
   container (the default for new Proxmox containers).
 - To back up the host's files, mount them into the container (Proxmox: a mount point, read
-  only), and add the folder to `BACKUP_ROOTS`.
+  only), and let QuickRest have the folder: `sudo quickrest allow --restart /mnt/host`.
 - A USB disk plugged into the host: see [USB disks](../guide/storages.md#usb-disks), the
   container part.
 

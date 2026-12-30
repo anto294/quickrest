@@ -17,7 +17,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | Module | Role |
 |---|---|
 | `main.rs` | Entry point: core, gateway, a command |
-| `cli/` | The command line: the commands and their options (`table.rs`); what each asks, the exit codes and the wait for an operation (`mod.rs`); the answers as text (`show.rs`) |
+| `cli/` | The command line: the commands and their options (`table.rs`); what each asks, the exit codes and the wait for an operation (`mod.rs`); the answers as text (`show.rs`); the folders that root lets the service have, written in its settings (`allow.rs`) |
 | `core.rs`, `privsep.rs` | Core start-up, socket, gateway process and its environment |
 | `gateway/`, `auth.rs`, `totp.rs`, `qr.rs`, `tls.rs` | Port, login, the people and their sessions, TOTP and the QR code of its setup, TLS (rustls); in `gateway/`, the filters and the router (`mod.rs`), logging in (`login.rs`), people and tokens (`people.rs`), single sign-on (`sso.rs`), four eyes (`four_eyes.rs`) |
 | `approvals.rs` | Four-eyes approval: requests for approval of protected operations, kept in the gateway's memory and bound to their body's hash |
@@ -50,7 +50,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `syslog.rs` | The audit sent to a syslog server (`AUDIT_SYSLOG`) |
 | `wake.rs` | Wake-on-LAN of a storage's machine before an operation |
 | `dbdump.rs` | Database dumps (PostgreSQL, MySQL, MariaDB, here or in a container): the dump's command, and its output fed into restic's stdin |
-| `containers/` | The containers of this machine, asked of Docker and Podman over their sockets: what each keeps, the databases they run, and what no plan backs up of those a plan was made for; a program run in one, for the dumps (`daemon.rs`) |
+| `containers/` | The containers of this machine, asked of Docker and Podman over their sockets: what each keeps, the databases they run, and what no plan backs up of those a plan was made for; a program run in one, for the dumps (`daemon.rs`); which of them stand still while the files of a plan are read, and how one is stopped and started again (`still.rs`, and `engine/still.rs` for when) |
 | `fssnap.rs` | Backups from snapshots of the filesystem (ZFS, btrfs), bound over the folders in restic's own mount namespace |
 | `appendonly.rs` | Whether a REST server refuses deletions (append-only), asked without deleting anything |
 | `copies.rs` | How far behind each copy of a plan is: what it has, since when it lacks something, and when somebody is told |

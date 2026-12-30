@@ -7,6 +7,7 @@ use super::{
 };
 
 use crate::history::{Filter, STATES};
+use crate::roles::{self, Need};
 
 // ---------------------------
 //   get_operations
@@ -122,7 +123,8 @@ pub(super) async fn get_operation(
 // ---------------------------
 //   cancel_operation
 // ---------------------------
-/// Cancel a queued or running operation.
+/// Cancel a queued or running operation. Who may run them may cancel any; who may only restore, a restore that they
+/// asked for.
 pub(super) async fn cancel_operation(
     State(app): State<App>,
     Extension(caller): Extension<Caller>,
@@ -132,13 +134,11 @@ pub(super) async fn cancel_operation(
         return error(400, "invalid_query");
     };
     let config = app.parts.store.config();
-    if app
-        .parts
-        .engine
-        .active(id)
-        .is_some_and(|op| !caller.sees_repo(&config, &op.repo))
-    {
+    let Some(op) = app.parts.engine.active(id).filter(|op| caller.sees_repo(&config, &op.repo)) else {
         return error(404, "not_found");
+    };
+    if !roles::allows(&caller.roles, Need::Run) && !op.is_restore_of(&caller.user) {
+        return error(403, "role_forbidden");
     }
     if app.parts.engine.cancel(id).await {
         Json(json!({"ok": true})).into_response()

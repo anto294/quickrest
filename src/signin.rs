@@ -1,4 +1,4 @@
-//! Signing in to the service of a storage through a browser, from the page.
+//! Signing in to the service of a storage through a browser, from the page or from the terminal (cli/signin.rs).
 //!
 //! Google Drive, Dropbox and others have no password to write down: a person signs in on their
 //! page and approves, and the program gets a token. "rclone authorize" does it: it listens on a

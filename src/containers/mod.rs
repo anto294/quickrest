@@ -6,8 +6,12 @@
 //! and never widens a backup by itself. The plan remembers the containers it was made for
 //! (Plan::containers), and each of its backups looks whether they keep something that no plan
 //! backs up: a volume added since, a container that is gone (uncovered).
+//!
+//! A plan may have them stand still while their files are read, stopped or paused: those that may
+//! write to what it backs up (writers), and nobody else. still.rs does it.
 
 pub mod daemon;
+pub mod still;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -21,8 +25,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use self::daemon::Silence;
+use self::still::Now;
 use crate::config::{Config, Plan, clean_path, within};
-use crate::consts::{Env, env_text};
+use crate::consts::{Env, env_flag, env_text};
 use crate::disks::Watch;
 use crate::paths::{real_within, realpath};
 use crate::store::Store;
@@ -191,15 +196,20 @@ pub struct Sockets {
     paths: BTreeMap<&'static str, PathBuf>,
     /// Those that a variable names.
     given: Vec<&'static str>,
+    /// Whether root lets no plan stop its containers (STOP_CONTAINERS=false).
+    pub no_stop: bool,
 }
 
 // ---------------------------
 //   Sockets impl
 // ---------------------------
 impl Sockets {
-    /// Read DOCKER_SOCKET and PODMAN_SOCKET: an absolute path (unix:// may be before it), or none.
+    /// Read DOCKER_SOCKET and PODMAN_SOCKET: an absolute path (unix:// may be before it), or none; and STOP_CONTAINERS.
     pub fn from_env(env: &Env) -> Result<Self, String> {
-        let mut sockets = Self::default();
+        let mut sockets = Self {
+            no_stop: !env_flag(env, "STOP_CONTAINERS", true),
+            ..Self::default()
+        };
         for (runtime, variable, usual) in SOCKETS {
             let text = env_text(env, variable);
             let path = match text.strip_prefix("unix://").unwrap_or(text) {
@@ -226,6 +236,7 @@ impl Sockets {
         Self {
             paths: paths.iter().map(|(runtime, path)| (*runtime, path.to_path_buf())).collect(),
             given: Vec::new(),
+            no_stop: false,
         }
     }
 
@@ -331,6 +342,8 @@ pub struct Folder {
     pub inside: String,
     /// What it is.
     pub holds: Holds,
+    /// Whether the container may write to it.
+    pub writes: bool,
     /// Why a plan cannot back it up, "" when it can: outside (of BACKUP_ROOTS), missing, away (a
     /// disk or a share that is mounted only while the container runs, and is not now), unseen (this
     /// service runs in a container that was not given it).
@@ -350,6 +363,43 @@ pub struct Database {
     /// The variable of the container that its password is in, "" when none is needed. Its value
     /// is not kept, and never told.
     pub password: String,
+}
+
+// ---------------------------
+//   Ties
+// ---------------------------
+/// What binds a container to others, for who stops it and starts it again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ties {
+    /// The container whose network it uses, by its ID or its name; "" with a network of its own. None when its
+    /// daemon does not say it in the list: Podman does so only of one that is asked for alone (learn_networks).
+    pub network: Option<String>,
+    /// The service of a swarm that it is a task of, "" for none.
+    pub swarm: String,
+    /// Its service, in its project of docker compose.
+    pub service: String,
+    /// The services of that project that run before it does (depends_on).
+    pub after: Vec<String>,
+}
+
+// ---------------------------
+//   Ties impl
+// ---------------------------
+impl Ties {
+    /// Read those of one of a daemon's list.
+    fn read(told: &Value) -> Self {
+        let label = |name: &str| told["Labels"][name].as_str().unwrap_or_default();
+        let network = told["HostConfig"]["NetworkMode"].as_str().map(still::network_of);
+        // Each with what it waits for: "db:service_healthy:true,cache:service_started:false".
+        let after = label("com.docker.compose.depends_on").split(',');
+        let after = after.map(|one| one.split(':').next().unwrap_or_default().trim());
+        Self {
+            network,
+            swarm: label("com.docker.swarm.service.name").to_string(),
+            service: label("com.docker.compose.service").to_string(),
+            after: after.filter(|service| !service.is_empty()).map(str::to_string).collect(),
+        }
+    }
 }
 
 // ---------------------------
@@ -375,6 +425,36 @@ pub struct Container {
     pub database: Option<Database>,
     /// What it has of the machine.
     pub folders: Vec<Folder>,
+    /// What binds it to others.
+    #[serde(skip)]
+    pub ties: Ties,
+}
+
+// ---------------------------
+//   Container impl
+// ---------------------------
+impl Container {
+    /// Whether it runs now, or its daemon is about to start it once more.
+    pub fn runs(&self) -> bool {
+        ["running", "restarting"].contains(&self.state.as_str())
+    }
+
+    /// Whether text names it, as another one does whose network it is: by its name, or by its ID or the first
+    /// letters of it.
+    pub fn is_called(&self, text: &str) -> bool {
+        self.name == text || text.len() >= SHORT_ID && self.id.starts_with(text)
+    }
+
+    /// Whether it uses the network of another one.
+    fn is_on(&self, other: &Self) -> bool {
+        self.ties.network.as_deref().is_some_and(|network| other.is_called(network))
+    }
+
+    /// Whether it needs another one to run: it uses the network of that one, or its project says so.
+    fn needs(&self, other: &Self) -> bool {
+        let together = !self.project.is_empty() && self.project == other.project;
+        self.runtime == other.runtime && (self.is_on(other) || together && self.ties.after.contains(&other.ties.service))
+    }
 }
 
 // ---------------------------
@@ -398,6 +478,8 @@ pub struct Runtime {
 pub struct Told {
     /// Whether this service runs in a container itself, and sees only what it was given.
     pub inside: bool,
+    /// What is known of that container.
+    pub own: Own,
     /// Each of RUNTIMES.
     pub runtimes: BTreeMap<&'static str, Runtime>,
     /// Those of a project together, the others last; by daemon, then by name.
@@ -406,6 +488,41 @@ pub struct Told {
     /// link in their path, where it leads; "" for one that is a link itself, which restic saves
     /// alone.
     pub leads: BTreeMap<String, String>,
+}
+
+// ---------------------------
+//   Own
+// ---------------------------
+/// The container that QuickRest itself runs in, which it never stops.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Own {
+    /// It runs in none.
+    #[default]
+    None,
+    /// It is not among those told.
+    Known {
+        /// Its daemon, one of RUNTIMES.
+        runtime: &'static str,
+        /// Its ID.
+        id: String,
+        /// The one whose network it uses, as Ties has it.
+        network: Option<String>,
+    },
+    /// It runs in one, and which of them it is nobody can tell.
+    Unknown,
+}
+
+// ---------------------------
+//   Own impl
+// ---------------------------
+impl Own {
+    /// What is known of it before it is found among the others.
+    fn of(here: &Here) -> Self {
+        match here {
+            Here::Machine => Self::None,
+            Here::Container(_) => Self::Unknown,
+        }
+    }
 }
 
 // ---------------------------
@@ -523,8 +640,6 @@ struct Raw {
     recipe: Vec<String>,
     /// Where it keeps the files of its database, inside; more than one may be.
     keeps: Vec<String>,
-    /// The service of a swarm it is a task of, "" for none.
-    service: String,
 }
 
 // ---------------------------
@@ -574,11 +689,11 @@ impl Raw {
                 project: project.unwrap_or_default().to_string(),
                 database: None,
                 folders: Vec::new(),
+                ties: Ties::read(told),
             },
             mounts,
             recipe: recipe.iter().filter_map(|path| clean_path(path)).collect(),
             keeps: Vec::new(),
-            service: label("com.docker.swarm.service.name").to_string(),
         })
     }
 
@@ -733,6 +848,7 @@ impl Containers {
             let silent = |runtime| (runtime, Runtime::new("silent", &why));
             Told {
                 inside: self.here != Here::Machine,
+                own: Own::of(&self.here),
                 runtimes: RUNTIMES.into_iter().map(silent).collect(),
                 containers: Vec::new(),
                 leads: BTreeMap::new(),
@@ -763,6 +879,7 @@ impl Containers {
             let _turn = turn;
             let mut told = Told {
                 inside: here != Here::Machine,
+                own: Own::of(&here),
                 runtimes: BTreeMap::new(),
                 containers: Vec::new(),
                 leads: leads(&config, &disks),
@@ -770,7 +887,15 @@ impl Containers {
             for (runtime, answer) in RUNTIMES.into_iter().zip([docker, podman]) {
                 let state = match answer {
                     Ok(raws) => {
-                        told.containers.extend(Machine::of(&here, &raws, &roots, &disks).look(raws));
+                        let machine = Machine::of(&here, &raws, &roots, &disks);
+                        if let Some(own) = raws.iter().find(|raw| raw.told.id == machine.own) {
+                            told.own = Own::Known {
+                                runtime,
+                                id: machine.own.clone(),
+                                network: own.told.ties.network.clone(),
+                            };
+                        }
+                        told.containers.extend(machine.look(raws));
                         Runtime::new("ok", "")
                     }
                     Err(state) => state,
@@ -790,6 +915,29 @@ impl Containers {
         looked.await.expect("does not panic")
     }
 
+    /// Find out whose network each container that runs uses, and QuickRest's own, of those of whom the list does not
+    /// say it. One that cannot be asked has a network of its own, as far as anybody knows.
+    pub async fn learn_networks(&self, told: &mut Told) {
+        let sockets = self.store.sockets();
+        let ask = async |runtime: &str, id: &str| {
+            let now = Now::of(sockets.path(runtime)?, id).await;
+            now.ok().flatten().map(|now| now.network)
+        };
+        let unsaid = told
+            .containers
+            .iter_mut()
+            .filter(|one| one.runs() && one.ties.network.is_none());
+        let each = async |one: &mut Container| {
+            one.ties.network = ask(one.runtime, &one.id).await.or_else(|| Some(String::new()));
+        };
+        futures_util::stream::iter(unsaid).for_each_concurrent(AT_ONCE, each).await;
+        if let Own::Known { runtime, id, network } = &mut told.own
+            && network.is_none()
+        {
+            *network = ask(runtime, id).await;
+        }
+    }
+
     /// Ask one of them for its containers and, of those that seem to run a database, for what they
     /// were given; else why it told nothing.
     async fn ask(&self, sockets: &Sockets, runtime: &'static str) -> Result<Vec<Raw>, Runtime> {
@@ -807,7 +955,7 @@ impl Containers {
                 Silence::Absent if !installed => "none",
                 Silence::Absent | Silence::Stopped => "off",
                 Silence::Denied => "denied",
-                Silence::Slow | Silence::Failed(_) => "silent",
+                Silence::Slow(_) | Silence::Failed(_) => "silent",
             };
             Runtime::new(state, &silence.text())
         };
@@ -826,9 +974,12 @@ impl Containers {
         let running: Vec<String> = raws
             .iter()
             .filter(|raw| raw.told.state == "running")
-            .map(|raw| raw.service.clone())
+            .map(|raw| raw.told.ties.swarm.clone())
             .collect();
-        raws.retain(|raw| raw.service.is_empty() || raw.told.state == "running" || !running.contains(&raw.service));
+        raws.retain(|raw| {
+            let swarm = &raw.told.ties.swarm;
+            swarm.is_empty() || raw.told.state == "running" || !running.contains(swarm)
+        });
         if raws.iter().flat_map(|raw| &raw.mounts).any(|mount| mount.volume.is_some()) {
             // A daemon that does not tell them has told where they are all the same.
             let volumes = daemon::ask(socket, Method::GET, "/volumes", None).await;
@@ -1005,6 +1156,7 @@ impl<'a> Machine<'a> {
                             volume: None,
                             inside: String::new(),
                             holds: Holds::Recipe,
+                            writes: false,
                         });
                     }
                 }
@@ -1063,6 +1215,7 @@ impl<'a> Machine<'a> {
             volume: mount.volume.clone(),
             inside: mount.inside.clone(),
             holds,
+            writes: !mount.read_only,
             problem,
         }
     }
@@ -1185,6 +1338,55 @@ pub fn dumps(plan: &Plan, one: &Container) -> bool {
     let named = &database.container;
     let by_id = named.len() >= SHORT_ID && one.id.starts_with(named.as_str());
     database.is_set() && database.runtime == one.runtime && (*named == one.name || by_id)
+}
+
+// ---------------------------
+//   writers
+// ---------------------------
+/// The containers of a plan that are to stand still while its files are read, or some of them (paths, as the
+/// plan writes them) are written over: those that may write there, among those that run (runs). With stopped,
+/// those too that use the network of one of these, of the plan or not: it goes away with that one, and comes
+/// back to them only when they are started after it.
+pub fn writers<'a>(
+    plan: &Plan,
+    paths: &[String],
+    told: &'a Told,
+    stopped: bool,
+    runs: &dyn Fn(&Container) -> bool,
+) -> Vec<&'a Container> {
+    // Where they really are, as the folders of the containers are told.
+    let real = |path: &String| {
+        let mut written = plan.paths.iter();
+        written.find_map(|written| moved(path, written, told.real(written)?))
+    };
+    let at: Vec<String> = paths.iter().map(|path| real(path).unwrap_or_else(|| path.clone())).collect();
+    let among = |folder: &Folder| {
+        at.iter()
+            .any(|path| within(&folder.path, &[path]) || within(path, &[&folder.path]))
+    };
+    let is_its = |one: &Container| {
+        let mut names = plan.containers.iter();
+        names.any(|name| is_named(name, one.runtime, &one.name, &one.project))
+    };
+    let writes = |one: &Container| {
+        let mut kept = one
+            .folders
+            .iter()
+            .filter(|folder| folder.writes && folder.holds != Holds::Machine);
+        kept.any(|folder| among(folder) && backs_up(plan, folder, told))
+    };
+    let running = || told.containers.iter().filter(|one| runs(one));
+    let mut chosen: Vec<&Container> = running().filter(|one| is_its(one) && writes(one)).collect();
+    // One may use the network of one that uses that of another.
+    let mut seen = 0;
+    while stopped && seen < chosen.len() {
+        let of = chosen[seen];
+        let with = running().filter(|one| one.runtime == of.runtime && one.is_on(of));
+        let more: Vec<&Container> = with.filter(|one| !chosen.contains(one)).collect();
+        chosen.extend(more);
+        seen += 1;
+    }
+    chosen
 }
 
 // ---------------------------
@@ -1702,7 +1904,10 @@ pub(crate) mod tests {
         let usual = read(&[("DOCKER_SOCKET", " ")]).unwrap();
         assert_eq!(usual.path("docker"), Some(Path::new("/var/run/docker.sock")));
         assert_eq!(usual.path("podman"), Some(Path::new("/run/podman/podman.sock")));
-        assert!(!usual.given("docker"));
+        assert!(!usual.given("docker") && !usual.no_stop);
+        for (word, no_stop) in [("false", true), ("true", false), ("flase", true), ("0", true)] {
+            assert_eq!(read(&[("STOP_CONTAINERS", word)]).unwrap().no_stop, no_stop, "{word}");
+        }
         let named = read(&[
             ("DOCKER_SOCKET", "unix:///run/user/1000/docker.sock"),
             ("PODMAN_SOCKET", "none"),
@@ -2011,10 +2216,12 @@ pub(crate) mod tests {
             volume: None,
             inside: "/films".into(),
             holds: Holds::Data,
+            writes: true,
             problem: "",
         };
         let told = Told {
             inside: false,
+            own: Own::None,
             runtimes: BTreeMap::new(),
             containers: Vec::new(),
             leads: BTreeMap::new(),
