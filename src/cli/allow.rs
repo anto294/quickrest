@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use super::show::check_text;
 use super::table::{Asked, Choice, JSON, OVER, RESTART, RESTORES, STORAGES};
 use super::{Console, EXIT_OK, Halt, LOST_FOR, POLL, Service, Step};
+use crate::alive;
 use crate::config::{clean_path, parse_roots, within};
 use crate::engine::RESTORE;
 use crate::paths::open_to_others;
@@ -27,6 +28,8 @@ const SETTINGS: &str = "/etc/quickrest/env";
 /// systemd's program, and the unit.
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const UNIT: &str = "quickrest.service";
+/// Where a container has the folders of the machine that plans back up.
+const BEHIND: &str = "/source";
 /// What the unit has closed: these are read-only for the service (ProtectSystem=full).
 const READ_ONLY: [&str; 4] = ["/boot", "/efi", "/etc", "/usr"];
 /// And of these it has its own, where nothing of the machine's is (PrivateTmp, PrivateDevices).
@@ -150,7 +153,14 @@ pub async fn allow(asked: &Asked, service: &Service, console: &mut Console<'_>) 
         return Ok(EXIT_OK);
     }
     if place.kind == "docker" {
-        return Err(Halt::Failed(in_a_container(kind, &asked.words)));
+        let has = config.as_ref().map(|config| kind.has(config)).unwrap_or_default();
+        let folders = asked.words.iter().map(|word| of_the_machine(kind, word));
+        let folders: Vec<String> = folders.map(|word| by_its_path(kind, &word, place)).collect::<Step<_>>()?;
+        return Err(Halt::Failed(in_a_container(kind, &folders, &has)));
+    }
+    if let Some(folder) = alive::silent(&asked.words, alive::BRIEF).await.first() {
+        let why = "it does not answer: the server of the share that it is on is off, perhaps";
+        return Err(Halt::Failed(format!("{folder}: {why}")));
     }
     let folders = wanted(kind, &asked.words, place)?;
     let settings = Settings::read(&place.settings, kind, &folders)?;
@@ -205,33 +215,78 @@ fn listed(config: &Value) -> String {
 }
 
 // ---------------------------
+//   of_the_machine
+// ---------------------------
+/// The path on the machine of a folder that is behind BEHIND in a container; any other as it is written. The page tells
+/// the folders of a plan as they are there, and somebody may copy one.
+fn of_the_machine(kind: &Kind, folder: &str) -> String {
+    let its = folder
+        .strip_prefix(BEHIND)
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'));
+    match its.filter(|_| ["backup", "inplace"].contains(&kind.roots)) {
+        Some("") => "/".into(),
+        its => its.unwrap_or(folder).into(),
+    }
+}
+
+// ---------------------------
 //   in_a_container
 // ---------------------------
-/// What to do where QuickRest runs in a container: it has of the machine what it is given.
-fn in_a_container(kind: &Kind, folders: &[String]) -> String {
-    let inside = match kind.roots {
-        "backup" => "/source",
-        "repo" => "/repositories",
-        _ => "/restore",
+/// What to do where QuickRest runs in a container: it has of the machine what it is given. folders are as they are
+/// called on the machine, has is what the setting has in the container now.
+///
+/// To write over the files of a plan it needs them where the plan has them, and not read-only.
+fn in_a_container(kind: &Kind, folders: &[String], has: &[String]) -> String {
+    let (reads, over) = (kind.roots == "backup", kind.roots == "inplace");
+    let named = |folder: &String| {
+        let last = folder.rsplit('/').next().unwrap_or_default();
+        match kind.roots {
+            "repo" => format!("/repositories/{last}"),
+            "restore" => format!("/restore/{last}"),
+            _ => format!("{BEHIND}{}", folder.trim_end_matches('/')),
+        }
     };
-    let line = |folder: &String| {
-        let (name, only) = match kind.roots {
-            "backup" => (format!("{inside}{folder}"), ":ro"),
-            _ => (format!("{inside}/{}", folder.rsplit('/').next().unwrap_or_default()), ""),
-        };
-        format!("  - {folder}:{name}{only}")
-    };
-    let lines: Vec<String> = folders.iter().map(line).collect();
-    let more = if kind.roots == "inplace" {
-        "\nand RESTORE_INPLACE_ROOTS among its environment, with the folder as it is called there."
+    let only = if reads { ":ro" } else { "" };
+    let line = |folder: &String| format!("  - {folder}:{}{only}\n", named(folder));
+    let lines = folders.iter().map(line).collect::<Vec<_>>().concat();
+    let there = if over {
+        let mut all = has.to_vec();
+        all.extend(folders.iter().map(named).filter(|folder| !within(folder, has)));
+        format!("this under its environment:\n  {}: {}\n", kind.variable, all.join(":"))
     } else {
-        "\nand make the container again (docker compose up -d)."
+        String::new()
     };
+    let so = if over { ", without \":ro\"" } else { "" };
     format!(
         "QuickRest runs in a container, which has of the machine the folders that it is given. Add this under the volumes of \
-         its compose.yaml:\n{}{more}",
-        lines.join("\n")
+         its compose.yaml{so}:\n{lines}{there}and make the container again (docker compose up -d)."
     )
+}
+
+// ---------------------------
+//   by_its_path
+// ---------------------------
+/// The folder that a word names, when its path alone does not say that the service cannot have it.
+fn by_its_path(kind: &Kind, word: &str, place: &Place) -> Step<String> {
+    let refused = |why: &str| Err(Halt::Failed(format!("{word}: {why}")));
+    let Some(folder) = clean_path(word) else {
+        return refused("write its whole path, from / on, without \"..\"");
+    };
+    // The unit's own: one that starts QuickRest otherwise has it closed as it likes.
+    let of_a_unit = !["other", "docker"].contains(&place.kind);
+    if of_a_unit && within(&folder, &ITS_OWN) {
+        return refused("the service has a /tmp and a /dev of its own, and never sees those of the machine");
+    }
+    if of_a_unit && kind.writes && within(&folder, &READ_ONLY) {
+        return refused("systemd keeps /etc, /usr and /boot read-only for the service: it cannot write there");
+    }
+    if kind.writes && folder == "/" {
+        return refused("QuickRest writes there as root, and all of the machine is too much: name the folders");
+    }
+    if parse_roots(Some(&folder)) != [folder.clone()] {
+        return refused("a space or \":\" in the name would be read as the end of it: allow the folder it is in");
+    }
+    Ok(folder)
 }
 
 // ---------------------------
@@ -242,23 +297,7 @@ fn wanted(kind: &Kind, words: &[String], place: &Place) -> Step<Vec<String>> {
     let mut folders = Vec::new();
     for word in words {
         let refused = |why: &str| Err(Halt::Failed(format!("{word}: {why}")));
-        let Some(folder) = clean_path(word) else {
-            return refused("write its whole path, from / on, without \"..\"");
-        };
-        // The unit's own: one that starts QuickRest otherwise has it closed as it likes.
-        let of_a_unit = place.kind != "other";
-        if of_a_unit && within(&folder, &ITS_OWN) {
-            return refused("the service has a /tmp and a /dev of its own, and never sees those of the machine");
-        }
-        if of_a_unit && kind.writes && within(&folder, &READ_ONLY) {
-            return refused("systemd keeps /etc, /usr and /boot read-only for the service: it cannot write there");
-        }
-        if kind.writes && folder == "/" {
-            return refused("QuickRest writes there as root, and all of the machine is too much: name the folders");
-        }
-        if parse_roots(Some(&folder)) != [folder.clone()] {
-            return refused("a space or \":\" in the name would be read as the end of it: allow the folder it is in");
-        }
+        let folder = by_its_path(kind, word, place)?;
         match std::fs::metadata(&folder) {
             Ok(found) if found.is_dir() => {}
             Ok(_) => return refused("it is a file: allow the folder it is in"),
@@ -754,8 +793,50 @@ mod tests {
             code == EXIT_FAILED && err.contains("  - /srv/photos:/source/srv/photos:ro\n"),
             "{err}"
         );
-        let (_, _, err) = contained.allow(&["--storage", "/mnt/disk"]).await;
-        assert!(err.contains("  - /mnt/disk:/repositories/disk\n"), "{err}");
+        for (option, folder, line) in [
+            ("--storage", "/mnt/disk", "  - /mnt/disk:/repositories/disk\n"),
+            ("--restore", "/mnt/disk", "  - /mnt/disk:/restore/disk\n"),
+            // Only what plans back up is behind that one.
+            ("--storage", "/source/disk", "  - /source/disk:/repositories/disk\n"),
+        ] {
+            let (_, _, err) = contained.allow(&[option, folder]).await;
+            assert!(
+                err.contains(line) && err.ends_with("again (docker compose up -d).\n"),
+                "{err}"
+            );
+        }
+        // A restore finds the files where the plan has them, whichever of the two paths somebody wrote.
+        let (_, _, err) = contained
+            .allow(&["--in-place", "/srv/app", "/source/srv/db", "/sources"])
+            .await;
+        let asked = "compose.yaml, without \":ro\":\n  - /srv/app:/source/srv/app\n  - /srv/db:/source/srv/db\n  \
+                     - /sources:/source/sources\nthis under its environment:\n  \
+                     RESTORE_INPLACE_ROOTS: /source/srv/app:/source/srv/db:/source/sources\nand make";
+        assert!(err.contains(asked), "{err}");
+        let some = Machine::new("RESTORE_INPLACE_ROOTS=/source/home:/source/srv\n", "docker");
+        let (_, _, err) = some.allow(&["--in-place", "/srv/app", "/opt"]).await;
+        assert!(
+            err.contains("\n  RESTORE_INPLACE_ROOTS: /source/home:/source/srv:/source/opt\n"),
+            "{err}"
+        );
+        // The whole machine may be read, by either name, and never written over; what is no path is no folder.
+        for whole in ["/", "/source", "/source/"] {
+            let (_, _, err) = contained.allow(&[whole]).await;
+            assert!(err.contains(":\n  - /:/source:ro\nand make"), "{whole}: {err}");
+            let (_, _, err) = contained.allow(&["--in-place", whole]).await;
+            assert!(err.contains("/: QuickRest writes there as root"), "{whole}: {err}");
+        }
+        // What systemd has closed for the service is none of a container's.
+        let (_, _, err) = contained.allow(&["--in-place", "/etc/nginx"]).await;
+        assert!(err.contains("  - /etc/nginx:/source/etc/nginx\n"), "{err}");
+        for (option, wrong, why) in [
+            ("--in-place", "srv/app", "write its whole path"),
+            ("--storage", "/mnt/../disk", "write its whole path"),
+            ("--restore", "/mnt/a:b", "a space or \":\""),
+        ] {
+            let (code, _, err) = contained.allow(&[option, wrong]).await;
+            assert!(code == EXIT_FAILED && err.contains(&format!("{wrong}: {why}")), "{err}");
+        }
         assert_eq!(contained.settings(), before);
         // Without the file there is nothing to write.
         std::fs::remove_file(machine.at("env")).unwrap();
