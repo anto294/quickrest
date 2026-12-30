@@ -20,8 +20,11 @@ use super::{Container, ID, NAMED};
 const GRACE: u64 = 10;
 /// The longest that one is given: some say that they want to be waited for without end.
 const LONGEST_GRACE: u64 = 600;
-/// How long a daemon may take besides that, and to start one or to pause it.
+/// How long a daemon may take to have one go on.
 const DONE_TIME: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
+/// How long it may take to stop one, besides the time that this is given, or to pause it. What was asked for is done,
+/// whoever waits for it: once nobody waits any more it leaves a container down, that nobody starts again.
+const STILL_TIME: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 600 });
 /// How long one that says how it is may take to be well once started, and how often it is asked.
 const WELL_TIME: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 const WELL_POLL: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
@@ -185,10 +188,10 @@ async fn done(socket: &Path, path: &str, limit: Duration) -> Result<(), String> 
 pub async fn stand_still(socket: &Path, one: &Standing, now: &Now) -> Result<(), String> {
     let id = &one.id;
     if one.paused {
-        return done(socket, &format!("/containers/{id}/pause"), DONE_TIME).await;
+        return done(socket, &format!("/containers/{id}/pause"), STILL_TIME).await;
     }
     let grace = now.grace;
-    let limit = Duration::from_secs(grace) + DONE_TIME;
+    let limit = Duration::from_secs(grace) + STILL_TIME;
     done(socket, &format!("/containers/{id}/stop?t={grace}"), limit).await
 }
 
@@ -334,13 +337,19 @@ mod tests {
             assert_eq!(go_on(&fake.socket, &app).await, Ok(Went::Before));
         }
         assert_eq!(fake.done(), ["stop app", "start app", "pause app", "unpause app"]);
-        // It is waited for as long as it says that it may take to end, and no longer than that.
+        // It is waited for as long as it says that it may take to end, and longer where its daemon has much to do.
         let job = standing('b', "job", false);
         let now = Now::of(&fake.socket, "job").await.unwrap().unwrap();
         fake.set(|answers| {
-            answers.takes.insert("stop job".into(), Duration::from_millis(2500));
+            let slow = Duration::from_secs(1) + DONE_TIME + Duration::from_millis(300);
+            answers.takes.insert("stop job".into(), slow);
+            answers.takes.insert("pause app".into(), slow);
         });
-        assert_eq!(stand_still(&fake.socket, &job, &now).await, Ok(()));
+        let app = standing('a', "app", true);
+        let runs = Now::of(&fake.socket, "app").await.unwrap().unwrap();
+        let both = tokio::join!(stand_still(&fake.socket, &job, &now), stand_still(&fake.socket, &app, &runs));
+        assert_eq!(both, (Ok(()), Ok(())));
+        assert_eq!(go_on(&fake.socket, &app).await, Ok(Went::On));
         assert!(fake.paths().contains(&format!("/containers/{}/stop?t=1", id('b'))));
         // Made anew meanwhile it has another ID; gone, there is nothing to be done.
         let old = standing('c', "job", false);
