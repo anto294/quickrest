@@ -10,6 +10,7 @@
 #![cfg_attr(test, allow(clippy::similar_names, clippy::assert_is_empty))]
 
 pub mod alerts;
+pub mod alive;
 pub mod api;
 pub mod appendonly;
 pub mod approvals;

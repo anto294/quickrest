@@ -1223,15 +1223,19 @@ test("the space tells what each folder is for, those of the files prepared for d
   await answerWith(page, "/api/v1/system", (system) => (system.disks = [
     { total: 4e12, free: 1e12, folders: ["config", "staging", "repo", "restore"].map((use) => ({ use, path: `/srv/${use}` })) },
     { total: 2e12, free: 5e11, folders: [{ use: "downloads", path: long }] },
+    { total: null, free: null, silent: true, folders: [{ use: "repo", path: "/mnt/nas/backups" }] },
   ]));
   await answerWith(page, "/api/v1/config", (config) => (config.settings.ui_mode = "advanced"));
   await logIn(page);
   await page.goto("/#/settings/system");
   const disks = page.locator(".disk");
-  await expect(disks).toHaveCount(2);
+  await expect(disks).toHaveCount(3);
   await expect(disks.nth(1).locator("strong")).toHaveText(uses.downloads);
-  await expect(disks.locator("li .muted")).toHaveText([uses.config, uses.staging, uses.repo, uses.restore, uses.downloads]);
-  await expect(disks.locator("li .mono").last()).toHaveText(long);
+  await expect(disks.locator("li .muted")).toHaveText([uses.config, uses.staging, uses.repo, uses.restore, uses.downloads, uses.repo]);
+  await expect(disks.nth(1).locator("li .mono")).toHaveText(long);
+  // One on a share whose server is off: its room is not made up.
+  await expect(disks.nth(2).locator(".disk-head")).toHaveText(`${uses.repo}does not answer`);
+  await expect(disks.locator(".meter")).toHaveCount(2);
   expect(await overflows(page)).toEqual([]);
 });
 
@@ -4476,7 +4480,8 @@ test("a snapshot that another machine made of the same plan says so in the list"
 test("a folder without files is said when it is counted, and so is that none is there to be backed up", async ({ page }) => {
   const folder = (at, files, more = {}) => ({ path: at, files, dirs: 1, others: 0, bytes: files, apart: [], ...more });
   let truncated = false;
-  await page.route("**/api/v1/plans/dry-run", (route) => route.fulfill({ json: { files: 3, dirs: 2, others: 0, bytes: 3, missing: [], errors: 0, unreadable: [], truncated,
+  let silent = [];
+  await page.route("**/api/v1/plans/dry-run", (route) => route.fulfill({ json: { files: 3, dirs: 2, others: 0, bytes: 3, missing: [], silent, errors: 0, unreadable: [], truncated,
     folders: [folder("/srv/a", 3), folder("/srv/hmoe", 0), folder("/srv/a/in", 0, { inside: "/srv/a" })] } }));
   await logIn(page);
   await page.goto("/#/plans/new");
@@ -4489,6 +4494,10 @@ test("a folder without files is said when it is counted, and so is that none is 
   await folders.fill("/srv/a\n/srv/hmoe");
   await expect(box.locator(".banner")).toContainText("The count was stopped");
   await expect(box.locator(".banner")).toHaveCount(1);
+  // One on a share whose server is off is not counted, and that is said.
+  [truncated, silent] = [false, ["/mnt/nas/photos"]];
+  await folders.fill("/srv/a\n/mnt/nas/photos\n/srv/a/in");
+  await expect(box.locator(".banner", { hasText: "do not answer" })).toHaveText("Not counted, since they do not answer: /mnt/nas/photos. The server of the share that they are on is off, perhaps: a backup would leave them out.");
   // Nothing was mounted: under the folders, and in the tree of them.
   await answerWith(page, "/api/v1/status", (status) => (status.checks = [{ code: "roots_missing", params: { folders: "/source" } }]));
   await page.route("**/api/v1/browse**", (route) => route.fulfill({ json: { path: "", folders: [], files: [], truncated: false } }));
@@ -6301,6 +6310,11 @@ test("how fast a running operation goes is said, beside the time that is left", 
   await expect(row.locator(".progress")).toHaveCount(0);
   expect(await overflows(page)).toEqual([]);
   expect(await faintWords(page, ".op .warn-text")).toEqual([]);
+  // The server of a share went off.
+  progress = { phase: "backup", share_out: { folder: "/mnt/a-nas-with-a-long-name/photos-of-every-summer", until: Math.floor(Date.now() / 1000) + 500 } };
+  await expect(row.locator(".warn-text")).toHaveText(/^\/mnt\/a-nas-with-a-long-name\/photos-of-every-summer does not answer: the server of the share that it is on is off, perhaps\. This goes on from where it was if that is back before .*\d:\d\d.*\.$/);
+  await expect(row.locator(".progress")).toHaveCount(0);
+  expect(await overflows(page)).toEqual([]);
   // Too early to say, or an operation that has no bytes to count.
   progress = { phase: "verify", percent_done: 0.5, files_done: 5, total_files: 10 };
   await expect(row).toContainText("File 5 of 10");

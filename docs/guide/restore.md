@@ -207,6 +207,9 @@ would be inside the container, out of sight, and
 A plan with a [command before a restore](databases-snapshots-hooks.md#hooks) is looked at after that
 command, which may mount it.
 
+A share that is mounted, and whose server is off, is refused as well: the restore says which folder does not
+answer, and nothing is written. Ask again once the server is back.
+
 ### When the storage is full, or read-only
 
 What is in it can be restored all the same. restic writes a lock in a repository before it reads anything

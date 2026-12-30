@@ -147,11 +147,11 @@ impl Archives {
     /// Read what is there, at the start, and take away what a stop left halfway: how many. Only the files of
     /// ours, by their names, and only in a folder that is marked.
     pub fn load(&self) -> usize {
-        let there = self.is_there();
-        self.late.store(!there, Ordering::SeqCst);
-        if !there {
+        if !self.is_there() {
+            self.is_away();
             return 0;
         }
+        self.late.store(false, Ordering::SeqCst);
         crate::storage::tidy(&self.folder);
         let mut ready = BTreeMap::new();
         let mut halves = Vec::new();
@@ -174,6 +174,11 @@ impl Archives {
         *lock(&self.ready) = ready;
         self.revision.fetch_add(1, Ordering::SeqCst);
         gone
+    }
+
+    /// The folder was not there at the start: what is in it is read once it is used.
+    pub fn is_away(&self) {
+        self.late.store(true, Ordering::SeqCst);
     }
 
     /// Delete what is still in the folder that was used before, unless it is this one by another name: nobody
@@ -312,6 +317,8 @@ impl Archives {
 
     /// Whether the folder is there, and ours: a share may be away, with what is in it.
     fn is_there(&self) -> bool {
+        #[cfg(test)]
+        crate::alive::tests::nobody_waits(&self.folder);
         fs::symlink_metadata(self.folder.join(MARK)).is_ok()
     }
 

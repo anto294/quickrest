@@ -285,6 +285,17 @@ impl Request {
         self.destination == Destination::InPlace
     }
 
+    /// Where on this machine it writes: in the folder that it makes its own in, in the one that was chosen, or where the
+    /// files were.
+    #[must_use]
+    pub fn places(&self) -> Vec<String> {
+        match &self.destination {
+            Destination::New { root, .. } => vec![root.clone()],
+            Destination::Folder(folder) => vec![folder.clone()],
+            Destination::InPlace => self.paths.clone(),
+        }
+    }
+
     /// The destination in words, for the log and the summary.
     #[must_use]
     pub fn shown(&self) -> String {
@@ -1076,6 +1087,10 @@ pub fn runs(
             }])
         }
         Destination::Folder(folder) => {
+            // One outside is refused by its path, before anybody looks there.
+            if !roots.inplace.is_empty() && !within(folder, &roots.inplace) {
+                return Err(PathError::new("restore_outside_inplace", folder));
+            }
             let (subfolder, includes) = laid_out(request);
             let place = paths::realpath(Path::new(folder)).to_string_lossy().into_owned();
             let from = if subfolder.is_empty() { "/" } else { &subfolder };

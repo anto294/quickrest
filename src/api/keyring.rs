@@ -15,8 +15,8 @@ use super::storages::{IS_NEW, test_storage_now};
 use super::{
     App, Arc, Bytes, CONFIG_TAG, CancellationToken, DUMP, Duration, EXIT_OK, IntoResponse, Json, KEY_ANSWER, KeyChangeError,
     Parts, Path, Response, ResticError, SOURCE_AUDIT, SOURCE_RESTIC, State, StatusCode, StoreError, Target, Value, blocking,
-    check_local_repo, check_repo_path, error, error_tail, error_with, history, json, keys, read_json, recovery, restic_error,
-    store_error,
+    check_local_repo, check_repo_path, error, error_tail, error_with, heard, history, json, keys, read_json, recovery,
+    restic_error, store_error,
 };
 
 /// The code of a repository in which no configuration was saved.
@@ -285,7 +285,7 @@ struct Unread {
     status: u16,
     /// The page's code.
     code: String,
-    /// What restic said, "" when it is not restic that failed.
+    /// What restic said, or the folder that does not answer; "" when the code tells all.
     text: String,
 }
 
@@ -381,6 +381,10 @@ async fn last_saved(
         hides: storage.hides(),
     };
     let (url, roots) = (target.url.clone(), parts.store.roots.repo.clone());
+    heard(&url, &roots).await.map_err(|silent| Unread {
+        text: url.clone(),
+        ..Unread::coded(502, &silent.code)
+    })?;
     let checked = blocking(move || check_local_repo(&url, &roots)).await;
     checked
         .map_err(|_| Unread::coded(500, "internal_error"))?

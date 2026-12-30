@@ -1139,12 +1139,14 @@ function uptime(started) {
 
 // One filesystem: what is on it, a bar of the space used, the figures, then its folders.
 function diskRow(disk) {
-  const { bar, tone } = usedBar(disk.total, disk.free, disk.folders.map((folder) => folder.path).join(", "));
+  // One on a share whose server is off: nobody can tell its room.
+  const { bar, tone } = disk.silent ? { bar: null, tone: "bad" } : usedBar(disk.total, disk.free, disk.folders.map((folder) => folder.path).join(", "));
+  const room = disk.silent ? t("system.silent") : t("system.disk_free", { free: bytes(disk.free), total: bytes(disk.total) });
   const uses = [...new Set(disk.folders.map((folder) => t(`system.use_${folder.use}`)))];
   return el("div", { class: "disk" },
     el("div", { class: "disk-head" },
       el("strong", { text: uses.join(" · ") }),
-      el("span", { class: `num ${{ ok: "muted", warn: "warning", bad: "bad" }[tone]}`, text: t("system.disk_free", { free: bytes(disk.free), total: bytes(disk.total) }) })),
+      el("span", { class: `num ${{ ok: "muted", warn: "warning", bad: "bad" }[tone]}`, text: room })),
     bar,
     el("ul", { class: "plain-list disk-folders" }, disk.folders.map((folder) =>
       el("li", { class: "small" }, el("span", { class: "muted", text: t(`system.use_${folder.use}`) }), " ", el("span", { class: "mono", text: folder.path })))));

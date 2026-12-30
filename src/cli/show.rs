@@ -531,6 +531,7 @@ pub fn progress(op: &Value, names: &Names) -> String {
     let mut parts = vec![match progress["phase"].as_str() {
         // Its disk was pulled out: that is what somebody has to know.
         _ if progress["disk_out"].is_object() => text("copy.waits", &[]),
+        _ if progress["share_out"].is_object() => text("operation.waits_share", &[]),
         Some(phase) => text(&format!("phase.{phase}"), &[]),
         None => state(op),
     }];
@@ -1199,12 +1200,22 @@ pub fn system(system: &Value) -> String {
     for disk in list(&system["disks"]) {
         let (free, total) = (disk["free"].as_f64().unwrap_or(0.0), disk["total"].as_f64().unwrap_or(0.0));
         let used = if total > 0.0 { (total - free) / total } else { 0.0 };
-        let room = [size(&disk["free"]), size(&disk["total"]), format!("{}%", whole(used * 100.0))];
+        let silent = disk["silent"] == true;
+        let room = if silent {
+            [NOTHING; 3].map(String::from)
+        } else {
+            [size(&disk["free"]), size(&disk["total"]), format!("{}%", whole(used * 100.0))]
+        };
         // The room is the disk's: said once, beside the first of its folders.
         for (at, folder) in list(&disk["folders"]).iter().enumerate() {
             let mut row = if at == 0 { room.to_vec() } else { vec![String::new(); 3] };
             row.push(word(&format!("use_{}", folder["use"].as_str().unwrap_or_default())));
-            row.push(plain(&folder["path"]));
+            let path = plain(&folder["path"]);
+            row.push(if silent {
+                format!("{path} ({})", word("silent"))
+            } else {
+                path
+            });
             rows.push(row);
         }
     }
@@ -2066,6 +2077,10 @@ pub fn dry_run(plan: &str, counted: &Value, keep: Option<&str>, names: &Names) -
     let missing: Vec<String> = list(&counted["missing"]).iter().map(|path| clean(&plain(path))).collect();
     if !missing.is_empty() {
         let _ = writeln!(shown, "! {}", text("dry_run.missing", &[("paths", missing.join(", "))]));
+    }
+    let silent: Vec<String> = list(&counted["silent"]).iter().map(|path| clean(&plain(path))).collect();
+    if !silent.is_empty() {
+        let _ = writeln!(shown, "! {}", text("dry_run.silent", &[("paths", silent.join(", "))]));
     }
     // As in the page: it may be empty for want of what should be mounted there. A link is told by itself.
     let linked: Vec<&Value> = list(&counted["links"]).iter().map(|link| &link["path"]).collect();

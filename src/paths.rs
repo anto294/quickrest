@@ -116,6 +116,8 @@ pub fn staging_copy(staging: &Path, plan_id: &str) -> Result<PathBuf, PathError>
 // ---------------------------
 /// Whether a folder holds nothing (or cannot be read).
 pub fn folder_is_empty(path: &Path) -> bool {
+    #[cfg(test)]
+    crate::alive::tests::nobody_waits(path);
     fs::read_dir(path).map_or(true, |mut entries| entries.next().is_none())
 }
 
@@ -125,6 +127,8 @@ pub fn folder_is_empty(path: &Path) -> bool {
 /// Remove from staging the copy of each plan not in keep (gone, or back to folders of this
 /// machine), and the copy of drop; only folders named like a plan ID are touched. The names removed.
 pub fn tidy_staging(staging: &Path, keep: &[String], drop: Option<&str>) -> Vec<String> {
+    #[cfg(test)]
+    crate::alive::tests::nobody_waits(staging);
     if fs::symlink_metadata(staging.join(STAGING_MARK)).is_err() {
         return Vec::new();
     }
@@ -157,6 +161,8 @@ pub fn tidy_staging(staging: &Path, keep: &[String], drop: Option<&str>) -> Vec<
 // ---------------------------
 /// The real path of path: links followed for the part that exists, the missing rest as written.
 pub fn realpath(path: &Path) -> PathBuf {
+    #[cfg(test)]
+    crate::alive::tests::nobody_waits(path);
     let mut missing = Vec::new();
     let mut current = path.to_path_buf();
     loop {
@@ -177,13 +183,23 @@ pub fn realpath(path: &Path) -> PathBuf {
 //   real_within
 // ---------------------------
 /// Whether the real path of path is inside one of the real roots.
+///
+/// The other roots are not looked into, unless a link leads from this one to who knows where: one of them may be on a
+/// share whose server is off, where nobody ever answers (alive.rs), and that is no reason for a folder of this machine
+/// to wait.
 pub fn real_within(path: &str, roots: &[String]) -> bool {
-    let real = realpath(Path::new(path));
-    let real_roots: Vec<String> = roots
-        .iter()
-        .map(|r| realpath(Path::new(r)).to_string_lossy().into_owned())
-        .collect();
-    within(&real.to_string_lossy(), &real_roots)
+    let real = realpath(Path::new(path)).to_string_lossy().into_owned();
+    // All that a real path begins with is real too: inside a root as that is written it is inside of it.
+    if within(&real, roots) {
+        return true;
+    }
+    // The root is a link itself, or is behind one: that in which the path is written first.
+    let its = |root: &&String| within(path, std::slice::from_ref(*root));
+    let (own, others): (Vec<&String>, Vec<&String>) = roots.iter().partition(its);
+    own.into_iter().chain(others).any(|root| {
+        let root = realpath(Path::new(root)).to_string_lossy().into_owned();
+        within(&real, &[root])
+    })
 }
 
 // ---------------------------
@@ -208,7 +224,7 @@ pub fn check_sources(paths: &[String], roots: &[String]) -> Result<Vec<String>, 
             let shown = format!("{path} → {}", leads.display());
             return Err(PathError::new("path_outside_roots", &shown));
         }
-        if fs::symlink_metadata(path).is_ok() {
+        if !nothing_at(path) {
             present.push(path.clone());
         }
     }
@@ -216,6 +232,20 @@ pub fn check_sources(paths: &[String], roots: &[String]) -> Result<Vec<String>, 
         return Err(PathError::new("paths_missing", ""));
     }
     Ok(present)
+}
+
+/// Whether a path leads to a folder that is there.
+pub fn is_folder(path: &str) -> bool {
+    #[cfg(test)]
+    crate::alive::tests::nobody_waits(Path::new(path));
+    Path::new(path).is_dir()
+}
+
+/// Whether nothing is at a path, not even a link that leads nowhere.
+pub fn nothing_at(path: &str) -> bool {
+    #[cfg(test)]
+    crate::alive::tests::nobody_waits_at(Path::new(path));
+    fs::symlink_metadata(path).is_err()
 }
 
 // ---------------------------
@@ -231,6 +261,8 @@ pub fn links_alone(paths: &[String]) -> Vec<(String, String)> {
     let held: Vec<String> = others.into_iter().map(|path| text(&realpath(Path::new(path)))).collect();
     let target = |path: &String| {
         let path = Path::new(path);
+        #[cfg(test)]
+        crate::alive::tests::nobody_waits(path);
         // One that leads nowhere says at least what is missing.
         fs::canonicalize(path).map_or_else(
             |_| {
@@ -378,6 +410,8 @@ pub fn changed_by(uid: u32, gid: u32, mode: u32, owner: u32) -> String {
 /// have root write somewhere else: a folder of RESTORE_ROOTS or REPO_ROOTS that another
 /// user owns makes that user root. A path that is not there yet is not looked at.
 pub fn open_to_others(path: &Path) -> Option<(PathBuf, String)> {
+    #[cfg(test)]
+    crate::alive::tests::nobody_waits(path);
     let owner = nix::unistd::geteuid().as_raw();
     let real = fs::canonicalize(path).ok()?;
     real.ancestors().find_map(|folder| {
@@ -443,6 +477,8 @@ pub fn restore_target(root: &str, name: &str, roots: &[String]) -> Result<PathBu
 /// Whether path is a folder itself, not a link to one.
 #[must_use]
 pub fn real_folder(path: &str) -> bool {
+    #[cfg(test)]
+    crate::alive::tests::nobody_waits_at(Path::new(path));
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
@@ -564,6 +600,8 @@ fn rename_new(from: &str, to: &str) -> rustix::io::Result<()> {
 /// path is not there yet; None when it cannot be told.
 #[must_use]
 pub fn free_space(path: &Path) -> Option<u64> {
+    #[cfg(test)]
+    crate::alive::tests::nobody_waits(path);
     let there = path.ancestors().find(|p| p.exists())?;
     let stat = nix::sys::statvfs::statvfs(there).ok()?;
     Some(stat.blocks_free().saturating_mul(stat.fragment_size()))
@@ -577,6 +615,8 @@ pub fn free_space(path: &Path) -> Option<u64> {
 /// files there can only fail. False when it cannot be told.
 #[must_use]
 pub fn read_only(path: &Path) -> bool {
+    #[cfg(test)]
+    crate::alive::tests::nobody_waits(path);
     nix::sys::statvfs::statvfs(path).is_ok_and(|stat| stat.flags().contains(nix::sys::statvfs::FsFlags::ST_RDONLY))
 }
 
@@ -680,9 +720,9 @@ pub fn restore_target_free(root: &str, name: &str, roots: &[String]) -> Result<P
 //   folders_in
 // ---------------------------
 /// The folders in a folder of roots (or the roots themselves for ""), for the page's choice
-/// of where to restore: names only, never a file.
-pub fn folders_in(path: &str, roots: &[String]) -> Result<Value, PathError> {
-    let mut found = browse(path, roots)?;
+/// of where to restore: names only, never a file. by_path is as in browse.
+pub fn folders_in(path: &str, roots: &[String], by_path: impl Fn(&str) -> bool) -> Result<Value, PathError> {
+    let mut found = browse(path, roots, by_path)?;
     if let Some(map) = found.as_object_mut() {
         map.remove("files");
     }
@@ -693,12 +733,14 @@ pub fn folders_in(path: &str, roots: &[String]) -> Result<Value, PathError> {
 //   browse
 // ---------------------------
 /// What is in a folder inside BACKUP_ROOTS (or the roots themselves for ""), for the plan's
-/// file browser: the names of its folders, and its files with their sizes.
+/// file browser: the names of its folders, and its files with their sizes. by_path says of a root
+/// whether it is there without a look into it: one on a share, whose server may be off.
 ///
 /// Never what is in a file. Folders and files together are at most BROWSE_LIMIT.
-pub fn browse(path: &str, roots: &[String]) -> Result<Value, PathError> {
+pub fn browse(path: &str, roots: &[String], by_path: impl Fn(&str) -> bool) -> Result<Value, PathError> {
     if path.is_empty() {
-        let folders: Vec<&String> = roots.iter().filter(|r| Path::new(r).is_dir()).collect();
+        let there = |root: &&String| by_path(root) || is_folder(root);
+        let folders: Vec<&String> = roots.iter().filter(there).collect();
         return Ok(json!({"path": "", "folders": folders, "files": [], "truncated": false}));
     }
     let clean = clean_path(path)
@@ -829,6 +871,28 @@ mod tests {
             check_sources(&["/etc".to_string()], &roots).unwrap_err().code,
             "path_outside_roots"
         );
+    }
+
+    /// That a path is inside the roots is told without a look into those that it has nothing to do with: one of them may
+    /// be on a share whose server is off (the test fails at the end of Silence when somebody looks there).
+    #[test]
+    fn a_root_that_does_not_answer_is_not_looked_into() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let at = |name: &str| base.join(name).to_string_lossy().into_owned();
+        for folder in ["nas/photos", "here/docs", "other/films"] {
+            fs::create_dir_all(base.join(folder)).unwrap();
+        }
+        symlink("../other/films", base.join("here/films")).unwrap();
+        symlink("here", base.join("linked")).unwrap();
+        let _silence = crate::alive::tests::Silence::of(&base.join("nas"));
+        let roots = ["nas", "nas/photos", "here", "other"].map(at);
+        // Also over a link to another root, whatever the order that they are written in.
+        for inside in ["here/docs", "here/films", "here/not/there"] {
+            assert!(real_within(&at(inside), &roots), "{inside}");
+        }
+        // One that is a link itself is followed, and the others are not.
+        assert!(real_within(&at("linked/docs"), &["nas", "linked"].map(at)));
     }
 
     /// What a plan names that is a link, with where it leads, unless the plan has that too.
@@ -1055,11 +1119,14 @@ mod tests {
         assert_eq!(set_aside(&shown(&root.join("a/out/deep/f")), "s", &roots).unwrap(), None);
         assert_eq!(fs::read_dir(outside.join("deep")).unwrap().count(), 1);
         // The folders of a root, for the page: no file is named.
-        let listed = folders_in(&shown(&root.join("a")), &roots).unwrap();
+        let listed = folders_in(&shown(&root.join("a")), &roots, |_| false).unwrap();
         assert_eq!(listed["folders"], json!(["b", "new"]));
         assert!(listed.get("files").is_none());
-        assert_eq!(folders_in("", &roots).unwrap()["folders"], json!([shown(&root)]));
-        assert_eq!(folders_in(&shown(&outside), &roots).unwrap_err().code, "path_outside_roots");
+        assert_eq!(folders_in("", &roots, |_| false).unwrap()["folders"], json!([shown(&root)]));
+        assert_eq!(
+            folders_in(&shown(&outside), &roots, |_| false).unwrap_err().code,
+            "path_outside_roots"
+        );
         assert!(free_space(&root.join("not/there/yet")).is_some_and(|free| free > 0));
     }
 
@@ -1146,17 +1213,20 @@ mod tests {
         fs::write(dir.path().join("file"), "").unwrap();
         let roots = roots_of(dir.path());
         let root = roots[0].clone();
-        assert_eq!(browse("", &roots).unwrap()["folders"], json!([root.clone()]));
-        assert_eq!(browse(&root, &roots).unwrap()["folders"], json!(["a", "b"]));
-        assert_eq!(browse(&root, &roots).unwrap()["files"], json!([{"name": "file", "size": 0}]));
+        assert_eq!(browse("", &roots, |_| false).unwrap()["folders"], json!([root.clone()]));
+        assert_eq!(browse(&root, &roots, |_| false).unwrap()["folders"], json!(["a", "b"]));
+        assert_eq!(
+            browse(&root, &roots, |_| false).unwrap()["files"],
+            json!([{"name": "file", "size": 0}])
+        );
         symlink("../elsewhere", Path::new(&root).join("b/link")).unwrap();
         assert_eq!(
-            browse(&format!("{root}/b"), &roots).unwrap()["files"],
+            browse(&format!("{root}/b"), &roots, |_| false).unwrap()["files"],
             json!([{"name": "link", "size": 12, "to": "../elsewhere"}])
         );
-        assert_eq!(browse("/etc", &roots).unwrap_err().code, "path_outside_roots");
+        assert_eq!(browse("/etc", &roots, |_| false).unwrap_err().code, "path_outside_roots");
         assert_eq!(
-            browse(&format!("{root}/missing"), &roots).unwrap_err().code,
+            browse(&format!("{root}/missing"), &roots, |_| false).unwrap_err().code,
             "path_unreadable"
         );
         assert_eq!(realpath(Path::new("/nonexistent/x/y")), PathBuf::from("/nonexistent/x/y"));

@@ -119,6 +119,7 @@ Other common cases:
 | The storage does not show this login what is at its top | so it is with [a key for one bucket](../guide/storages.md#a-key-for-one-bucket), and with a login kept to one folder: go on, and make the plan there |
 | The test took too long | the server is there and what was asked of it goes wrong again and again: between brackets is what it said last |
 | The disk or the share its folders are on is not mounted | mount it, and back up again; the older backups are all there ([what happens](../guide/plans.md#when-a-disk-is-not-mounted)) |
+| The folder does not answer, or: backed up without some of its folders, that do not answer | it is on a share (NFS, SMB, SSHFS) whose server is off, or cannot be reached from this machine: `ls` on that folder stands still too. Start the server, and it goes on by itself at the next backup ([what happens](../guide/plans.md#when-a-share-does-not-answer)). When the share is gone for good, unmount it (`sudo umount -f -l /mnt/nas`), and take its folder out of the plan |
 | The service takes this sign-in no more (Google Drive, Dropbox…) | the access was withdrawn, or it ended: **Edit** the storage, **Sign in again** ([more](../guide/cloud-drives.md#when-it-does-not-work)) |
 | The Google Drive API is off in the project of your access | [turn it on](../guide/cloud-drives.md#3-turn-on-the-google-drive-api), and test again in some minutes |
 | Its disk is not plugged in | a USB disk storage: plug it in; with "Back up when it is plugged in" the plan runs then |

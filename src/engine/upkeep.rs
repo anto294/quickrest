@@ -11,6 +11,7 @@ use super::{
     VERIFY_FILES, VERIFY_MAX_SIZE, VERIFY_PART, Value, WAKE_FRESH, WARNING, config, config_mark, history, json, keys, lock,
     maintenance_target, new_session, notify, paths, pick, progress_of, prune_args, random, recovery, unchanged_source_hash,
 };
+use crate::alive;
 use crate::history::{Filter, Record};
 use crate::restoring::{self, Request};
 use crate::storage::PACKS_PREFIX;
@@ -92,7 +93,7 @@ impl Engine {
         if self.protect_snapshots {
             return Err(OpError::failed("snapshots_protected", ""));
         }
-        let (repo, mut target) = self.repo(&op.repo)?;
+        let (repo, mut target) = self.repo(op, &op.repo).await?;
         let config = self.store.config();
         let storage = config
             .storage(&repo.storage)
@@ -192,7 +193,7 @@ impl Engine {
         if writes && self.protect_snapshots {
             return Err(OpError::failed("snapshots_protected", ""));
         }
-        let (repo, target) = self.repo(&op.repo)?;
+        let (repo, target) = self.repo(op, &op.repo).await?;
         if writes && let Some(code) = self.keeps_all(&repo) {
             return Err(OpError::failed(code, ""));
         }
@@ -251,7 +252,7 @@ impl Engine {
     /// restic check, reading the share of the data the repository asks for; with "*/m", the
     /// slice after the last one checked whole (history.db's meta "check_slice:<repo>").
     pub(super) async fn check(&self, op: &Operation) -> OpResult<()> {
-        let (repo, target) = self.repo(&op.repo)?;
+        let (repo, target) = self.repo(op, &op.repo).await?;
         let mut args = vec!["check".to_string()];
         let mut slice = None;
         if let Some(slices) = repo.check_subset.strip_prefix("*/").and_then(|m| m.parse::<u64>().ok()) {
@@ -296,7 +297,7 @@ impl Engine {
 
     /// restic stats in raw-data mode: the size the repository takes.
     pub(super) async fn stats(&self, op: &Operation) -> OpResult<()> {
-        let (repo, target) = self.repo(&op.repo)?;
+        let (repo, target) = self.repo(op, &op.repo).await?;
         let data = {
             let _shared = self.shared(&[&repo.id], &op.cancel).await?;
             let target = self.with_key_now(&target, &repo.id);
@@ -410,7 +411,7 @@ impl Engine {
     /// the one after runs however the restore ended, so what the one before stopped is
     /// started again. So it is with the containers of a plan that has them stand still.
     pub(super) async fn restore(self: &Arc<Self>, op: &Operation) -> OpResult<()> {
-        let (repo, target) = self.repo(&op.repo)?;
+        let (repo, target) = self.repo(op, &op.repo).await?;
         let params = lock(&op.params).clone();
         let request = Request::parse(&params).map_err(|code| OpError::failed(code, ""))?;
         let plan = self.store.config().plan(&repo.plan).cloned();
@@ -429,7 +430,7 @@ impl Engine {
         }
         let plan = plan.ok_or_else(|| OpError::failed("restore_in_place_unsupported", ""))?;
         // Refused before the backup and the hooks when it cannot run at all; a hook may mount what is away.
-        self.restore_plan(&request, Some(&plan), false).await?;
+        self.restore_plan(op, &request, Some(&plan), false).await?;
         if plan.hooks.restore_before.is_empty() && !request.without_disk {
             self.refuse_away(op, &request, Some(&plan)).await?;
         }
@@ -545,9 +546,33 @@ impl Engine {
         Ok(())
     }
 
-    /// The runs of restic a restore needs (restoring::runs, off the async threads).
-    async fn restore_plan(&self, request: &Request, plan: Option<&Plan>, make: bool) -> OpResult<Vec<restoring::Run>> {
-        let (request, plan, roots) = (request.clone(), plan.cloned(), self.store.roots.clone());
+    /// The folders of this machine that a restore writes in, and in place the shares that are mounted in them too: not
+    /// one that the plan leaves out, of which there is nothing to put back.
+    pub async fn written_by(&self, request: &Request, plan: Option<&Plan>) -> Vec<String> {
+        let mut folders = request.places();
+        if let Some(plan) = plan.filter(|_| request.in_place()) {
+            let files = crate::held::Files {
+                folders: folders.clone(),
+                ..plan.into()
+            };
+            folders.extend(self.shares_in(files).await);
+        }
+        folders
+    }
+
+    /// The runs of restic a restore needs (restoring::runs, off the async threads), once the folders that it writes in
+    /// answer.
+    async fn restore_plan(
+        &self,
+        op: &Operation,
+        request: &Request,
+        plan: Option<&Plan>,
+        make: bool,
+    ) -> OpResult<Vec<restoring::Run>> {
+        let (folders, roots) = (self.written_by(request, plan).await, self.store.roots.clone());
+        let writes = [roots.restore.clone(), roots.inplace.clone()].concat();
+        self.reach(op, &folders, &writes).await?;
+        let (request, plan) = (request.clone(), plan.cloned());
         let held = self.in_use().await?;
         let runs = tokio::task::spawn_blocking(move || restoring::runs(&request, plan.as_ref(), &roots, &held, make))
             .await
@@ -555,10 +580,13 @@ impl Engine {
         Ok(runs)
     }
 
-    /// Whether none of the folders of a plan is there.
+    /// Whether none of the folders of a plan is there. Of one that does not answer nobody can tell.
     pub async fn nothing_there(&self, plan: &Plan) -> bool {
         let folders = plan.paths.clone();
-        let look = move || folders.iter().all(|folder| std::fs::symlink_metadata(folder).is_err());
+        if !alive::silent_still(&folders, alive::BRIEF).await.is_empty() {
+            return false;
+        }
+        let look = move || folders.iter().all(|folder| paths::nothing_at(folder));
         tokio::task::spawn_blocking(look).await.unwrap_or(false)
     }
 
@@ -633,7 +661,7 @@ impl Engine {
         turn: Option<Shared>,
     ) -> OpResult<()> {
         self.refuse_away(op, request, plan).await?;
-        let runs = self.restore_plan(request, plan, true).await?;
+        let runs = self.restore_plan(op, request, plan, true).await?;
         let untouched: Vec<&String> = runs.iter().flat_map(|run| &run.apart).collect();
         for repo in &untouched {
             self.log(op, &format!("Not touched, since QuickRest uses it: {repo}"), SOURCE_QUICKREST);
@@ -675,13 +703,16 @@ impl Engine {
                 self.log(op, &format!("The file in place is kept as {aside}"), SOURCE_RESTIC);
             }
         }
-        let result = match refused {
-            Some(err) => Err(err.into()),
-            None => self.restore_restic(op, request, repo, target, &runs).await,
+        let result = if let Some(err) = refused {
+            Err(err.into())
+        } else {
+            let _works = op.works_in(self.written_by(request, plan).await);
+            self.restore_restic(op, request, repo, target, &runs).await
         };
         // A restore that failed and left nothing where a file was set aside: the file goes
-        // back to its place (never over what restic wrote).
-        if result.is_err() && !kept.is_empty() {
+        // back to its place (never over what restic wrote), unless nobody answers there any more.
+        let answers = async || alive::silent_still(&request.paths, alive::PATIENT).await.is_empty();
+        if result.is_err() && !kept.is_empty() && answers().await {
             let (back, beside) = tokio::task::spawn_blocking(move || {
                 kept.into_iter()
                     .partition::<Vec<_>, _>(|(path, aside)| paths::put_back_aside(aside, path))
@@ -823,14 +854,14 @@ impl Engine {
         let params = std::mem::take(&mut *lock(&op.params));
         let own = params.get("own").and_then(Value::as_bool).unwrap_or(true);
         let new = params.get("new").and_then(Value::as_str).unwrap_or_default().to_string();
-        let (repo, _) = self.repo_opened(&op.repo, &new)?;
+        let (repo, _) = self.repo_opened(op, &new).await?;
         if new.is_empty() {
             return Err(OpError::failed("internal_error", "no new key"));
         }
         let _alone = tokio::time::timeout(KEY_WAIT, self.exclusive(op, &repo.id))
             .await
             .map_err(|_| OpError::failed("repo_not_free", ""))??;
-        let (repo, old) = self.repo_opened(&op.repo, &new)?;
+        let (repo, old) = self.repo_opened(op, &new).await?;
         self.start(op);
         // The key it has already (only where it is from may change, own or global): nothing to
         // add, once it is seen to open it.
@@ -898,12 +929,16 @@ impl Engine {
 
     /// The repository of a change of its key (Engine::repo). When its own key is not here, since it was
     /// brought back without it, the one given is taken for it: it opens the repository or it is not.
-    fn repo_opened(&self, id: &str, given: &str) -> OpResult<(Repo, Target)> {
-        self.repo(id).or_else(|err| {
-            let (config, vault) = self.store.config_and_vault();
-            let repo = config.repo(id).filter(|_| err.code() == "own_key_missing").ok_or(err)?;
-            Ok((repo.clone(), self.store.target_opened(repo, &vault, given)))
-        })
+    async fn repo_opened(&self, op: &Operation, given: &str) -> OpResult<(Repo, Target)> {
+        let err = match self.repo(op, &op.repo).await {
+            Err(err) if err.code() == "own_key_missing" => err,
+            done => return done,
+        };
+        let (config, vault) = self.store.config_and_vault();
+        let repo = config.repo(&op.repo).cloned().ok_or(err)?;
+        self.look_at_place(op, &repo.url).await?;
+        let target = self.store.target_opened(&repo, &vault, given);
+        Ok((repo, target))
     }
 
     /// Save the key of a repository (own: its own, None: the global one), which holds it by
@@ -980,7 +1015,7 @@ impl Engine {
 
     /// A restore test of the plan's newest snapshot in a repository: see the module's notes.
     pub(super) async fn verify(&self, op: &Operation) -> OpResult<()> {
-        let (repo, target) = self.repo(&op.repo)?;
+        let (repo, target) = self.repo(op, &op.repo).await?;
         let (_slot, _shared) = self
             .slot_and_shared(VERIFY, &[&repo.storage], &[&repo.id], &op.cancel)
             .await?;
@@ -1062,9 +1097,20 @@ impl Engine {
             }
             let mtime = node.get("mtime").and_then(Value::as_str).unwrap_or_default().to_string();
             let source = (path.clone(), roots.clone());
-            let live = tokio::task::spawn_blocking(move || unchanged_source_hash(&source.0, &source.1, size, &mtime, part))
-                .await
-                .map_err(|err| OpError::failed("internal_error", &err.to_string()))?;
+            // On a share whose server is off there is nothing to compare it with now.
+            let answers = !config::within(&path, &roots) || alive::answers_still(&path, alive::PATIENT).await;
+            let live = if answers {
+                let _works = op.works_in(vec![path.clone()]);
+                let read = move || unchanged_source_hash(&source.0, &source.1, size, &mtime, part);
+                tokio::select! {
+                    read = tokio::task::spawn_blocking(read) => {
+                        read.map_err(|err| OpError::failed("internal_error", &err.to_string()))?
+                    }
+                    () = op.cancel.cancelled() => return Err(OpError::Cancelled),
+                }
+            } else {
+                None
+            };
             if let Some(live) = live {
                 if live != hash {
                     return Err(OpError::failed(
@@ -1124,7 +1170,7 @@ impl Engine {
         let repo = repo.ok_or_else(|| OpError::failed("repo_unknown", ""))?;
         let _shared = self.shared(&[&repo.id], &op.cancel).await?;
         // Opened with the key in force once the lock is held: a key change may have ended meanwhile.
-        let (repo, target) = self.repo(&op.repo)?;
+        let (repo, target) = self.repo(op, &op.repo).await?;
         self.start(op);
         let mut key = self.store.vault().recovery_key(&repo.id).to_string();
         let added = key.is_empty() || !self.is_opened_by(op, &target, &key).await?;

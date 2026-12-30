@@ -2,9 +2,9 @@
 
 use super::{
     App, Arc, BACKUP, Bytes, COMMAND, CancellationToken, FORGET, HEADER_REAUTH, HashMap, HeaderMap, ID, IntoResponse, Json,
-    Parts, Path, RECOVERY, Response, SOURCE_AUDIT, State, StatusCode, StoreError, Value, append_only, blocking, dashboard,
-    error, error_with, history, json, next_run, paths, read_json, read_repo, repo_target, restic_error, store_error, submit,
-    test_and_record,
+    Parts, Path, RECOVERY, Response, SOURCE_AUDIT, State, StatusCode, StoreError, Value, alive, append_only, blocking,
+    dashboard, error, error_with, history, json, next_run, paths, read_json, read_repo, repo_target, restic_error,
+    store_error, submit, test_and_record,
 };
 use crate::config::{clean_path, within};
 use crate::consts::SOURCE_SCHEDULER;
@@ -33,7 +33,8 @@ pub(super) async fn save_new_plan(State(app): State<App>, body: Bytes) -> Respon
 /// links and would be backed up as such, with where they lead (paths::links_alone), repositories:
 /// [{path, plan, left_out}], those of this machine that are in the folders (held.rs), made_up: the folders
 /// in them that a backup leaves out, for the system makes up what they have (ground::made_up), errors,
-/// unreadable: [{item, error}], truncated}. A folder that is in another one of the plan says so
+/// unreadable: [{item, error}], silent: the folders, and the shares in them, that do not answer (alive.rs) and are not
+/// counted, truncated}. A folder that is in another one of the plan says so
 /// (inside) and is not counted twice in the total.
 ///
 /// apart ({name: [pattern, ...]}) leaves nothing out: each folder then also says how much of it
@@ -57,7 +58,22 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
         Ok(apart) => apart,
         Err(problems) => return error_with(400, "invalid_config", &serde_json::to_value(problems).unwrap_or_default()),
     };
-    let (wanted, roots) = (sources.paths.clone(), parts.store.roots.backup.clone());
+    // Its own repository is left out, as by its backups; a new plan has none yet.
+    let mut files = Files {
+        id: data["id"].as_str().unwrap_or_default().to_string(),
+        folders: sources.paths.clone(),
+        excludes: sources.excludes.clone(),
+        iexcludes: sources.iexcludes.clone(),
+    };
+    let mut all = sources.paths.clone();
+    all.extend(parts.engine.shares_in(files.clone()).await);
+    let silent = alive::silent(&all, alive::BRIEF).await;
+    let wanted: Vec<String> = sources.paths.iter().filter(|path| !silent.contains(path)).cloned().collect();
+    if wanted.is_empty() {
+        let problem = json!([{"field": "paths", "code": alive::SILENT, "params": {"path": silent.join(", ")}}]);
+        return error_with(409, "invalid_config", &problem);
+    }
+    let roots = parts.store.roots.backup.clone();
     let look = move || paths::check_sources(&wanted, &roots).map(|present| (paths::links_alone(&present), present));
     let (links, present) = match blocking(look).await {
         Ok(Ok(found)) => found,
@@ -74,13 +90,8 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
         return error(409, "dry_run_busy");
     };
     let mut args = sources.filter_args();
-    // Its own repository is left out, as by its backups; a new plan has none yet.
-    let files = Files {
-        id: data["id"].as_str().unwrap_or_default().to_string(),
-        folders: present.clone(),
-        excludes: sources.excludes.clone(),
-        iexcludes: sources.iexcludes.clone(),
-    };
+    args.extend(silent.iter().map(|path| format!("--exclude={}", restoring::literal(path))));
+    files.folders.clone_from(&present);
     let made_up = parts.engine.made_up_in(files.clone()).await;
     let held = parts.engine.repositories_in(files).await;
     let left_out = held.iter().filter(|held| held.left_out);
@@ -106,7 +117,11 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
     }
     let outermost = || scan.folders.iter().filter(|folder| folder.inside.is_empty());
     let total = |of: fn(&crate::restic::Counted) -> u64| outermost().map(of).sum::<u64>();
-    let missing: Vec<&String> = sources.paths.iter().filter(|p| !present.contains(p)).collect();
+    let gone = |path: &&String| !present.contains(path) && !silent.contains(path);
+    let missing: Vec<&String> = sources.paths.iter().filter(gone).collect();
+    // A share inside them is not backed up at all by a plan that stays on the disk of its folders.
+    let of_it = |path: &&String| sources.paths.contains(path) || !sources.one_file_system;
+    let uncounted: Vec<&String> = silent.iter().filter(of_it).collect();
     Json(json!({
         "files": total(|c| c.files),
         "dirs": total(|c| c.dirs),
@@ -119,6 +134,7 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
         "made_up": made_up.iter().map(|place| &place.path).collect::<Vec<_>>(),
         "errors": scan.errors,
         "unreadable": scan.unreadable,
+        "silent": uncounted,
         "truncated": scan.truncated,
     }))
     .into_response()
@@ -265,21 +281,17 @@ pub(super) async fn write_plan(app: &App, id: Option<&str>, body: &Bytes, reauth
         Err(err) => return store_error(parts, err),
     };
     let tested = plan_saved(parts, &plan, &before).await;
-    let links = links_told(&links_now(parts, &plan.paths).await);
+    let links = links_told(&links_now(&plan.paths).await);
     let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
     (status, Json(json!({"plan": plan, "tested": tested, "links": links}))).into_response()
 }
 
-/// Which of the folders of a plan just saved are links (paths::links_alone). A share that does not
-/// answer is not waited for, as in post_plan_same_disk: nothing is told then, and the backup does.
-async fn links_now(parts: &Arc<Parts>, paths: &[String]) -> Vec<(String, String)> {
-    let (parts, paths, most) = (Arc::clone(parts), paths.to_vec(), parts.turns.ground.most());
-    let looked = blocking(move || {
-        let _one = parts.turns.ground.place.try_acquire().ok()?;
-        Some(paths::links_alone(&paths))
-    });
-    let told = tokio::time::timeout(most, looked).await;
-    told.ok().and_then(Result::ok).flatten().unwrap_or_default()
+/// Which of the folders of a plan just saved are links (paths::links_alone). One that does not answer is not
+/// looked at (alive.rs): the backup tells it.
+async fn links_now(paths: &[String]) -> Vec<(String, String)> {
+    let silent = alive::silent_still(paths, alive::GLANCE).await;
+    let paths: Vec<String> = paths.iter().filter(|path| !silent.contains(path)).cloned().collect();
+    blocking(move || paths::links_alone(&paths)).await.unwrap_or_default()
 }
 
 // ---------------------------

@@ -15,6 +15,7 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import sys
 import time
 from pathlib import Path
@@ -385,6 +386,10 @@ def main():
     if command == "version":
         print("restic 0.18.0 compiled with go1.24 on linux/amd64")
         return
+    # With a file stops-slowly in FAKE_RESTIC_STATE, a command that is told to stop does so after its seconds.
+    slowly = words_in(Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "stops-slowly")
+    if slowly:
+        signal.signal(signal.SIGINT, lambda *_: (time.sleep(float(slowly)), sys.exit(130)))
     # With a file says-COMMAND in FAKE_RESTIC_STATE, that command says what is in it, and fails.
     says = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / f"says-{command}"
     if says.exists():

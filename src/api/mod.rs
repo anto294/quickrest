@@ -39,7 +39,8 @@ use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::alerts::Notifier;
-use crate::config::{CONFIG_TAG, PIN_TAG, PLAN_TAG_PREFIX, Storage, check_repo_path, clean_path, latest_filter};
+use crate::alive;
+use crate::config::{CONFIG_TAG, PIN_TAG, PLAN_TAG_PREFIX, Storage, check_repo_path, clean_path, latest_filter, within};
 use crate::consts::{
     APPROVAL_NOTICE_PATH, COMMAND_CLIENT, HEADER_APPROVER, HEADER_CLIENT, HEADER_PLANS, HEADER_REAUTH, HEADER_ROLES,
     HEADER_USER, REAUTH_PATTERN, RECOVERY_PATH, SOURCE_ALERTS, SOURCE_AUDIT, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC,
@@ -926,7 +927,7 @@ fn checks_now(parts: &Parts) -> Vec<Value> {
         .filter(|check| match check["code"].as_str() {
             Some("config_broken") => broken,
             Some("config_problems") => problems,
-            Some("roots_missing") => crate::core::nothing_there(&parts.store.roots.backup),
+            Some("roots_missing") => crate::core::nothing_there(&parts.disks, &parts.store.roots.backup),
             _ => true,
         })
         .cloned()
@@ -952,6 +953,8 @@ async fn get_config(State(app): State<App>) -> Response {
             item["inside"] = json!(storage.is_some_and(inside));
         }
         let of_roots = &store.roots;
+        // One on a share is taken to be there: nobody may answer who looks into it, and the page would not open.
+        let gone = |root: &&String| !disks.told_by_path(root) && !paths::is_folder(root);
         let inside = of_roots
             .restore
             .iter()
@@ -960,7 +963,7 @@ async fn get_config(State(app): State<App>) -> Response {
         data["roots"] = json!({
             "backup": of_roots.backup, "restore": of_roots.restore, "inplace": of_roots.inplace, "repo": of_roots.repo,
             "inside": inside.collect::<std::collections::BTreeSet<_>>(), "usual": disks.usual(&of_roots.backup),
-            "absent": of_roots.backup.iter().filter(|root| !std::path::Path::new(root).is_dir()).collect::<Vec<_>>(),
+            "absent": of_roots.backup.iter().filter(gone).collect::<Vec<_>>(),
         });
         // The repositories among the files of each plan: its own, which it leaves out, and others.
         let real = |path: &str| PathBuf::from(disks.real(path));
@@ -995,8 +998,11 @@ async fn get_config(State(app): State<App>) -> Response {
     // Where the local copies of storage folders go, and the room there, for the plan editor.
     data["staging"] = match parts.engine.staging().map(|p| p.to_string_lossy().into_owned()) {
         Some(path) => {
+            // Of one on a share whose server is off nobody can tell the room.
+            let answers = alive::answers_still(&path, alive::GLANCE).await;
             let folders = [("staging", path.clone())];
-            let disk = blocking(move || disk_space(&folders)).await.unwrap_or_default();
+            let disk = blocking(move || if answers { disk_space(&folders) } else { Vec::new() });
+            let disk = disk.await.unwrap_or_default();
             let room = disk.first();
             json!({"path": path, "free": room.map(|d| d["free"].clone()), "total": room.map(|d| d["total"].clone())})
         }
@@ -1094,6 +1100,37 @@ impl Failure {
     }
 }
 
+// ---------------------------
+//   heard
+// ---------------------------
+/// Whether the folder of a repository or a storage, inside roots, answers (alive.rs): the failure of one on a share
+/// whose server is off. Any other place passes: one that is not on this machine, and one outside, which is not looked
+/// at to be refused.
+async fn heard(place: &str, roots: &[String]) -> Result<(), Failure> {
+    if !within(place, roots) || alive::answers(place, alive::BRIEF).await {
+        return Ok(());
+    }
+    Err(Failure {
+        params: json!({"text": place}),
+        ..Failure::coded(alive::SILENT)
+    })
+}
+
+// ---------------------------
+//   heard_all
+// ---------------------------
+/// Whether some folders of this machine answer, of those inside roots: else what is told to who asked for them.
+async fn heard_all(folders: &[String], roots: &[String]) -> Result<(), Response> {
+    let folders = folders.iter().filter_map(|folder| clean_path(folder));
+    let folders: Vec<String> = folders.filter(|folder| within(folder, roots)).collect();
+    let silent = alive::silent(&folders, alive::BRIEF).await;
+    if silent.is_empty() {
+        return Ok(());
+    }
+    let problem = json!([{"field": "", "code": alive::SILENT, "params": {"text": silent.join(", ")}}]);
+    Err(error_with(409, alive::SILENT, &problem))
+}
+
 /// The codes of a failure that say that something went wrong, and not what.
 const UNTOLD: [&str; 4] = ["rclone_failed", "restic_failed", "repo_init_failed", "test_timeout"];
 
@@ -1133,6 +1170,7 @@ async fn run_test(parts: &Arc<Parts>, repo_id: &str, init: bool, limit: Duration
         return Err(Failure::coded("not_found"));
     };
     let (url, roots) = (repo.url.clone(), parts.store.roots.repo.clone());
+    heard(&url, &roots).await?;
     match blocking(move || check_local_repo(&url, &roots)).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => return Err(Failure::coded(err.code)),
@@ -1436,6 +1474,7 @@ async fn repo_target(parts: &Parts, id: &str) -> Result<Target, Response> {
         return Err(error(409, "disk_not_mounted"));
     }
     let (url, roots) = (repo.url.clone(), parts.store.roots.repo.clone());
+    heard_all(std::slice::from_ref(&url), &roots).await?;
     blocking(move || check_local_repo(&url, &roots))
         .await?
         .map_err(|err| error(409, err.code))?;

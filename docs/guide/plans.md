@@ -423,6 +423,24 @@ few, or none, because you want it so, open the plan and save it; from a terminal
 with `quickrest change-plan` does, and so does any change in its file for a plan of the
 [configuration as code](../admin/config-as-code.md).
 
+### When a share does not answer
+
+A share that is mounted, and whose server is off, does not look like that: whoever looks into it waits, with
+NFS until the server is back, for days perhaps. So QuickRest asks first whether it answers, for a minute at
+most:
+
+- a folder that does not, one of the plan or a share that is mounted inside one, is left out of the backup,
+  which ends with a warning as above, and the retention waits. With nothing else to back up the backup fails,
+  and is tried again. What the plan leaves out is not asked;
+- a backup to a storage on such a share fails with the reason, and is tried again;
+- when the server goes off in the middle, what does not need it goes on. Once the operation stands still for
+  it, it says which folder does not answer, and goes on from where it was when that is back. After ten minutes
+  of that it ends with the reason: the others are not to wait for it.
+
+The page and the backups of the other plans go on meanwhile. A machine that sleeps can be
+[woken before each operation](storages.md#wake-on-lan), when the storage is on it. When the share is
+away for good, unmount it, and take its folder out of the plan.
+
 ### Runs and restarts
 
 | Option | Default | Meaning |

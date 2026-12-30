@@ -234,11 +234,12 @@ impl Engine {
         if op.is_for_restore() || lock(&op.params)[FOLLOWS] == true {
             return false;
         }
-        let paths = plan.paths.clone();
+        let silent = self.silent_in(plan).await;
+        let paths: Vec<String> = plan.paths.iter().filter(|path| !silent.contains(path)).cloned().collect();
         let there = move || {
             paths
                 .into_iter()
-                .filter(|path| std::fs::symlink_metadata(path).is_ok())
+                .filter(|path| !crate::paths::nothing_at(path))
                 .collect::<Vec<_>>()
         };
         let there = tokio::task::spawn_blocking(there).await.unwrap_or_default();

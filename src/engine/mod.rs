@@ -91,6 +91,7 @@ use tokio::sync::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::alive;
 use crate::config::{self, CONFIG_TAG, PIN_TAG, Plan, Repo};
 use crate::consts::{
     CACHE_DIR, CONFIG_FILE, DOWNLOADS_DIR, HISTORY_DB, SECRETS_FILE, SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE,
@@ -239,6 +240,11 @@ const DISK_LOOK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 50
 /// For how long it waits for that disk. Restic tries again for a quarter of an hour, more and more seldom, and goes on
 /// from where it was when the disk is back in time; with less than that, it still has a try left once it is.
 const DISK_BACK: Duration = Duration::from_millis(if cfg!(test) { 1500 } else { 600_000 });
+/// After how long at the same point an operation is taken to stand still, beside a share that does not answer: a slow
+/// server takes what restic reads some megabytes at a time. And one that asks for a folder before it uses it ends sooner,
+/// with the reason: it would say that it waits for longer than it does.
+const STANDS_STILL: Duration = Duration::from_millis(if cfg!(test) { 550 } else { 75_000 });
+const _: () = assert!(STANDS_STILL.as_millis() > alive::PATIENT.as_millis() + alive::BRIEF.as_millis());
 /// How many times in a row a backup that was under way when the machine went down is queued again; and how many
 /// times in all a file that is prepared for download.
 const MAX_RESUMES: u64 = 3;
@@ -251,6 +257,8 @@ pub const CUTS: &str = "cuts";
 const FOR_RESTORE: &str = "restore";
 /// The field of the progress with the storage whose disk was pulled out, and until when it is waited for (pulled_out).
 const DISK_OUT: &str = "disk_out";
+/// The one with the folder on a share that does not answer any more, and until when (falls_silent).
+const SHARE_OUT: &str = "share_out";
 /// The trigger of a backup, or of a file prepared for download, that is queued again after a stop.
 pub const RESUME: &str = "resume";
 /// The fields of a status line of restic the page shows.
@@ -265,6 +273,21 @@ const PROGRESS_KEYS: &[&str] = &[
     "files_restored",
     "bytes_restored",
 ];
+/// The phases in which an operation reads and writes nothing by itself, so that no share holds it up: a command of the plan
+/// is at work, containers stop or start, or it waits for another operation.
+const APART: [&str; 9] = [
+    "after_hook",
+    "backup_first",
+    "before_hook",
+    "containers_start",
+    "containers_stop",
+    "failure_hook",
+    "waits_archive",
+    "waits_plan",
+    "waits_repository",
+];
+/// The fields of the progress that say how far an operation is (Operation::reached), and not how long it takes.
+const FAR_KEYS: [&str; 5] = ["bytes_done", "files_done", "files_restored", "count", "current"];
 /// The fields of restic backup's summary kept in the history.
 const SUMMARY_KEYS: &[&str] = &[
     "snapshot_id",
@@ -429,8 +452,10 @@ struct OpState {
     places: Vec<(String, String)>,
     /// Whether QuickRest ended it by itself, to be made again (Engine::end_those): no failure.
     made_again: bool,
-    /// The storage whose disk was pulled out in the middle and did not come back: it was ended for that (pulled_out).
-    gone: Option<String>,
+    /// What was cut off in the middle and did not come back: it was ended for that (cut_off).
+    gone: Option<Gone>,
+    /// The folders of this machine whose files it reads or writes now (Operation::works_in).
+    folders: Vec<String>,
     /// The last status line of restic.
     progress: Map<String, Value>,
     /// How fast it goes, from one of those lines to the next.
@@ -559,18 +584,45 @@ impl Operation {
         self.kind == BACKUP && self.plan.as_deref() == Some(plan) && lock(&self.state).stage == Stage::Reads
     }
 
-    /// Say no more that it waits for the disk of a storage.
-    fn waits_no_more(&self, storage: &str) {
+    /// Say no more that it waits for what was cut off, a storage or a folder.
+    fn waits_no_more(&self, name: &str) {
         let extra = &mut lock(&self.state).extra;
-        if extra.get(DISK_OUT).is_some_and(|out| out["storage"] == storage) {
-            extra.remove(DISK_OUT);
+        for (field, key) in [(DISK_OUT, "storage"), (SHARE_OUT, "folder")] {
+            if extra.get(field).is_some_and(|out| out[key] == name) {
+                extra.remove(field);
+            }
         }
     }
 
-    /// Why it ended, from what stopped it: nobody cancelled one whose disk did not come back.
+    /// Why it ended, from what stopped it: nobody cancelled one that was cut off for good.
     fn ended_by(&self, err: OpError) -> OpError {
         let gone = lock(&self.state).gone.clone().filter(|_| err == OpError::Cancelled);
-        gone.map_or(err, |name| OpError::failed("disk_unplugged", &name))
+        gone.map_or(err, |gone| gone.error())
+    }
+
+    /// Say that it reads, or writes, the files of these folders of this machine, until what is given back is dropped.
+    fn works_in(&self, folders: Vec<String>) -> Works<'_> {
+        lock(&self.state).folders = folders;
+        Works(self)
+    }
+
+    /// The folders that it works with now (works_in), with place, that of a repository. None while it waits, for its turn
+    /// or for its next try, or while others are at work (APART): nothing hangs there then.
+    fn works_with(&self, place: Option<&String>) -> Vec<String> {
+        let state = lock(&self.state);
+        if state.row.status != RUNNING || APART.contains(&state.phase.as_str()) {
+            return Vec::new();
+        }
+        // What is downloaded is not for the repository yet.
+        let place = place.filter(|_| state.phase != "download");
+        state.folders.iter().chain(place).cloned().collect()
+    }
+
+    /// How far it is: for as long as it stands still, the same.
+    fn reached(&self) -> Vec<Value> {
+        let state = lock(&self.state);
+        let far = FAR_KEYS.map(|key| state.progress.get(key).cloned().unwrap_or_default());
+        std::iter::once(json!(state.phase)).chain(far).collect()
     }
 
     /// Whether it waits for a time to come: its random delay, or the next try of a backup that failed.
@@ -962,6 +1014,9 @@ impl Engine {
         let Some(staging) = self.staging().map(std::path::Path::to_path_buf) else {
             return;
         };
+        if !alive::answers_still(&staging.to_string_lossy(), alive::BRIEF).await {
+            return;
+        }
         let keep: Vec<String> = self
             .store
             .config()
@@ -1030,6 +1085,76 @@ impl Engine {
         (!disks.present(storage)).then(|| storage.name.clone())
     }
 
+    /// Ends once what an operation works with was cut off in the middle, and did not come back: the disk of a
+    /// repository, or a share.
+    async fn cut_off(&self, op: &Operation, repo: &str) -> Gone {
+        tokio::select! {
+            name = self.pulled_out(op, repo) => Gone::Disk(name),
+            folder = self.falls_silent(op, repo) => Gone::Share(folder),
+        }
+    }
+
+    /// Ends once an operation has stood still for DISK_BACK beside a share that does not answer (alive.rs): with the
+    /// folder on it, that of a repository or one whose files it reads or writes then (works_in). Until then the operation
+    /// goes on, as what waits for such a share does once its server is back, and says what it waits for. One that goes
+    /// forward all the same is at something else, or has read already what is there: it is left alone.
+    async fn falls_silent(&self, op: &Operation, repo: &str) -> String {
+        let place = self.store.config().repo(repo).map(|repo| repo.url.clone());
+        let place = place.filter(|url| url.starts_with('/'));
+        // Where it is, and since when.
+        let (mut at, mut there) = (op.reached(), Instant::now());
+        let mut quiet: Option<Quiet<'_>> = None;
+        loop {
+            tokio::time::sleep(DISK_LOOK).await;
+            let silent = self.silent_in_use(op, place.as_ref()).await;
+            let now = op.reached();
+            if now != at {
+                (at, there) = (now, Instant::now());
+            }
+            if let Some(one) = quiet.take_if(|one| silent.as_ref() != Some(&one.folder)) {
+                // One that is not worked with any more may be as silent as before.
+                if one.logged && op.works_with(place.as_ref()).contains(&one.folder) {
+                    self.log(op, &format!("{} answers again", one.folder), SOURCE_QUICKREST);
+                }
+            }
+            let Some(folder) = silent else { continue };
+            let one = quiet.get_or_insert_with(|| Quiet::from_now(folder));
+            let Some(stands) = one.since.max(there).elapsed().checked_sub(STANDS_STILL) else {
+                one.told = None;
+                continue;
+            };
+            let folder = one.folder.clone();
+            if stands >= DISK_BACK {
+                self.log(op, &format!("{folder} did not answer again"), SOURCE_QUICKREST);
+                return folder;
+            }
+            if !one.logged {
+                let minutes = DISK_BACK.as_secs() / 60;
+                let text = format!("{folder} does not answer. It goes on if that is back within {minutes} minutes");
+                self.log(op, &text, SOURCE_QUICKREST);
+                one.logged = true;
+            }
+            if one.told.is_none() {
+                let until = history::now() + DISK_BACK.saturating_sub(stands).as_secs_f64();
+                let out = json!({"folder": folder, "until": until});
+                lock(&op.state).extra.insert(SHARE_OUT.into(), out);
+                one.told = Some(Told { op, name: folder });
+            }
+        }
+    }
+
+    /// The first folder of those that an operation works with now, on a share, that does not answer.
+    async fn silent_in_use(&self, op: &Operation, place: Option<&String>) -> Option<String> {
+        let mut folders = op.works_with(place);
+        let disks = self.disks.get().cloned()?;
+        let on_shares = move || {
+            folders.retain(|folder| disks.told_by_path(folder));
+            folders
+        };
+        let folders = tokio::task::spawn_blocking(on_shares).await.ok()?;
+        alive::silent_still(&folders, alive::BRIEF).await.into_iter().next()
+    }
+
     /// Ends once the disk of a repository that an operation works with was pulled out in the middle, and is not back
     /// within DISK_BACK: with the name of its storage. Never of one that is on no disk. Until then the operation goes
     /// on, and says what it waits for.
@@ -1041,7 +1166,7 @@ impl Engine {
         };
         let name = &storage.name;
         // However this ends, also with the work that it is beside of.
-        let _told = Told { op, storage: name };
+        let _told = Told { op, name: name.clone() };
         let mut since: Option<Instant> = None;
         loop {
             tokio::time::sleep(DISK_LOOK).await;
@@ -1203,6 +1328,7 @@ impl Engine {
                 places: Vec::new(),
                 made_again: false,
                 gone: None,
+                folders: Vec::new(),
                 progress: Map::new(),
                 pace: pace::Pace::default(),
                 phase: String::new(),
@@ -1513,17 +1639,20 @@ impl Engine {
             work.map(|ended| ended.unwrap_or_else(|fault| Err(OpError::failed("internal_error", &fault_text(&*fault)))));
         tokio::pin!(work);
         let mut save = tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_SAVE, PROGRESS_SAVE);
-        let mut out = std::pin::pin!(self.pulled_out(&op, &op.repo));
+        let mut out = std::pin::pin!(self.cut_off(&op, &op.repo));
         let mut waits = true;
         let result = loop {
             tokio::select! {
                 result = &mut work => break result,
                 _ = save.tick() => self.save_progress(&op).await,
-                // Ended as when somebody asks for it: what a hook stopped is started again.
-                name = &mut out, if waits => {
+                // Ended as when somebody asks for it: what a hook stopped is started again. When somebody did
+                // already, that is why it ends.
+                gone = &mut out, if waits => {
                     waits = false;
-                    lock(&op.state).gone = Some(name);
-                    op.cancel.cancel();
+                    if !op.cancel.is_cancelled() {
+                        lock(&op.state).gone = Some(gone);
+                        op.cancel.cancel();
+                    }
                 }
             }
         };
@@ -1825,11 +1954,11 @@ impl Engine {
         let (config, disks, own) = (self.store.config(), self.disks.get().cloned(), self.store.dir());
         let downloads = self.archives().map(|all| all.folder().to_path_buf());
         let look = move || {
-            let seen = Self::seen(disks.as_deref());
-            let mut found = crate::held::repositories(&config, &|path| Self::real(disks.as_deref(), path), &seen);
-            let own = seen(paths::realpath(&own));
+            let (seen, real) = (Self::seen(disks.as_deref()), |path: &str| Self::real(disks.as_deref(), path));
+            let mut found = crate::held::repositories(&config, &real, &seen);
+            let own = seen(real(&own.to_string_lossy()));
             let state = own.iter().flat_map(|folder| OWN.iter().map(|name| folder.join(name)));
-            let downloads = downloads.map(|folder| seen(paths::realpath(&folder)));
+            let downloads = downloads.map(|folder| seen(real(&folder.to_string_lossy())));
             let more = state.chain(downloads.into_iter().flatten());
             found.extend(more.map(|path| path.to_string_lossy().into_owned()));
             found
@@ -1846,7 +1975,7 @@ impl Engine {
         let disks = self.disks.get().cloned();
         let look = move || {
             let real = |path: &str| Self::real(disks.as_deref(), path);
-            let places = Self::seen(disks.as_deref())(paths::realpath(&folder));
+            let places = Self::seen(disks.as_deref())(real(&folder.to_string_lossy()));
             let met = places.iter().flat_map(|place| crate::held::met(&files, place, &real));
             met.collect()
         };
@@ -1857,6 +1986,10 @@ impl Engine {
     /// not there any more.
     pub async fn expire_archives(&self, now: f64) {
         let Some(archives) = self.archives().cloned() else { return };
+        // On a share whose server is off they go once it is back.
+        if !alive::answers_still(&archives.folder().to_string_lossy(), alive::BRIEF).await {
+            return;
+        }
         // Of a configuration that cannot be read nobody knows the plans, nor how long they are kept.
         let (config, unread) = (self.store.config(), self.store.broken().is_some());
         let hours = if unread {
@@ -1899,6 +2032,23 @@ impl Engine {
                 }
             }
             found.into_iter().map(|(_, place)| place).collect()
+        };
+        tokio::task::spawn_blocking(look).await.unwrap_or_default()
+    }
+
+    /// The shares that are mounted in the folders of a plan, where a backup meets them: not one that the plan leaves
+    /// out. Whether they answer is another matter (alive.rs).
+    pub async fn shares_in(&self, files: crate::held::Files) -> Vec<String> {
+        let Some(disks) = self.disks.get().cloned() else {
+            return Vec::new();
+        };
+        let look = move || {
+            let real = |path: &str| Self::real(Some(&disks), path);
+            let left_out = crate::held::left_out(&files);
+            let shares = disks.shares();
+            let met = shares.iter().flat_map(|share| crate::held::met(&files, share, &real));
+            let inside = met.filter(|path| !files.folders.contains(path) && !left_out(path));
+            inside.collect::<BTreeSet<_>>().into_iter().collect()
         };
         tokio::task::spawn_blocking(look).await.unwrap_or_default()
     }
@@ -2040,14 +2190,52 @@ impl Engine {
             .then_some("storage_append_only")
     }
 
-    /// A repository and how to reach it now; a failure when it is gone or local outside
-    /// REPO_ROOTS. Its key may change until the repository is held: see with_key_now.
-    fn repo(&self, id: &str) -> OpResult<(Repo, Target)> {
+    /// A repository and how to reach it now; a failure when it is gone, local outside REPO_ROOTS, or in a folder
+    /// that does not answer. Its key may change until the repository is held: see with_key_now.
+    async fn repo(&self, op: &Operation, id: &str) -> OpResult<(Repo, Target)> {
+        let found = self.repo_known(id)?;
+        self.look_at_place(op, &found.0.url).await?;
+        Ok(found)
+    }
+
+    /// The same, of what the configuration says alone: nothing is looked at.
+    fn repo_known(&self, id: &str) -> OpResult<(Repo, Target)> {
         let (config, vault) = self.store.config_and_vault();
         let repo = config.repo(id).cloned().ok_or_else(|| OpError::failed("repo_unknown", ""))?;
-        paths::check_local_repo(&repo.url, &self.store.roots.repo)?;
         let target = self.store.target(&repo, Some(&vault))?;
         Ok((repo, target))
+    }
+
+    /// See that a repository of this machine answers and is inside REPO_ROOTS, its links followed; any other passes.
+    async fn look_at_place(&self, op: &Operation, url: &str) -> OpResult<()> {
+        if !url.starts_with('/') {
+            return Ok(());
+        }
+        let (url, roots) = (url.to_string(), self.store.roots.repo.clone());
+        self.reach(op, std::slice::from_ref(&url), &roots).await?;
+        let checked = tokio::task::spawn_blocking(move || paths::check_local_repo(&url, &roots)).await;
+        checked.map_err(|err| OpError::failed("internal_error", &err.to_string()))??;
+        Ok(())
+    }
+
+    /// Go on only when some folders of this machine answer (alive.rs): the failure tells those that do not, on a share
+    /// whose server is off. Those outside roots are not looked at: who looks refuses them by their path. A cancel is not
+    /// held up by it.
+    async fn reach(&self, op: &Operation, folders: &[String], roots: &[String]) -> OpResult<()> {
+        let folders = folders.iter().filter(|folder| config::within(folder, roots));
+        let folders: Vec<String> = folders.cloned().collect();
+        let silent = tokio::select! {
+            silent = alive::silent(&folders, alive::PATIENT) => silent,
+            () = op.cancel.cancelled() => return Err(OpError::Cancelled),
+        };
+        if silent.is_empty() {
+            return Ok(());
+        }
+        Err(OpError::Failed {
+            code: alive::SILENT.into(),
+            text: alive::words(&silent),
+            retry: true,
+        })
     }
 
     /// The target of a repository just taken (shared or alone) with the key it has now: a key
@@ -2348,12 +2536,13 @@ fn first_id(snapshot: &Value) -> &str {
 // ---------------------------
 //   Told
 // ---------------------------
-/// While it lasts, an operation may say that it waits for the disk of a storage (Engine::pulled_out).
+/// While it lasts, an operation may say that it waits for the disk of a storage (Engine::pulled_out), or for a folder on a
+/// share (Engine::falls_silent).
 struct Told<'a> {
     /// The operation.
     op: &'a Operation,
-    /// The storage, by its name.
-    storage: &'a str,
+    /// The name of the storage, or the folder.
+    name: String,
 }
 
 // ---------------------------
@@ -2362,7 +2551,69 @@ struct Told<'a> {
 impl Drop for Told<'_> {
     /// It says so no more.
     fn drop(&mut self) {
-        self.op.waits_no_more(self.storage);
+        self.op.waits_no_more(&self.name);
+    }
+}
+
+// ---------------------------
+//   Quiet
+// ---------------------------
+/// A folder that an operation works with, and that does not answer (Engine::falls_silent).
+struct Quiet<'a> {
+    /// The folder.
+    folder: String,
+    /// Since when it does not.
+    since: Instant,
+    /// Whether the log of the operation says so.
+    logged: bool,
+    /// While the operation stands still for it, and says so.
+    told: Option<Told<'a>>,
+}
+
+impl Quiet<'_> {
+    /// One that was found silent now.
+    fn from_now(folder: String) -> Self {
+        Self {
+            folder,
+            since: Instant::now(),
+            logged: false,
+            told: None,
+        }
+    }
+}
+
+// ---------------------------
+//   Gone
+// ---------------------------
+/// What an operation worked with, and was cut off in the middle for good.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Gone {
+    /// The disk of a storage, by the name of this one: it was pulled out.
+    Disk(String),
+    /// A share, by the folder on it: its server does not answer any more.
+    Share(String),
+}
+
+impl Gone {
+    /// The failure of what worked with it.
+    fn error(&self) -> OpError {
+        match self {
+            Self::Disk(name) => OpError::failed("disk_unplugged", name),
+            Self::Share(folder) => OpError::failed(alive::SILENT, &alive::words(std::slice::from_ref(folder))),
+        }
+    }
+}
+
+// ---------------------------
+//   Works
+// ---------------------------
+/// While it lasts, an operation reads or writes files of this machine (Operation::works_in).
+struct Works<'a>(&'a Operation);
+
+impl Drop for Works<'_> {
+    /// It does no more.
+    fn drop(&mut self) {
+        lock(&self.0.state).folders.clear();
     }
 }
 
