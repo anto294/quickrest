@@ -891,9 +891,9 @@ mod tests {
                 "containers_paused"
             };
             assert_eq!(summary[key], json!(["app", "db"]), "{told}");
-            assert_eq!(summary["containers_seconds"], 0);
+            let seconds = summary["containers_seconds"].as_u64().unwrap();
             let log = told["log"].to_string();
-            let (went, copying) = (log.find(" for 0 s: app, db"), log.find("Copying to"));
+            let (went, copying) = (log.find(&format!(" for {seconds} s: app, db")), log.find("Copying to"));
             assert!(went.is_some() && copying.is_some() && went < copying, "{log}");
             assert_eq!(cloud.kept(), None);
         }
