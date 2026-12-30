@@ -23,8 +23,26 @@ use crate::paths::realpath;
 /// How many block devices are gone down through at most: a partition of a RAID of encrypted
 /// volumes of partitions is four.
 const DEEPEST: usize = 12;
+/// How many links are followed on the way to a folder at most, as the system does: some lead to each other.
+const MOST_LINKS: usize = 40;
 /// The filesystems of the network whose source names their server.
 const SHARES: [&str; 5] = ["nfs", "nfs4", "cifs", "smb3", "fuse.sshfs"];
+/// Those whose source names no server that one could tell, or a cloud. As the others they answer for as long as what is
+/// at the other end does. Not what a virtual machine is given by its host (9p, virtiofs), which is there as long as it is.
+const FAR: [&str; 12] = [
+    "afs",
+    "beegfs",
+    "ceph",
+    "fuse.ceph-fuse",
+    "fuse.gcsfuse",
+    "fuse.glusterfs",
+    "fuse.juicefs",
+    "fuse.mfs",
+    "fuse.rclone",
+    "fuse.s3fs",
+    "fuse.seaweedfs",
+    "lustre",
+];
 /// The filesystem of an automount: what it is for is mounted when something looks into it.
 const WAITS: &str = "autofs";
 /// The filesystems that keep no number of their files, nor when something other than what is in them
@@ -233,8 +251,104 @@ fn holding_now(paths: &Paths, folder: &Path) -> Option<Mount> {
 /// Whether the path of a folder alone tells what it stands on: it is on a share, or on an
 /// automount that waits. To look into it would wait for a server that is off, or mount a disk.
 pub fn told_by_path(paths: &Paths, folder: &Path) -> bool {
-    let holds = holding_now(paths, folder);
-    holds.is_some_and(|mount| mount.fs_type == WAITS || SHARES.contains(&mount.fs_type.as_str()))
+    on_share(paths, folder).is_some()
+}
+
+// ---------------------------
+//   share_at
+// ---------------------------
+/// Where the share, or the automount that waits, that holds a folder is mounted; None of any other folder. mountinfo is
+/// /proc/self/mountinfo: nothing is looked at, not even whether a link leads elsewhere.
+pub fn share_at(mountinfo: &str, folder: &Path) -> Option<String> {
+    share_of(&mounts(mountinfo), folder).map(|mount| mount.point.clone())
+}
+
+/// The mount of the share, or of the automount that waits, that holds a folder as it is written.
+fn share_of<'a>(mounted: &'a [Mount], folder: &Path) -> Option<&'a Mount> {
+    holding(mounted, folder).filter(|mount| mount.fs_type == WAITS || is_far(mount))
+}
+
+/// Whether what is mounted is not on this machine: a server that is off keeps whoever looks there waiting. Some say it
+/// only by an address for a source, whatever they are (WebDAV, FTP).
+fn is_far(mount: &Mount) -> bool {
+    let kind = mount.fs_type.as_str();
+    SHARES.contains(&kind) || FAR.contains(&kind) || mount.source.contains("://")
+}
+
+// ---------------------------
+//   shares
+// ---------------------------
+/// Where shares are mounted, but for those that another mount hides. mountinfo is /proc/self/mountinfo.
+pub fn shares(mountinfo: &str) -> Vec<PathBuf> {
+    let mounted = mounts(mountinfo);
+    let mut found: Vec<PathBuf> = mounted
+        .iter()
+        .filter(|mount| is_far(mount) && holding(&mounted, Path::new(&mount.point)) == Some(*mount))
+        .map(|mount| PathBuf::from(&mount.point))
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
+// ---------------------------
+//   on_share
+// ---------------------------
+/// The path of a folder that is on a share, or on an automount that waits, with the links that lead there followed: none
+/// inside of it, since nobody looks into it. None of any other folder.
+fn on_share(paths: &Paths, folder: &Path) -> Option<PathBuf> {
+    let mounted = mounts(&read(&paths.mountinfo));
+    let steps = |path: &Path| {
+        let parts = path.components().rev();
+        parts.map(|part| part.as_os_str().to_os_string()).collect::<Vec<_>>()
+    };
+    // What is left to go through, the next one last.
+    let mut left = steps(folder);
+    let (mut path, mut links) = (PathBuf::new(), 0);
+    while let Some(step) = left.pop() {
+        if step == ".." {
+            path.pop();
+            continue;
+        }
+        // The one of the top of the machine takes the place of all.
+        path.push(&step);
+        // Before anything is asked of it: a share answers for the folder it is mounted at too.
+        if share_of(&mounted, &path).is_some() {
+            return Some(left.iter().rev().fold(path, |whole, step| whole.join(step)));
+        }
+        // Where a test has shares in a table of its own.
+        #[cfg(test)]
+        if !paths.mountinfo.starts_with("/proc") {
+            crate::alive::tests::nobody_waits_at(&path);
+        }
+        if let Ok(target) = std::fs::read_link(&path) {
+            links += 1;
+            if links > MOST_LINKS {
+                return None;
+            }
+            path.pop();
+            left.extend(steps(&target));
+        }
+    }
+    None
+}
+
+// ---------------------------
+//   share_over
+// ---------------------------
+/// Where the share, or the automount that waits, that a folder is on is mounted, over links too; None of any other folder.
+/// Nobody looks into it.
+pub fn share_over(paths: &Paths, folder: &Path) -> Option<PathBuf> {
+    let folder = on_share(paths, folder)?;
+    Some(holding_now(paths, &folder).map_or(folder, |mount| PathBuf::from(mount.point)))
+}
+
+// ---------------------------
+//   real
+// ---------------------------
+/// The path of a folder with its links followed, but for what is on a share or on an automount that waits.
+pub fn real(paths: &Paths, folder: &Path) -> PathBuf {
+    on_share(paths, folder).unwrap_or_else(|| realpath(folder))
 }
 
 // ---------------------------
@@ -413,9 +527,8 @@ pub fn unnumbered(paths: &Paths, folder: &Path) -> bool {
 /// of its own. Of a share, which is not looked into, where it is mounted.
 pub fn filesystem_of(paths: &Paths, folder: &Path) -> PathBuf {
     use std::os::unix::fs::MetadataExt as _;
-    if told_by_path(paths, folder) {
-        let holds = holding_now(paths, folder);
-        return holds.map_or_else(|| folder.to_path_buf(), |mount| PathBuf::from(mount.point));
+    if let Some(share) = share_over(paths, folder) {
+        return share;
     }
     let device = |path: &Path| std::fs::metadata(path).ok().map(|found| found.dev());
     let own = device(folder);
@@ -451,13 +564,9 @@ fn mount_of(paths: &Paths, folder: &Path) -> Option<Mount> {
 // ---------------------------
 //   of_folder
 // ---------------------------
-/// What folder stands on, its links followed where one can look (told_by_path).
+/// What folder stands on, its links followed where one can look (real).
 pub fn of_folder(paths: &Paths, folder: &Path) -> Ground {
-    if told_by_path(paths, folder) {
-        of_path(paths, folder)
-    } else {
-        of_path(paths, &realpath(folder))
-    }
+    of_path(paths, &real(paths, folder))
 }
 
 // ---------------------------
@@ -936,6 +1045,84 @@ mod tests {
         assert_eq!(seen("/source/home/you"), ["/source/home/you"]);
         assert_eq!(seen("/config"), ["/config"]);
         assert_eq!(seen_at(&[], Path::new("/repositories")), [PathBuf::from("/repositories")]);
+    }
+
+    /// The links that lead to a share are followed up to it, and nobody looks into it, not even at where it is mounted;
+    /// any other folder is as it really is. A server that is off keeps for ever whoever looks there.
+    #[test]
+    fn a_link_that_leads_to_a_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        let at = |name: &str| top.join(name);
+        let link = |name: &str, to: &str| std::os::unix::fs::symlink(to, at(name)).unwrap();
+        std::fs::create_dir_all(at("srv/data")).unwrap();
+        std::fs::create_dir_all(at("mnt/nas/photos")).unwrap();
+        // To the share, to a folder of it, over another link, and up from a folder beside it.
+        link("nas", at("mnt/nas").to_str().unwrap());
+        link("photos", "mnt/nas/photos");
+        link("twice", "photos");
+        link("srv/up", "../mnt/./nas");
+        // Not to it: to a folder of this machine, to nothing, and two that lead to each other.
+        link("data", "srv/data");
+        link("lost", "srv/gone");
+        link("one", "two");
+        link("two", "one");
+        let points = [
+            ("mnt/nas", "nfs4"),
+            ("mnt/ceph", "ceph"),
+            ("mnt/waits", "autofs"),
+            ("mnt/usb", "ext4"),
+            ("mnt/nas/over", "ext4"),
+        ];
+        let line = |(name, kind): &(&str, &str)| format!("40 1 0:40 / {} rw - {kind} source rw\n", at(name).display());
+        let table = format!("1 0 8:1 / / rw - ext4 /dev/x rw\n{}", points.map(|one| line(&one)).concat());
+        std::fs::write(&paths.mountinfo, &table).unwrap();
+        // A share is not there for who looks: the test would hear of it.
+        let _silence = crate::alive::tests::Silence::of(&at("mnt/nas"));
+        for (name, is) in [
+            ("mnt/nas", "mnt/nas"),
+            ("mnt/nas/photos/2026", "mnt/nas/photos/2026"),
+            ("nas", "mnt/nas"),
+            ("nas/x/y", "mnt/nas/x/y"),
+            ("photos/2026", "mnt/nas/photos/2026"),
+            ("twice", "mnt/nas/photos"),
+            ("srv/up/x", "mnt/nas/x"),
+            ("mnt/ceph/x", "mnt/ceph/x"),
+            ("mnt/waits", "mnt/waits"),
+        ] {
+            assert!(told_by_path(&paths, &at(name)), "{name}");
+            assert_eq!(real(&paths, &at(name)), at(is), "{name}");
+        }
+        for (name, is) in [
+            ("srv/data", "srv/data"),
+            ("data/x", "srv/data/x"),
+            ("lost/x", "lost/x"),
+            ("one/x", "one/x"),
+            ("mnt", "mnt"),
+            ("mnt/usb/x", "mnt/usb/x"),
+        ] {
+            assert!(!told_by_path(&paths, &at(name)), "{name}");
+            assert_eq!(real(&paths, &at(name)), at(is), "{name}");
+        }
+        assert_eq!(filesystem_of(&paths, &at("photos")), at("mnt/nas"));
+        let over = ["photos", "twice/x", "srv/up", "mnt/waits/x", "data"].map(|name| share_over(&paths, &at(name)));
+        let [nas, waits] = ["mnt/nas", "mnt/waits"].map(|name| Some(at(name)));
+        assert_eq!(over, [nas.clone(), nas.clone(), nas, waits, None]);
+        // Which share it is as it is written, and which there are: what is mounted over one hides it.
+        let share = |name: &str| share_at(&table, &at(name)).map(PathBuf::from);
+        assert_eq!(share("mnt/nas/photos"), Some(at("mnt/nas")));
+        assert_eq!(
+            (share("photos"), share("mnt/usb"), share("mnt/nas/over/x")),
+            (None, None, None)
+        );
+        assert_eq!(shares(&table), [at("mnt/ceph"), at("mnt/nas")]);
+        let over = format!("{table}{}", line(&("mnt/nas", "ext4")));
+        assert_eq!(shares(&over), [at("mnt/ceph")]);
+        // An address says it of any; the branches of a pool of disks are none.
+        let sources = [("dav", "https://cloud.example/dav"), ("pool", "/mnt/disk1:/mnt/disk2")];
+        let more = sources.map(|(name, source)| format!("50 1 0:50 / /mnt/{name} rw - fuse {source} rw\n"));
+        assert_eq!(shares(&more.concat()), [Path::new("/mnt/dav")]);
     }
 
     /// What is mounted where a folder is: the deepest point over it, with its UUID where udev knows it.

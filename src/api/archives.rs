@@ -8,8 +8,8 @@ use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use super::snapshots::{download_name, snapshot_and_path};
 use super::{
     App, Body, Bytes, DOWNLOAD_CHUNK, HEADER_CLIENT, HEADER_USER, HashMap, HeaderMap, HeaderValue, IntoResponse, Json, Method,
-    NON_ALPHANUMERIC, Path, Response, State, StatusCode, Value, blocking, error, header, header_name, header_text, json,
-    read_json, submit, utf8_percent_encode,
+    NON_ALPHANUMERIC, Path, Response, State, StatusCode, Value, blocking, error, header, header_name, header_text, heard_all,
+    json, read_json, submit, utf8_percent_encode,
 };
 use crate::archives::Archive;
 use crate::consts::SOURCE_QUICKREST;
@@ -185,6 +185,10 @@ pub(super) async fn get_archive(
     let Some(archives) = app.parts.engine.archives().cloned() else {
         return error(404, "archive_gone");
     };
+    let folder = [archives.folder().to_string_lossy().into_owned()];
+    if let Err(silent) = heard_all(&folder, &folder).await {
+        return silent;
+    }
     let repo = id.clone();
     let (archive, file) = match blocking(move || archives.open(&repo, &one)).await {
         Ok(Some(found)) => found,
@@ -277,6 +281,10 @@ pub(super) async fn delete_archive(
     if let Some(op) = under_way.filter(|op| op.kind == ARCHIVE && op.repo == id) {
         parts.engine.cancel(op.id).await;
         return Json(json!({"stopped": op.id})).into_response();
+    }
+    let folder = [archives.folder().to_string_lossy().into_owned()];
+    if let Err(silent) = heard_all(&folder, &folder).await {
+        return silent;
     }
     let repo = id.clone();
     match blocking(move || archives.delete(&repo, &one)).await {

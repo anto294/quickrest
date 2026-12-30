@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use super::{
     App, Arc, Bytes, CONFIG_TAG, CancellationToken, FOLDER_LIMIT, Failure, HashMap, ID, IntoResponse, JOTTACLOUD, Json,
     LOGIN_TOKEN, PLAN_TAG_PREFIX, PROBE_NAMES, Parts, Path, Query, Redactor, Response, SOURCE_RCLONE, State, StatusCode,
-    TEST_TIMEOUT, Target, Value, blocking, check_local_repo, check_repo_path, error, error_with, json, paths, query,
-    read_json, restic_error, store_error,
+    TEST_TIMEOUT, Target, Value, blocking, check_local_repo, check_repo_path, error, error_with, heard, heard_all, json,
+    paths, query, read_json, restic_error, store_error,
 };
 
 use crate::config::{Config, Remote, Repo, Storage};
@@ -71,34 +71,12 @@ pub(super) async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Va
         // Plugged in but not mounted: the folder is not the disk.
         _ if parts.disks.not_mounted(&storage).await => Err(("disk_not_mounted".into(), storage.location.clone())),
         "local" => {
-            let (location, roots) = (storage.location.clone(), parts.store.roots.repo.clone());
-            // A folder that a plan uses is lost when it is not there.
-            let used = config.repos.iter().any(|repo| repo.storage == storage.id);
-            match blocking(move || {
-                check_local_repo(&location, &roots)
-                    .map_err(|e| e.code.to_string())
-                    .and_then(|()| {
-                        let there = |folder: &str| std::path::Path::new(folder).is_dir();
-                        let made = roots
-                            .iter()
-                            .any(|root| there(root) && crate::config::within(&location, &[root]));
-                        if there(&location) {
-                            Ok(false)
-                        } else if made && !used {
-                            Ok(true)
-                        } else {
-                            Err("storage_missing".to_string())
-                        }
-                    })
-            })
-            .await
-            {
-                Ok(Ok(new)) => {
-                    is_new = new;
-                    Ok(())
-                }
-                Ok(Err(code)) => Err((code, storage.location.clone())),
-                Err(_) => Err(("internal_error".into(), String::new())),
+            if let Err(silent) = heard(&storage.location, &parts.store.roots.repo).await {
+                params = silent.params;
+                Err((silent.code, storage.location.clone()))
+            } else {
+                let used = config.repos.iter().any(|repo| repo.storage == storage.id);
+                folder_is_new(parts, &storage, used).await.map(|new| is_new = new)
             }
         }
         // At an https address, a handshake: the server's certificate is trusted, for its name.
@@ -143,6 +121,32 @@ pub(super) async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Va
     })
     .await
     .unwrap_or_default()
+}
+
+// ---------------------------
+//   folder_is_new
+// ---------------------------
+/// Whether the folder of a storage on this machine is still to be made, by the first plan there: one that a plan uses is
+/// lost when it is not there. Else the code of what is wrong, and the text for the log.
+async fn folder_is_new(parts: &Parts, storage: &Storage, used: bool) -> Result<bool, (String, String)> {
+    let (location, roots) = (storage.location.clone(), parts.store.roots.repo.clone());
+    let look = move || {
+        check_local_repo(&location, &roots).map_err(|err| err.code.to_string())?;
+        if paths::is_folder(&location) {
+            return Ok(false);
+        }
+        // Its own root alone: another one may be on a share whose server is off, where nobody ever answers.
+        let its = |root: &&String| crate::config::within(&location, std::slice::from_ref(*root));
+        if !used && roots.iter().filter(its).any(|root| paths::is_folder(root)) {
+            Ok(true)
+        } else {
+            Err("storage_missing".to_string())
+        }
+    };
+    match blocking(look).await {
+        Ok(found) => found.map_err(|code| (code, storage.location.clone())),
+        Err(_) => Err(("internal_error".into(), String::new())),
+    }
 }
 
 // ---------------------------
@@ -768,6 +772,9 @@ pub(super) async fn post_probe_repository(State(app): State<App>, Path(id): Path
         hides: storage.hides(),
     };
     let (address, roots) = (target.url.clone(), parts.store.roots.repo.clone());
+    if let Err(silent) = heard_all(std::slice::from_ref(&address), &roots).await {
+        return silent;
+    }
     match blocking(move || check_local_repo(&address, &roots)).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => return error(409, err.code),
@@ -859,6 +866,9 @@ pub(super) async fn get_storage_folders(
     };
     let listed = match storage.kind.as_str() {
         "local" => {
+            if let Err(silent) = heard_all(std::slice::from_ref(&storage.location), &app.parts.store.roots.repo).await {
+                return silent;
+            }
             let (location, roots, wanted) = (storage.location.clone(), app.parts.store.roots.repo.clone(), path.clone());
             match blocking(move || paths::list_folder(&location, &wanted, &roots, FOLDER_LIMIT)).await {
                 Ok(found) => found.map_err(|err| Failure::coded(err.code)),

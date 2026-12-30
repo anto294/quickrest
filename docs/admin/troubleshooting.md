@@ -119,6 +119,7 @@ Other common cases:
 | The storage does not show this login what is at its top | so it is with [a key for one bucket](../guide/storages.md#a-key-for-one-bucket), and with a login kept to one folder: go on, and make the plan there |
 | The test took too long | the server is there and what was asked of it goes wrong again and again: between brackets is what it said last |
 | The disk or the share its folders are on is not mounted | mount it, and back up again; the older backups are all there ([what happens](../guide/plans.md#when-a-disk-is-not-mounted)) |
+| The folder does not answer, or: backed up without some of its folders, that do not answer | it is on a share (NFS, SMB, SSHFS) whose server is off, or cannot be reached from this machine: `ls` on that folder stands still too. Start the server, and it goes on by itself at the next backup ([what happens](../guide/plans.md#when-a-share-does-not-answer)). When the share is gone for good, unmount it (`sudo umount -f -l /mnt/nas`), and take its folder out of the plan |
 | The service takes this sign-in no more (Google Drive, Dropbox…) | the access was withdrawn, or it ended: **Edit** the storage, **Sign in again** ([more](../guide/cloud-drives.md#when-it-does-not-work)) |
 | The Google Drive API is off in the project of your access | [turn it on](../guide/cloud-drives.md#3-turn-on-the-google-drive-api), and test again in some minutes |
 | Its disk is not plugged in | a USB disk storage: plug it in; with "Back up when it is plugged in" the plan runs then |
@@ -142,7 +143,7 @@ Other common cases:
 | A container that was stopped for its files does not run again | the log of the operation says which one, and what Docker answered: a port that something else took meanwhile, a network that is gone. QuickRest goes on trying, each minute at first and then each half an hour, for a day; `docker start NAME` once what was wrong is put right ends it |
 | Backed up, but some of its containers ran while their files were read | the log says why one [could not be stopped](../guide/plans.md#while-their-files-are-read): started with `--rm`, of a swarm, started by somebody in the middle, as a program that looks after them may do |
 | Backed up, but its containers went on before all of their files were read | the time that the plan gives them was over. The next backup has less to read; else give them more minutes (advanced mode), or read from a [filesystem snapshot](../guide/databases-snapshots-hooks.md#filesystem-snapshots-zfs-btrfs) |
-| Nothing was restored: a container that uses these files could not be stopped | stop it by hand (`docker stop NAME`), and restore again |
+| Nothing was restored: a container that uses these files could not be stopped, or is paused | the log says which one, and why. Stop it by hand (`docker stop NAME`, after `docker unpause NAME` when it is paused), and restore again |
 | A plan's containers keep something that no plan backs up, or are gone | the plan's page and `quickrest containers` say what: back it up too, or leave it out by name ([how](../guide/plans.md#containers)) |
 | Backups from snapshots are not available | the service needs a drop-in ([how](../guide/databases-snapshots-hooks.md#allow-it)) |
 | The storage is append-only: nothing is deleted from here | intended: use **Maintenance with a login…** |

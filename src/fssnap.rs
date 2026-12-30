@@ -346,8 +346,14 @@ enum Source {
 // ---------------------------
 /// The folders to bind in restic's namespace, each with what it is read from: the
 /// filesystem of each path, and with nested the filesystems mounted inside them (restic
-/// goes into them when it does not stay on one filesystem). Parents first.
-fn plan_sources(mounts: &[Mount], paths: &[String], nested: bool) -> Result<Vec<(PathBuf, Source)>, SnapError> {
+/// goes into them when it does not stay on one filesystem), but for those in silent, that
+/// do not answer. Parents first.
+fn plan_sources(
+    mounts: &[Mount],
+    paths: &[String],
+    nested: bool,
+    silent: &[String],
+) -> Result<Vec<(PathBuf, Source)>, SnapError> {
     let mut found: Vec<(PathBuf, Source)> = Vec::new();
     let mut add = |folder: PathBuf, source: Source| {
         if !found.iter().any(|(f, _)| *f == folder) {
@@ -369,7 +375,9 @@ fn plan_sources(mounts: &[Mount], paths: &[String], nested: bool) -> Result<Vec<
             }
         }
         if nested {
-            for inner in mounts.iter().filter(|m| m.point.starts_with(path) && m.point != mount.point) {
+            let answers = |m: &&Mount| !silent.iter().any(|one| m.point.starts_with(one));
+            let inside = mounts.iter().filter(|m| m.point.starts_with(path) && m.point != mount.point);
+            for inner in inside.filter(answers) {
                 let source = match inner.fstype.as_str() {
                     "zfs" => Source::Zfs(inner.source.clone()),
                     "btrfs" => Source::Btrfs,
@@ -816,15 +824,22 @@ async fn leftovers(tools: &Tools, sources: &[(PathBuf, Source)], prefix: &str) -
 //   take
 // ---------------------------
 /// Snapshot the filesystems of the paths of plan for its backup op: with nested, also those
-/// mounted inside them and the btrfs subvolumes inside them (with_subvolumes). The
-/// leftovers of the plan's earlier backups are removed first.
-pub async fn take(tools: &Tools, paths: &[String], plan: &str, op: i64, nested: bool) -> Result<Taken, SnapError> {
+/// mounted inside them and the btrfs subvolumes inside them (with_subvolumes), but for silent, the shares
+/// that do not answer. The leftovers of the plan's earlier backups are removed first.
+pub async fn take(
+    tools: &Tools,
+    paths: &[String],
+    silent: &[String],
+    plan: &str,
+    op: i64,
+    nested: bool,
+) -> Result<Taken, SnapError> {
     let text = tokio::fs::read_to_string(&tools.mountinfo)
         .await
         .map_err(|err| SnapError::new("snapshot_unsupported", format!("cannot read the mounts: {err}")))?;
     let mounts = parse_mountinfo(&text);
-    let (wanted, nested_paths, table) = (paths.to_vec(), nested, mounts.clone());
-    let mut sources = tokio::task::spawn_blocking(move || plan_sources(&table, &wanted, nested_paths))
+    let (wanted, apart, table) = (paths.to_vec(), silent.to_vec(), mounts.clone());
+    let mut sources = tokio::task::spawn_blocking(move || plan_sources(&table, &wanted, nested, &apart))
         .await
         .map_err(|err| SnapError::new("snapshot_failed", err.to_string()))??;
     if nested {
@@ -1085,6 +1100,8 @@ fn own_folder(dir: &Path) -> Result<bool, SnapError> {
 /// when a link or a file is at its name, or what is there is not the top of a subvolume
 /// (plain: the tests' snapshots are folders).
 fn identity(snapshot: &Path, plain: bool) -> Result<(u64, u64), SnapError> {
+    #[cfg(test)]
+    crate::alive::tests::nobody_waits_at(snapshot);
     let found = std::fs::symlink_metadata(snapshot)
         .map_err(|err| SnapError::new("snapshot_failed", format!("{}: {err}", snapshot.display())))?;
     if !found.file_type().is_dir() || !(plain || found.ino() == SUBVOLUME_INODE) {
@@ -1232,9 +1249,9 @@ bad line
         let mounts = parse_mountinfo(&text);
         let data = top.join("data").to_string_lossy().into_owned();
         // A btrfs folder that is not a subvolume's top: the mount's top.
-        let found = plan_sources(&mounts, std::slice::from_ref(&data), false).unwrap();
+        let found = plan_sources(&mounts, std::slice::from_ref(&data), false, &[]).unwrap();
         assert_eq!(found, vec![(top.clone(), Source::Btrfs)]);
-        let found = plan_sources(&mounts, &[data.clone(), data.clone()], true).unwrap();
+        let found = plan_sources(&mounts, &[data.clone(), data.clone()], true, &[]).unwrap();
         assert_eq!(
             found,
             vec![
@@ -1243,11 +1260,11 @@ bad line
                 (top.join("data/inner/proc"), Source::Live),
             ]
         );
-        let err = plan_sources(&mounts, &["/etc".to_string()], false).unwrap_err();
+        let err = plan_sources(&mounts, &["/etc".to_string()], false, &[]).unwrap_err();
         assert_eq!(err.code, "snapshot_unsupported");
         assert!(err.text.contains("ext4"), "{}", err.text);
         assert_eq!(
-            plan_sources(&[], &["/etc".to_string()], false).unwrap_err().code,
+            plan_sources(&[], &["/etc".to_string()], false, &[]).unwrap_err().code,
             "snapshot_unsupported"
         );
         // What is bound: each source over its folder, parents first.
@@ -1419,7 +1436,7 @@ bad line
             ..Tools::default()
         };
         assert_eq!(
-            take(&tools, &["/x".into()], "p", 1, false).await.unwrap_err().code,
+            take(&tools, &["/x".into()], &[], "p", 1, false).await.unwrap_err().code,
             "snapshot_unsupported"
         );
     }

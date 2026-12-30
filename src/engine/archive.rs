@@ -7,6 +7,7 @@ use super::{
     ARCHIVE, Arc, DUMP, Duration, EXIT_OK, Engine, MAX_RESUMES, Map, NOTIFY, OpError, OpResult, Operation, RESUME, Record,
     SOURCE_QUICKREST, Signal, Target, Value, history, json, lock, paths, snapshot_id,
 };
+use crate::alive;
 use crate::archives::{Archive, Archives, Part};
 use crate::config::latest_filter;
 use crate::restic::{NOT_IN_SNAPSHOT, Reading, code_of};
@@ -94,7 +95,7 @@ impl Engine {
         // Written down now, while it may wait for hours: the next start knows what to prepare, and how many times
         // it was tried, whatever happens to this machine.
         self.record(op).await;
-        let (repo, mut target) = self.repo(&op.repo)?;
+        let (repo, mut target) = self.repo(op, &op.repo).await?;
         let _turn = if let Ok(turn) = archives.turn.try_lock() {
             turn
         } else {
@@ -128,6 +129,8 @@ impl Engine {
             made: history::now(),
             by: asked.by.clone(),
         };
+        let folder = [archives.folder().to_string_lossy().into_owned()];
+        self.reach(op, &folder, &folder).await?;
         let (has, same) = (Arc::clone(&archives), wanted.clone());
         let ready = tokio::task::spawn_blocking(move || has.again(&same)).await;
         if let Ok(Some(one)) = ready {
@@ -150,9 +153,20 @@ impl Engine {
             return Err(OpError::failed("archive_no_room", &words));
         }
         op.phase("archive");
+        let works = op.works_in(folder.to_vec());
         let size = self
             .write_out(op, &target, &repo.plan, &asked, &mut part, archives.folder(), amount.bytes)
-            .await?;
+            .await;
+        drop(works);
+        let size = match size {
+            Ok(size) => size,
+            Err(err) => {
+                // What there is of its file goes; not waited for where nobody answers any more.
+                let gone = tokio::task::spawn_blocking(move || drop(part));
+                let _ = tokio::time::timeout(alive::BRIEF, gone).await;
+                return Err(err);
+            }
+        };
         let archive = Archive {
             id: part.id.clone(),
             size,
@@ -317,7 +331,11 @@ impl Engine {
                 Ok(count) => count,
                 Err(err) => break Err(OpError::failed("restic_failed", &err.to_string())),
             };
-            if let Err(err) = file.write_all(&chunk[..count]).await {
+            let wrote = tokio::select! {
+                wrote = file.write_all(&chunk[..count]) => wrote,
+                () = op.cancel.cancelled() => break Err(OpError::Cancelled),
+            };
+            if let Err(err) = wrote {
                 break Err(failed(err));
             }
             written += count as u64;
@@ -327,11 +345,18 @@ impl Engine {
             looked = std::time::Instant::now();
             op.progress(told(written, bytes, zip, began.elapsed()));
             // What another program writes there meanwhile counts too.
-            if paths::free_space(folder).is_some_and(|free| free < RESERVE / 2) {
+            let room = folder.to_path_buf();
+            let free = tokio::select! {
+                free = tokio::task::spawn_blocking(move || paths::free_space(&room)) => free.ok().flatten(),
+                () = op.cancel.cancelled() => break Err(OpError::Cancelled),
+            };
+            if free.is_some_and(|free| free < RESERVE / 2) {
                 break Err(no_room());
             }
         };
         if let Err(err) = ended {
+            // To close it may wait for the server of a share.
+            tokio::task::spawn_blocking(move || drop(file));
             running.stop(Signal::SIGINT).await;
             return Err(err);
         }

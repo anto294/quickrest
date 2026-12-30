@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use quickrest::consts::{DEFAULT_CONFIG_DIR, Env, SOURCE_QUICKREST, VERSION, env_flag, env_text};
-use quickrest::procs::LogBuffer;
+use quickrest::procs::{LEFT_BEHIND, LogBuffer, run_to_the_end};
 use quickrest::{cli, core, gateway, single};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
@@ -41,14 +41,16 @@ fn main() -> ExitCode {
     {
         eprintln!("quickrest: cannot give up new privileges: {err}");
     }
-    run()
+    run_to_the_end(run(), LEFT_BEHIND).unwrap_or_else(|err| {
+        eprintln!("quickrest: cannot start its threads: {err}");
+        ExitCode::FAILURE
+    })
 }
 
 // ---------------------------
 //   run
 // ---------------------------
 /// Run the core, or the gateway with the argument "gateway", until SIGTERM or SIGINT; or a command.
-#[tokio::main]
 async fn run() -> ExitCode {
     // Everything written (configuration, secrets, history, the gateway's credentials) is its owner's alone.
     nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));

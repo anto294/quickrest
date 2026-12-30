@@ -809,9 +809,21 @@ async fn a_disk_that_is_not_mounted_makes_no_empty_backup() {
     mount(&[]);
     let (status, code, told) = backup().await;
     assert_eq!((status.as_str(), code.as_str()), (WARNING, "part_unmounted"), "{told}");
-    // Left out by name, or no longer there: nobody is told.
-    change(json!([base]), json!({"excludes": [nas]})).await;
-    assert_eq!(backup().await.0, SUCCESS);
+    // Left out by its path or by its name: nobody is told; but of one that is taken back.
+    for (excludes, status) in [
+        (json!([format!("{}/*", base.display()), format!("!{nas}")]), WARNING),
+        (json!(["nas"]), SUCCESS),
+        (json!([nas]), SUCCESS),
+    ] {
+        fill("nas", 40);
+        mount(&[(&nas, "nfs4", share)]);
+        change(json!([base]), json!({"excludes": []})).await;
+        assert_eq!(backup().await.0, SUCCESS);
+        fill("nas", 0);
+        mount(&[]);
+        change(json!([base]), json!({"excludes": excludes})).await;
+        assert_eq!(backup().await.0, status, "{excludes}");
+    }
 
     // The first time, as fstab says; not of a disk that is mounted when needed, or may be away.
     change(json!([nas]), json!({"excludes": []})).await;
@@ -829,6 +841,337 @@ async fn a_disk_that_is_not_mounted_makes_no_empty_backup() {
     // Mounted, and empty: so it is.
     mount(&[(&nas, "ext4", "/dev/sdq1")]);
     assert_eq!(backup().await.1, "no_files");
+}
+
+/// What an operation says of a folder that does not answer.
+fn not_answering(folder: impl std::fmt::Display) -> String {
+    format!("{folder} does not answer: a share whose server is off, perhaps")
+}
+
+/// A share that is mounted, and whose server is off: whoever looks into it waits for ever, as nobody does here (the
+/// test fails then, at the end of Silence). What is on it is left out and told, a folder of the plan as one that is
+/// mounted in another of them, and the retention waits; with nothing else to back up there is no backup, and it is
+/// tried again. Not a word of one that the plan leaves out by itself.
+#[tokio::test]
+async fn a_share_whose_server_is_off_holds_no_backup_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let base = std::fs::canonicalize(dir.path().join("data")).unwrap();
+    let at = |name: &str| base.join(name).to_string_lossy().into_owned();
+    std::fs::create_dir_all(at("nas/films")).unwrap();
+    std::fs::write(at("nas/films/a.mkv"), "x").unwrap();
+    std::fs::write(&paths.mountinfo, mounted_now(&[(&at("nas"), "nfs4", "nas.lan:/films")])).unwrap();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    // The fake restic leaves out what it is told to.
+    std::fs::write(dir.path().join("leaves-out"), "").unwrap();
+    let store = Arc::clone(&engine.store);
+    let change = async |paths: Value, more: Value| {
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        document["paths"] = paths;
+        document.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        store.save_plan(Some(&plan), &document).await.unwrap();
+    };
+    let backup = async || run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+    let films = |told: &Value| {
+        let id = told["summary"]["snapshot_id"].as_str().unwrap();
+        let data = std::fs::read_dir(dir.path().join("repos/disk/main/data")).unwrap().flatten();
+        let made = data
+            .map(|one| one.path())
+            .find(|one| one.file_name().unwrap().to_string_lossy().starts_with(id));
+        made.unwrap().join(at("nas/films/a.mkv").trim_start_matches('/')).exists()
+    };
+    let words = |folder: &str| not_answering(at(folder));
+    // While it answers all is as ever.
+    change(json!([at("docs"), at("nas/films")]), json!({"retries": 0})).await;
+    let whole = backup().await;
+    assert_eq!((&whole["status"], films(&whole)), (&json!(SUCCESS), true), "{whole}");
+
+    let silence = crate::alive::tests::Silence::of(&base.join("nas"));
+    // A folder of the plan, then one that is mounted inside another of its folders.
+    for (folders, folder) in [(json!([at("docs"), at("nas/films")]), "nas/films"), (json!([base]), "nas")] {
+        change(folders, json!({})).await;
+        let told = backup().await;
+        assert_eq!(
+            (&told["status"], &told["error_code"]),
+            (&json!(WARNING), &json!("part_silent")),
+            "{told}"
+        );
+        assert_eq!(told["error"], words(folder));
+        assert!(!films(&told) && told["summary"]["forgot"].is_null(), "{told}");
+        assert_eq!(
+            (&told["summary"]["lacks"], &told["summary"]["missing_paths"]),
+            (&json!(true), &Value::Null)
+        );
+        assert!(told["log"].to_string().contains("Retention not applied"), "{told}");
+        assert!(engine.retention_waits(&plan).await);
+    }
+    // The whole machine but what is on that share, by name or as another filesystem: nothing is missing.
+    for (more, what) in [
+        (json!({"excludes": [at("nas")]}), "by its path"),
+        (json!({"excludes": ["nas"]}), "by its name"),
+        (json!({"excludes": [], "one_file_system": true}), "as another filesystem"),
+    ] {
+        change(json!([base]), more).await;
+        let told = backup().await;
+        // The fake restic knows no pattern without a path: the real one does.
+        let left_out = !films(&told) || what == "by its name";
+        assert_eq!((&told["status"], left_out), (&json!(SUCCESS), true), "{what}: {told}");
+    }
+    // Nothing else to back up: no backup, and one that is tried again, for the server may be back.
+    change(json!([at("nas/films"), at("nas")]), json!({"one_file_system": false})).await;
+    let told = backup().await;
+    let both = format!(
+        "{}, {} do not answer: a share whose server is off, perhaps",
+        at("nas/films"),
+        at("nas")
+    );
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(FAILED), &json!("folder_silent")),
+        "{told}"
+    );
+    assert_eq!(told["error"], both);
+    assert!(told["summary"]["snapshot_id"].is_null(), "{told}");
+    change(json!([at("nas/films")]), json!({"retries": 1, "retry_delay": 1})).await;
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
+        .await
+        .unwrap();
+    let waits = async {
+        while lock(&op.state).progress.get("retry_at").is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), waits)
+        .await
+        .expect("tried again");
+    engine.cancel(op.id).await;
+    op.finished().await;
+    // Its server is back.
+    drop(silence);
+    change(json!([at("docs"), at("nas/films")]), json!({"retries": 0})).await;
+    let whole = backup().await;
+    assert_eq!((&whole["status"], films(&whole)), (&json!(SUCCESS), true), "{whole}");
+    assert!(whole["summary"]["forgot"].is_u64(), "the retention goes on: {whole}");
+}
+
+/// A restore that would write on a share whose server is off is refused, and names it: a folder of it, one that it is
+/// mounted in, or any other. Not for one that the plan leaves out, of which nothing comes back. A restore test reads the
+/// files back all the same, and compares those that are to be had.
+#[tokio::test]
+async fn a_restore_onto_a_share_whose_server_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let base = std::fs::canonicalize(dir.path().join("data")).unwrap();
+    let at = |name: &str| base.join(name).to_string_lossy().into_owned();
+    std::fs::create_dir_all(at("nas/films")).unwrap();
+    std::fs::write(at("nas/films/a.mkv"), "x").unwrap();
+    std::fs::write(&paths.mountinfo, mounted_now(&[(&at("nas"), "nfs4", "nas.lan:/films")])).unwrap();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    let store = Arc::clone(&engine.store);
+    let excludes = async |excludes: Value| {
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        (document["paths"], document["excludes"], document["retries"]) = (json!([base]), excludes, json!(0));
+        store.save_plan(Some(&plan), &document).await.unwrap();
+    };
+    excludes(json!([])).await;
+    let made = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(made.status(), SUCCESS, "{:?}", made.with_log());
+    let snapshot = made.row().summary.unwrap()["snapshot_id"].clone();
+    let compared = async || {
+        let told = run(&engine, VERIFY, &repo, None, Value::Null).await.with_log();
+        assert_eq!(told["status"], SUCCESS, "{told}");
+        (told["summary"]["files"].clone(), told["summary"]["compared"].clone())
+    };
+    assert_eq!(compared().await, (json!(2), json!(2)));
+    let restore = async |paths: Value, more: Value| {
+        let mut asked = json!({"snapshot": snapshot, "paths": paths});
+        asked.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let told = run(&engine, RESTORE, &repo, None, asked).await.with_log();
+        let text = |key: &str| told[key].as_str().unwrap_or_default().to_string();
+        (text("status"), text("error_code"), text("error"))
+    };
+    let refused = |folder: &str| (FAILED.to_string(), "folder_silent".to_string(), not_answering(at(folder)));
+    let silence = crate::alive::tests::Silence::of(&base.join("nas"));
+    let in_place = json!({"into": "in_place", "existing": "keep"});
+    assert_eq!(
+        restore(json!([at("nas/films")]), in_place.clone()).await,
+        refused("nas/films")
+    );
+    assert_eq!(restore(json!([base]), in_place.clone()).await, refused("nas"));
+    let folder = json!({"into": "folder", "folder": at("nas"), "existing": "keep"});
+    assert_eq!(restore(json!([at("docs")]), folder).await, refused("nas"));
+    let done = (SUCCESS.to_string(), String::new(), String::new());
+    assert_eq!(restore(json!([at("docs")]), in_place.clone()).await, done);
+    assert_eq!(compared().await, (json!(2), json!(1)));
+    let whole = store.config().plan(&plan).cloned().unwrap();
+    let paths = vec![at("nas/films")];
+    assert!(!engine.nothing_there(&Plan { paths, ..whole }).await, "nobody can tell");
+    excludes(json!([at("nas")])).await;
+    let whole = store.config().plan(&plan).cloned().unwrap();
+    let asked = crate::restoring::Request::parse(
+        &json!({"snapshot": snapshot, "paths": [base], "into": "in_place", "existing": "keep"}),
+    )
+    .unwrap();
+    assert_eq!(engine.written_by(&asked, Some(&whole)).await, [base.to_string_lossy()]);
+    drop(silence);
+}
+
+/// The folders that QuickRest works in may be on such a share too, STAGING_DIR and DOWNLOADS_DIR: what needs them says
+/// so, and nothing else waits.
+#[tokio::test]
+async fn working_folders_that_do_not_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let (staging, downloads) = (dir.path().join("nas/staging"), dir.path().join("nas/downloads"));
+    let cloud = json!({"name": "Cloud", "kind": "rclone", "rclone_type": "webdav", "options": {"url": "https://x"}});
+    let cloud = engine.store.save_storage(None, &cloud).await.unwrap().id;
+    let near = engine.store.config().storages[0].id.clone();
+    let more = json!({"source": cloud, "source_path": "Photos", "retries": 0});
+    let copied = plan_on(&engine.store, dir.path(), &near, "photos", more).await.id;
+    engine.set_sources(Arc::new(fake_rclone_reading(dir.path(), dir.path())), staging.clone());
+    let archives = Arc::new(crate::archives::Archives::new(downloads.clone()));
+    engine.set_archives(Arc::clone(&archives));
+    let made = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(made.status(), SUCCESS, "{:?}", made.with_log());
+    // Its server goes off once the copy is there, while restic reads it.
+    std::fs::create_dir(dir.path().join("Photos")).unwrap();
+    std::fs::write(dir.path().join("Photos/b.jpg"), "x").unwrap();
+    let target = engine.store.target(engine.store.config().repo(&copied).unwrap(), None);
+    let (args, stop) = (["init".to_string()], CancellationToken::new());
+    let init = engine
+        .restic
+        .run(target.as_ref().unwrap(), &args, None, None, None, false, &stop);
+    assert_eq!(init.await.unwrap().exit_code, 0);
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let nas = std::fs::canonicalize(dir.path()).unwrap().join("nas");
+    std::fs::write(
+        &paths.mountinfo,
+        mounted_now(&[(nas.to_str().unwrap(), "nfs4", "nas.lan:/x")]),
+    )
+    .unwrap();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    std::fs::write(dir.path().join("backup-waits"), "").unwrap();
+    let op = engine.submit(BACKUP, &copied, Some(&copied), "manual", Value::Null).await;
+    let op = op.unwrap();
+    let reads = || {
+        let state = lock(&op.state);
+        state.phase == "backup" && !state.folders.is_empty()
+    };
+    until(reads).await;
+    let silence = crate::alive::tests::Silence::of(&nas);
+    let (_, told) = soon(&op).await;
+    drop(silence);
+    let copy = json!(not_answering(staging.join(&copied).display()));
+    assert_eq!(
+        (&told["error_code"], &told["error"]),
+        (&json!("folder_silent"), &copy),
+        "{told}"
+    );
+    std::fs::remove_file(dir.path().join("backup-waits")).unwrap();
+    std::fs::remove_dir_all(&nas).unwrap();
+    let silence = crate::alive::tests::Silence::of(&dir.path().join("nas"));
+    let file = dir.path().join("data/docs/a.txt");
+    let prepared = json!({"snapshot": "latest", "path": file, "archive": "", "by": "anna"});
+    for (kind, repo, of, params, folder) in [
+        (BACKUP, &copied, Some(copied.as_str()), Value::Null, &staging),
+        (ARCHIVE, &repo, None, prepared, &downloads),
+    ] {
+        let told = run(&engine, kind, repo, of, params).await.with_log();
+        assert_eq!(
+            (&told["error_code"], &told["error"]),
+            (&json!("folder_silent"), &json!(not_answering(folder.display()))),
+            "{told}"
+        );
+    }
+    engine.tidy_copies(Some(&copied)).await;
+    // As at a start beside it: they are read when the folder is there again.
+    archives.is_away();
+    engine.expire_archives(history::now() + 1e6).await;
+    drop(silence);
+    assert!(!staging.exists() && !downloads.exists(), "nobody made them");
+}
+
+/// A repository on a share whose server is off: each operation on it says so instead of waiting for ever, and none looks
+/// into it; one that is cancelled meanwhile ends at once. Those on another disk go on.
+#[tokio::test]
+async fn a_repository_that_does_not_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let folder = std::fs::canonicalize(dir.path()).unwrap().join("repos/disk");
+    let share = mounted_now(&[(folder.to_str().unwrap(), "nfs4", "nas.lan:/backups")]);
+    std::fs::write(&paths.mountinfo, share).unwrap();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    let near = local_storage(&engine.store, dir.path(), "near").await;
+    let other = plan_on(&engine.store, dir.path(), &near, "other", json!({})).await.id;
+    let target = engine
+        .store
+        .target(engine.store.config().repo(&other).unwrap(), None)
+        .unwrap();
+    let stop = CancellationToken::new();
+    let made = engine
+        .restic
+        .run(&target, &["init".into()], None, None, None, false, &stop)
+        .await;
+    assert_eq!(made.unwrap().exit_code, 0);
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["retries"] = json!(0);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let first = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+    let snapshot = first["summary"]["snapshot_id"].as_str().unwrap().to_string();
+    let silence = crate::alive::tests::Silence::of(&folder);
+    let restore =
+        json!({"snapshot": snapshot, "paths": ["/"], "into": "new", "root": dir.path().join("restore"), "name": "x"});
+    let all = [
+        (BACKUP, Value::Null),
+        (FORGET, Value::Null),
+        (PRUNE, Value::Null),
+        (CHECK, Value::Null),
+        (UNLOCK, Value::Null),
+        (STATS, Value::Null),
+        (VERIFY, Value::Null),
+        (RESTORE, restore),
+        (PIN, json!({"snapshot": snapshot, "pinned": true})),
+        (COMMAND, json!({"args": ["snapshots"]})),
+    ];
+    for (kind, params) in all {
+        let of_plan = [BACKUP, FORGET].contains(&kind).then_some(plan.as_str());
+        let ended = tokio::time::timeout(Duration::from_secs(10), run(&engine, kind, &repo, of_plan, params));
+        let told = ended.await.unwrap_or_else(|_| panic!("{kind} ends")).with_log();
+        assert_eq!(
+            (&told["status"], &told["error_code"]),
+            (&json!(FAILED), &json!("folder_silent")),
+            "{kind}: {told}"
+        );
+        assert_eq!(told["error"], not_answering(folder.join("main").display()), "{kind}");
+    }
+    // Who cancels does not wait for the answer, or it would have failed before; nor do the others.
+    let op = engine.submit(CHECK, &repo, None, "manual", Value::Null).await.unwrap();
+    engine.cancel(op.id).await;
+    assert_eq!(op.status(), CANCELLED);
+    let told = run(&engine, BACKUP, &other, Some(&other), Value::Null).await.with_log();
+    assert_eq!(told["status"], SUCCESS, "{told}");
+    // With a copy there the backup is made, and says what the copy lacks.
+    let mut document = serde_json::to_value(engine.store.config().plan(&other).unwrap()).unwrap();
+    let far = engine.store.config().repo(&repo).unwrap().storage.clone();
+    document["replicas"] = json!([{"storage": far, "path": "copy"}]);
+    engine.store.save_plan(Some(&other), &document).await.unwrap();
+    let told = run(&engine, BACKUP, &other, Some(&other), Value::Null).await.with_log();
+    let words = not_answering(folder.join("copy").display());
+    assert_eq!(
+        (&told["status"], &told["error_code"], &told["error"]),
+        (&json!(WARNING), &json!("replica_failed"), &json!(words)),
+        "{told}"
+    );
+    assert!(
+        told["summary"]["snapshot_id"].is_string() && told["log"].to_string().contains(&words),
+        "{told}"
+    );
+    drop(silence);
+    assert_eq!(run(&engine, CHECK, &repo, None, Value::Null).await.status(), SUCCESS);
 }
 
 /// A disk that is not mounted, with something in its folder all the same: written meanwhile, or an
@@ -1205,7 +1548,7 @@ async fn the_retention_waits_for_a_folder_that_is_gone() {
         assert_eq!(backup().await, incomplete(None, "nas/photos"));
     }
     let snapshots = async || {
-        let target = engine.repo(&repo).unwrap().1;
+        let target = engine.repo_known(&repo).unwrap().1;
         let of_plan = format!("--tag={}", store.config().plan(&plan).unwrap().tag());
         let listed = engine
             .restic
@@ -1875,7 +2218,7 @@ async fn backs_up_from_snapshots() {
     std::fs::write(bin.join("zfs.json"), json!({"fail": pool}).to_string()).unwrap();
     let info = dir.path().join("mountinfo");
     let text = std::fs::read_to_string(&info).unwrap().replace("tank/pool", "fail");
-    std::fs::write(&info, text).unwrap();
+    std::fs::write(&info, &text).unwrap();
     document["one_file_system"] = json!(false);
     engine.store.save_plan(Some(&plan), &document).await.unwrap();
     let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
@@ -1886,6 +2229,23 @@ async fn backs_up_from_snapshots() {
     std::fs::write(&info, "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n").unwrap();
     let err = engine.store.save_plan(Some(&plan), &document).await.unwrap_err();
     assert!(format!("{err:?}").contains("snapshot_unsupported"), "{err:?}");
+
+    // A share mounted inside, whose server is off, is left out before anybody looks into it to have it there as it is.
+    std::fs::write(bin.join("zfs.json"), json!({"tank/pool": pool}).to_string()).unwrap();
+    let nas = data.join("nas");
+    std::fs::create_dir(&nas).unwrap();
+    let table = text.replace(" fail ", " tank/pool ");
+    let table = format!("{table}4 2 0:4 / {} rw - nfs4 nas.lan:/films rw\n", nas.display());
+    let paths = crate::disks::tests::paths_in(dir.path());
+    std::fs::write(&info, &table).unwrap();
+    std::fs::write(&paths.mountinfo, &table).unwrap();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    let silence = crate::alive::tests::Silence::of(&nas);
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    drop(silence);
+    let ended = (op.status(), op.error_code());
+    assert_eq!(ended, (WARNING.into(), Some("part_silent".into())), "{:?}", op.with_log());
+    assert!(op.with_log()["log"].to_string().contains("from the ZFS snapshot tank/pool@"));
 }
 
 /// A plan that backs up from snapshots is refused when saved where the service may not
@@ -6354,6 +6714,293 @@ async fn a_copy_that_fails_while_its_disk_is_out() {
         .insert(DISK_OUT.into(), json!({"storage": "disk", "until": 1}));
     op.waits_no_more("far");
     assert!(lock(&op.state).extra.contains_key(DISK_OUT));
+}
+
+/// The server of a share goes off in the middle of an operation that works with it, the files of a backup, its
+/// repository, or where a restore writes: it says so, and goes on once that is back; when it is not back in time it
+/// ends by itself, and says which folder does not answer. Another share means nothing to it, nor one that it waits
+/// beside.
+#[tokio::test]
+async fn a_share_goes_off_in_the_middle() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let top = std::fs::canonicalize(dir.path()).unwrap();
+    let at = |name: &str| top.join(name).to_string_lossy().into_owned();
+    for name in ["data/nas/films", "inplace/nas", "other"] {
+        std::fs::create_dir_all(at(name)).unwrap();
+    }
+    std::fs::write(at("data/nas/films/a.mkv"), "x").unwrap();
+    let (nas, disk, out, other) = (at("data/nas"), at("repos/disk"), at("inplace/nas"), at("other"));
+    let shares = [&nas, &disk, &out, &other].map(|folder| (folder.as_str(), "nfs4", "nas.lan:/x"));
+    std::fs::write(&paths.mountinfo, mounted_now(&shares)).unwrap();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    let store = &engine.store;
+    let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+    (document["paths"], document["retries"]) = (json!([at("data")]), json!(3));
+    store.save_plan(Some(&plan), &document).await.unwrap();
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let told = |op: &Operation| lock(&op.state).extra.get(SHARE_OUT).cloned();
+    let held = |kind: &str| dir.path().join(format!("{kind}-waits"));
+    let restore = json!({"snapshot": "latest", "paths": [at("data")], "into": "folder", "folder": out, "existing": "keep"});
+    let main = format!("{disk}/main");
+    for (kind, params, folder) in [
+        (BACKUP, Value::Null, &nas),
+        (BACKUP, Value::Null, &main),
+        (RESTORE, restore, &out),
+    ] {
+        for back in [true, false] {
+            std::fs::write(held(kind), "").unwrap();
+            let of = (kind == BACKUP).then_some(plan.as_str());
+            let op = engine.submit(kind, &repo, of, "schedule", params.clone()).await.unwrap();
+            until(|| !lock(&op.state).folders.is_empty()).await;
+            let _apart = crate::alive::tests::Silence::of(&top.join("other"));
+            let silence = crate::alive::tests::Silence::of(std::path::Path::new(folder));
+            until(|| told(&op).is_some()).await;
+            let waits = told(&op).unwrap();
+            let left = waits["until"].as_f64().unwrap() - history::now();
+            assert!(
+                waits["folder"] == **folder && left > 0.0 && left <= DISK_BACK.as_secs_f64(),
+                "{waits}"
+            );
+            if back {
+                tokio::time::sleep(DISK_BACK / 3).await;
+                assert!(told(&op).is_some(), "it is given its time");
+                drop(silence);
+                until(|| told(&op).is_none()).await;
+                std::fs::remove_file(held(kind)).unwrap();
+                let (status, ended) = soon(&op).await;
+                assert_eq!(status, SUCCESS, "{kind}: {ended}");
+                assert!(
+                    ended["log"].to_string().contains(&format!("{folder} answers again")),
+                    "{ended}"
+                );
+                continue;
+            }
+            let (status, ended) = soon(&op).await;
+            assert_eq!(
+                (status.as_str(), &ended["error_code"]),
+                (FAILED, &json!("folder_silent")),
+                "{kind}: {ended}"
+            );
+            assert_eq!(
+                (&ended["error"], &ended["attempt"]),
+                (&json!(not_answering(folder)), &json!(1))
+            );
+            assert!(told(&op).is_none() && lock(&op.state).folders.is_empty());
+            drop(silence);
+        }
+        std::fs::remove_file(held(kind)).unwrap();
+    }
+    // Somebody stops it while it says so, and to stop takes long: it was cancelled.
+    let slowly = dir.path().join("stops-slowly");
+    std::fs::write(&slowly, (DISK_BACK * 3 / 2).as_secs_f64().to_string()).unwrap();
+    std::fs::write(held(BACKUP), "").unwrap();
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan), "schedule", Value::Null)
+        .await
+        .unwrap();
+    until(|| !lock(&op.state).folders.is_empty()).await;
+    let silence = crate::alive::tests::Silence::of(std::path::Path::new(&main));
+    until(|| told(&op).is_some()).await;
+    engine.cancel(op.id).await;
+    assert_eq!(
+        (op.status().as_str(), op.error_code()),
+        (CANCELLED, Some("cancelled".into())),
+        "{}",
+        op.with_log()
+    );
+    drop(silence);
+    std::fs::remove_file(held(BACKUP)).unwrap();
+    std::fs::remove_file(&slowly).unwrap();
+    // Nor is one ended while a command of its plan is at work, which has no need of that share: it is back in time.
+    let hooks = dir.path().join("hooks");
+    std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let lasts = STANDS_STILL + DISK_BACK * 2;
+    program(&hooks.join("slow.sh"), &format!("#!/bin/sh\nsleep {}\n", lasts.as_secs_f64()));
+    document["hooks"] = json!({"before": "slow.sh"});
+    store.save_plan(Some(&plan), &document).await.unwrap();
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan), "schedule", Value::Null)
+        .await
+        .unwrap();
+    until(|| lock(&op.state).phase == "before_hook").await;
+    let silence = crate::alive::tests::Silence::of(std::path::Path::new(&main));
+    tokio::time::sleep(STANDS_STILL + DISK_BACK * 3 / 2).await;
+    assert!(told(&op).is_none() && op.status() == RUNNING, "{}", op.with_log());
+    drop(silence);
+    let (status, ended) = soon(&op).await;
+    assert_eq!(status, SUCCESS, "{ended}");
+    document["hooks"] = json!({});
+    store.save_plan(Some(&plan), &document).await.unwrap();
+    // One that waits, for its next try as here, does not hang there: it is not ended for that.
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan), "schedule", Value::Null)
+        .await
+        .unwrap();
+    let silence = crate::alive::tests::Silence::of(std::path::Path::new(&main));
+    until(|| lock(&op.state).progress.contains_key("retry_at")).await;
+    tokio::time::sleep(DISK_BACK + DISK_BACK / 2).await;
+    assert!(told(&op).is_none() && lock(&op.state).progress.contains_key("retry_at"));
+    engine.cancel(op.id).await;
+    drop(silence);
+}
+
+/// One that goes forward all the same is left alone, for as long as it does: restic has read already what is on that
+/// share, or is not there yet. Only once it stands still does it say what it waits for, and its log says it once; where it
+/// did so before, for another reason, that time does not count. When the files are read nobody says that the share
+/// answers again.
+#[tokio::test]
+async fn a_share_goes_off_while_the_rest_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let top = std::fs::canonicalize(dir.path()).unwrap();
+    let (nas, disk) = (top.join("data/nas"), top.join("repos/disk"));
+    std::fs::create_dir_all(&nas).unwrap();
+    std::fs::write(nas.join("a.mkv"), "x").unwrap();
+    let shares = [&nas, &disk].map(|folder| (folder.to_str().unwrap(), "nfs4", "nas.lan:/x"));
+    std::fs::write(&paths.mountinfo, mounted_now(&shares)).unwrap();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    let store = &engine.store;
+    let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+    document["paths"] = json!([dir.path().join("data")]);
+    store.save_plan(Some(&plan), &document).await.unwrap();
+    let held = |command: &str| dir.path().join(format!("{command}-waits"));
+    for command in ["backup", "forget"] {
+        std::fs::write(held(command), "").unwrap();
+    }
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan), "schedule", Value::Null)
+        .await
+        .unwrap();
+    let told = || lock(&op.state).extra.contains_key(SHARE_OUT);
+    let left = || lock(&op.state).extra[SHARE_OUT]["until"].as_f64().unwrap() - history::now();
+    let said = |words: &str| op.with_log()["log"].to_string().matches(words).count();
+    let seconds = std::cell::Cell::new(0);
+    // What restic says: its clock goes on, whatever else does.
+    let is_at = |bytes: u64| {
+        seconds.set(seconds.get() + 1);
+        let progress = json!({"bytes_done": bytes, "total_bytes": 9, "seconds_elapsed": seconds.get()});
+        op.progress(progress.as_object().unwrap().clone());
+    };
+    until(|| !lock(&op.state).folders.is_empty()).await;
+    // Which folders it works with is by what it is at: those that it reads, its repository, or none.
+    let main = disk.join("main").to_string_lossy().into_owned();
+    let counts = |phase: &str| {
+        op.phase(phase);
+        op.works_with(Some(&main))
+    };
+    let read = counts("download");
+    assert_eq!((counts("before_hook"), counts("waits_plan")), (Vec::new(), Vec::new()));
+    assert_eq!(counts("backup"), [read.clone(), vec![main.clone()]].concat());
+    assert!(read.contains(&nas.to_string_lossy().into_owned()) && !read.contains(&main));
+    // Meanwhile the share is asked, and the disk of this machine is not.
+    let looks = || [&nas, &dir.path().join("data")].map(|folder| crate::alive::tests::looks_at(folder));
+    let [far, near] = looks();
+    tokio::time::sleep(STANDS_STILL + DISK_BACK).await;
+    assert!(looks()[0] > far && looks()[1] == near, "{:?}", looks());
+    let silence = crate::alive::tests::Silence::of(&nas);
+    until(told).await;
+    assert!(left() > DISK_BACK.as_secs_f64() / 2.0);
+    let mut bytes = 0;
+    for _ in 0..2 {
+        let stands = || {
+            is_at(bytes);
+            told()
+        };
+        until(stands).await;
+        bytes += 1;
+        is_at(bytes);
+        until(|| !told()).await;
+        let (begun, mut looks, mut waits) = (std::time::Instant::now(), 0, 0);
+        while begun.elapsed() < (STANDS_STILL + DISK_BACK) * 2 {
+            // Some looks apart, as a slow server takes it.
+            bytes += 1;
+            is_at(bytes);
+            tokio::time::sleep(STANDS_STILL / 4).await;
+            assert_eq!(op.status(), RUNNING, "{}", op.with_log());
+            (looks, waits) = (looks + 1, waits + u32::from(told()));
+        }
+        // Not never: this machine may stand still too.
+        assert!(waits * 5 < looks, "{waits} of {looks}");
+        assert_eq!(said("does not answer"), 1);
+    }
+    // Another one goes off, and the first is back: it waits for the other then, and for as long as for any.
+    until(told).await;
+    tokio::time::sleep(DISK_BACK * 2 / 3).await;
+    let other = crate::alive::tests::Silence::of(&disk);
+    drop(silence);
+    until(|| {
+        lock(&op.state)
+            .extra
+            .get(SHARE_OUT)
+            .is_some_and(|out| out["folder"] == json!(disk.join("main")))
+    })
+    .await;
+    assert!(left() > DISK_BACK.as_secs_f64() / 2.0);
+    drop(other);
+    until(|| !told()).await;
+    assert_eq!(said("answers again"), 2);
+    let silence = crate::alive::tests::Silence::of(&nas);
+    until(told).await;
+    std::fs::remove_file(held("backup")).unwrap();
+    until(|| lock(&op.state).phase == "retention").await;
+    tokio::time::sleep(DISK_LOOK * 10 + crate::alive::BRIEF).await;
+    std::fs::remove_file(held("forget")).unwrap();
+    let (status, ended) = soon(&op).await;
+    assert_eq!((status.as_str(), said("answers again")), (SUCCESS, 2), "{ended}");
+    drop(silence);
+}
+
+/// It goes off while a copy is made to it: the backup is good, and says why the copy is not there. One that somebody stops
+/// meanwhile was cancelled, however long it takes to stop.
+#[tokio::test]
+async fn a_share_goes_off_while_a_copy_is_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, [repo, copy], _) = plan_with_a_copy(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let place = engine.store.config().repo(&copy).unwrap().url.clone();
+    let far = std::path::Path::new(&place).parent().unwrap().to_path_buf();
+    std::fs::write(
+        &paths.mountinfo,
+        mounted_now(&[(far.to_str().unwrap(), "nfs4", "nas.lan:/x")]),
+    )
+    .unwrap();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    let held = dir.path().join("copy-waits");
+    for stopped in [false, true] {
+        std::fs::write(&held, "").unwrap();
+        if stopped {
+            let slowly = (DISK_BACK * 3 / 2).as_secs_f64().to_string();
+            std::fs::write(dir.path().join("stops-slowly"), slowly).unwrap();
+        }
+        let op = engine.submit(BACKUP, &repo, Some(&repo), "schedule", Value::Null).await;
+        let op = op.unwrap();
+        until(|| lock(&op.state).places.len() == 2).await;
+        tokio::time::sleep(crate::alive::PATIENT).await;
+        let silence = crate::alive::tests::Silence::of(&far);
+        until(|| {
+            lock(&op.state)
+                .extra
+                .get(SHARE_OUT)
+                .is_some_and(|out| out["folder"] == json!(place))
+        })
+        .await;
+        if stopped {
+            engine.cancel(op.id).await;
+            assert_eq!(op.status(), CANCELLED, "{}", op.with_log());
+        } else {
+            let (status, told) = soon(&op).await;
+            assert_eq!(
+                (status.as_str(), &told["error_code"], &told["error"]),
+                (WARNING, &json!("replica_failed"), &json!(not_answering(&place))),
+                "{told}"
+            );
+            assert_eq!(told["summary"]["replicas"][0]["code"], "folder_silent");
+        }
+        drop(silence);
+    }
 }
 
 /// The same of the disk that a plan backs up to: it fails, with why, and the hook after a failure starts again what the

@@ -880,6 +880,17 @@ mod tests {
         Ok((document, secrets))
     }
 
+    /// The secrets that a plan has are named, that of a copy alone too: who copies its command is to give them.
+    #[test]
+    fn the_secrets_of_a_plan() {
+        let of = |document: Value| secrets_of(&document);
+        assert!(of(json!({"own_key": false, "replicas": [{"own_key": false}]})).is_empty());
+        assert_eq!(of(json!({"own_key": true, "replicas": []})), ["password"]);
+        assert_eq!(of(json!({"replicas": [{"own_key": false}, {"own_key": true}]})), ["password"]);
+        let others = json!({"db_password_set": true, "healthcheck_set": true});
+        assert_eq!(of(others), ["db_password", "healthcheck_url"]);
+    }
+
     /// Every field of a plan and of a storage can be written, and is read as what it holds.
     #[test]
     fn every_field_can_be_written() {

@@ -15,6 +15,7 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import sys
 import time
 from pathlib import Path
@@ -275,10 +276,18 @@ def refuse_to_write(folder):
     sys.exit(1)
 
 
+def words_in(file):
+    """What a file has, None when it is not there: a test takes it away while this looks."""
+    try:
+        return file.read_text()
+    except FileNotFoundError:
+        return None
+
+
 def stay(words):
     """Stop here for as long as a file counts-wait in FAKE_RESTIC_STATE holds these words."""
     waits, until = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "counts-wait", time.monotonic() + 120
-    while waits.exists() and waits.read_text() == words and time.monotonic() < until:
+    while words_in(waits) == words and time.monotonic() < until:
         time.sleep(0.02)
 
 
@@ -385,6 +394,10 @@ def main():
     if command == "version":
         print("restic 0.18.0 compiled with go1.24 on linux/amd64")
         return
+    # With a file stops-slowly in FAKE_RESTIC_STATE, a command that is told to stop does so after its seconds.
+    slowly = words_in(Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "stops-slowly")
+    if slowly:
+        signal.signal(signal.SIGINT, lambda *_: (time.sleep(float(slowly)), sys.exit(130)))
     # With a file says-COMMAND in FAKE_RESTIC_STATE, that command says what is in it, and fails.
     says = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / f"says-{command}"
     if says.exists():
@@ -456,8 +469,8 @@ def main():
     # says what is in it first.
     waits = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / f"{command}-waits"
     until = time.monotonic() + 120
-    if waits.exists() and waits.read_text():
-        print(waits.read_text(), file=sys.stderr, flush=True)
+    if words := words_in(waits):
+        print(words, file=sys.stderr, flush=True)
     if command == "check" and waits.exists() and Path(url).is_dir():
         # As restic, a check locks the repository for itself, and whoever asks for a lock meanwhile is refused.
         locks = Path(url) / "locks"
@@ -571,7 +584,7 @@ def main():
             time.sleep(float(slow.read_text()))
         # With a file held-in there it stays here until that is gone, in the repository whose path has its words.
         held, until = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "held-in", time.monotonic() + 60
-        while held.exists() and held.read_text() in str(folder) and time.monotonic() < until:
+        while (where := words_in(held)) is not None and where in str(folder) and time.monotonic() < until:
             time.sleep(0.02)
         # The files named in a file stored-again: the repository had lost parts of them.
         lost = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "stored-again"

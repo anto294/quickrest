@@ -146,6 +146,7 @@ function folderCount(draft, auto, onchange, onproblems, onfollow, onleave) {
       row(el("strong", { text: t("dry_run.takes") }), words(data.truncated ? "dry_run.total_cut" : "dry_run.total", countTotal(data, chosen)), "total"),
       data.truncated ? banner("warning", t("dry_run.cut")) : null,
       data.missing.length ? banner("warning", t("dry_run.missing", { paths: data.missing.join(", ") })) : null,
+      (data.silent || []).length ? banner("warning", t("dry_run.silent", { paths: data.silent.join(", ") })) : null,
       hollow.length ? banner("warning", t("dry_run.no_files", { paths: hollow.join(", ") })) : null,
       (data.links || []).map(({ path, to }) => banner("warning", t("dry_run.link", { path, to }), button(t("dry_run.follow"), () => onfollow(path, to), "secondary small"))),
       repositoriesTold(data.repositories || [], onleave),

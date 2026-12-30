@@ -41,6 +41,10 @@ const LOG_FILE_CHECK: Duration = Duration::from_secs(1);
 const LOG_FILE_MODE: u32 = 0o640;
 /// The group of the system's log readers, given the log file when it exists.
 const LOG_GROUP: &str = "adm";
+/// How long a child that was killed is waited for: it goes at once, unless the system has it wait for something.
+const KILLED_WAIT: Duration = Duration::from_secs(10);
+/// How long what runs on threads of their own has to end, once the program is over.
+pub const LEFT_BEHIND: Duration = Duration::from_secs(5);
 
 // ---------------------------
 //   LogFile
@@ -448,7 +452,25 @@ pub async fn stop_child(child: &mut Child, signal: Signal, limit: Duration) -> O
         let _ = killpg(group, Signal::SIGKILL);
     }
     let _ = child.start_kill();
-    child.wait().await.ok()
+    ended(child.wait(), KILLED_WAIT).await
+}
+
+/// How a child that was killed ended, when it does so within limit. One that waits for a share whose server is off may
+/// not even die before that is back: it does nothing more, and nobody is to wait for it. The runtime reaps it then.
+async fn ended(end: impl Future<Output = std::io::Result<ExitStatus>>, limit: Duration) -> Option<ExitStatus> {
+    tokio::time::timeout(limit, end).await.ok()?.ok()
+}
+
+// ---------------------------
+//   run_to_the_end
+// ---------------------------
+/// Run the whole program, on a runtime of its own. What it left on threads of their own at its end has so long to end
+/// too: one that looks into a share whose server is off does once that is back, and the program would not before.
+pub fn run_to_the_end<T>(program: impl Future<Output = T>, limit: Duration) -> std::io::Result<T> {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let done = runtime.block_on(program);
+    runtime.shutdown_timeout(limit);
+    Ok(done)
 }
 
 // ---------------------------
@@ -1082,6 +1104,42 @@ pub mod tests {
             kill(Pid::from_raw(i32::try_from(pid).unwrap()), None).is_err(),
             "a dropped child is stopped"
         );
+        // One that not even a kill ends, as it waits for a share whose server is off, holds nobody up.
+        let waits = tokio::time::timeout(
+            Duration::from_secs(5),
+            ended(std::future::pending(), Duration::from_millis(20)),
+        );
+        assert!(waits.await.expect("not for ever").is_none());
+    }
+
+    /// What was left on a thread at the end has the time to end, and no more: the program does not wait for a look into a
+    /// share whose server is off.
+    #[test]
+    fn the_program_ends_beside_a_thread_that_does_not() {
+        let (wrote, written) = std::sync::mpsc::channel();
+        let (_held, waits) = std::sync::mpsc::channel::<()>();
+        let limit = Duration::from_secs(1);
+        let begun = Instant::now();
+        let program = async move {
+            let (begins, mut both) = tokio::sync::mpsc::unbounded_channel();
+            let too = begins.clone();
+            tokio::task::spawn_blocking(move || {
+                begins.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                wrote.send("written").unwrap();
+            });
+            tokio::task::spawn_blocking(move || {
+                too.send(()).unwrap();
+                waits.recv()
+            });
+            // One that had not begun would never run.
+            assert!(both.recv().await.is_some() && both.recv().await.is_some());
+            7
+        };
+        assert_eq!(run_to_the_end(program, limit).unwrap(), 7);
+        assert_eq!(written.try_recv(), Ok("written"));
+        let took = begun.elapsed();
+        assert!(took >= limit && took < limit * 20, "{took:?}");
     }
 
     /// The runtime may end before the task that stops a child begins, or with one still in the hands of a task: they

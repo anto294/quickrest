@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::ahead::older;
-use super::stands::{INCOMPLETE, Looked, Stood};
+use super::stands::{INCOMPLETE, Looked, PART_SILENT, Stood};
 use super::still::Stopped;
 use super::{
     Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CUTS, CancellationToken, Duration, EXIT_INCOMPLETE,
@@ -16,6 +16,7 @@ use super::{
     SOURCE_RCLONE, SOURCE_RESTIC, SUCCESS, Shared, Stage, Target, Value, WARNING, config, config_mark, download_progress,
     estimate_of_summary, history, json, lock, paths, pick, progress_of, recovery,
 };
+use crate::alive;
 use crate::ground::{MadeUp, Stand};
 use crate::history::LACKS;
 use crate::restic::{FileError, is_full};
@@ -26,8 +27,8 @@ const BACKED_UP: &str = "backed_up:";
 const SETS_KEPT: usize = 8;
 
 /// What look_at_sources gives: the folders that are there, those that are links with where they
-/// lead, and what they stand on, where that can be told.
-type Sources = (Vec<String>, Vec<(String, String)>, Option<Looked>);
+/// lead, what they stand on, where that can be told, and those that do not answer.
+type Sources = (Vec<String>, Vec<(String, String)>, Option<Looked>, Vec<String>);
 
 /// What a backup leaves out for no file of it is on a disk, in words; None when there is nothing of it.
 fn told_made_up(places: &[MadeUp]) -> Option<String> {
@@ -118,7 +119,7 @@ impl Engine {
             let text: Vec<String> = problems.iter().map(|p| format!("{}: {}", p.field, p.code)).collect();
             return Err(OpError::failed("plan_invalid", &text.join("; ")));
         }
-        let (repo, mut target) = self.repo(&plan.id)?;
+        let (repo, mut target) = self.repo_known(&plan.id)?;
         target.low_priority = plan.low_priority;
         lock(&op.state).places = vec![(repo.id.clone(), repo.url.clone())];
         Ok((plan, repo, target))
@@ -149,6 +150,11 @@ impl Engine {
         // It may have been changed in the meantime, to one whose files come from a storage too.
         let (plan, repo, target) = self.planned(op).await?;
         let turn = turn.filter(|_| plan.source.is_empty());
+        // Refused before anything is done for it. One that does not answer is for the tries, that wait for it.
+        match self.look_at_place(op, &repo.url).await {
+            Err(OpError::Failed { code, .. }) if code == alive::SILENT => {}
+            looked => looked?,
+        }
         self.prepare_backup(op, &plan).await;
         self.ping_start(op).await;
         let result = async {
@@ -359,7 +365,10 @@ impl Engine {
     ) -> OpResult<()> {
         loop {
             let attempt = async {
+                // Asked at each try: the server of a share that was off may be back.
+                self.look_at_place(op, &repo.url).await?;
                 let copy = if plan.source.is_empty() {
+                    self.call_on(op, plan).await?;
                     None
                 } else {
                     Some(self.download(op, plan).await?)
@@ -433,6 +442,8 @@ impl Engine {
         else {
             return Err(OpError::failed("source_storage_invalid", &plan.source));
         };
+        let folder = [staging.to_string_lossy().into_owned()];
+        self.reach(op, &folder, &folder).await?;
         let id = plan.id.clone();
         let copy = tokio::task::spawn_blocking(move || paths::staging_copy(&staging, &id))
             .await
@@ -465,6 +476,7 @@ impl Engine {
                 self.log(op, text, SOURCE_RCLONE);
             }
         };
+        let _works = op.works_in(vec![copy.to_string_lossy().into_owned()]);
         let outcome = rclone
             .sync_into(
                 &remote,
@@ -544,7 +556,7 @@ impl Engine {
             stands.clone()
         };
         let paused = plan.containers_meanwhile == config::PAUSE;
-        let mut still = Some(self.stand_still(op, plan, &plan.paths, paused).await);
+        let mut still = Some(self.stand_still(op, plan, &plan.paths, (paused, false)).await);
         op.phase("backup");
         let backed = self.backup_files(op, plan, repo, target, copy, &stood, &mut still).await;
         self.go_on(op, &mut still, false).await;
@@ -567,8 +579,8 @@ impl Engine {
     ) -> OpResult<()> {
         // A local copy is backed up as "." from inside it: its content is at the top of the
         // snapshot, as it is in the storage, whatever STAGING_DIR is.
-        let (mut present, links, looked) = if copy.is_some() {
-            (vec![".".to_string()], Vec::new(), None)
+        let (mut present, links, looked, silent) = if copy.is_some() {
+            (vec![".".to_string()], Vec::new(), None, Vec::new())
         } else {
             let before = self.compared_with(op, plan, target).await;
             self.look_at_sources(plan, stands, before).await?
@@ -576,7 +588,8 @@ impl Engine {
         let missing: Vec<String> = if copy.is_some() {
             Vec::new()
         } else {
-            plan.paths.iter().filter(|p| !present.contains(p)).cloned().collect()
+            let gone = plan.paths.iter().filter(|p| !present.contains(p) && !silent.contains(p));
+            gone.cloned().collect()
         };
         for path in &missing {
             self.log(op, &format!("Missing, left out: {path}"), SOURCE_RESTIC);
@@ -586,8 +599,13 @@ impl Engine {
             present.retain(|path| !looked.absent.contains_key(path));
             if let Some(lack) = looked.lacks(0, true, &[]).filter(|_| present.is_empty()) {
                 self.remember(op, plan, looked, looked.leaves_unmade()).await;
+                let code = if lack.code == PART_SILENT {
+                    alive::SILENT
+                } else {
+                    "paths_unmounted"
+                };
                 return Err(OpError::Failed {
-                    code: "paths_unmounted".into(),
+                    code: code.into(),
                     text: lack.words,
                     retry: true,
                 });
@@ -617,6 +635,12 @@ impl Engine {
             args.push("--ignore-inode".into());
         }
         args.extend(plan.sources().filter_args());
+        // restic would wait for a share that does not answer, and never end.
+        args.extend(
+            silent
+                .iter()
+                .map(|path| format!("--exclude={}", crate::restoring::literal(path))),
+        );
         // Nor what somebody has ready to download: it comes from the backups.
         for path in self.downloads_in(plan.into()).await {
             args.push(format!("--exclude={}", crate::restoring::literal(&path)));
@@ -645,7 +669,7 @@ impl Engine {
         let taken = if plan.fs_snapshot && copy.is_none() {
             op.phase("snapshot");
             let tools = self.store.snapshot_tools();
-            let taken = crate::fssnap::take(&tools, &present, &plan.id, op.id, !plan.one_file_system)
+            let taken = crate::fssnap::take(&tools, &present, &silent, &plan.id, op.id, !plan.one_file_system)
                 .await
                 .map_err(|err| OpError::failed(err.code, &err.text))?;
             for line in &taken.described {
@@ -671,6 +695,12 @@ impl Engine {
             Some("summary") => op.backed_up(data),
             _ => {}
         };
+        let mut read = match &copy {
+            Some(copy) => vec![copy.to_string_lossy().into_owned()],
+            None => self.looked_into(plan).await,
+        };
+        read.retain(|folder| !silent.contains(folder));
+        let works = op.works_in(read);
         let exit_code = if let Some(taken) = taken {
             let ran = self.restic_bound(op, target, &args, &mut on_json, &taken.binds).await;
             // Removed whatever restic did, even after a cancel.
@@ -686,6 +716,7 @@ impl Engine {
             let reads = self.restic_in(op, copy.as_deref(), target, &args, Some(&mut on_json), None);
             self.read_still(op, plan, still, reads).await?
         };
+        drop(works);
         unread.end(self, op, "read");
         self.keep_backed_up(plan, before, &present).await;
         op.summary(|summary| {
@@ -774,22 +805,28 @@ impl Engine {
         let _ = tokio::task::spawn_blocking(move || history.set_meta(&key, &json!(before).to_string())).await;
     }
 
-    /// The folders of a plan that are there, those among them that are links, and what they stand on, beside
-    /// what a backup is compared with (before).
+    /// The folders of a plan that are there, those among them that are links, what they stand on, beside
+    /// what a backup is compared with (before), and those that do not answer, which nobody looks into.
     async fn look_at_sources(&self, plan: &Plan, stands: &BTreeMap<String, Stand>, before: Stood) -> OpResult<Sources> {
-        let missing = incomplete(&plan.paths, &FileErrors::default());
+        let silent = self.silent_in(plan).await;
+        let own: Vec<String> = plan.paths.iter().filter(|path| !silent.contains(path)).cloned().collect();
+        let missing = incomplete(&own, &FileErrors::default());
         let (plan, roots, stands) = (plan.clone(), self.store.roots.backup.clone(), stands.clone());
         let disks = self.disks.get().cloned();
         let look = move || {
-            paths::check_sources(&plan.paths, &roots).map(|present| {
-                let links = paths::links_alone(&present);
-                let looked = disks.map(|disks| Looked::at(&disks, &plan, &present, &stands, before));
-                (present, links, looked)
-            })
+            // With none that answers there is nothing to look for.
+            let present = if own.is_empty() && !silent.is_empty() {
+                Vec::new()
+            } else {
+                paths::check_sources(&own, &roots)?
+            };
+            let links = paths::links_alone(&present);
+            let looked = disks.map(|disks| Looked::at(&disks, &plan, &present, &stands, before, &silent));
+            Ok((present, links, looked, silent))
         };
         let looked = tokio::task::spawn_blocking(look).await;
         let looked = looked.map_err(|err| OpError::failed("internal_error", &err.to_string()))?;
-        looked.map_err(|err| match err.code {
+        looked.map_err(|err: paths::PathError| match err.code {
             // The folders inside a disk that is not mounted: it may be there ten minutes later.
             "paths_missing" => OpError::Failed {
                 code: err.code.into(),
@@ -922,14 +959,15 @@ impl Engine {
                 if let Some(name) = self.disk_not_mounted(replica_id).await {
                     return Err(OpError::failed("disk_not_mounted", &name));
                 }
-                let (replica, mut replica_target) = self.repo(replica_id)?;
+                // First: until it is awake, a share of its machine does not answer.
+                self.wake_repo(op, replica_id).await;
+                let (replica, mut replica_target) = self.repo(op, replica_id).await?;
                 {
                     let mut state = lock(&op.state);
                     state.places.truncate(1);
                     state.places.push((replica.id.clone(), replica.url.clone()));
                 }
                 replica_target.low_priority = plan.low_priority;
-                self.wake(op, &replica.storage).await;
                 {
                     let (_slot, _shared) = self
                         .slot_and_shared(
@@ -992,10 +1030,14 @@ impl Engine {
                 self.tested(&replica, true, "").await;
                 Ok(())
             };
-            // Pulled out for good in the middle: the other copies are made, and this one the next time.
+            // Cut off for good in the middle: the other copies are made, and this one the next time.
             let result = tokio::select! {
                 result = made => result,
-                name = self.pulled_out(op, replica_id) => Err(OpError::failed("disk_unplugged", &name)),
+                gone = self.cut_off(op, replica_id) => Err(match gone {
+                    // By somebody who stopped it already.
+                    _ if op.cancel.is_cancelled() => OpError::Cancelled,
+                    gone => gone.error(),
+                }),
             };
             // Restic may give up before that: why is the same.
             let out = self.waits_for_disk(replica_id);

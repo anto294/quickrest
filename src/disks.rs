@@ -30,7 +30,7 @@ use crate::consts::SOURCE_QUICKREST;
 use crate::containers::Here;
 use crate::engine::{BACKUP, Operation, SubmitError};
 use crate::ground::{self, Ground, Stand};
-use crate::paths::realpath;
+use crate::paths::is_folder;
 
 /// How often the disks are looked at.
 const POLL: Duration = Duration::from_secs(5);
@@ -522,11 +522,7 @@ impl Watch {
 
     /// The path of a folder with its links followed, but where one would have to look into a share.
     pub fn real(&self, folder: &str) -> String {
-        if self.told_by_path(folder) {
-            folder.to_string()
-        } else {
-            realpath(Path::new(folder)).to_string_lossy().into_owned()
-        }
+        ground::real(&self.paths, Path::new(folder)).to_string_lossy().into_owned()
     }
 
     /// What says every path at which a folder, that it really is, is seen here now (ground::seen_at); blocking.
@@ -637,6 +633,11 @@ impl Watch {
         ground::told_by_path(&self.paths, Path::new(folder))
     }
 
+    /// Where shares are mounted (ground::shares); blocking.
+    pub fn shares(&self) -> Vec<PathBuf> {
+        ground::shares(&read(&self.paths.mountinfo))
+    }
+
     /// Where the filesystem of a folder begins, going up from it (ground::filesystem_of).
     pub fn filesystem(&self, folder: &str) -> String {
         let top = ground::filesystem_of(&self.paths, Path::new(folder));
@@ -658,7 +659,7 @@ impl Watch {
     /// Where a container has the folders of the machine that most plans are made of (USUAL), under the ones that may
     /// be backed up: those that it was given. None on a machine, which has them in their place. Blocking.
     pub fn usual(&self, roots: &[String]) -> Option<BTreeMap<&'static str, String>> {
-        let there = |folder: &String| !self.inside(folder) && (self.told_by_path(folder) || Path::new(folder).is_dir());
+        let there = |folder: &String| !self.inside(folder) && (self.told_by_path(folder) || is_folder(folder));
         let given = |usual: &'static str| {
             let under = |root: &String| {
                 if root.ends_with(usual) {

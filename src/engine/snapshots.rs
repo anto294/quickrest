@@ -259,7 +259,7 @@ impl Engine {
             if !delayed && self.delete_delay() > 0 {
                 return Err(OpError::failed("deletions_delayed", ""));
             }
-            let (repo, target) = self.repo(&op.repo)?;
+            let (repo, target) = self.repo(op, &op.repo).await?;
             if let Some(code) = self.keeps_all(&repo) {
                 return Err(OpError::failed(code, ""));
             }
@@ -318,7 +318,7 @@ impl Engine {
         if self.retention_waits(&plan.id).await {
             return Err(OpError::failed("retention_waits", RETENTION_WAITS));
         }
-        let (repo, target) = self.repo(&op.repo)?;
+        let (repo, target) = self.repo(op, &op.repo).await?;
         if let Some(code) = self.keeps_all(&repo) {
             return Err(OpError::failed(code, ""));
         }
@@ -358,7 +358,7 @@ impl Engine {
         let asked = snapshot_id(params.get("snapshot").and_then(Value::as_str))
             .filter(|id| id != "latest")
             .ok_or_else(|| OpError::failed("snapshot_invalid", ""))?;
-        let (repo, target) = self.repo(&op.repo)?;
+        let (repo, target) = self.repo(op, &op.repo).await?;
         if let Some(code) = self.keeps_all(&repo) {
             return Err(OpError::failed(code, ""));
         }
@@ -403,8 +403,9 @@ impl Engine {
                 if let Some(code) = self.keeps_all(&other) {
                     return Err(OpError::failed(code, ""));
                 }
-                let (other, other_target) = self.repo(&other.id)?;
-                self.wake(op, &other.storage).await;
+                // First: until it is awake, a share of its machine does not answer.
+                self.wake_repo(op, &other.id).await;
+                let (other, other_target) = self.repo(op, &other.id).await?;
                 let _alone = self.exclusive(op, &other.id).await?;
                 let other_target = self.with_key_now(&other_target, &other.id);
                 let listed = self.restic.json(&other_target, &["snapshots"], &op.cancel).await?;
@@ -450,7 +451,7 @@ impl Engine {
         if self.protect_snapshots {
             return Err(OpError::failed("snapshots_protected", ""));
         }
-        let (repo, target) = self.repo(&op.repo)?;
+        let (repo, target) = self.repo(op, &op.repo).await?;
         if let Some(code) = self.keeps_all(&repo) {
             return Err(OpError::failed(code, ""));
         }
@@ -516,7 +517,7 @@ impl Engine {
 
     /// prune or unlock: one restic command on the repository, held alone.
     pub(super) async fn simple(&self, op: &Operation, kind: &str, args: &[&str], record: bool) -> OpResult<()> {
-        let (repo, target) = self.repo(&op.repo)?;
+        let (repo, target) = self.repo(op, &op.repo).await?;
         {
             let (_slot, _alone) = self.slot_and_exclusive(op, kind, &[&repo.storage], &repo.id).await?;
             let target = self.with_key_now(&target, &repo.id);

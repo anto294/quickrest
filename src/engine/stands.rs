@@ -17,17 +17,21 @@
 //!
 //! A plan that never had a file is told as well: it may be a folder mounted by a name with a slip in it, for which
 //! Docker makes an empty one, and each night would be a success of nothing.
+//!
+//! A share that is mounted and whose server is off is no empty folder: whoever looks into it waits for as long as that
+//! takes. It is asked first whether it answers (alive.rs), and one that does not is left out as one that is not mounted.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use super::ahead::newest_first;
-use super::{Arc, EXIT_OK, Engine, Operation, Plan, SOURCE_QUICKREST, Target, Value, json};
+use super::{Arc, EXIT_OK, Engine, OpError, OpResult, Operation, Plan, SOURCE_QUICKREST, Target, Value, json};
+use crate::alive;
 use crate::config::within;
-use crate::containers::left_out;
 use crate::disks::Watch;
 use crate::ground::Stand;
+use crate::held::left_out;
 use crate::history::History;
 use crate::paths::{folder_is_empty, real_folder};
 use crate::restoring::{Destination, Request};
@@ -39,6 +43,8 @@ pub const STOOD: &str = "stood:";
 const MANY_FILES: u64 = 10;
 /// The code of a backup without a folder that is empty, and whose disk is not mounted.
 const UNMOUNTED: &str = "part_unmounted";
+/// That of one without a folder that does not answer (alive.rs).
+pub(super) const PART_SILENT: &str = "part_silent";
 /// That of a folder that is not on the disk it was on, and has other files.
 const OTHER: &str = "other_disk";
 /// That of a plan that has no file any more.
@@ -104,6 +110,8 @@ pub(super) struct Lack {
 pub(super) struct Looked {
     /// Those whose disk is not mounted, and that are empty: each with what is said of it.
     pub(super) absent: BTreeMap<String, String>,
+    /// Those that do not answer, on a share whose server is off: none of them was looked into.
+    silent: Vec<String>,
     /// Those that are not empty, and that nothing is mounted at or over any more, as it was at the
     /// last whole backup, each with what is said of it: what is there was under the disk, an older
     /// copy perhaps.
@@ -123,17 +131,21 @@ pub(super) struct Looked {
 // ---------------------------
 impl Looked {
     /// Look at the folders of a plan (present: those that are there), beside what stood where before
-    /// its own command (command) and at its last whole backup (before). Blocking.
+    /// its own command (command) and at its last whole backup (before). Not at silent, those that do not
+    /// answer. Blocking.
     pub(super) fn at(
         disks: &Watch,
         plan: &Plan,
         present: &[String],
         command: &BTreeMap<String, Stand>,
         before: Stood,
+        silent: &[String],
     ) -> Self {
+        let (on_silent, reached) = (on_any(disks, silent), reaches(plan));
         let mut looked = Self {
-            now: standing(disks, plan, present),
+            now: standing(disks, plan, present, silent),
             unnumbered: present.iter().filter(|folder| disks.unnumbered(folder)).cloned().collect(),
+            silent: silent.iter().filter(|folder| reached(folder)).cloned().collect(),
             ..Self::default()
         };
         let fstab = disks.wanted_in(&plan.paths);
@@ -146,7 +158,7 @@ impl Looked {
             .iter()
             .flat_map(|(stands, who)| stands.iter().map(move |(folder, stand)| (folder.clone(), stand, *who)));
         for (folder, stand, who) in each {
-            if looked.absent.contains_key(&folder) || !reached(plan, &folder) {
+            if looked.absent.contains_key(&folder) || !reached(&folder) || on_silent(&folder) {
                 continue;
             }
             // Of an automount that waits nobody can tell: a backup has it mounted.
@@ -198,6 +210,9 @@ impl Looked {
         };
         if !self.absent.is_empty() {
             return folder(UNMOUNTED, all(&self.absent), None);
+        }
+        if !self.silent.is_empty() {
+            return folder(PART_SILENT, alive::words(&self.silent), None);
         }
         if !self.under.is_empty() {
             return folder(OTHER, all(&self.under), Some(self.under.keys().cloned().collect()));
@@ -292,19 +307,29 @@ fn on_device(stand: &Stand) -> bool {
     stand.source.starts_with("/dev/")
 }
 
+/// Whether a folder is on one of some others, as they really are.
+fn on_any<'a>(disks: &'a Watch, others: &[String]) -> impl Fn(&str) -> bool + use<'a> {
+    let others: Vec<String> = others.iter().map(|folder| disks.real(folder)).collect();
+    move |folder| !others.is_empty() && within(&disks.real(folder), &others)
+}
+
 /// Whether a backup of a plan gets to a folder: one of its own, or one inside them that it does not
-/// leave out by name, nor as another filesystem.
-fn reached(plan: &Plan, folder: &str) -> bool {
-    let own = plan.paths.iter().any(|path| path == folder);
-    let inside = !plan.one_file_system && within(folder, &plan.paths);
-    (own || inside) && !left_out(plan, folder)
+/// leave out, nor as another filesystem.
+fn reaches(plan: &Plan) -> impl Fn(&str) -> bool {
+    let left_out = left_out(&plan.into());
+    move |folder| {
+        let own = plan.paths.iter().any(|path| path == folder);
+        let inside = !plan.one_file_system && within(folder, &plan.paths);
+        (own || inside) && !left_out(folder)
+    }
 }
 
 /// What the folders of a plan stand on, and what is mounted in them; of the folders that hold
-/// something. Blocking.
-fn standing(disks: &Watch, plan: &Plan, present: &[String]) -> BTreeMap<String, Stand> {
+/// something, and answer (silent are the others). Blocking.
+fn standing(disks: &Watch, plan: &Plan, present: &[String], silent: &[String]) -> BTreeMap<String, Stand> {
+    let (on_silent, reached) = (on_any(disks, silent), reaches(plan));
     let folders = present.iter().cloned().chain(disks.mounted_in(&plan.paths));
-    let there = folders.filter(|folder| reached(plan, folder) && real_folder(folder));
+    let there = folders.filter(|folder| reached(folder) && !on_silent(folder) && real_folder(folder));
     let full = there.filter(|folder| !folder_is_empty(std::path::Path::new(folder)));
     full.filter_map(|folder| disks.stands(&folder).map(|stand| (folder, stand)))
         .collect()
@@ -332,9 +357,34 @@ impl Engine {
         let Some(disks) = self.disks.get().cloned() else {
             return BTreeMap::new();
         };
+        let silent = self.silent_in(plan).await;
         let plan = plan.clone();
-        let look = move || standing(&disks, &plan, &plan.paths);
+        let look = move || standing(&disks, &plan, &plan.paths, &silent);
         tokio::task::spawn_blocking(look).await.unwrap_or_default()
+    }
+
+    /// The folders that a backup of a plan looks into: its own, and the shares mounted in them.
+    pub(super) async fn looked_into(&self, plan: &Plan) -> Vec<String> {
+        let mut folders = plan.paths.clone();
+        folders.extend(self.shares_in(plan.into()).await);
+        folders
+    }
+
+    /// Ask the folders of a plan whether they answer, and wait for those that do not yet: the server of a share that
+    /// was off may be back. As a try of a backup begins, while nothing stands still for it; what does not answer in
+    /// the end is told by the backup itself (silent_in). A cancel is not held up.
+    pub(super) async fn call_on(&self, op: &Operation, plan: &Plan) -> OpResult<()> {
+        let folders = self.looked_into(plan).await;
+        tokio::select! {
+            _ = alive::silent(&folders, alive::PATIENT) => Ok(()),
+            () = op.cancel.cancelled() => Err(OpError::Cancelled),
+        }
+    }
+
+    /// Those of the folders that a backup of a plan looks into that do not answer (alive.rs). One that was waited for
+    /// already is not once more.
+    pub(super) async fn silent_in(&self, plan: &Plan) -> Vec<String> {
+        alive::silent_still(&self.looked_into(plan).await, alive::PATIENT).await
     }
 
     /// What a backup is to be compared with: what is remembered of the last whole one here, or else how many

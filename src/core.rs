@@ -14,6 +14,7 @@ use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::alerts::Notifier;
+use crate::alive;
 use crate::api::{self, Parts};
 use crate::certs::CERTS_DIR;
 use crate::config::Roots;
@@ -80,13 +81,27 @@ pub struct Core {
 // ---------------------------
 //   folder
 // ---------------------------
-/// Make a folder of root's, mode 0700, if it is missing; a failure is logged (the operations will report it).
-fn folder(path: PathBuf, logs: &LogBuffer) -> PathBuf {
+/// Make a folder of root's, mode 0700, if it is missing; a failure is logged (the operations will report it), and so
+/// is one that does not answer, which would hold up the start.
+async fn folder(path: PathBuf, logs: &LogBuffer) -> PathBuf {
     use std::os::unix::fs::DirBuilderExt;
+    if let Err(text) = answers(&path).await {
+        logs.add(SOURCE_QUICKREST, &format!("ERROR: {text}"));
+        return path;
+    }
     if let Err(err) = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&path) {
         logs.add(SOURCE_QUICKREST, &format!("ERROR: cannot make {}: {err}", path.display()));
     }
     path
+}
+
+/// Whether a folder answers (alive.rs); else what is said of it.
+async fn answers(path: &Path) -> Result<(), String> {
+    let folder = [path.to_string_lossy().into_owned()];
+    if alive::silent(&folder, alive::BRIEF).await.is_empty() {
+        return Ok(());
+    }
+    Err(alive::words(&folder))
 }
 
 // ---------------------------
@@ -183,7 +198,9 @@ fn forced_delay(env: &Env, logs: &LogBuffer) -> Option<i64> {
 /// runs on the same configuration folder (single.rs).
 pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, String> {
     let proxies = crate::proxy::Proxies::from_env(env)?;
-    let config_dir = folder(config_dir(env), logs);
+    let config_dir = config_dir(env);
+    answers(&config_dir).await?;
+    let config_dir = folder(config_dir, logs).await;
     can_write(&config_dir, crate::updates::install_kind(Path::new("/"), program) == "docker")?;
     let log = |text: &str| logs.add(SOURCE_QUICKREST, text);
     // Before anything is written, and for as long as the core is.
@@ -202,36 +219,40 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
     }
     let roots = Roots::from_env(env);
     let protect = env_flag(env, "PROTECT_SNAPSHOTS", false);
-    let cache = folder(path_of(env, "CACHE_DIR", config_dir.join(CACHE_DIR)), logs);
-    let home = folder(path_of(env, "RESTIC_HOME", config_dir.join(HOME_DIR)), logs);
-    folder(home.join(".ssh"), logs);
+    let cache = folder(path_of(env, "CACHE_DIR", config_dir.join(CACHE_DIR)), logs).await;
+    let home = folder(path_of(env, "RESTIC_HOME", config_dir.join(HOME_DIR)), logs).await;
+    folder(home.join(".ssh"), logs).await;
     let hooks_dir = path_of(env, "HOOKS_DIR", config_dir.join(HOOKS_DIR));
     let rclone_conf = config_dir.join(RCLONE_CONFIG);
     if let Some(parent) = rclone_conf.parent() {
-        folder(parent.to_path_buf(), logs);
+        folder(parent.to_path_buf(), logs).await;
     }
     let settled = crate::sealing::settle(env, &config_dir, &log).await?;
-    let tmp = folder(config_dir.join(TMP_DIR), logs);
-    let staging = folder(path_of(env, "STAGING_DIR", config_dir.join(STAGING_DIR)), logs);
+    let tmp = folder(config_dir.join(TMP_DIR), logs).await;
+    let staging = folder(path_of(env, "STAGING_DIR", config_dir.join(STAGING_DIR)), logs).await;
     let downloads = config_dir.join(DOWNLOADS_DIR);
     let archives = Arc::new(crate::archives::Archives::new(path_of(
         env,
         "DOWNLOADS_DIR",
         downloads.clone(),
     )));
-    let left = archives.load();
-    if left > 0 {
-        log(&format!(
-            "Removed {left} files prepared for download that a stop left halfway"
-        ));
-    }
-    // They are kept elsewhere now.
-    let left = archives.leave(&downloads);
-    if left > 0 {
-        log(&format!(
-            "Removed {left} files prepared for download from {}: DOWNLOADS_DIR is another folder now",
-            downloads.display()
-        ));
+    if answers(archives.folder()).await.is_ok() {
+        let left = archives.load();
+        if left > 0 {
+            log(&format!(
+                "Removed {left} files prepared for download that a stop left halfway"
+            ));
+        }
+        // They are kept elsewhere now.
+        let left = archives.leave(&downloads);
+        if left > 0 {
+            log(&format!(
+                "Removed {left} files prepared for download from {}: DOWNLOADS_DIR is another folder now",
+                downloads.display()
+            ));
+        }
+    } else {
+        archives.is_away();
     }
     let host = match env_text(env, "BACKUP_HOST") {
         "" => nix::unistd::gethostname()
@@ -424,9 +445,35 @@ async fn follow_declared(parts: Arc<Parts>, stop: CancellationToken) {
 // ---------------------------
 //   nothing_there
 // ---------------------------
-/// Whether there are folders to back up, by name, and not one of them is there: in a container, nothing was mounted.
-pub fn nothing_there(roots: &[String]) -> bool {
-    !roots.is_empty() && !roots.iter().any(|folder| Path::new(folder).exists())
+/// Whether there are folders to back up, by name, and not one of them is there: in a container, nothing was mounted. One
+/// on a share is, and is not looked into: its server may be off, and QuickRest would not start until it is back.
+pub fn nothing_there(disks: &crate::disks::Watch, roots: &[String]) -> bool {
+    !roots.is_empty()
+        && !roots
+            .iter()
+            .any(|folder| disks.told_by_path(folder) || Path::new(folder).exists())
+}
+
+// ---------------------------
+//   open_ones
+// ---------------------------
+/// Of some folders, by the setting that names them, those that somebody else can change (paths::open_to_others): the
+/// setting, the folder on the way that is open, and to whom. Not of one that does not answer (alive.rs).
+async fn open_ones(named: Vec<(&'static str, Vec<String>)>) -> Vec<(&'static str, String, String)> {
+    let all: Vec<String> = named.iter().flat_map(|(_, folders)| folders.clone()).collect();
+    let silent = alive::silent(&all, alive::BRIEF).await;
+    let look = move || {
+        let mut open = Vec::new();
+        for (name, folders) in named {
+            for folder in folders.into_iter().filter(|folder| !silent.contains(folder)) {
+                if let Some((path, who)) = crate::paths::open_to_others(Path::new(&folder)) {
+                    open.push((name, path.to_string_lossy().into_owned(), who));
+                }
+            }
+        }
+        open
+    };
+    tokio::task::spawn_blocking(look).await.unwrap_or_default()
 }
 
 // ---------------------------
@@ -464,7 +511,7 @@ pub async fn startup_checks(parts: &Parts) -> Vec<Value> {
             found.push(json!({"code": "roots_unset", "params": {"name": name}}));
         }
     }
-    if nothing_there(&roots.backup) {
+    if nothing_there(&parts.disks, &roots.backup) {
         found.push(json!({"code": "roots_missing", "params": {"folders": roots.backup.join(", ")}}));
     }
     // Root writes a restore and a local repository: a folder on the way there that another
@@ -483,30 +530,18 @@ pub async fn startup_checks(parts: &Parts) -> Vec<Value> {
             ("STAGING_DIR", apart(parts.engine.staging())),
             ("DOWNLOADS_DIR", apart(parts.engine.archives().map(|all| all.folder()))),
         ];
-        let open = tokio::task::spawn_blocking(move || {
-            let mut open = Vec::new();
-            for (name, folders) in named {
-                for folder in folders {
-                    if let Some((path, who)) = crate::paths::open_to_others(std::path::Path::new(&folder)) {
-                        open.push((name, path.to_string_lossy().into_owned(), who));
-                    }
-                }
-            }
-            open
-        })
-        .await
-        .unwrap_or_default();
-        for (name, path, who) in open {
+        for (name, path, who) in open_ones(named.to_vec()).await {
             found.push(json!({"code": "roots_open", "quiet": true, "params": {"name": name, "path": path, "who": who}}));
         }
     }
     // A folder a restore may write over that cannot be written here (a read-only mount, or
     // the sandbox of the service, which closes /etc and /usr): said before a restore fails there.
     let inplace = roots.inplace.clone();
+    let silent = alive::silent_still(&inplace, alive::BRIEF).await;
     let closed = tokio::task::spawn_blocking(move || {
         inplace
             .into_iter()
-            .filter(|folder| crate::paths::read_only(std::path::Path::new(folder)))
+            .filter(|folder| !silent.contains(folder) && crate::paths::read_only(std::path::Path::new(folder)))
             .collect::<Vec<_>>()
     })
     .await
@@ -760,6 +795,52 @@ mod tests {
         assert_eq!(of(Some("2d")), Some(FORCED_DELAY_FALLBACK));
         assert_eq!(of(Some("-1")), Some(FORCED_DELAY_FALLBACK));
         assert_eq!(logs.since(0).len(), 2);
+    }
+
+    /// Folders on a share whose server is off do not hold the start up, neither those that it works in nor those that
+    /// it may back up, restore to or keep repositories in: the log names the ones that it could not make. Not even
+    /// the configuration can be read there: that is said, and nothing starts.
+    #[tokio::test]
+    async fn starts_beside_a_share_that_does_not_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_engine = fake().replace("fakes/restic", "fakes/engine");
+        let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        std::fs::create_dir_all(at("nas/files")).unwrap();
+        let mut env: Env = [
+            ("CONFIG_DIR", at("config")),
+            ("ENGINE_BIN", fake_engine),
+            ("STAGING_DIR", at("nas/staging")),
+            ("DOWNLOADS_DIR", at("nas/downloads")),
+            ("BACKUP_ROOTS", at("nas/files")),
+            ("RESTORE_ROOTS", at("nas/restore")),
+            ("RESTORE_INPLACE_ROOTS", at("nas/files")),
+            ("REPO_ROOTS", at("nas/repos")),
+        ]
+        .map(|(name, value)| (name.to_string(), value))
+        .into_iter()
+        .collect();
+        let logs = LogBuffer::new(500, false);
+        let silence = crate::alive::tests::Silence::of(&dir.path().join("nas"));
+        let core = build(&env, &logs, Path::new("/bin/true")).await.unwrap();
+        startup_checks(&core.parts).await;
+        let said: Vec<String> = logs.since(0).into_iter().map(|line| line.text).collect();
+        let words = |name: &str| format!("{} does not answer: a share whose server is off, perhaps", at(name));
+        assert!(said.contains(&format!("ERROR: {}", words("nas/staging"))), "{said:?}");
+        drop(core);
+        // What root asks beside that: who else can change a folder that it writes in.
+        let open = dir.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let found = open_ones(vec![("REPO_ROOTS", vec![at("nas/repos"), at("open")])]).await;
+        let real = std::fs::canonicalize(&open).unwrap().to_string_lossy().into_owned();
+        assert_eq!(found, [("REPO_ROOTS", real, "everyone".to_string())]);
+        env.insert("CONFIG_DIR".into(), at("nas/config"));
+        let refused = build(&env, &logs, Path::new("/bin/true")).await.err().unwrap();
+        assert_eq!(refused, words("nas/config"));
+        drop(silence);
+        for name in ["nas/staging", "nas/downloads", "nas/config"] {
+            assert!(!Path::new(&at(name)).exists(), "{name}");
+        }
     }
 
     #[tokio::test]

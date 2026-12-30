@@ -9,8 +9,9 @@ use super::{
     FORGET, FORGET_MAX, HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, HashMap, HeaderMap, HeaderValue, IntoResponse, Json,
     LS_LIMIT, MAINTAIN, MAX_LOGIN_VALUE, Method, NON_ALPHANUMERIC, PIN, PIN_TAG, PLAN_TAG_PREFIX, Parts, Path, Query, RESTORE,
     Response, ResticError, SNAPSHOT_LIST_MAX_AGE, SOURCE_AUDIT, SOURCE_QUICKREST, State, Value, append_only, blocking,
-    clean_path, error, error_with, header, header_name, header_text, history, json, latest_filter, paths, query, read_json,
-    read_repo, repo_plan, repo_target, restic_error, run_error, snapshot_id, submit, test_and_record, utf8_percent_encode,
+    clean_path, error, error_with, header, header_name, header_text, heard_all, history, json, latest_filter, paths, query,
+    read_json, read_repo, repo_plan, repo_target, restic_error, run_error, snapshot_id, submit, test_and_record,
+    utf8_percent_encode,
 };
 use crate::clock::younger;
 use crate::deletions::SHORT_ID;
@@ -489,6 +490,8 @@ async fn restore_asked(parts: &Parts, id: &str, body: &Bytes) -> Result<Request,
     };
     let request = Request::parse(&read_json(body)?).map_err(|code| error(400, code))?;
     let (asked, plan, roots) = (request.clone(), config.plan(&repo.plan).cloned(), parts.store.roots.clone());
+    let writes = [roots.restore.clone(), roots.inplace.clone()].concat();
+    heard_all(&parts.engine.written_by(&request, plan.as_ref()).await, &writes).await?;
     let held = parts.engine.in_use().await.map_err(|err| error(500, err.code()))?;
     let looked = blocking(move || restoring::runs(&asked, plan.as_ref(), &roots, &held, false)).await?;
     looked.map_err(|err| error(400, err.code))?;
@@ -776,9 +779,12 @@ impl Preview {
 /// The folders in a folder of RESTORE_INPLACE_ROOTS (the roots themselves without
 /// "?path="), for the page's choice of where to restore: names only.
 pub(super) async fn get_restore_folders(State(app): State<App>, Query(query): Query<HashMap<String, String>>) -> Response {
-    let roots = app.parts.store.roots.inplace.clone();
+    let (roots, disks) = (app.parts.store.roots.inplace.clone(), Arc::clone(&app.parts.disks));
     let path = self::query(&query, "path").to_string();
-    match blocking(move || paths::folders_in(&path, &roots)).await {
+    if let Err(silent) = heard_all(std::slice::from_ref(&path), &roots).await {
+        return silent;
+    }
+    match blocking(move || paths::folders_in(&path, &roots, |root| disks.told_by_path(root))).await {
         Ok(Ok(found)) => Json(found).into_response(),
         Ok(Err(err)) => error(400, err.code),
         Err(response) => response,

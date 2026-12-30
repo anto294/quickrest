@@ -4,7 +4,8 @@
 
 use super::{
     App, Arc, Bytes, HashMap, History, IntoResponse, Json, MAX_STAMP, Query, Response, SOURCE_QUICKREST, State, StatusCode,
-    VERSION, Value, blocking, browse, checks_now, cron, dashboard, error, error_with, header, history, json, query, read_json,
+    VERSION, Value, alive, blocking, browse, checks_now, cron, dashboard, error, error_with, header, heard_all, history, json,
+    query, read_json,
 };
 
 // ---------------------------
@@ -70,12 +71,20 @@ pub(super) async fn get_system(State(app): State<App>) -> Response {
         }
     }
     let history_file = parts.config_dir.join(crate::consts::HISTORY_DB);
-    let (disks, history_size, zone) = blocking(move || {
+    // Those on a share whose server is off are named, and are not looked into.
+    let all: Vec<String> = folders.iter().map(|(_, path)| path.clone()).collect();
+    let silent = alive::silent_still(&all, alive::GLANCE).await;
+    let (folders, silent): (Vec<_>, Vec<_>) = folders.into_iter().partition(|(_, path)| !silent.contains(path));
+    let (mut disks, history_size, zone) = blocking(move || {
         let size = std::fs::metadata(history_file).map(|m| m.len()).ok();
         (disk_space(&folders), size, cron::zone())
     })
     .await
     .unwrap_or_default();
+    disks.extend(silent.iter().map(|(purpose, path)| {
+        let folder = json!({"use": purpose, "path": path});
+        json!({"folders": [folder], "total": null, "free": null, "silent": true})
+    }));
     Json(json!({
         "version": *VERSION,
         "restic": restic.ok(),
@@ -334,6 +343,12 @@ pub(super) async fn get_dashboard(State(app): State<App>, Query(query): Query<Ha
     let history = Arc::clone(&app.parts.history);
     let disks = Arc::clone(&app.parts.disks);
     let now = history::now();
+    // Not of a disk that is not mounted: that would mount it (storage_space).
+    let here = |storage: &&crate::config::Storage| {
+        storage.kind == "local" && (storage.disk_uuid.is_empty() || disks.mounted(&storage.location))
+    };
+    let places: Vec<String> = config.storages.iter().filter(here).map(|one| one.location.clone()).collect();
+    let silent = alive::silent_still(&places, alive::GLANCE).await;
     let found = blocking(move || {
         let mut summary = dashboard::collect(&config, &history, now, days)?;
         // The last size measured of each plan's repository, older than the range too, and
@@ -349,7 +364,7 @@ pub(super) async fn get_dashboard(State(app): State<App>, Query(query): Query<Ha
         }
         // The room of each storage that can tell, for the forecast of when it is full.
         let mut space = serde_json::Map::new();
-        for storage in &config.storages {
+        for storage in config.storages.iter().filter(|one| !silent.contains(&one.location)) {
             let found = storage_space(storage, &history, &disks)?;
             if !found.is_null() {
                 space.insert(storage.id.clone(), found);
@@ -417,9 +432,12 @@ pub(super) async fn get_calendar(State(app): State<App>, Query(query): Query<Has
 // ---------------------------
 /// The subfolders of a folder inside BACKUP_ROOTS, for the path picker.
 pub(super) async fn get_browse(State(app): State<App>, Query(query): Query<HashMap<String, String>>) -> Response {
-    let roots = app.parts.store.roots.backup.clone();
+    let (roots, disks) = (app.parts.store.roots.backup.clone(), Arc::clone(&app.parts.disks));
     let path = self::query(&query, "path").to_string();
-    match blocking(move || browse(&path, &roots)).await {
+    if let Err(silent) = heard_all(std::slice::from_ref(&path), &roots).await {
+        return silent;
+    }
+    match blocking(move || browse(&path, &roots, |root| disks.told_by_path(root))).await {
         Ok(Ok(found)) => Json(found).into_response(),
         Ok(Err(err)) => error(400, err.code),
         Err(response) => response,

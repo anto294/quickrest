@@ -1,10 +1,11 @@
 //! Tests, and a client over a Unix socket the gateway's tests use too.
 use super::*;
+use crate::config::Roots;
 use crate::containers::{Containers, Here};
 use crate::engine::ahead::made_at;
 use crate::procs::LogBuffer;
 use crate::restic::tests::{fake_restic, leave_lock, leave_lock_until};
-use crate::store::tests::store_in;
+use crate::store::tests::{local_storage, plan_on, store_in, store_with};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -6796,4 +6797,252 @@ async fn files_are_prepared_for_download() {
         let settings = json!({"max_concurrent": 2, "archive_hours": hours}).to_string();
         assert_eq!(call(socket, "PUT", "/api/v1/settings", &[], &settings).await.0, 400);
     }
+}
+
+/// Shares that are mounted, and whose server is off: whoever looks into one waits for ever, as nobody does here (the
+/// test fails then, at the end of Silence). The page opens, what is elsewhere goes on, and who asks for what is there
+/// is told which folder does not answer.
+#[tokio::test]
+async fn a_page_with_shares_that_do_not_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let top = std::fs::canonicalize(dir.path()).unwrap();
+    let at = |name: &str| top.join(name).to_string_lossy().into_owned();
+    for name in [
+        "data/docs",
+        "nas/photos",
+        "nas/restores",
+        "nas/backups",
+        "restore",
+        "repos",
+        "hooks",
+    ] {
+        std::fs::create_dir_all(at(name)).unwrap();
+    }
+    std::fs::write(at("data/docs/a.txt"), "hello").unwrap();
+    std::fs::write(at("nas/photos/b.jpg"), "there").unwrap();
+    // One is reached over a link: that it leads to a share is known without a look at where it leads.
+    std::os::unix::fs::symlink(at("nas/photos"), at("photos")).unwrap();
+    let store = store_with(
+        &top,
+        Roots {
+            backup: vec![at("photos"), at("nas/photos"), at("data")],
+            restore: vec![at("restore")],
+            inplace: vec![at("nas/restores"), at("data")],
+            repo: vec![at("nas/backups"), at("repos")],
+        },
+    );
+    let core = start_on(store, &top, None, false, None).await;
+    let share = |name: &str| format!("2 1 0:40 / {} rw - nfs4 nas.lan:/x rw\n", at(name));
+    let mounted = ["nas", "downloads", "staging", "data/far"].map(share).concat();
+    let mounted = format!("1 0 8:1 / / rw - ext4 /dev/x rw\n{mounted}");
+    std::fs::write(crate::disks::tests::paths_in(&top).mountinfo, mounted).unwrap();
+    let (socket, store) = (&core.socket, &core.parts.store);
+    let near = local_storage(store, &top, "near").await;
+    let far = json!({"name": "Far", "kind": "local", "location": at("nas/backups")});
+    let far = store.save_storage(None, &far).await.unwrap().id;
+    let docs = json!({"paths": [at("data/docs")]});
+    let (here, there) = (
+        plan_on(store, &top, &near, "docs", docs.clone()).await.id,
+        plan_on(store, &top, &far, "docs", docs).await.id,
+    );
+    let silent = ["nas", "downloads", "staging", "data/far", "outside"].map(|name| top.join(name));
+    let silence = silent.map(|folder| crate::alive::tests::Silence::of(&folder));
+    let ask = async |method: &str, path: &str, body: Value| {
+        let body = if body.is_null() { String::new() } else { body.to_string() };
+        let answered = call(socket, method, path, &[("x-quickrest-reauth", "1")], &body);
+        let answered = tokio::time::timeout(Duration::from_secs(10), answered).await;
+        let (status, _, body) = answered.unwrap_or_else(|_| panic!("{method} {path} answers"));
+        (status, parsed(&body))
+    };
+    let encoded = |name: &str| utf8_percent_encode(&at(name), NON_ALPHANUMERIC).to_string();
+
+    // The page opens: a folder on a share is there as far as anybody knows.
+    let (status, config) = ask("GET", "/api/v1/config", Value::Null).await;
+    assert_eq!((status, &config["roots"]["absent"]), (200, &json!([])));
+    assert_eq!(config["staging"], json!({"path": at("staging"), "free": null, "total": null}));
+    assert_eq!(ask("GET", "/api/v1/status", Value::Null).await.0, 200);
+    let (status, folders) = ask("GET", "/api/v1/browse?path=", Value::Null).await;
+    assert_eq!(
+        (status, &folders["folders"]),
+        (200, &json!([at("photos"), at("nas/photos"), at("data")]))
+    );
+    let (status, board) = ask("GET", "/api/v1/dashboard", Value::Null).await;
+    let space: Vec<&String> = board["space"].as_object().unwrap().keys().collect();
+    assert_eq!((status, space), (200, vec![&near]), "nobody can tell the room of the other");
+    let (status, system) = ask("GET", "/api/v1/system", Value::Null).await;
+    let disks = system["disks"].as_array().unwrap().iter();
+    let silent: Vec<&Value> = disks.filter(|disk| disk["silent"] == true).collect();
+    let told = |(of, name): (&str, &str)| {
+        let folder = json!({"use": of, "path": at(name)});
+        json!({"folders": [folder], "total": null, "free": null, "silent": true})
+    };
+    let all = [("staging", "staging"), ("downloads", "downloads"), ("repo", "nas/backups")].map(told);
+    assert_eq!((status, silent), (200, all.iter().collect()));
+    let (status, same) = ask("POST", "/api/v1/plans/same-disk", json!({"paths": [at("photos")]})).await;
+    assert_eq!((status, &same["storages"][&far]["same"]), (200, &json!("server")));
+
+    // A storage on a disk of this machine is tested, and one more is saved: the other folder that one may be in, which
+    // comes first, has nothing to do with it.
+    let (_, tested) = ask("POST", &format!("/api/v1/storages/{near}/test"), Value::Null).await;
+    assert_eq!(tested["state"], "ok", "{tested}");
+    let more = json!({"name": "More", "kind": "local", "location": at("repos/more")});
+    let (status, saved) = ask("POST", "/api/v1/storages", more).await;
+    assert_eq!((status, &saved["tested"]["code"]), (201, &json!("storage_new")), "{saved}");
+
+    // Who asks for what is there is told which folder does not answer.
+    let repo = format!("/api/v1/repos/{there}");
+    let whole = json!({"snapshot": "latest", "paths": [at("data/docs")]});
+    let into = |more: Value| {
+        let mut asked = whole.clone();
+        asked.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        asked
+    };
+    let of = format!("/api/v1/repos/{here}");
+    for (method, path, body, folder) in [
+        (
+            "GET",
+            format!("/api/v1/browse?path={}", encoded("nas/photos")),
+            Value::Null,
+            "nas/photos",
+        ),
+        (
+            "GET",
+            format!("/api/v1/browse?path={}", encoded("photos")),
+            Value::Null,
+            "photos",
+        ),
+        (
+            "GET",
+            format!("/api/v1/restore/folders?path={}", encoded("nas/restores")),
+            Value::Null,
+            "nas/restores",
+        ),
+        ("GET", format!("/api/v1/storages/{far}/folders"), Value::Null, "nas/backups"),
+        ("GET", format!("{repo}/snapshots"), Value::Null, "nas/backups/docs"),
+        ("GET", format!("{of}/archives/abcdefghijkl"), Value::Null, "downloads"),
+        ("DELETE", format!("{of}/archives/abcdefghijkl"), Value::Null, "downloads"),
+        (
+            "GET",
+            format!("{repo}/ls?snapshot=latest&path=%2F"),
+            Value::Null,
+            "nas/backups/docs",
+        ),
+        (
+            "POST",
+            format!("/api/v1/storages/{far}/repository"),
+            json!({"path": "old", "password": "a-key-that-is-long"}),
+            "nas/backups/old",
+        ),
+        (
+            "POST",
+            format!("{of}/restore"),
+            into(json!({"into": "folder", "folder": at("nas/restores")})),
+            "nas/restores",
+        ),
+        (
+            "POST",
+            format!("{of}/restore/preview"),
+            into(json!({"into": "folder", "folder": at("nas/restores")})),
+            "nas/restores",
+        ),
+    ] {
+        let (status, told) = ask(method, &path, body).await;
+        assert_eq!((status, &told["error"]), (409, &json!("folder_silent")), "{path}: {told}");
+        assert_eq!(told["problems"][0]["params"]["text"], at(folder), "{path}");
+    }
+    // What is outside the folders that root allows is refused as ever, and not even asked.
+    let elsewhere = |place: &str| into(json!({"into": place, "folder": at("outside"), "root": at("outside"), "name": "x"}));
+    for (method, path, body, code) in [
+        (
+            "GET",
+            format!("/api/v1/browse?path={}", encoded("outside")),
+            Value::Null,
+            "path_outside_roots",
+        ),
+        (
+            "GET",
+            format!("/api/v1/browse?path={}", encoded("data/../outside")),
+            Value::Null,
+            "path_outside_roots",
+        ),
+        (
+            "GET",
+            format!("/api/v1/restore/folders?path={}", encoded("outside")),
+            Value::Null,
+            "path_outside_roots",
+        ),
+        (
+            "POST",
+            format!("{of}/restore"),
+            elsewhere("folder"),
+            "restore_outside_inplace",
+        ),
+        (
+            "POST",
+            format!("{of}/restore/preview"),
+            elsewhere("new"),
+            "restore_outside_roots",
+        ),
+    ] {
+        let (status, told) = ask(method, &path, body).await;
+        assert_eq!((status, &told["error"]), (400, &json!(code)), "{path}: {told}");
+    }
+    let (_, tested) = ask("POST", &format!("/api/v1/storages/{far}/test"), Value::Null).await;
+    assert_eq!(
+        (&tested["code"], &tested["params"]["text"]),
+        (&json!("folder_silent"), &json!(at("nas/backups")))
+    );
+    let (_, tested) = ask("POST", &format!("{repo}/test"), Value::Null).await;
+    assert_eq!(tested["code"], "folder_silent", "{tested}");
+
+    // A count has what answers, and says what does not; of nothing else there is nothing to count.
+    let draft = |paths: &[&str]| json!({"name": "D", "paths": paths.iter().map(|name| at(name)).collect::<Vec<_>>()});
+    let dry = "/api/v1/plans/dry-run";
+    let (status, counted) = ask("POST", dry, draft(&["data/docs", "photos"])).await;
+    assert_eq!(
+        (status, &counted["files"], &counted["missing"]),
+        (200, &json!(1), &json!([])),
+        "{counted}"
+    );
+    assert_eq!(counted["silent"], json!([at("photos")]));
+    // One that is mounted inside a folder is none of the plan's when it stays on the disk of that.
+    for (stays, silent) in [(false, json!([at("data/far")])), (true, json!([]))] {
+        let mut asked = draft(&["data"]);
+        asked["one_file_system"] = json!(stays);
+        let (status, counted) = ask("POST", dry, asked).await;
+        assert_eq!(
+            (status, &counted["files"], &counted["silent"]),
+            (200, &json!(1), &silent),
+            "{counted}"
+        );
+    }
+    let (status, refused) = ask("POST", dry, draft(&["nas/photos"])).await;
+    let problem = json!({"field": "paths", "code": "folder_silent", "params": {"path": at("nas/photos")}});
+    assert_eq!((status, &refused["problems"][0]), (409, &problem));
+    // A plan of theirs is saved as any other.
+    let mut plan = draft(&["photos"]);
+    plan.as_object_mut()
+        .unwrap()
+        .extend(json!({"storage": near, "path": "photos"}).as_object().unwrap().clone());
+    assert_eq!(ask("POST", "/api/v1/plans", plan).await.0, 201);
+    assert_eq!(ask("GET", "/api/v1/config", Value::Null).await.0, 200);
+    // Nor is a storage that is outside, since root took its folder away from those that it may be in. Once the recovery
+    // key of the new plan is saved, or that would bring back what the configuration was before.
+    idle(&core).await;
+    store.edit_config(|config| {
+        let its = config.storages.iter_mut().find(|one| one.id == far).unwrap();
+        its.location = at("outside");
+        for repo in config.repos.iter_mut().filter(|repo| repo.storage == far) {
+            repo.url = at("outside/docs");
+        }
+    });
+    for path in [format!("/api/v1/storages/{far}/test"), format!("{repo}/test")] {
+        let (_, tested) = ask("POST", &path, Value::Null).await;
+        assert_eq!(tested["code"], "repo_outside_roots", "{path}: {tested}");
+    }
+    let (status, told) = ask("GET", &format!("{repo}/snapshots"), Value::Null).await;
+    assert_eq!((status, &told["error"]), (409, &json!("repo_outside_roots")));
+    drop(silence);
+    let (status, folders) = ask("GET", &format!("/api/v1/browse?path={}", encoded("nas/photos")), Value::Null).await;
+    assert_eq!((status, &folders["files"][0]["name"]), (200, &json!("b.jpg")));
 }

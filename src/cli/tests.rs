@@ -1471,6 +1471,13 @@ fn answers_in_words() {
     out["progress"]["disk_out"] = json!({"storage": "USB disk", "until": 1});
     let line = show::progress(&out, &Names { config: Value::Null });
     assert!(line.starts_with("Backup #7 of p: Waits for its disk, 46%"), "{line}");
+    let mut out = op.clone();
+    out["progress"]["share_out"] = json!({"folder": "/mnt/nas/films", "until": 1});
+    let line = show::progress(&out, &Names { config: Value::Null });
+    assert!(
+        line.starts_with("Backup #7 of p: Waits for a share that does not answer, 46%"),
+        "{line}"
+    );
     // How fast, before how long; where there is no room for both, how long.
     let mut fast = op.clone();
     fast["progress"]["bytes_per_second"] = json!(89_128_960);
@@ -1755,6 +1762,16 @@ async fn calendar_report_and_system() {
     let told = show::system(&json!({"disks": [{"free": 1, "total": 2, "folders": folders}]}));
     assert!(!told.contains("system.use"), "{told}");
     assert!(told.contains("Files prepared for download  /srv/downloads\n"), "{told}");
+    // Of one on a share whose server is off nobody can tell the room.
+    let far = json!([{"use": "repo", "path": "/mnt/nas/backups"}]);
+    let told = show::system(&json!({"disks": [{"free": null, "total": null, "silent": true, "folders": far}]}));
+    let row = told.lines().find(|line| line.contains("/mnt/nas")).unwrap();
+    let cells: Vec<&str> = row.split_whitespace().collect();
+    assert_eq!(cells[..3], ["-", "-", "-"], "{told}");
+    assert!(
+        row.ends_with("Local repositories  /mnt/nas/backups (does not answer)"),
+        "{told}"
+    );
     for (wrong, says) in [
         (&["calendar", "--days", "63"][..], "from 1 to 62"),
         (&["report", "--days", "366"], "from 1 to 365"),
@@ -3599,6 +3616,10 @@ async fn a_dry_run_from_the_terminal() {
          (/srv/r/photos)\n  Left out by itself: /srv/p\\u{1b}roc, /srv/sys. The system makes up what is there as one looks, and \
          nothing of it is on a disk.\n"
     );
+    let far = json!({"files": 1, "bytes": 5, "folders": [], "silent": ["/mnt/n\u{1b}as", "/mnt/b"]});
+    let told = show::dry_run("Data", &far, None, &names);
+    let says = "\n! Not counted, since they do not answer: /mnt/n\\u{1b}as, /mnt/b. The server of the share";
+    assert!(told.contains(says), "{told}");
     let many = json!({"files": 1, "bytes": 5, "folders": [], "made_up": ["/a", "/b", "/c", "/d", "/e", "/f", "/g"]});
     let told = show::dry_run("Data", &many, None, &names);
     assert!(

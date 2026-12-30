@@ -1019,11 +1019,15 @@ fn leads(config: &Config, disks: &Watch) -> BTreeMap<String, String> {
 
 /// Whether a path is a link itself.
 fn is_link(path: &str) -> bool {
+    #[cfg(test)]
+    crate::alive::tests::nobody_waits_at(Path::new(path));
     std::fs::symlink_metadata(path).is_ok_and(|found| found.is_symlink())
 }
 
 /// Where a path that is not there would be, when a link on its way leads to an absolute path.
 fn led_away(path: &str) -> Option<String> {
+    #[cfg(test)]
+    crate::alive::tests::nobody_waits(Path::new(path));
     if std::fs::metadata(path).is_ok() {
         return None;
     }
@@ -1115,7 +1119,9 @@ impl<'a> Machine<'a> {
         let mut path = path.to_string();
         for _ in 0..LINKS {
             let seen = self.seen(&path);
-            let away = seen.as_deref().filter(|_| self.inside).and_then(led_away);
+            // Nobody looks into a share: its server may be off.
+            let looked = seen.as_deref().filter(|path| self.inside && !self.disks.told_by_path(path));
+            let away = looked.and_then(led_away);
             let Some(target) = away else { return (seen, path) };
             path = target;
         }
@@ -1732,6 +1738,45 @@ pub(crate) mod tests {
                 ("", "wiki"),
             ]
         );
+    }
+
+    /// Containers that keep something on a share whose server is off, seen from the machine and from a container that was
+    /// given it: their folders are told as they are written, and nobody looks into one (the test fails then, at the end
+    /// of Silence).
+    #[tokio::test]
+    async fn folders_on_a_share_that_does_not_answer() {
+        for (here, own) in [(Here::Machine, None), (Here::Container(Some(id('f'))), Some("/srv"))] {
+            let dir = tempfile::tempdir().unwrap();
+            let top = std::fs::canonicalize(dir.path()).unwrap();
+            let store = Arc::new(store_in(&top));
+            let at = |name: &str| top.join(name).to_string_lossy().into_owned();
+            std::fs::create_dir_all(at("data/nas/films")).unwrap();
+            std::os::unix::fs::symlink(at("data/nas/films"), at("data/films")).unwrap();
+            let mounted = format!(
+                "1 0 8:1 / / rw - ext4 /dev/x rw\n2 1 0:40 / {} rw - nfs4 nas.lan:/x rw\n",
+                at("data/nas")
+            );
+            std::fs::write(crate::disks::tests::paths_in(&top).mountinfo, mounted).unwrap();
+            // What the machine has at /srv a container has in the folder data.
+            let on = |name: &str| own.map_or_else(|| at(&format!("data/{name}")), |given| format!("{given}/{name}"));
+            let keeps = [
+                ("bind", "", on("nas/films"), "/films", true),
+                ("bind", "", on("films"), "/linked", true),
+            ];
+            let keeps = keeps
+                .each_ref()
+                .map(|(kind, name, from, to, writes)| (*kind, *name, from.as_str(), *to, *writes));
+            let mut jelly = told('a', "jelly", "jellyfin", "media", &keeps);
+            jelly["Labels"]["com.docker.compose.project.working_dir"] = json!(on("nas/films"));
+            let itself = told('f', "quickrest", "quickrest", "", &[("bind", "", "/srv", &at("data"), false)]);
+            let fake = Fake::start(&top, "docker.sock", json!([jelly, itself]));
+            let silence = crate::alive::tests::Silence::of(&top.join("data/nas"));
+            let look = containers(&store, &top, &fake, here).look().await;
+            drop(silence);
+            let base = format!("{}/", top.display());
+            let both = ["data/nas/films", "data/films"].map(|path| (path, None, Holds::Data, ""));
+            assert_eq!(folders(&look, "jelly", &base), both, "{own:?}");
+        }
     }
 
     /// Only what was made with compose has files it was made from.
