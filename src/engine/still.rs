@@ -266,8 +266,15 @@ impl Engine {
         let _ = self.submit_with(plan, "auto", json!({FOLLOWS: true})).await;
     }
 
-    /// Which containers are to stand still, and why some that should do not.
-    fn chosen<'a>(&self, plan: &Plan, paths: &[String], paused: bool, told: &'a Told) -> (Vec<&'a Container>, Vec<String>) {
+    /// Which containers are to stand still, and why some that should do not. over: their files are written over, and
+    /// not read.
+    fn chosen<'a>(
+        &self,
+        plan: &Plan,
+        paths: &[String],
+        (paused, over): (bool, bool),
+        told: &'a Told,
+    ) -> (Vec<&'a Container>, Vec<String>) {
         if self.store.sockets().no_stop {
             return (Vec::new(), vec!["root lets no plan stop one (STOP_CONTAINERS)".into()]);
         }
@@ -288,8 +295,9 @@ impl Engine {
             Own::None => "",
             Own::Known { network, .. } => network.as_deref().unwrap_or_default(),
         };
-        // Those too that stand still for another plan, or did not start after the last backup.
-        let runs = |one: &Container| one.runs() || self.still.has(one);
+        // Those too that stand still for another plan, or did not start after the last backup; and one that somebody
+        // paused, when its files are written over: it goes on one day with what it has in memory.
+        let runs = |one: &Container| one.runs() || self.still.has(one) || over && one.state == "paused";
         let mut ones = writers(plan, paths, told, !paused, &runs);
         ones.retain(|one| {
             let refused = if one.is_called(its_network) {
@@ -305,9 +313,15 @@ impl Engine {
         (ones, why)
     }
 
-    /// Have the containers of a plan stand still for an operation, those that may write to what it reads or
-    /// writes over (paths, as the plan writes them); one that cannot be stopped runs on, and is said.
-    pub(super) async fn stand_still(&self, op: &Operation, plan: &Plan, paths: &[String], paused: bool) -> Stopped {
+    /// Have the containers of a plan stand still for an operation, stopped or paused, those that may write to what it
+    /// reads, or writes over (over, and paths as the plan writes them); one that cannot be stopped runs on, and is said.
+    pub(super) async fn stand_still(
+        &self,
+        op: &Operation,
+        plan: &Plan,
+        paths: &[String],
+        (paused, over): (bool, bool),
+    ) -> Stopped {
         let mut stopped = Stopped {
             ones: Vec::new(),
             paused,
@@ -320,7 +334,7 @@ impl Engine {
         op.phase("containers_stop");
         let mut seen = containers.look().await;
         containers.learn_networks(&mut seen).await;
-        let (ones, why) = self.chosen(plan, paths, paused, &seen);
+        let (ones, why) = self.chosen(plan, paths, (paused, over), &seen);
         stopped.running = why;
         let (ranks, at) = (ranks(&ones), now_seconds());
         stopped.since = Instant::now();
@@ -332,7 +346,7 @@ impl Engine {
             let of_it = ones.iter().zip(&ranks).filter(|(_, its)| **its == rank);
             let still = of_it.map(|(one, _)| Standing::new(one, paused, rank, at));
             let tried = join_all(still.map(|one| async {
-                let result = self.stop_one(op, &one).await;
+                let result = self.stop_one(op, &one, over).await;
                 (one, result)
             }));
             for (one, result) in tried.await {
@@ -361,11 +375,15 @@ impl Engine {
         stopped
     }
 
-    /// Have one container stand still for an operation; false when it does not run any more.
-    async fn stop_one(&self, op: &Operation, one: &Standing) -> Result<bool, String> {
+    /// Have one container stand still for an operation; false when it does not run any more. One that is paused stands
+    /// still for who reads its files; not for who writes them over (over), since it goes on with what it has in memory.
+    async fn stop_one(&self, op: &Operation, one: &Standing, over: bool) -> Result<bool, String> {
         let key = one.key();
         let gate = self.still.gate(&key);
         let _gate = gate.lock().await;
+        if over && lock(&self.still.ones).get(&key).is_some_and(|one| one.what.paused) {
+            return Err("it is paused, for a backup that reads its files".into());
+        }
         // For another plan, or since QuickRest was stopped in the middle.
         if self.still.join(&key, op.id) {
             return Ok(true);
@@ -373,6 +391,7 @@ impl Engine {
         let socket = self.daemon(&one.runtime)?;
         let now = match Now::of(&socket, &one.id).await? {
             Some(now) if now.runs && !now.paused => now,
+            Some(now) if over && now.paused => return Err("somebody paused it".into()),
             _ => return Ok(false),
         };
         if now.is_removed && !one.paused {
@@ -424,12 +443,12 @@ impl Engine {
 
     /// Stop the containers of a plan that may write where a restore puts files back in their place, when its backups have
     /// them stand still. Paused they would go on with what they had in memory, over the files of the backup: they are
-    /// stopped. Nothing is written when one of them cannot be.
+    /// stopped. Nothing is written when one of them cannot be, or is paused already.
     pub(super) async fn still_for_restore(&self, op: &Operation, request: &Request, plan: &Plan) -> OpResult<Option<Stopped>> {
         if !Self::stands_still(plan) {
             return Ok(None);
         }
-        let mut still = Some(self.stand_still(op, plan, &request.paths, false).await);
+        let mut still = Some(self.stand_still(op, plan, &request.paths, (false, true)).await);
         let running = still.as_mut().map(|stopped| std::mem::take(&mut stopped.running));
         let Some(running) = running.filter(|running| !running.is_empty()) else {
             return Ok(still);
@@ -739,6 +758,25 @@ mod tests {
                 .submit(BACKUP, &self.repo, Some(&self.plan), "manual", Value::Null)
                 .await
                 .unwrap()
+        }
+
+        /// A backup of another plan of the same files under way, held in the middle, with this container of its own
+        /// that stands still.
+        async fn other_reads(&self, container: &str, meanwhile: &str) -> Arc<Operation> {
+            let other =
+                json!({"name": "Other", "path": "other", "containers": [container], "containers_meanwhile": meanwhile});
+            let store = &self.engine.store;
+            let other = store.save_plan(None, &self.with(&other)).await.unwrap().id;
+            let target = store.target(store.config().repo(&other).unwrap(), None).unwrap();
+            let (args, cancel) = (["init".to_string()], CancellationToken::new());
+            let init = self.engine.restic.run(&target, &args, None, None, None, false, &cancel);
+            assert_eq!(init.await.unwrap().exit_code, 0);
+            // The first one is made while they run.
+            run(&self.engine, BACKUP, &other, Some(&other), Value::Null).await;
+            self.until_idle().await;
+            self.restic("held-in", Some("/other"));
+            let made = self.engine.submit(BACKUP, &other, Some(&other), "manual", Value::Null);
+            made.await.unwrap()
         }
 
         /// How a container was when its files were read, as the snapshot of a backup has it.
@@ -1303,8 +1341,31 @@ mod tests {
             (cloud.is("app").as_str(), cloud.is("db").as_str(), cloud.kept()),
             ("running", "running", None)
         );
+        // Nor while one is paused: it would go on with what it has in memory. By somebody, or for the backup of another
+        // plan that reads its files, which goes on.
+        cloud.fake.set(|answers| {
+            answers.cannot.clear();
+            answers.is_now("db", "paused");
+        });
+        let op = run(&cloud.engine, RESTORE, &cloud.repo, None, request.clone()).await;
+        let words = "db: somebody paused it";
+        assert_eq!(ended_as(&op), (FAILED.into(), "containers_not_stopped".into(), words.into()));
+        assert_eq!((cloud.is("app").as_str(), cloud.is("db").as_str()), ("running", "paused"));
+        // For a backup it stands still enough: that goes well, and leaves it so.
+        let read = cloud.backup().await;
+        assert_eq!((read.status().as_str(), cloud.is("db").as_str()), (SUCCESS, "paused"));
+        cloud.fake.set(|answers| answers.is_now("db", "running"));
+        let backup = cloud.other_reads("docker:app", "pause").await;
+        cloud.until("app", "paused").await;
+        let op = run(&cloud.engine, RESTORE, &cloud.repo, None, request.clone()).await;
+        let words = "app: it is paused, for a backup that reads its files";
+        assert_eq!(ended_as(&op), (FAILED.into(), "containers_not_stopped".into(), words.into()));
+        assert_eq!((cloud.is("app").as_str(), cloud.is("db").as_str()), ("paused", "running"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed");
+        cloud.restic("held-in", None);
+        backup.finished().await;
+        assert_eq!((backup.status().as_str(), cloud.is("app").as_str()), (SUCCESS, "running"));
         // One that fails starts them again all the same.
-        cloud.fake.set(|answers| answers.cannot.clear());
         cloud.restic("says-restore", Some("Fatal: no such snapshot"));
         let op = run(&cloud.engine, RESTORE, &cloud.repo, None, request.clone()).await;
         assert_eq!(op.status(), FAILED);

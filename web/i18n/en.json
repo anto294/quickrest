@@ -729,7 +729,7 @@
   "error.container_not_here": "Only for a database in a container.",
   "error.containers_down": "A container that was stopped for its files does not run again. QuickRest goes on trying: the log says which one, and why.",
   "error.containers_early": "Backed up, but its containers went on before all of their files were read, for their time was over. What they wrote in the middle may not be whole. The next backup has less to read.",
-  "error.containers_not_stopped": "Nothing was restored: a container that uses these files could not be stopped. Stop it by hand, and restore again.",
+  "error.containers_not_stopped": "Nothing was restored: a container that uses these files could not be stopped, or is paused. Stop it by hand, and restore again.",
   "error.containers_ran": "Backed up, but some of its containers ran while their files were read. What they wrote in the middle may not be whole. The log says which ones, and why.",
   "error.containers_stop_off": "Root lets no plan stop a container of this machine (STOP_CONTAINERS).",
   "error.containers_uncovered": "Backed up, but its containers keep something that no plan backs up, or are gone: the log says what.",

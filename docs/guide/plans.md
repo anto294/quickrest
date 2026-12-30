@@ -168,7 +168,8 @@ says what its containers do meanwhile:
 - **If QuickRest is stopped in the middle**, or the machine turned off, what stood still is started at the next start of
   QuickRest. One that does not start is tried again and again, and a notification says which and why.
 - **A [restore](restore.md#the-data-of-a-container) where the files were** stops them too, also those that a backup only
-  pauses, and writes nothing when one of them cannot be stopped.
+  pauses, and writes nothing when one of them cannot be stopped, or is paused already: it would go on with what it
+  has in memory, over the files of the backup.
 
 What cannot be stopped runs on, and the backup ends with a warning that says why: one started with `--rm`, which would
 be removed (it can be paused), one of a swarm, the one whose network QuickRest itself uses. Do not choose one that the

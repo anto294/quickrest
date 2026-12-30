@@ -556,7 +556,7 @@ impl Engine {
             stands.clone()
         };
         let paused = plan.containers_meanwhile == config::PAUSE;
-        let mut still = Some(self.stand_still(op, plan, &plan.paths, paused).await);
+        let mut still = Some(self.stand_still(op, plan, &plan.paths, (paused, false)).await);
         op.phase("backup");
         let backed = self.backup_files(op, plan, repo, target, copy, &stood, &mut still).await;
         self.go_on(op, &mut still, false).await;
