@@ -20,10 +20,10 @@ and why, read [Concepts](getting-started/concepts.md), then
 |---|---|
 | [Storages](guide/storages.md) | every kind, testing, limits and bandwidth windows, Wake-on-LAN, certificates, append-only storages, USB disks, how fit each backend is |
 | [Google Drive and other cloud drives](guide/cloud-drives.md) | signing in with a browser, step by step: Google Drive, OneDrive, Dropbox, Box, pCloud |
-| [Plans](guide/plans.md) | the plan editor step by step, sources and filters, dry run, maintenance, advanced options, copies, the plan's page, the restic console, importing a repository |
-| [Schedules and retention](guide/schedules-and-retention.md) | the schedule picker, cron syntax, time zones, queues and limits, retention presets and counts, prune |
+| [Plans](guide/plans.md) | the plan editor step by step, sources and filters, containers, dry run, maintenance, advanced options, copies, what happens when a disk or a NAS is away, the plan's page, the restic console, importing a repository |
+| [Schedules and retention](guide/schedules-and-retention.md) | the schedule picker, cron syntax, the hours of the other plans, time zones, queues and limits, retention presets and counts, prune |
 | [Databases, snapshots, hooks](guide/databases-snapshots-hooks.md) | PostgreSQL, MySQL and MariaDB dumps; ZFS and btrfs snapshots; hook programs |
-| [Snapshots and restore](guide/restore.md) | browse, find a lost file, compare, download, restore, restore tests, pin, delete |
+| [Snapshots and restore](guide/restore.md) | browse, find a lost file, compare, download, restore, also from a full or read-only storage, restore tests, pin, delete |
 | [Monitoring and notifications](guide/monitoring.md) | dashboard, Activity, compliance report, notifications, weekly summary, health checks, metrics, audit |
 
 ## Administration
@@ -43,7 +43,7 @@ and why, read [Concepts](getting-started/concepts.md), then
 | Page | What it covers |
 |---|---|
 | [Environment variables](reference/environment.md) | every variable, its default for each way of installing |
-| [Command line](reference/cli.md) | `quickrest` commands, exit codes, systemd, the engine |
+| [Command line](reference/cli.md) | `quickrest` commands, exit codes, signing in to a cloud, allowing a folder, systemd, the engine |
 | [HTTP API](reference/api.md) | authentication, conventions, every route and the role it needs, examples |
 | [Metrics, webhooks, hooks](reference/integrations.md) | Prometheus metrics, notification payloads, health check pings, hook environment, syslog |
 | [Files and paths](reference/files.md) | every file QuickRest installs and writes, owners and modes; marks in the repositories |

@@ -50,7 +50,8 @@ the key into your password manager now*: it is shown once.
 ## 4. Say where the backups go
 
 **Storages → Add a storage**, choose the kind, fill in the form, then **Save and test**. A
-green dot means that it works; if it does not, the page says why.
+green dot means that it works; if it does not, the page says why. To Google Drive, OneDrive
+and Dropbox you sign in with the browser, [step by step](../guide/cloud-drives.md).
 
 Only to try: choose **Local folder**, with `/srv/quickrest/repositories`. To rely on it, choose a
 place that does not break together with your files: another disk, a NAS, a cloud. When you make a
@@ -59,8 +60,9 @@ plan, the page says if the two are on the same disk.
 ## 5. Make a plan, and the first backup
 
 **Plans → New plan → Home folders** (or, if your files are elsewhere, write their folders in
-**What to back up**). The page counts how much they are, and the rest starts from good defaults:
-**Save and back up now** makes the first backup. From now on it runs by itself every night.
+**What to back up**; one that QuickRest may not read yet comes with the command that lets it).
+The page counts how much they are, and the rest starts from good defaults: **Save and back up
+now** makes the first backup. From now on it runs by itself every night.
 
 ## 6. Save the recovery kit
 
@@ -90,6 +92,7 @@ The rest can wait: the dashboard reminds you of what is missing.
 | The page does not open | From the same network as the machine? Is it running? `systemctl status quickrest` |
 | The setup code is refused | Each start makes a new one: `sudo journalctl -u quickrest \| grep 'setup code'` |
 | The storage has a red dot | The reason is beside it; [what each message means](../admin/troubleshooting.md) |
+| A folder cannot be chosen, or is outside those allowed | Type the command that the page gives in a terminal of the machine: `sudo quickrest allow --restart` and the folder ([more](../reference/cli.md#allow-a-folder)) |
 | A backup failed | **Activity**, then the line of the backup: its log says why |
 
 ## Where to go next

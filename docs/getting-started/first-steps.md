@@ -77,14 +77,16 @@ Details, grades of each kind and limits: [Storages](../guide/storages.md).
 **Plans → New plan.** The list says what the plan does, a line for each part; the part that is
 open is beside it (on a phone, one or the other). **Next** goes through them:
 
-1. **What**: folders and files, inside `BACKUP_ROOTS`, or start from a template (Home folders,
+1. **What**: folders and files, inside `BACKUP_ROOTS` (for one that is outside, the page gives
+   [the command that allows it](../reference/cli.md#allow-a-folder)), or start from a template (Home folders,
    Server settings, Services and apps, Docker volumes); or [containers](../guide/plans.md#containers),
-   Docker's and Podman's, chosen by name. The page counts what a backup would take,
+   Docker's and Podman's, chosen by name, and [stopped while their files are
+   read](../guide/plans.md#while-their-files-are-read) if you want. The page counts what a backup would take,
    and says how much of it are caches, downloaded packages and the like: a click leaves them out.
 2. **Where**: the storage and the folder that will hold the plan's repository. The page
    [says](../guide/plans.md#a-backup-on-the-disk-of-its-files) when the storage is on the disk of
    the files: what breaks it takes both.
-3. **When**: for example every day at 02:00.
+3. **When**: for example every day at 02:00. The page shows the hours in which the other plans begin.
 4. **Retention**: a preset (Standard: 7 daily, 4 weekly, 12 monthly) and a timeline of what
    stays.
 
@@ -111,7 +113,8 @@ A backup never restored is a hope. On the plan's page:
   default.
 - Or restore something yourself: **Snapshots → Browse**, pick a file, **Restore** into a new
   folder under `RESTORE_ROOTS`: a name is proposed, and nothing in place is overwritten.
-  Putting files back where they were is closed until root opens it (`RESTORE_INPLACE_ROOTS`).
+  Putting files back where they were is closed until root opens it (`RESTORE_INPLACE_ROOTS`):
+  the page gives the command.
 
 See [Snapshots and restore](../guide/restore.md).
 
