@@ -185,7 +185,9 @@ function signInPart(kind, storage, isNew, documentNow) {
     clear(box).append(
       el("ol", { class: "steps", start: (access ? access.before() : 0) + 1 },
         el("li", {}, el("span", { text: t(access ? "drive.approve" : "sign_in.approve", { name: kind.name }) }),
-          el("div", { class: "actions" }, outsideLink(mine.address, t("sign_in.open", { name: kind.name }), "button small"))),
+          el("div", { class: "actions" }, outsideLink(mine.address, t("sign_in.open", { name: kind.name }), "button small")),
+          // With no access of one's own the service names rclone's, which is not what one is looking for.
+          documentNow().options.client_id ? "" : el("p", { class: "muted small", text: t("sign_in.as_rclone") })),
         el("li", {}, el("span", { text: t("sign_in.bring_back", { back: mine.back }) }),
           field(t("sign_in.address"), address, "", true),
           el("div", { class: "actions" }, finish, button(t("action.cancel"), again, "secondary")))));

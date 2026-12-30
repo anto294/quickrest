@@ -2088,6 +2088,7 @@
   "sign_in.address": "The address",
   "sign_in.again": "Sign in again",
   "sign_in.approve": "Sign in on the page of {name}, and approve.",
+  "sign_in.as_rclone": "The program that asks there is called rclone: it is what QuickRest reaches the clouds with.",
   "sign_in.bring_back": "The page that comes after does not open, and the browser says that it cannot reach it: that is as it should be. Copy its whole address from the top of the browser, which begins with {back}, and paste it here.",
   "sign_in.button": "Sign in to {name}",
   "sign_in.done": "Signed in. Save the storage to use it.",

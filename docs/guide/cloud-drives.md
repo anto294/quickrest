@@ -87,7 +87,7 @@ in. Keep it off for a storage that only holds backups.
 ## Dropbox, Box, pCloud and others
 
 These need no access of your own: press **Sign in**, approve on the page of the service, and bring back the
-address as above.
+address as above. The program that asks there is called **rclone**: it is what QuickRest reaches the clouds with.
 
 Box, Citrix ShareFile, Dropbox, HiDrive, Huawei Drive, Infomaniak kDrive, pCloud, premiumize.me, put.io,
 Yandex Disk.

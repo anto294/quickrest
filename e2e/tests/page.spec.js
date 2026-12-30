@@ -5868,6 +5868,8 @@ test("a person signs in to Google Drive with an access of their own, on the simp
   await part.getByRole("button", { name: "Sign in to Google Drive" }).click();
   const leads = part.getByRole("link", { name: "Open Google Drive", exact: true });
   await expect(leads).toHaveAttribute("href", "https://accounts.example.com/auth?state=one-1");
+  // It is the access of their own that Google names, and not rclone's.
+  await expect(part.getByText(/is called rclone/)).toHaveCount(0);
   expect(told.begun[0]).toMatchObject({ kind: "rclone", rclone_type: "drive", options: { client_id: "me.apps.googleusercontent.com", scope: "drive.file", use_trash: "false" }, secrets: { client_secret: "s3cret" } });
   expect(await overflows(page)).toEqual([]);
   // To back up what is in the Drive it is to be seen whole: another permission, so another sign-in.
@@ -5917,6 +5919,7 @@ test("a sign-in ends by itself in a browser on the same machine, or says why it 
   await expect(part.getByRole("radio")).toHaveCount(0);
   await part.getByRole("button", { name: "Sign in to Dropbox" }).click();
   await expect(part.getByRole("link", { name: "Open Dropbox" })).toBeVisible();
+  await expect(part.getByText("The program that asks there is called rclone: it is what QuickRest reaches the clouds with.")).toBeVisible();
   told.now = { state: "failed", code: "sign_in_refused", params: { text: "access_denied" } };
   await expect(wrong).toHaveText(/The access was not approved/);
   told.now = { state: "waiting" };

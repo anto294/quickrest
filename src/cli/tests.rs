@@ -4710,6 +4710,11 @@ async fn somebody_signs_in_from_the_terminal() {
         "{err}"
     );
 
+    // Without an access of one's own the service names rclone, which is not what one looks for.
+    let shared = ["add-storage", "Box", "kind=box", "--sign-in"];
+    let (_, _, err) = run(&shared, |_| Ok(comes_back_with("error=access_denied")), &never).await;
+    assert!(err.contains("\n\nThe program that asks there is called rclone"), "{err}");
+
     // An address that is not the one, nothing at all, then the right one.
     let (_, out, err) = run(
         &add,
@@ -4734,6 +4739,8 @@ async fn somebody_signs_in_from_the_terminal() {
     ] {
         assert!(err.contains(says), "{says}: {err}");
     }
+    // It is the access of their own that Google names, and not rclone's.
+    assert!(!err.contains("is called rclone"), "{err}");
     assert!(
         conf().contains("at-abc") && !format!("{out}{err}").contains("abc") && !err.contains("s3cret"),
         "{err}"

@@ -80,7 +80,8 @@ pub(super) async fn signed_in(
             "this storage is not signed in to with a browser: what it asks for is written in its fields".into(),
         ));
     }
-    if kind == DRIVE && document["options"]["client_id"].as_str().unwrap_or_default().is_empty() {
+    let shared = document["options"]["client_id"].as_str().unwrap_or_default().is_empty();
+    if kind == DRIVE && shared {
         console.note(&format!(
             "{}: {}",
             show::text("drive.shared", &[]),
@@ -98,8 +99,13 @@ pub(super) async fn signed_in(
     };
     let text = |key: &str| begun[key].as_str().unwrap_or_default().to_string();
     let path = format!("{PATH}/{}", text("id"));
+    let who = if shared {
+        format!("{}\n\n", show::text("sign_in.as_rclone", &[]))
+    } else {
+        String::new()
+    };
     console.note(&format!(
-        "Open this address in a browser, on any computer. Sign in there, and approve:\n\n{}\n\n{}\n",
+        "Open this address in a browser, on any computer. Sign in there, and approve:\n\n{}\n\n{who}{}\n",
         text("address"),
         show::text("sign_in.bring_back", &[("back", text("back"))]),
     ));
