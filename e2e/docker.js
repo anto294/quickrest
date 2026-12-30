@@ -11,9 +11,14 @@ const root = /** @type {string} */ (process.env.E2E_ROOT);
 // What a dump gives, whichever its database.
 const DUMP = "CREATE ROLE shop;\n";
 // What each container that was stopped or started is since, by its ID.
-const states = {};
-// What becomes of one by what is asked.
-const BECOMES = { stop: "exited", start: "running", pause: "paused", unpause: "running" };
+const states = new Map();
+// What can be asked of one, and what it is from then on.
+const ASKED = [
+  { word: "stop", state: "exited" },
+  { word: "start", state: "running" },
+  { word: "pause", state: "paused" },
+  { word: "unpause", state: "running" },
+];
 
 /** A piece of what a program writes, as Docker sends it: which output, how long, what. */
 function piece(output, text) {
@@ -25,15 +30,17 @@ function piece(output, text) {
 
 http.createServer((request, response) => {
   const { list, whole } = JSON.parse(fs.readFileSync(path.join(root, "docker.json"), "utf8"));
-  for (const one of list) one.State = states[one.Id] || one.State;
-  const [, id, what] = /^\/containers\/([0-9a-f]+)\/(json|stop|start|pause|unpause)(?:\?t=\d+)?$/.exec(request.url || "") || [];
+  for (const one of list) one.State = states.get(one.Id) || one.State;
+  const [, id, what] = /^\/containers\/([0-9a-f]+)\/([a-z]+)(?:\?t=\d+)?$/.exec(request.url || "") || [];
+  // Both are looked up, and nothing of the address itself is kept or written.
   const one = list.find((other) => other.Id === id);
+  const asked = ASKED.find((other) => other.word === what);
   const say = (status, body) => response.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(body));
   if (request.url === "/containers/json?all=1") return say(200, list);
-  if (one && what === "json") return say(200, { Id: id, State: { Running: one.State !== "exited", Paused: one.State === "paused" }, ...whole[id] });
-  if (one && request.method === "POST") {
-    states[id] = BECOMES[what];
-    fs.appendFileSync(path.join(root, "docker.log"), `${what} ${one.Names[0].slice(1)}\n`);
+  if (one && what === "json") return say(200, { Id: one.Id, State: { Running: one.State !== "exited", Paused: one.State === "paused" }, ...whole[one.Id] });
+  if (one && asked && request.method === "POST") {
+    states.set(one.Id, asked.state);
+    fs.appendFileSync(path.join(root, "docker.log"), `${asked.word} ${one.Names[0].slice(1)}\n`);
     return response.writeHead(204).end();
   }
   if (request.method === "POST" && /^\/containers\/[^/]+\/exec$/.test(request.url || "")) return say(201, { Id: "d0" });
