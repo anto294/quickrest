@@ -5941,6 +5941,8 @@ test("a storage that was signed in to keeps its sign-in, and can have another", 
   const part = page.locator(".sign-in");
   const wrong = part.locator(":scope > .error");
   await expect(part.getByText("Signed in", { exact: true })).toBeVisible();
+  // The token is nobody's choice: the simple page has no reason to show the options that nobody touched.
+  await expect(page.getByText(/^Advanced options/)).toHaveCount(0);
   // Saved as it is, the token and the secret stay, and so does the permission.
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect.poll(() => told.saved.length).toBe(1);

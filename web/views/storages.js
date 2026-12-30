@@ -215,7 +215,10 @@ function storageForm(kind, existing, onsaved) {
           const wanted = filter.value.toLowerCase();
           for (const node of list.children) node.hidden = wanted && !node.textContent.toLowerCase().includes(wanted);
         });
-        const usedAdvanced = advanced.some((o) => (storage.options || {})[o.name] !== undefined || (storage.secret_set || []).includes(o.name));
+        // What a sign-in sets is nobody's choice: it is no reason to show them.
+        const bySignIn = backend.sign_in ? ["token", ...({ pcloud: ["hostname"] }[backend.type] || [])] : [];
+        const chosen = advanced.filter((o) => !bySignIn.includes(o.name));
+        const usedAdvanced = chosen.some((o) => (storage.options || {})[o.name] !== undefined || (storage.secret_set || []).includes(o.name));
         details.open = usedAdvanced;
         // Basic mode leaves the advanced options at their defaults, unless some are set.
         if (shownOption(!usedAdvanced)) optionsBox.append(details);

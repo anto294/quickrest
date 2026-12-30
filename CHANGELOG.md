@@ -29,6 +29,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - The editor of a plan asked whether to discard changes that nobody had made, for a plan made with the API or a file, whose schedules were written another way (`@weekly`).
 - A plan that could not be saved said that some fields needed a fix, and none said what, when the count of its folders ended just after.
+- On the simple page a storage on Google Drive, Dropbox or another with a sign-in showed all of its advanced options: the token that the sign-in had saved counted for one that somebody had set.
 - **Nothing could be restored from a storage that was full to the last byte, or read-only**, as the system makes a disk when it finds errors on it. restic writes a lock there before it reads: a restore, a download and a search failed, and on a read-only disk they did not answer for minutes. They go on without that lock now, and so they do with a login that may only read. A backup that takes the last bytes is copied to the other storages all the same. One to a read-only storage fails at once and says why, no longer after a quarter of an hour. See [When the storage is full, or read-only](docs/guide/restore.md#when-the-storage-is-full-or-read-only).
 - On a phone, what to do about an operation that failed was written in a column of some letters, beside its button. The button goes under it now.
 - The details of a backup said **Success** beside a copy that had not been made, for its disk was not plugged in. They say that it waits for its disk.
