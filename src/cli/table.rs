@@ -299,7 +299,7 @@ pub const KEY: Choice = Choice {
 pub const SIGN_IN: Choice = Choice {
     name: "sign-in",
     value: "",
-    does: "sign in to the service with a browser, on any computer (Google Drive, Dropbox, Box, pCloud...)",
+    does: "sign in to the service with a browser, on any computer (Google Drive, OneDrive, Dropbox, Box...)",
 };
 /// --access.
 pub const ACCESS: Choice = Choice {

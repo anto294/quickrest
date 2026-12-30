@@ -41,7 +41,7 @@ import time
 import urllib.parse
 
 # The services that know this machine by its name.
-BY_NAME = ("dropbox", "kdrive", "pcloud", "putio")
+BY_NAME = ("dropbox", "kdrive", "onedrive", "pcloud", "putio")
 
 
 def tops(address, path, share):
@@ -159,8 +159,9 @@ def authorize(args):
             here = f"http://{'localhost' if kind in BY_NAME else '127.0.0.1'}:{self.server.server_port}/"
             if asked.path == "/auth":
                 page = given.get("auth_url", f"http{'' if client == 'plain' else 's'}://accounts.example.com/auth")
+                scope = given.get("access_scopes" if kind == "onedrive" else "scope", "")
                 told = "https://oauth.rclone.org/" if kind == "sharefile" else here
-                query = {"client_id": client, "scope": given.get("scope", ""), "redirect_uri": told, "state": state}
+                query = {"client_id": client, "scope": scope, "redirect_uri": told, "state": state}
                 self.send_response(307)
                 self.send_header("Location", "nowhere" if client == "lost" else f"{page}?{urllib.parse.urlencode(query)}")
             else:

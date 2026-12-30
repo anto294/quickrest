@@ -66,8 +66,8 @@ repositories are encrypted with it unless their plan has a key of its own.
 - **USB disk**: a disk plugged in when needed;
 - **REST server**: a `rest-server` of yours;
 - a **provider** from the grid (search 50+): SFTP, S3 and compatibles, B2, Azure, Google
-  Cloud Storage, WebDAV, SMB, Google Drive, OneDrive… Google Drive, Dropbox and the like are signed
-  in to with a browser: [step by step](../guide/cloud-drives.md).
+  Cloud Storage, WebDAV, SMB, Google Drive, OneDrive… Google Drive, OneDrive, Dropbox and the like are
+  signed in to with a browser: [step by step](../guide/cloud-drives.md).
 
 Fill in the form, then **Save and test**. A green dot means the storage answered and is ready.
 Details, grades of each kind and limits: [Storages](../guide/storages.md).

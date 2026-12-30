@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use super::show::{self, Names, clean};
 use super::table::{ACCESS, Asked, SIGN_IN};
 use super::{Console, Halt, Service, Step, items};
-use crate::providers;
+use crate::{onedrive, providers};
 
 /// Where one begins; each has its own under it, by its ID.
 const PATH: &str = "/api/v1/storages/sign-in";
@@ -74,8 +74,8 @@ pub(super) async fn signed_in(
     if !asked.has(&SIGN_IN) && !asked.has(&ACCESS) {
         return Ok(());
     }
-    let kind = document["rclone_type"].as_str().unwrap_or_default();
-    if !providers::find(kind).is_some_and(|provider| provider.sign_in) {
+    let kind = document["rclone_type"].as_str().unwrap_or_default().to_string();
+    if !providers::find(&kind).is_some_and(|provider| provider.sign_in) {
         return Err(Halt::Usage(
             "this storage is not signed in to with a browser: what it asks for is written in its fields".into(),
         ));
@@ -87,6 +87,9 @@ pub(super) async fn signed_in(
             show::text("drive.shared", &[]),
             show::text("drive.shared_help", &[])
         ));
+    }
+    if kind == onedrive::KIND {
+        console.note(&show::text(what_it_sees(document, id.is_none()), &[]));
     }
     let mut body = document.clone();
     if let Some(id) = id {
@@ -123,6 +126,22 @@ pub(super) async fn signed_in(
     console.note(&format!("{}.", show::text("sign_in.saved", &[])));
     document["sign_in"] = begun["id"].clone();
     Ok(())
+}
+
+/// Have a new storage on OneDrive ask for a folder of its own there, and no more, unless the command says what it is to
+/// see, or which drive it is: the text that says what it sees then.
+fn what_it_sees(document: &mut Value, new: bool) -> &'static str {
+    let written = |document: &Value, name: &str| !document["options"][name].as_str().unwrap_or_default().is_empty();
+    let said = [onedrive::ACCESS].into_iter().chain(onedrive::PLACE);
+    if new && !said.into_iter().any(|name| written(document, name)) {
+        document["options"][onedrive::ACCESS] = json!(onedrive::OWN_FOLDER);
+    }
+    let asked = document["options"][onedrive::ACCESS].as_str().unwrap_or_default();
+    if onedrive::in_a_folder(asked) {
+        "onedrive.own_now"
+    } else {
+        "onedrive.whole_now"
+    }
 }
 
 /// Forget a sign-in that no storage was saved with.

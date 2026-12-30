@@ -692,9 +692,41 @@ where
 /// redirects are not followed, and an answer of 300 or more is a failure.
 pub async fn get_json(url: &str, limit: usize) -> Result<Value, NotifyError> {
     let parsed = Url::parse(url).map_err(|_| NotifyError::failed("not an address"))?;
-    let where_ = where_of(&parsed);
-    match tokio::time::timeout(NOTIFY_TIMEOUT, fetch(&parsed, limit)).await {
-        Ok(Ok(value)) => Ok(value),
+    match in_time(&parsed, None, limit).await? {
+        (status, _) if status >= 300 => Err(NotifyError::failed(format!("{}: HTTP {status}", where_of(&parsed)))),
+        (_, value) => Ok(value),
+    }
+}
+
+// ---------------------------
+//   get_json_as
+// ---------------------------
+/// GET the JSON document at url as the person whose access this is (a bearer token), at most limit bytes, within
+/// NOTIFY_TIMEOUT: the status, and what the server says, a refusal's reason too (null when it is no JSON).
+///
+/// The access goes over https, or to this very machine: never in clear through a network.
+pub async fn get_json_as(url: &str, access: &str, limit: usize) -> Result<(u16, Value), NotifyError> {
+    let parsed = Url::parse(url).map_err(|_| NotifyError::failed("not an address"))?;
+    let here = match parsed.host() {
+        Some(Host::Domain(name)) => name == "localhost",
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    if parsed.scheme() != "https" && !here {
+        return Err(NotifyError::failed(format!("{}: not an https address", where_of(&parsed))));
+    }
+    in_time(&parsed, Some(access), limit).await
+}
+
+// ---------------------------
+//   in_time
+// ---------------------------
+/// fetch, within NOTIFY_TIMEOUT; what goes wrong names the server.
+async fn in_time(parsed: &Url, access: Option<&str>, limit: usize) -> Result<(u16, Value), NotifyError> {
+    let where_ = where_of(parsed);
+    match tokio::time::timeout(NOTIFY_TIMEOUT, fetch(parsed, access, limit)).await {
+        Ok(Ok(answer)) => Ok(answer),
         Ok(Err(err)) => Err(NotifyError {
             text: format!("{where_}: {}", err.text),
             code: err.code,
@@ -709,8 +741,8 @@ pub async fn get_json(url: &str, limit: usize) -> Result<Value, NotifyError> {
 // ---------------------------
 //   fetch
 // ---------------------------
-/// Connect to the URL's host, over TLS for https, send the GET and read the JSON answer.
-async fn fetch(url: &Url, limit: usize) -> Result<Value, NotifyError> {
+/// Connect to the URL's host, over TLS for https, send the GET and read the answer: its status, and its JSON.
+async fn fetch(url: &Url, access: Option<&str>, limit: usize) -> Result<(u16, Value), NotifyError> {
     let https = match url.scheme() {
         "https" => true,
         "http" => false,
@@ -720,17 +752,18 @@ async fn fetch(url: &Url, limit: usize) -> Result<Value, NotifyError> {
     let host = url.host_str().ok_or_else(|| NotifyError::failed("no host"))?.to_string();
     let (Opened { stream, to }, server_name) = connect_to(https, &host, port, |_| false).await?;
     if https {
-        get_over(tls_over(stream, server_name).await?, &to, url, limit).await
+        get_over(tls_over(stream, server_name).await?, &to, url, access, limit).await
     } else {
-        get_over(stream, &to, url, limit).await
+        get_over(stream, &to, url, access, limit).await
     }
 }
 
 // ---------------------------
 //   get_over
 // ---------------------------
-/// Send the GET over a connection made and read its answer: JSON of at most limit bytes.
-async fn get_over<S>(stream: S, to: &To, url: &Url, limit: usize) -> Result<Value, NotifyError>
+/// Send the GET over a connection made and read its answer: its status, and JSON of at most limit bytes (null for a
+/// refusal, of 300 or more, that is no JSON).
+async fn get_over<S>(stream: S, to: &To, url: &Url, access: Option<&str>, limit: usize) -> Result<(u16, Value), NotifyError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -746,7 +779,14 @@ where
     let mut request = Request::get(path)
         .header(HOST, host_header(url))
         .header("User-Agent", AGENT)
-        .header("Accept", "application/json")
+        .header("Accept", "application/json");
+    if let Some(access) = access {
+        let mut value =
+            HeaderValue::from_str(&format!("Bearer {access}")).map_err(|_| NotifyError::failed("bad credentials"))?;
+        value.set_sensitive(true);
+        request = request.header(AUTHORIZATION, value);
+    }
+    let mut request = request
         .body(Full::new(Bytes::new()))
         .map_err(|_| NotifyError::failed("bad request"))?;
     to.aim(&mut request, &host_header(url));
@@ -754,14 +794,16 @@ where
         .send_request(request)
         .await
         .map_err(|err| NotifyError::failed(format!("HTTP: {err}")))?;
-    let status = response.status();
+    let status = response.status().as_u16();
     let body = http_body_util::Limited::new(response.into_body(), limit).collect().await;
     driver.abort();
-    if status.as_u16() >= 300 {
-        return Err(NotifyError::failed(format!("HTTP {}", status.as_u16())));
+    if status >= 300 {
+        let said = body.ok().and_then(|body| serde_json::from_slice(&body.to_bytes()).ok());
+        return Ok((status, said.unwrap_or_default()));
     }
     let body = body.map_err(|_| NotifyError::failed("the answer is too long"))?.to_bytes();
-    serde_json::from_slice(&body).map_err(|_| NotifyError::failed("the answer is not JSON"))
+    let value = serde_json::from_slice(&body).map_err(|_| NotifyError::failed("the answer is not JSON"))?;
+    Ok((status, value))
 }
 
 // ---------------------------

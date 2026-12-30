@@ -44,6 +44,7 @@ pub mod hostkeys;
 pub mod keys;
 pub mod notify;
 pub mod oidc;
+pub mod onedrive;
 pub mod paths;
 pub mod privsep;
 pub mod procs;
