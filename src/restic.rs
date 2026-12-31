@@ -631,6 +631,24 @@ fn plain_error(line: &str) -> String {
     words.map_or_else(|| line.to_string(), |words| without_calls(&words))
 }
 
+/// What restic could not do of a file that it restored without its owner, its permissions, its attributes or its times, in words.
+pub const BARE: &str = "restore all that goes with";
+/// How the message of a file that is not there ends.
+const NO_SUCH_FILE: &str = ": no such file or directory";
+/// Why a disk or a share does not take one of these: it has nothing of the kind (the first three, which are also those of a link),
+/// or not for who writes, or not as large.
+const NOT_KEPT: [&str; 9] = [
+    "operation not permitted",
+    "operation not supported",
+    "function not implemented",
+    "permission denied",
+    "invalid argument",
+    "value too large for defined data type",
+    "no space left on device",
+    "numerical result out of range",
+    "argument list too long",
+];
+
 // ---------------------------
 //   FileError
 // ---------------------------
@@ -655,6 +673,12 @@ impl FileError {
             return None;
         }
         let (item, message) = (text("/item"), text("/error/message"));
+        // A restore that may not make a file tries to give it other permissions, and says that there is no such file.
+        let refused = message
+            .strip_prefix("chmod ")
+            .and_then(|rest| rest.strip_suffix(NO_SUCH_FILE));
+        let refused = refused.map(|path| format!("open {path}: permission denied"));
+        let message = refused.as_deref().unwrap_or(message);
         // "open /srv/a: permission denied", of /srv/a. A restore tells of a file by its path in the
         // backup, and says where it was to go: that stays.
         let after = message.rsplit_once(&format!(" {item}: ")).filter(|_| !item.is_empty());
@@ -667,6 +691,29 @@ impl FileError {
     /// Whether who reads may not; a disk that fails, or a share that dropped, says something else.
     pub fn denied(&self) -> bool {
         ["permission denied", "operation not permitted"].contains(&self.why.as_str())
+    }
+
+    /// What could not be done of a file that is restored, when all that it holds is there: to give it back all that goes
+    /// with it (BARE), or to make a link or a device. A disk with FAT, and many shares, have nothing of the kind, or not for
+    /// who writes there. None when it is the file itself that is not there, or not whole, or that nobody can tell: a mode that
+    /// it does not take is what restic says of a file that it could not open to write, too.
+    pub fn lacking(data: &Value) -> Option<&'static str> {
+        let message = data.pointer("/error/message").and_then(Value::as_str).unwrap_or_default();
+        let why = message.rsplit(": ").next().unwrap_or_default();
+        let is = |starts: &[&str], reasons: &[&str]| {
+            starts.iter().any(|start| message.starts_with(start)) && reasons.contains(&why)
+        };
+        if is(&["lchown ", "xattr.", "failed to restore timestamp of "], &NOT_KEPT) {
+            Some(BARE)
+        } else {
+            is(&["symlink ", "mknod "], &NOT_KEPT[..3]).then_some("restore")
+        }
+    }
+
+    /// Whether it is of the owner of a restored file, and there is no such file to give it to.
+    pub fn of_no_file(data: &Value) -> bool {
+        let message = data.pointer("/error/message").and_then(Value::as_str).unwrap_or_default();
+        message.starts_with("lchown ") && message.ends_with(NO_SUCH_FILE)
     }
 
     /// Whether it is no error of the file: it was read, and stored once more, since the repository had

@@ -26,6 +26,12 @@ The line is out. What it kept from a core taken over is little: it is root, and 
 
 The capabilities to make a device node (`CAP_MKNOD`) and to give a program its own (`CAP_SETFCAP`) are not asked for: both are rare among what is backed up, and the restore says which it could not make.
 
+## Without its owner a file is restored all the same
+
+Restic counts as an error each file whose owner, permissions, attributes or times the disk does not take, and then fails. Onto a stick with FAT, and onto many shares, a restore with every file in its place was therefore told as one that had failed, with the same word as one that wrote nothing: who restores in a hurry, onto what is at hand, goes and looks for another backup. So the message of each file is read (`FileError::lacking`). One of `lchown`, an attribute or a time, with the reason of a disk that has nothing of the kind, is a warning, and so is a symbolic link or a device that cannot be made there. One of `chmod` is a failure, for restic says it of a file that it could not open to write too, as one made immutable; a disk without owners refuses the owner first, and of each file restic tells the first error alone. A hard link that cannot is a failure, for the file is missing under that name with all it holds; and so is any other reason, such as a disk that breaks: what is not known counts for the worse.
+
+A restore of folders in several places runs restic once for each. The first one with a file that could not be written ended it, and the folders after it were not restored, which nothing said. They all are now, and the restore fails at its end. With a full disk it stops there: what follows would be read from the storage, for hours perhaps, to be written nowhere.
+
 ## The environment sets the roots
 
 A gateway taken over can send any configuration, so the folders the core may read and write (`BACKUP_ROOTS`, `RESTORE_ROOTS`, `RESTORE_INPLACE_ROOTS`, `REPO_ROOTS`) come from the environment of the core, never from the API.

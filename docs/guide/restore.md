@@ -122,10 +122,19 @@ the same number may be somebody else's, so make its users with the numbers they 
 afterwards.
 
 Two things are not put back by the packaged service and by the container, which do not have the permission: device
-nodes, and the capabilities of a program (`setcap`). The restore names each one and ends as failed, with all the
-rest in its place: make them again by hand. Of a socket there is nothing in a backup, since the program that uses it
-makes it. Up to 0.3.16 the packaged service could not put back the setuid and setgid bits either: the folders that a
-group shares (`chmod g+s`) came back closed to everybody but their owner.
+nodes, and the capabilities of a program (`setcap`). The restore ends with a warning, with all the rest in its place,
+and its log says which they are: make them again by hand. Of a socket there is nothing in a backup, since the program
+that uses it makes it. Up to 0.3.16 the packaged service could not put back the setuid and setgid bits either: the
+folders that a group shares (`chmod g+s`) came back closed to everybody but their owner.
+
+**Onto a stick or a share** the files are all there, but a disk with FAT or exFAT, and many shares, cannot keep
+owners, permissions and links. The restore ends with a warning, and its log says what is missing. A file that has two
+names (a hard link) is there with one alone: the other is missing, and the restore is said to have failed for it. To read the files that
+is enough; to put them to use on a machine again, restore them onto ext4 or the like. Up to 0.3.16 such a restore was said
+to have failed.
+
+A file that cannot be written, one made immutable with `chattr +i` for example, stops none of the others, in no folder of
+those chosen: the restore ends as failed, says which one it is, and all the rest is in its place.
 
 **The environment decides, not the page.** A restore over existing files is closed until root
 allows it, folder by folder:

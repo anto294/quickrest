@@ -377,7 +377,7 @@ service, an update for example.
 | 0 | done |
 | 1 | it failed, was cancelled, interrupted or refused, the service does not answer, or the answer could not be written; the reason is on standard error |
 | 2 | the command is not written as it should be: nothing was asked |
-| 3 | done, with a warning (files that could not be read, a copy that failed, a storage just set up that does not answer, a folder that is a link, a container that keeps something no plan backs up) |
+| 3 | done, with a warning (files that could not be read, or were restored without their owner, a copy that failed, a storage just set up that does not answer, a folder that is a link, a container that keeps something no plan backs up) |
 | 130 | Ctrl+C: the command left, what it started goes on |
 
 In a script that must not go on without a backup, with or without warnings:

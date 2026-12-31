@@ -13,6 +13,7 @@ use super::{
 };
 use crate::alive;
 use crate::history::{Filter, Record};
+use crate::restic::{BARE, FileError};
 use crate::restoring::{self, Request};
 use crate::storage::PACKS_PREFIX;
 use std::io::Write as _;
@@ -21,6 +22,8 @@ use tokio::io::AsyncRead;
 /// What restic says when the service behind rclone refuses something, whatever it was, and when rclone waits
 /// for one that does not answer until restic waits for it no more.
 const RELAYED: [&str; 2] = ["500 Internal Server Error", "error talking HTTP to rclone"];
+/// The page's code of a restore with files that could not be written, all the others in their place.
+const UNWRITTEN: &str = "restore_unwritten";
 /// How often a restore in place looks at the backups of its plan that it waits for.
 const LOOK_EVERY: Duration = Duration::from_millis(500);
 
@@ -739,6 +742,11 @@ impl Engine {
 
     /// Run restic for each run of a restore, its numbers summed in the summary; a restore
     /// that found nothing to write, leave or delete is a failure.
+    ///
+    /// A file that cannot be written keeps nothing else from being restored: not the rest of its folder, as
+    /// restic does by itself, nor the folders after it, unless the disk is full. The restore failed all the
+    /// same. It is a warning when all the files are there, and only something that goes with them is not
+    /// (`FileError::lacking`).
     async fn restore_restic(
         &self,
         op: &Operation,
@@ -748,18 +756,36 @@ impl Engine {
         runs: &[restoring::Run],
     ) -> OpResult<()> {
         let mut totals: Map<String, Value> = Map::new();
-        let mut unwritten = FileErrors::default();
+        // The files that are not there, or not whole, and those without something that goes with them.
+        let (mut unwritten, mut bare) = (FileErrors::default(), FileErrors::default());
+        let (mut failed, mut stopped) = (None, Ok(()));
         for run in runs {
-            let run = self.sparing(op, request, repo, target, run).await?;
+            let run = match self.sparing(op, request, repo, target, run).await {
+                Ok(run) => run,
+                Err(err) => {
+                    stopped = Err(err);
+                    break;
+                }
+            };
             let args = run.args(&request.snapshot, &repo.plan, false);
             op.fetches(target);
+            let told = (unwritten.count, bare.count);
+            // restic went through all of it: it says so by its numbers, whatever it could not write. Of each file that
+            // it could not make it tells again, at the end, that there is none to give an owner to.
+            let (mut through, mut again) = (false, 0_u64);
             let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
                 Some("status") => op.progress(progress_of(data)),
                 Some(crate::rclone::CARRIED) => op.carried(data),
-                Some("error") => {
-                    unwritten.add(self, op, "restore", data);
-                }
+                Some("error") => match (FileError::lacking(data), FileError::of_no_file(data)) {
+                    (Some(verb), _) => drop(bare.add(self, op, verb, data)),
+                    (None, true) if again > 0 => again -= 1,
+                    (None, of_no_file) => {
+                        again += u64::from(!of_no_file);
+                        unwritten.add(self, op, "restore", data);
+                    }
+                },
                 Some("summary") => {
+                    through = true;
                     for (key, value) in data.as_object().into_iter().flatten() {
                         if let Some(count) = value.as_u64() {
                             let sum = totals.get(key).and_then(Value::as_u64).unwrap_or(0).saturating_add(count);
@@ -770,23 +796,50 @@ impl Engine {
                 _ => {}
             };
             let ran = self.restic(op, target, &args, Some(&mut on_json), None).await;
-            unwritten.end(self, op, "restore");
-            // The first file says why; the last lines are often what came of it. With no room for them,
-            // it is the disk where they go that is full, not the storage.
-            ran.map_err(|err| match err {
-                OpError::Failed { code, retry, .. } if unwritten.count > 0 => OpError::Failed {
-                    code: if code == "storage_full" { "restore_full".into() } else { code },
-                    text: unwritten.words(),
-                    retry,
-                },
-                _ => err,
-            })?;
+            match ran {
+                Ok(_) => {}
+                Err(OpError::Failed { code, retry, .. }) if unwritten.count > told.0 => {
+                    let full = code == "storage_full";
+                    let code = match code.as_str() {
+                        // It is the disk where they go that is full, not the storage.
+                        "storage_full" => "restore_full".into(),
+                        "restic_failed" if through => UNWRITTEN.to_string(),
+                        _ => code,
+                    };
+                    // What ends it, whatever was wrong before: the others are not in their place then.
+                    if full || !through {
+                        failed = Some((code, retry));
+                        break;
+                    }
+                    failed.get_or_insert((code, retry));
+                }
+                Err(OpError::Failed { .. }) if through && bare.count > told.1 => {}
+                Err(err) => {
+                    stopped = Err(err);
+                    break;
+                }
+            }
+        }
+        unwritten.end(self, op, "restore");
+        bare.end(self, op, BARE);
+        stopped?;
+        // The first file says why; the last lines are often what came of it. No numbers: restic counts what it
+        // could not write as written.
+        if let Some((code, retry)) = failed {
+            let text = unwritten.words();
+            return Err(OpError::Failed { code, text, retry });
         }
         let count = |key: &str| totals.get(key).and_then(Value::as_u64).unwrap_or(0);
         let nothing = count("files_restored") + count("files_skipped") + count("files_deleted") == 0;
         op.summary(|s| s.extend(totals));
+        if nothing && bare.count > 0 {
+            return Err(OpError::failed(UNWRITTEN, &bare.words()));
+        }
         if nothing {
             return Err(OpError::failed("restore_nothing", &request.paths.join(", ")));
+        }
+        if bare.count > 0 {
+            op.warn("restore_bare", &bare.words());
         }
         Ok(())
     }

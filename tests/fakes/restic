@@ -796,6 +796,7 @@ def main():
         left_out = lambda inner: any(pattern_matches(e, inner, any_case) for e, any_case in excludes)
         tell = lambda action, item, size: dry and out({"message_type": "verbose_status", "action": action, "item": item, "size": size})
         restored = skipped = deleted = written = errors = 0
+        absent = []
         for root, _dirs, names in os.walk(base):
             for name in names:
                 path = Path(root) / name
@@ -820,11 +821,28 @@ def main():
                     try:
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copyfile(path, dest)
+                        # With a file bare in FAKE_RESTIC_STATE each .txt is written, and then this is said of it,
+                        # with {} for where it is: what goes with it, that the disk there does not take. A link
+                        # that cannot be made is not counted.
+                        said = words_in(Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "bare")
+                        if said and name.endswith(".txt"):
+                            restored -= said.startswith("symlink ")
+                            errors += 1
+                            lacks = {"message": said.format(dest)}
+                            wrong({"message_type": "error", "error": lacks, "during": "restore", "item": inner})
                     except OSError as err:
-                        restored -= 1
+                        # As restic: one that it may not open it gives other permissions first, and tells of that. At
+                        # the end it has no file to give its owner to. It counts it as restored all the same.
+                        words = f"open {dest}: {(err.strerror or str(err)).lower()}"
+                        if isinstance(err, PermissionError):
+                            why = "operation not permitted" if dest.exists() else "no such file or directory"
+                            words = f"chmod {dest}: {why}"
+                            absent.append((inner, f"lchown {dest}: {why}"))
                         errors += 1
-                        message = f"open {dest}: {(err.strerror or str(err)).lower()}"
-                        wrong({"message_type": "error", "error": {"message": message}, "during": "restore", "item": inner})
+                        wrong({"message_type": "error", "error": {"message": words}, "during": "restore", "item": inner})
+        for inner, words in absent:
+            errors += 1
+            wrong({"message_type": "error", "error": {"message": words}, "during": "restore", "item": inner})
 
         def remove(path):
             """Delete a file, or a folder with all it holds, each told (what a folder holds first): its count."""

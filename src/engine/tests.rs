@@ -3516,6 +3516,115 @@ async fn what_cannot_be_restored_is_named() {
     assert_eq!(said.count(), 3, "{told}");
 }
 
+/// A file that cannot be written in one folder keeps no other folder from being restored; the restore failed all the
+/// same, and says which one it is. Not for root, who writes it.
+#[tokio::test]
+async fn the_other_folders_are_restored_all_the_same() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let base = dir.path().join("data/docs");
+    // Each in a folder of its own: restic runs once for each.
+    let folders = ["one", "two", "three"].map(|name| base.join(name).join("inner"));
+    for folder in &folders {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("a.txt"), "x").unwrap();
+    }
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    for folder in &folders {
+        std::fs::remove_file(folder.join("a.txt")).unwrap();
+    }
+    let mode = |mode: u32| std::fs::set_permissions(&folders[0], std::fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o555);
+    let back = json!({"snapshot": "latest", "paths": folders, "into": "in_place", "existing": "keep"});
+    let told = run(&engine, RESTORE, &repo, None, back.clone()).await.with_log();
+    let there = || folders.each_ref().map(|folder| folder.join("a.txt").exists());
+    let ended = (&told["status"], &told["error_code"], there());
+    assert_eq!(
+        ended,
+        (&json!(FAILED), &json!("restore_unwritten"), [false, true, true]),
+        "{told}"
+    );
+    let reason = format!("open {}/a.txt: permission denied", folders[0].display());
+    assert!(told["error"].as_str().unwrap().ends_with(&reason), "{told}");
+    // Restic counts the one that it could not write as written: no numbers, then.
+    assert!(told["summary"].get("files_restored").is_none(), "{told}");
+    // Once the disk is full it ends there, and says so: the others are not in their place then.
+    for folder in &folders[1..] {
+        std::fs::remove_file(folder.join("a.txt")).unwrap();
+    }
+    std::os::unix::fs::symlink("/dev/full", folders[1].join("a.txt")).unwrap();
+    let told = run(&engine, RESTORE, &repo, None, back).await.with_log();
+    mode(0o755);
+    let ended = (&told["status"], &told["error_code"], there()[2]);
+    assert_eq!(ended, (&json!(FAILED), &json!("restore_full"), false), "{told}");
+}
+
+/// Onto a disk that keeps neither owners nor permissions nor links the files are restored, all of them: a warning, which names
+/// what is missing. What is wrong with a file itself is a failure, as is a link that is all there was to restore.
+#[tokio::test]
+async fn a_disk_that_keeps_no_owners_has_the_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    for name in ["b.txt", "whole"] {
+        std::fs::write(dir.path().join("data/docs").join(name), "x").unwrap();
+    }
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let docs = dir.path().join("data/docs");
+    let root = dir.path().join("restore");
+    let (mine, no_link) = ("Cannot restore all that goes with /", "Cannot restore /");
+    let (ok, wrong) = ((WARNING, "restore_bare"), (FAILED, "restore_unwritten"));
+    for (at, (said, begins, ends)) in [
+        ("lchown {}: operation not permitted", mine, ok),
+        ("xattr.LSet {} user.note: no space left on device", mine, ok),
+        ("failed to restore timestamp of \"{}\": permission denied", mine, ok),
+        ("symlink a.txt {}: operation not supported", no_link, ok),
+        // What restic says too of a file that it could not open, one made immutable: it is as it was.
+        ("chmod {}: operation not permitted", no_link, wrong),
+        // The disk broke, or the file is gone again; nor is a link that may not be made there one that cannot be.
+        ("lchown {}: input/output error", no_link, wrong),
+        ("lchown {}: no such file or directory", no_link, wrong),
+        ("symlink a.txt {}: permission denied", no_link, wrong),
+        ("link a.txt {}: operation not permitted", no_link, wrong),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        std::fs::write(dir.path().join("bare"), said).unwrap();
+        let name = format!("back-{at}");
+        let back = json!({"snapshot": "latest", "paths": [docs], "root": root, "name": name});
+        let told = run(&engine, RESTORE, &repo, None, back).await.with_log();
+        let ended = (
+            told["status"].as_str().unwrap(),
+            told["error_code"].as_str().unwrap_or_default(),
+        );
+        assert_eq!(ended, ends, "{said}: {told}");
+        let reason = told["error"].as_str().unwrap();
+        assert!(
+            reason.starts_with(begins) && reason.ends_with(" (and 1 more)"),
+            "{said}: {reason}"
+        );
+        let log = told["log"].as_array().unwrap().iter().filter_map(Value::as_str);
+        assert_eq!(log.filter(|line| line.starts_with(begins)).count(), 2, "{said}: {told}");
+        let made = root.join(&name).join(docs.strip_prefix("/").unwrap());
+        assert!(made.join("a.txt").exists() && made.join("b.txt").exists(), "{said}");
+    }
+    std::fs::write(dir.path().join("bare"), "symlink b.txt {}: operation not permitted").unwrap();
+    let alone = json!({"snapshot": "latest", "paths": [docs.join("a.txt")], "root": root, "name": "alone"});
+    let told = run(&engine, RESTORE, &repo, None, alone).await.with_log();
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(FAILED), &json!("restore_unwritten")),
+        "{told}"
+    );
+    assert!(
+        told["error"].as_str().unwrap().ends_with("a.txt: operation not permitted"),
+        "{told}"
+    );
+}
+
 /// The backup made before a restore in place does not take away the snapshot that is restored, the oldest
 /// that the retention keeps: the retention is left to the backup after it.
 #[tokio::test]
