@@ -32,6 +32,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - **Update now** says what becomes of the backups that run, and names them: they were said to resume, but a first backup reads all of its files again, for days when there are many.
 - **Changes**, beside a snapshot, and `quickrest diff` compare it with the one before it of the same plan, or of the same folders: in a repository that several jobs wrote into they took the one before, of whatever job.
 - While the retention of an imported plan was changed, the page counted the snapshots that the plan did not make among those that go. The retention leaves them alone.
+- A plan that is to back up the files of a Google Drive or a OneDrive says so when that storage shows QuickRest only the files that it makes there, as is best for one that holds backups: such a backup found nothing. And the guide says what the whole of a drive does not have, as what others share with you. See [Google Drive and other cloud drives](docs/guide/cloud-drives.md#back-up-what-is-in-your-drive).
 - A provider of single sign-on that writes the end of its token with decimals, as the standard allows, let nobody in: "the ID token has no end".
 - A page opened while the network was away for a moment, as on a phone that changes from one to another, could stay empty, with no words on it, until it was opened again. It asks again for what did not arrive.
 - In the terminal, that the copies of a plan keep the snapshots about to be deleted was said on a line that went away before anybody could read it.

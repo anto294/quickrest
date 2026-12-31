@@ -3502,6 +3502,26 @@ test("what a storage shares with the files follows the folders, and nothing is s
   await expect(view.locator(".rule-mark")).toHaveText(["Missing:2 of 3 copies", "Done:2 different disks", "Done:1 off this machine"]);
 });
 
+test("a storage that shows only the files that QuickRest makes says so where a plan takes its files from it", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    const cloud = (id, name, rclone_type, options) => ({ ...config.storages[0], id, name, kind: "rclone", rclone_type, options });
+    config.storages.push(cloud("driveown", "Drive", "drive", { scope: "drive.file" }), cloud("driveall", "All of Drive", "drive", { scope: "drive" }),
+      cloud("oneown00", "OneDrive", "onedrive", { access_scopes: "Files.ReadWrite.AppFolder offline_access" }), cloud("oneall00", "All of OneDrive", "onedrive", { access_scopes: "Files.ReadWrite offline_access" }), cloud("nasnasna", "NAS", "sftp", {}));
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  await view.getByRole("radio", { name: "A storage", exact: true }).click();
+  const told = view.locator(".banner", { hasText: "shows QuickRest only the files that it makes there, and none of yours." });
+  for (const [name, alone] of [["Drive", true], ["All of Drive", false], ["OneDrive", true], ["All of OneDrive", false], ["NAS", false], ["Drive", true]]) {
+    await view.getByRole("combobox", { name: "Storage", exact: true }).selectOption({ label: name });
+    await expect(told).toHaveCount(alone ? 1 : 0);
+    if (alone) await expect(told).toContainText(`${name} shows QuickRest only`);
+  }
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, "#view .banner")).toEqual([]);
+});
+
 test("a saved plan may not fit only where it goes to, and so its copies", async ({ page }) => {
   // On the small disk since ever, and copied there too: what it holds is there already.
   await threeStorages(page, () => ({ "Backup disk": ["none"], NAS: ["none"], "Disk in the drawer": ["none"] }), (config) => {

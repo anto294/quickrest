@@ -85,6 +85,10 @@ A plan can also [take its files from a storage](plans.md#a-folder-of-a-storage),
 in Drive somewhere else. For that it has to see them: turn on **Let it see the whole Drive** before you sign
 in. Keep it off for a storage that only holds backups.
 
+The whole of it is what you find in **My Drive**. What others share with you is not in it, unless you put a shortcut
+to it there; nor is a shared drive, as companies have them. Each of those takes a storage of its own, with **shared with
+me** on, or with the ID of the drive in **team drive**, among the advanced options.
+
 ## OneDrive
 
 Nothing to prepare: a Microsoft account, and a browser.
@@ -120,6 +124,10 @@ A plan can also [take its files from a storage](plans.md#a-folder-of-a-storage),
 OneDrive somewhere else. For that it has to see them: turn on **Let it see the whole OneDrive** before you sign in.
 It is chosen when the storage is made, and stays so, for the two begin from different folders. Leave it off for a
 storage that only holds backups.
+
+The whole of it is what you find in **My files**. What others share with you is in it only when you added a shortcut to
+it there. rclone cannot read the **Personal Vault**: each backup names it among what it lacks, until its name, among the
+[patterns](plans.md#filters) of the plan, leaves it out.
 
 ### An account of work or school
 

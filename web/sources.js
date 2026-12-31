@@ -156,6 +156,14 @@ function sourceStorages() {
   return STATE.config.storages.filter((s) => s.kind === "rclone");
 }
 
+// Whether a storage shows QuickRest only the files that it makes there. So it is of Google Drive and of OneDrive,
+// unless somebody lets it see the whole as the storage is made (signin.js).
+function showsItsOwnAlone(storage) {
+  const { rclone_type: type, options = {} } = storage || {};
+  if (type === "onedrive") return OF_OWN_FOLDER.test(options.access_scopes || "");
+  return type === "drive" && options.scope === DRIVE_OWN_FILES;
+}
+
 // What a plan backs up from a storage, short: "Storage: /folder".
 function sourceText(plan) {
   const storage = storageOf(plan.source);
@@ -200,7 +208,12 @@ function storageSourcePart(draft) {
       banner("info", t("source.no_storage"), button(t("action.add_storage"), () => go("storages/new"), "secondary")));
   }
   const how = el("ol", { class: "source-steps" });
+  // A backup of it would find nothing of one's own.
+  const alone = el("div", {});
   const drawHow = () => {
+    const storage = storageOf(draft.source);
+    alone.hidden = !showsItsOwnAlone(storage);
+    clear(alone).append(alone.hidden ? "" : banner("warning", t("source.own_alone", { name: storage.name })));
     clear(how).append(
       el("li", {}, el("span", { text: t("source.step_download", { from: sourceText(draft) }) }), " ", el("code", { class: "mono", text: copyPath(draft) })),
       el("li", { text: t("source.step_backup") }),
@@ -230,6 +243,7 @@ function storageSourcePart(draft) {
     el("div", { class: "grid-fields" },
       named("source", field(t("source.storage_field"), storageSelect)),
       named("source_path", field(t("source.path"), pathInput, t("source.path_help")))),
+    alone,
     el("div", { class: "actions start" }, browse),
     el("section", { class: "source-how" },
       el("h4", { text: t("source.how_title") }),

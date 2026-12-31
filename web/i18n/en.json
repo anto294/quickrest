@@ -2186,6 +2186,7 @@
   "source.keep_help": "Off frees the space after each backup, but every backup downloads everything again.",
   "source.local": "This machine",
   "source.no_storage": "Add the cloud or server storage to back up from first.",
+  "source.own_alone": "{name} shows QuickRest only the files that it makes there, and none of yours. To back up yours, add another storage for the same account, and let it see the whole of it before you sign in.",
   "source.path": "Folder in the storage",
   "source.path_help": "Leave it empty for the whole storage.",
   "source.plan_id": "<this plan>",
