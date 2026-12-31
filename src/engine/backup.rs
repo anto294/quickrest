@@ -1122,11 +1122,23 @@ impl Engine {
     /// cancel is an error; a failure is a warning.
     pub(super) async fn save_config(&self, op: &Operation, repo: &Repo, target: &Target) -> OpResult<()> {
         // As it is now, not when the backup started: a key change may have given it another key.
-        let on_global = || self.store.config().repo(&repo.id).is_some_and(|r| !r.own_key);
-        if !on_global() {
-            return Ok(());
-        }
-        let bundle = recovery::bundle(&self.store.config(), &self.store.vault(), &self.host);
+        let on_global = || {
+            let config = self.store.config();
+            config.repo(&repo.id).is_some_and(|r| !r.own_key).then_some(config)
+        };
+        self.save_config_of(op, repo, target, on_global).await
+    }
+
+    /// Save a configuration in a repository, the one that now gives, as long as it gives one (save_config).
+    pub(super) async fn save_config_of(
+        &self,
+        op: &Operation,
+        repo: &Repo,
+        target: &Target,
+        now: impl Fn() -> Option<Arc<config::Config>> + Send + Sync,
+    ) -> OpResult<()> {
+        let Some(config) = now() else { return Ok(()) };
+        let bundle = recovery::bundle(&config, &self.store.vault(), &self.host);
         let fingerprint = bundle["fingerprint"].as_str().unwrap_or_default().to_string();
         let mark = config_mark(&repo.id);
         let history = Arc::clone(&self.history);
@@ -1143,7 +1155,7 @@ impl Engine {
         let result = async {
             {
                 let _shared = self.shared(&[&repo.id], &op.cancel).await?;
-                if !on_global() {
+                if now().is_none() {
                     return Ok(false);
                 }
                 // Sealed with the key that opens the repository: whoever has the one has the other.

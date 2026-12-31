@@ -855,12 +855,14 @@ impl Engine {
     pub(super) async fn key(&self, op: &Operation) -> OpResult<()> {
         let params = std::mem::take(&mut *lock(&op.params));
         let own = params.get("own").and_then(Value::as_bool).unwrap_or(true);
+        // Its own only until all of them have it.
+        let to_be_global = params.get("global").and_then(Value::as_bool).unwrap_or(false);
         let new = params.get("new").and_then(Value::as_str).unwrap_or_default().to_string();
         let (repo, _) = self.repo_opened(op, &new).await?;
         if new.is_empty() {
             return Err(OpError::failed("internal_error", "no new key"));
         }
-        let _alone = tokio::time::timeout(KEY_WAIT, self.exclusive(op, &repo.id))
+        let alone = tokio::time::timeout(KEY_WAIT, self.exclusive(op, &repo.id))
             .await
             .map_err(|_| OpError::failed("repo_not_free", ""))??;
         let (repo, old) = self.repo_opened(op, &new).await?;
@@ -914,11 +916,8 @@ impl Engine {
             return Err(err);
         }
         self.log(op, "The new key opens the repository, and is saved", SOURCE_RESTIC);
-        if same {
-            return Ok(());
-        }
         // From here on the change is made: nothing below may say that it failed.
-        if let Err(err) = self.retire_key(op, &repo, &old, &now).await {
+        if !same && let Err(err) = self.retire_key(op, &repo, &old, &now).await {
             self.log(
                 op,
                 &format!("The old key still opens the repository, it was not removed: {}", err.text()),
@@ -926,6 +925,16 @@ impl Engine {
             );
             op.warn("key_old_kept", err.text());
         }
+        drop(alone);
+        // The configuration that is there is sealed with the key of before. Without a new one, a machine that is lost
+        // until the next backup would not come back with the kit of now.
+        let _ = if to_be_global {
+            let has_it = || self.store.vault().repo_password(&repo.id) == new;
+            let once_all_have_it = || has_it().then(|| Arc::new(self.store.once_global(&new)));
+            self.save_config_of(op, &repo, &now, once_all_have_it).await
+        } else {
+            self.save_config(op, &repo, &now).await
+        };
         Ok(())
     }
 
@@ -944,7 +953,7 @@ impl Engine {
     }
 
     /// Save the key of a repository (own: its own, None: the global one), which holds it by
-    /// now. The configuration saved there is sealed with the key: the next backup saves it again.
+    /// now. The configuration saved there is sealed with the key: it is not as good as saved any more.
     async fn save_key(&self, repo: &str, own: Option<&String>) -> OpResult<()> {
         let history = Arc::clone(&self.history);
         let mark = config_mark(repo);

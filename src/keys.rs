@@ -82,9 +82,16 @@ fn begin(engine: &Engine) -> Result<tokio::sync::OwnedMutexGuard<()>, KeyChangeE
 // ---------------------------
 /// Run the key change of one repository and wait for it: whether the new key is in force there
 /// (and in the vault, as its own with own, else as the global one), and the code of what went wrong.
-async fn rotate(engine: &Arc<Engine>, repo_id: &str, new: &str, own: bool) -> (bool, String) {
+/// global: its own only until every repository on the global key has it.
+async fn rotate(engine: &Arc<Engine>, repo_id: &str, new: &str, (own, global): (bool, bool)) -> (bool, String) {
     match engine
-        .submit(KEY, repo_id, None, "manual", json!({"new": new, "own": own}))
+        .submit(
+            KEY,
+            repo_id,
+            None,
+            "manual",
+            json!({"new": new, "own": own, "global": global}),
+        )
         .await
     {
         Ok(op) => {
@@ -130,7 +137,7 @@ pub async fn change_global(engine: &Arc<Engine>, given: Option<&str>) -> Result<
         for repo_id in repos {
             // At every moment the vault holds the key of every repository, even if quickrest
             // stops halfway: the new one as its own once changed, else still the global one.
-            let (ok, code) = rotate(engine, &repo_id, &new, true).await;
+            let (ok, code) = rotate(engine, &repo_id, &new, (true, true)).await;
             if ok {
                 moved.push(repo_id.clone());
             }
@@ -197,7 +204,7 @@ pub async fn change_repo(
         return Err(KeyChangeError::Code("global_key_unset"));
     }
     // The key it has already is tried too: one that opens it no longer is put back in it.
-    let (ok, code) = rotate(engine, repo_id, &new, own.is_some()).await;
+    let (ok, code) = rotate(engine, repo_id, &new, (own.is_some(), false)).await;
     let generated = own.is_some() && given.is_none_or(str::is_empty);
     let mut report = json!({"repos": [{"repo": repo_id, "ok": ok, "code": code}], "generated": generated});
     // A key that was not set opens nothing: it is not shown as if it did.
@@ -379,8 +386,9 @@ mod tests {
         assert_eq!(store.vault().global_password(), "second-global-1");
     }
 
-    /// The configuration saved in a repository is sealed with the key that opens it: after a
-    /// change of the global key the next backup saves it again, though it did not change.
+    /// The configuration saved in a repository is sealed with the key that opens it: a change of the
+    /// global key saves it again at once, though it did not change, as it is once all have the key;
+    /// so does a repository that goes to the global key. The next backup finds it as it should be.
     #[tokio::test]
     async fn the_saved_configuration_follows_the_key() {
         use crate::config::CONFIG_TAG;
@@ -394,29 +402,41 @@ mod tests {
             let cancel = CancellationToken::new();
             let found = engine.restic.json(&target, &["snapshots", &tag], &cancel).await.unwrap();
             let found = found.as_array().unwrap();
-            let id = found.last().unwrap()["id"].as_str().unwrap();
+            let Some(last) = found.last() else { return (0, None) };
+            let id = last["id"].as_str().unwrap();
             let args = ["dump".to_string(), id.into(), format!("/{}", recovery::BUNDLE_FILE)];
             let dumped = engine
                 .restic
                 .run(&target, &args, None, None, None, true, &cancel)
                 .await
                 .unwrap();
-            (found.len(), recovery::unseal(&dumped.stdout, key).is_ok())
+            (
+                found.len(),
+                recovery::unseal(&dumped.stdout, key)
+                    .ok()
+                    .map(|bundle| bundle["config"].clone()),
+            )
         };
         let backup = async || {
             let op = engine.submit(BACKUP, &a, Some(&a), "manual", json!({})).await.unwrap();
             op.finished().await;
             assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
         };
+        let now = || Some(engine.store.config().to_json());
         backup().await;
         backup().await;
-        assert_eq!(saved("global-key-123").await, (1, true), "saved once");
+        assert_eq!(saved("global-key-123").await, (1, now()), "saved once");
         change_global(&engine, Some("second-global-1")).await.unwrap();
-        assert_eq!(saved("second-global-1").await, (1, false), "sealed with the old key");
+        assert_eq!(saved("global-key-123").await, (2, None), "no more with the key of before");
+        assert_eq!(saved("second-global-1").await, (2, now()), "and as it is with the new one");
         backup().await;
-        assert_eq!(saved("second-global-1").await, (2, true));
+        assert_eq!(saved("second-global-1").await.0, 2, "which the next backup finds there");
+        // With a key of its own it is not saved there, and it is again once the global one opens it.
+        change_repo(&engine, &a, false, Some("a-key-of-its-own")).await.unwrap();
         backup().await;
-        assert_eq!(saved("second-global-1").await.0, 2, "and saved once more only");
+        assert_eq!(saved("a-key-of-its-own").await, (2, None));
+        change_repo(&engine, &a, true, None).await.unwrap();
+        assert_eq!(saved("second-global-1").await, (3, now()));
     }
 
     #[tokio::test]

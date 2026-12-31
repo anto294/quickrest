@@ -79,9 +79,9 @@ with its secret options. With it, the backups can be read without this install.
 
 ## The configuration in the repositories
 
-After each backup, when the configuration or the key changed, QuickRest saves it as a snapshot
-(tag `qr-config`) in every repository opened with the global key, sealed with a key derived
-from the global key. It holds the plans, the storages and their secrets, the notification and
+After each backup, when the configuration changed, and at once when the global key does, QuickRest
+saves it as a snapshot (tag `qr-config`) in every repository opened with the global key, sealed with
+a key derived from the global key. It holds the plans, the storages and their secrets, the notification and
 health check addresses; **never a key** (those come from the recovery kit). This is what
 [brings a configuration back](#bring-a-configuration-back) on a new install.
 

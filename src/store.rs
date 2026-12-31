@@ -862,6 +862,20 @@ impl Store {
         Ok(kept)
     }
 
+    /// The configuration as it is once each repository that has the key new for its own uses it as the global one: a change
+    /// of the global key gives it to one after the other first (finish_global_key).
+    pub fn once_global(&self, new: &str) -> Config {
+        let (config, vault) = self.config_and_vault();
+        let mut config = (*config).clone();
+        let has_it = |repo: &&Repo| repo.own_key && vault.repo_password(&repo.id) == new;
+        let moved: Vec<String> = config.repos.iter().filter(has_it).map(|repo| repo.id.clone()).collect();
+        for id in moved {
+            set_key_source(&mut config, &id, false);
+        }
+        config.derive();
+        config
+    }
+
     /// After restic added a recovery key to a repository: save it.
     pub async fn set_recovery_key(&self, id: &str, key: &str) -> Result<(), StoreError> {
         let _guard = self.save_lock.lock().await;

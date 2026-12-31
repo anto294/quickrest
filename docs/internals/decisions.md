@@ -301,6 +301,8 @@ Changing a global key that is set changes the key of every repository on it: a m
 
 Now the operation itself does the three steps while it holds the repository alone: `restic key add` puts the new key beside the old one, the vault is saved, and `restic key remove` takes the old one away. Whatever fails or stops, and wherever, the key in the vault opens the repository; the worst that stays behind is one key too many, and an old key that could not be removed is told (`key_old_kept`), since whoever knows it still reads the backups. The global key is changed repository by repository in the same way, each on the new key as its own until all are done.
 
+The configuration that is [saved in a repository](#the-configuration-travels-inside-the-repositories-sealed-without-keys) is sealed with the key that opens it. Up to version 0.3.16 it was the next backup that sealed it again: a machine lost before that had a recovery kit with the new key, and a configuration that only the old one opened, so the backups could be read and the plans did not come back. Saving it again is the last step of the operation now, as the configuration is once every repository has the new key. When one of them could not be changed, the next backup saves that.
+
 Two things came with it. An operation reads the key of its repository again once it holds it, not when it is queued: a backup that waited for a key change used to go on with the key that was gone. And a change waits 20 seconds for a repository in use, then fails and says so, rather than keep the person, and the other repositories of a global change, behind a long backup.
 
 ## A change goes on without the browser that asked for it
@@ -367,7 +369,7 @@ A disk that is full, read-only or away damages nothing: there QuickRest waits, a
 
 ## The configuration travels inside the repositories, sealed, without keys
 
-A lost node must not mean rebuilding every plan by hand. After each backup, when the configuration changed, QuickRest saves it as a snapshot (tag `qr-config`) in each repository opened with the global key: no other service, no other credentials, and it lives as long as the backups do. Bringing it back needs only the recovery kit, or a storage set up on the new install, the path of one repository and the global key.
+A lost node must not mean rebuilding every plan by hand. After each backup, when the configuration changed, and when the key does, QuickRest saves it as a snapshot (tag `qr-config`) in each repository opened with the global key: no other service, no other credentials, and it lives as long as the backups do. Bringing it back needs only the recovery kit, or a storage set up on the new install, the path of one repository and the global key.
 
 It never holds a key. The global key opens the repository it is in; the own keys and the recovery keys stay out, or whoever has the global key would get into the repositories that were given their own key to keep them apart. They come from the recovery kit. Only repositories opened with the global key receive it, for the same reason.
 
