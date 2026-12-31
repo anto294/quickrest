@@ -29,7 +29,9 @@
 //! A plan that backs up a folder of a storage has it brought into a local copy first
 //! (sync_into): "rclone sync" one way only, from the remote into that copy, never back. rclone
 //! deletes in the copy what the remote no longer has, after every transfer went well (its
-//! default), so a failed run leaves the copy as complete as it was.
+//! default), so a failed run leaves the copy as complete as it was. What cannot be read there
+//! stops nothing of the rest, and is told (Unread): then it goes through the folder once more
+//! without that, for what was deleted there to go from the copy too (clear_away).
 //!
 //! While restic backs up, copies or restores through rclone, only rclone knows how fast that really goes: it is asked to
 //! say it every other second (SAYS_HOW_FAST), and carried reads it.
@@ -114,6 +116,8 @@ const SAME_TIME: i64 = 3;
 const LOOKED_AT_ONCE: usize = 4096;
 /// How many of the files that a download did not bring are kept by name; the others are counted.
 const UNREAD_KEPT: usize = 1000;
+/// The characters that mean something in a pattern of rclone's.
+const OF_PATTERNS: [char; 7] = ['*', '?', '[', ']', '{', '}', '\\'];
 /// How rclone's message of a file that it could not bring begins, and that of a folder that it could not list.
 const NOT_BROUGHT: [&str; 2] = ["Failed to copy: ", "error reading source directory: "];
 /// What it says before the reason of the storage: it is what a file that cannot be read has in any case.
@@ -213,9 +217,12 @@ fn apart(one: Timestamp, other: Timestamp) -> i64 {
     (one.as_second() - other.as_second()).abs()
 }
 
-/// The statistics of a download with those of the one before it, of which it is the rest.
+/// The statistics of a download with those of the one before it, of which it is the rest; null before the first.
 fn with_those_before(stats: &Value, before: &Value) -> Value {
     let mut both = stats.clone();
+    if before.is_null() {
+        return both;
+    }
     for key in [
         "bytes",
         "totalBytes",
@@ -232,6 +239,27 @@ fn with_those_before(stats: &Value, before: &Value) -> Value {
 }
 
 // ---------------------------
+//   as_pattern
+// ---------------------------
+/// The pattern of rclone's, a line of its --exclude-from, that a path of a storage is and no other. What would end the line,
+/// or be cut from its end, is any one character in it.
+fn as_pattern(path: &str) -> String {
+    let mut pattern = String::from("/");
+    for (at, one) in path.char_indices() {
+        let is_last = at + one.len_utf8() == path.len();
+        if one.is_control() || is_last && one.is_whitespace() {
+            pattern.push('?');
+            continue;
+        }
+        if OF_PATTERNS.contains(&one) {
+            pattern.push('\\');
+        }
+        pattern.push(one);
+    }
+    pattern
+}
+
+// ---------------------------
 //   Unread
 // ---------------------------
 /// What a download did not bring while all the rest is here: files and folders of the storage that cannot be read.
@@ -241,8 +269,9 @@ pub struct Unread {
     pub items: Vec<FileError>,
     /// How many they are.
     pub count: u64,
-    /// How many more there are that the backup leaves out: they are not missed.
-    pub left_out: u64,
+    /// The first of all those that rclone ended with an error for, by their paths: also of what the backup leaves out, which
+    /// is not missed. With one it deleted nothing here.
+    closed: Vec<String>,
 }
 
 // ---------------------------
@@ -282,16 +311,16 @@ impl Attempt {
         let why = NOT_OPENED
             .iter()
             .fold(why, |why, start| why.strip_prefix(start).unwrap_or(why));
+        let closed = &mut self.unread.closed;
+        if closed.len() <= UNREAD_KEPT && !closed.iter().any(|one| one == object) {
+            closed.push(object.to_string());
+        }
         self.lacks(object, why, left_out);
     }
 
     /// One that did not come, and why: once, though more is said of it.
     fn lacks(&mut self, object: &str, why: &str, left_out: &dyn Fn(&str) -> bool) {
-        if left_out(object) {
-            self.unread.left_out += 1;
-            return;
-        }
-        if self.unread.items.iter().any(|one| one.item == object) {
+        if left_out(object) || self.unread.items.iter().any(|one| one.item == object) {
             return;
         }
         self.unread.count += 1;
@@ -341,7 +370,10 @@ impl Heard {
     /// failed.
     fn unread(self, code: Option<i32>) -> Option<Unread> {
         match code? {
-            0 => Some(self.now.unread),
+            0 => Some(Unread {
+                closed: Vec::new(),
+                ..self.now.unread
+            }),
             code => (SOME_LEFT.contains(&code) && self.came && self.last.any && !self.last.other).then_some(self.last.unread),
         }
     }
@@ -1035,8 +1067,8 @@ impl Rclone {
     ///
     /// Files and folders of the storage that cannot be read, a link that leads nowhere or a document that is too large to be
     /// exported, stop none of the others: they are what it gives (Unread), with the second of two of one name, less those
-    /// left_out of the backup. What was here of them stays as it is, and nothing is deleted here then, unless what is here is
-    /// of another folder (other). It is an error when nothing came at all, or when something else went wrong too.
+    /// left_out of the backup. What was here of them stays as it is (clear_away), unless all that is here is of another folder
+    /// (other). It is an error when nothing came at all, or when something else went wrong too.
     ///
     /// Of some services rclone compares no time (providers::compares_times): a file that changed and is as large as before
     /// it leaves as it was here, and the backups would have the old one for good. Those are looked for, and downloaded again.
@@ -1065,20 +1097,20 @@ impl Rclone {
             left_out,
             cancel,
         };
-        let mut before = Value::Null;
-        let mut first = |stats: &Value| {
-            before = stats.clone();
-            on_stats(stats);
-        };
+        let mut done = Value::Null;
         let mut args = vec!["sync".to_string(), "--create-empty-src-dirs".into()];
         if other {
             args.push("--ignore-errors".into());
         }
-        let mut unread = self.bring(&bringing, &args, &mut first, on_message).await?;
+        let mut unread = self.bring(&bringing, &args, (&mut done, on_stats), on_message).await?;
+        if !other && !unread.closed.is_empty() {
+            self.clear_away(&bringing, &unread.closed, (&mut done, on_stats), on_message)
+                .await?;
+        }
         if providers::compares_times(&remote.kind, &remote.options) {
             return Ok(unread);
         }
-        let changed = self.changed_alike(&bringing, unread.count + unread.left_out > 0).await?;
+        let changed = self.changed_alike(&bringing, !unread.closed.is_empty()).await?;
         if changed.is_empty() {
             return Ok(unread);
         }
@@ -1086,20 +1118,13 @@ impl Rclone {
             "Downloaded again, for they are as large as before and of another time: {}",
             changed.len()
         ));
-        let failed = |err: std::io::Error| RcloneError::new(err.to_string(), "download_failed");
-        let folder = self.conf.parent().unwrap_or_else(|| Path::new("/"));
-        let mut list = tempfile::Builder::new()
-            .prefix("changed-")
-            .tempfile_in(folder)
-            .map_err(failed)?;
-        std::io::Write::write_all(&mut list, changed.join("\n").as_bytes()).map_err(failed)?;
+        let list = self.list_of(&changed)?;
         let args = [
             "copy".to_string(),
             "--ignore-times".into(),
             format!("--files-from-raw={}", list.path().display()),
         ];
-        let mut both = |stats: &Value| on_stats(&with_those_before(stats, &before));
-        let again = self.bring(&bringing, &args, &mut both, on_message).await?;
+        let again = self.bring(&bringing, &args, (&mut done, on_stats), on_message).await?;
         for one in again.items {
             if unread.items.iter().all(|known| known.item != one.item) {
                 unread.count += 1;
@@ -1109,14 +1134,64 @@ impl Rclone {
         Ok(unread)
     }
 
-    /// Run the command of rclone that args begin, from a folder of a remote into one here.
+    /// A file for rclone with some names, one to a line, which is there for as long as it is held.
+    fn list_of(&self, names: &[String]) -> Result<tempfile::NamedTempFile, RcloneError> {
+        let failed = |err: std::io::Error| RcloneError::new(err.to_string(), "download_failed");
+        let folder = self.conf.parent().unwrap_or_else(|| Path::new("/"));
+        let list = tempfile::Builder::new().prefix("names-").tempfile_in(folder);
+        let mut list = list.map_err(failed)?;
+        std::io::Write::write_all(&mut list, names.join("\n").as_bytes()).map_err(failed)?;
+        Ok(list)
+    }
+
+    /// Delete here what is no more in the storage beside some files and folders that could not be read there (closed).
+    ///
+    /// After an error rclone deletes nothing. Beside a file that can never be read, all that is deleted in the storage from then
+    /// on would stay here, and be in every backup, until the disk is full. So it goes through the folder once more without
+    /// those: what is here of them stays as it was. With too many of them something larger is wrong there, and all is left as
+    /// it is; so it is when this goes wrong, for all that could be brought is here.
+    async fn clear_away(
+        &self,
+        bringing: &Bringing<'_>,
+        closed: &[String],
+        counted: (&mut Value, OnStats<'_>),
+        on_message: OnMessage<'_>,
+    ) -> Result<(), RcloneError> {
+        if closed.len() > UNREAD_KEPT {
+            return Ok(());
+        }
+        let both = |path: &String| {
+            let itself = as_pattern(path);
+            [format!("{itself}/**"), itself]
+        };
+        let list = self.list_of(&closed.iter().flat_map(both).collect::<Vec<_>>())?;
+        let args = [
+            "sync".to_string(),
+            "--create-empty-src-dirs".into(),
+            "--retries=1".into(),
+            format!("--exclude-from={}", list.path().display()),
+        ];
+        on_message("Once more without what cannot be read, to delete here what is no more there");
+        match self.bring(bringing, &args, counted, on_message).await {
+            Err(err) if err.code == "cancelled" => Err(err),
+            Err(err) => {
+                on_message(&format!("What is no more there stays here until the next time: {}", err.text));
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+        }
+    }
+
+    /// Run the command of rclone that args begin, from a folder of a remote into one here. done is what those before it did,
+    /// and what all of them did when it ends: its statistics are told so.
     async fn bring(
         &self,
         bringing: &Bringing<'_>,
         args: &[String],
-        on_stats: OnStats<'_>,
+        (done, on_stats): (&mut Value, OnStats<'_>),
         on_message: OnMessage<'_>,
     ) -> Result<Unread, RcloneError> {
+        let before = done.clone();
         let mut args = args.to_vec();
         args.extend([
             "--use-json-log".to_string(),
@@ -1163,7 +1238,8 @@ impl Rclone {
             let message = bringing.redact.apply(message);
             heard.line(&entry, &message, &here, bringing.left_out);
             if let Some(stats) = entry.get("stats").filter(|s| s.is_object()) {
-                on_stats(stats);
+                *done = with_those_before(stats, &before);
+                on_stats(done);
                 continue;
             }
             let object = entry.get("object").and_then(Value::as_str).unwrap_or_default();
@@ -2028,8 +2104,193 @@ pub mod tests {
             std::fs::read_dir(dir.path())
                 .unwrap()
                 .flatten()
-                .all(|e| !e.file_name().to_string_lossy().starts_with("changed-"))
+                .all(|e| !e.file_name().to_string_lossy().starts_with("names-"))
         );
+    }
+
+    /// What is no more in the storage goes from the copy also beside what cannot be read there, be it left out of the backup or
+    /// not. What the copy has of that stays as it was.
+    #[tokio::test]
+    async fn what_is_gone_goes_beside_what_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, copy) = (dir.path().join("remote"), dir.path().join("copy"));
+        let rclone = fake_rclone_reading(dir.path(), &root);
+        let cloud = remote("cccc0000", "cccc0000", "b2");
+        rclone
+            .write(std::slice::from_ref(&cloud), &BTreeMap::new(), &BTreeSet::new())
+            .await
+            .unwrap();
+        let write = |file: PathBuf, text: &str| {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        let closed = ["closed [1]*{a,b}?.txt", "closed-folder/inside"];
+        for name in ["stays", closed[0], closed[1]] {
+            write(root.join("Docs").join(name), "new");
+        }
+        for (nobody_misses, missing) in [(false, 2), (true, 0)] {
+            for name in ["gone", "gone-folder/inside", closed[0], closed[1]] {
+                write(copy.join(name), "as it was");
+            }
+            let (mut stats, mut messages) = (Value::Null, Vec::new());
+            let (redact, cancel) = (Redactor::new([""; 0]), CancellationToken::new());
+            let brought = rclone
+                .sync_into(
+                    &cloud,
+                    "Docs",
+                    &copy,
+                    "",
+                    &redact,
+                    &|path| nobody_misses && path.starts_with("closed"),
+                    false,
+                    &mut |s| stats = s.clone(),
+                    &mut |m| messages.push(m.to_string()),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            assert_eq!(brought.count, missing, "{messages:?}");
+            let held = |name: &str| std::fs::read_to_string(copy.join(name)).unwrap_or_default();
+            assert_eq!(["stays", closed[0], closed[1]].map(held), ["new", "as it was", "as it was"]);
+            assert!(
+                !copy.join("gone").exists() && !copy.join("gone-folder").exists(),
+                "{messages:?}"
+            );
+            // It is told as one download.
+            assert_eq!(stats["transfers"], json!(u64::from(!nobody_misses)), "{stats}");
+        }
+        // With one more than are known by their names it is not a matter of some files: nothing goes.
+        for n in 2..=UNREAD_KEPT {
+            write(root.join("Docs").join(format!("closed-{n}")), "");
+        }
+        write(copy.join("gone"), "as it was");
+        let (redact, cancel) = (Redactor::new([""; 0]), CancellationToken::new());
+        let brought = rclone
+            .sync_into(
+                &cloud,
+                "Docs",
+                &copy,
+                "",
+                &redact,
+                &|_| false,
+                false,
+                &mut |_| {},
+                &mut |_| {},
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!((brought.count, brought.items.len()), (1001, UNREAD_KEPT));
+        assert!(copy.join("gone").exists());
+    }
+
+    /// A path is a pattern of rclone's for itself alone.
+    #[test]
+    fn a_path_as_a_pattern() {
+        for (path, pattern) in [
+            ("a b/c.txt", "/a b/c.txt"),
+            ("lost+found", "/lost+found"),
+            ("[1]*{a,b}?\\d", "/\\[1\\]\\*\\{a,b\\}\\?\\\\d"),
+            ("two\nlines", "/two?lines"),
+            ("ends with one ", "/ends with one?"),
+        ] {
+            assert_eq!(as_pattern(path), pattern);
+        }
+    }
+
+    /// The rclone of the engine, when QUICKREST_TEST_ENGINE names one, brings all that it can from a folder in which some
+    /// cannot be read. Those are told by their names, and stay in the copy as they were, whatever characters they have; what
+    /// is no more there goes from it.
+    #[tokio::test]
+    async fn real_engine_brings_what_it_can() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Ok(binary) = std::env::var("QUICKREST_TEST_ENGINE") else {
+            return;
+        };
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("rclone/rclone.conf");
+        let env = [
+            ("PATH", "/nonexistent".to_string()),
+            ("HOME", dir.path().to_string_lossy().into_owned()),
+            ("RCLONE_CONFIG", conf.to_string_lossy().into_owned()),
+        ];
+        let env = env.into_iter().map(|(name, value)| (name.to_string(), value)).collect();
+        let rclone = Rclone::new(&binary, env, conf, dir.path().join("known_hosts")).engine();
+        let disk = remote("cccc0000", "cccc0000", "local");
+        rclone
+            .write(std::slice::from_ref(&disk), &BTreeMap::new(), &BTreeSet::new())
+            .await
+            .unwrap();
+        let (root, copy) = (dir.path().join("disk"), dir.path().join("copy"));
+        std::fs::create_dir_all(root.join("gone-folder")).unwrap();
+        std::fs::create_dir_all(&copy).unwrap();
+        let files = ["a[1]*{b,c}?\\d.txt", "(x)+^$.|", "ends with one ", "two\nlines", "{{.*}}"];
+        let folders = ["lost+found", "[a-z]*", "in/{one,two}"];
+        for name in files.iter().chain(&["stays", "gone", "gone-folder/x"]) {
+            std::fs::write(root.join(name), "one").unwrap();
+        }
+        for name in folders {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("inside"), "one").unwrap();
+        }
+        let from = root.to_string_lossy().into_owned();
+        let bring = async || {
+            let mut said = Vec::new();
+            let (redact, cancel) = (Redactor::new([""; 0]), CancellationToken::new());
+            let brought = rclone
+                .sync_into(
+                    &disk,
+                    &from,
+                    &copy,
+                    "",
+                    &redact,
+                    &|path| path == "lost+found",
+                    false,
+                    &mut |_| {},
+                    &mut |m| said.push(m.to_string()),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            let mut named: Vec<String> = brought.items.into_iter().map(|one| one.item).collect();
+            named.sort();
+            (named, said)
+        };
+        let held = |name: &str| std::fs::read_to_string(copy.join(name)).unwrap_or_default();
+        assert_eq!(bring().await.0, [""; 0]);
+        assert_eq!(
+            (held(files[0]), held("lost+found/inside")),
+            ("one".to_string(), "one".to_string())
+        );
+        for name in files.iter().chain(&["stays"]) {
+            std::fs::write(root.join(name), "two, and longer").unwrap();
+        }
+        std::fs::remove_file(root.join("gone")).unwrap();
+        std::fs::remove_dir_all(root.join("gone-folder")).unwrap();
+        let mode = |mode: u32| {
+            for name in files.iter().chain(&folders) {
+                std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        mode(0);
+        let (named, said) = bring().await;
+        mode(0o755);
+        // rclone has a sign of its own for the end of a line.
+        let of_rclone = |name: &&str| name.replace('\n', "\u{240a}");
+        let mut told: Vec<String> = files.iter().chain(&folders[1..]).map(of_rclone).collect();
+        told.sort_unstable();
+        assert_eq!(named, told, "{said:?}");
+        assert_eq!(held("stays"), "two, and longer");
+        assert!(!copy.join("gone").exists() && !copy.join("gone-folder").exists(), "{said:?}");
+        for name in files {
+            assert_eq!(held(name), "one", "{name:?} {said:?}");
+        }
+        for name in folders {
+            assert_eq!(held(&format!("{name}/inside")), "one", "{name:?} {said:?}");
+        }
     }
 
     /// Which files of a listing are looked at one more time: those that are here as large and of another time, by a name that is

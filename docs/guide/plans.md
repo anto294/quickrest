@@ -232,9 +232,8 @@ the folder: the page shows the room left there.
 What cannot be downloaded stops none of the rest: a file or a folder that the login may not read, a link that leads
 nowhere, a document of Google that is too large to be exported, the second of two with one name in the same folder,
 as Google Drive allows. The backup ends with a warning, and names them. What the copy had of them stays in it, and
-in the backups; so does what was deleted in the storage, until everything can be read again. To be told no more of
-one, leave it out with a [pattern](#filters), as `lost+found`. The filters are for the backup: what they leave out
-is downloaded all the same.
+in the backups. To be told no more of one, leave it out with a [pattern](#filters), as `lost+found`. The filters are
+for the backup: what they leave out is downloaded all the same.
 
 **On a server reached by SFTP the links are followed**: what each leads to is downloaded in its place, the whole
 server for one that leads to `/`, and a folder forty times over for one that leads back to it. A pipe is waited for,

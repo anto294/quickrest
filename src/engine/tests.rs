@@ -3138,7 +3138,10 @@ async fn what_a_storage_does_not_give_stops_nothing_else() {
         )
     };
     assert_eq!(ended(&backup().await), (json!(SUCCESS), Value::Null, json!(12)));
-    // One that was here is in the backup as it was; one that never was is not, nor is a whole folder.
+    // One that was here is in the backup as it was; one that never was is not, nor is a whole folder. What is no more there
+    // goes all the same.
+    let staged = dir.path().join("staging").join(&plan.id);
+    std::fs::write(staged.join("closed.jpg"), "as it was").unwrap();
     std::fs::rename(photos.join("0.jpg"), photos.join("closed.jpg")).unwrap();
     std::fs::create_dir(photos.join("closed-folder")).unwrap();
     std::fs::write(photos.join("new.jpg"), "new").unwrap();
@@ -3148,6 +3151,7 @@ async fn what_a_storage_does_not_give_stops_nothing_else() {
         (json!(WARNING), json!("backup_incomplete"), json!(13)),
         "{told}"
     );
+    assert!(!staged.join("0.jpg").exists() && staged.join("closed.jpg").exists(), "{told}");
     let why = told["error"].as_str().unwrap();
     assert!(
         why.starts_with("Cannot download closed") && why.ends_with("permission denied (and 1 more)"),
@@ -3179,7 +3183,7 @@ async fn what_a_storage_does_not_give_stops_nothing_else() {
     assert_eq!(kept().await, 2);
     document["excludes"] = json!([]);
     engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
-    std::fs::remove_dir_all(dir.path().join("staging").join(&plan.id)).unwrap();
+    std::fs::remove_dir_all(&staged).unwrap();
     for n in 1..10 {
         std::fs::rename(photos.join(format!("{n}.jpg")), photos.join(format!("closed-{n}.jpg"))).unwrap();
     }
@@ -3202,7 +3206,7 @@ async fn what_a_storage_does_not_give_stops_nothing_else() {
         json!("Cannot download closed.txt: Open failed: permission denied"),
         "{told}"
     );
-    let copy = std::fs::read_dir(dir.path().join("staging").join(&plan.id)).unwrap();
+    let copy = std::fs::read_dir(&staged).unwrap();
     assert_eq!(copy.map(|one| one.unwrap().file_name()).collect::<Vec<_>>(), ["mine.txt"]);
     // How many files the first had is no matter of it, and the retention goes on.
     assert!(told["summary"].get("lacks").is_none() && kept().await == 2, "{told}");
