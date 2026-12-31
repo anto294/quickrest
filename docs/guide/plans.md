@@ -237,7 +237,7 @@ space as the folder: the page shows the room left there.
 | Leave out, by pattern | none | one restic pattern per line: `*.tmp` every .tmp file, `**/node_modules` every node_modules folder, a full path that one thing (up to 500) |
 | Leave out, by pattern, whatever the case | none | the same, `*.jpg` also matching `PHOTO.JPG` (advanced) |
 | Leave out cache folders | on | folders with a `CACHEDIR.TAG` file inside, which programs rebuild by themselves |
-| Stay on the same disk | off | another disk or share mounted inside these folders is not backed up (advanced) |
+| Stay on the same disk | off | another disk or share mounted inside these folders is not backed up. Nor is a subvolume of btrfs, as `/home` is on Fedora, or a dataset of ZFS: the count of the files names what is left out so (advanced) |
 | Leave out files larger than | none | for example `500M` or `2G` (advanced) |
 
 The chips:
@@ -343,7 +343,9 @@ have them. The count, and the log of each backup, name them.
 Look at the count before you save it:
 
 - other disks and shares that are mounted there are in it too, that of the backups included (but for the plan's
-  own repository). **Stay on the same disk**, among the filters, leaves them out;
+  own repository). **Stay on the same disk**, among the filters, leaves them out, and each subvolume of btrfs with
+  them: on Fedora that is `/home`, on others more. The count names all that it leaves out: add to **What to back up**
+  what you want of it;
 - the images and the containers of Docker, in `/var/lib/docker/overlay2`, are large, and are made again from
   their compose files: leave them out by that path (`/source/var/lib/docker/overlay2` in a container), and keep
   the [volumes](#containers), where the data is;

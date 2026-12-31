@@ -1663,6 +1663,33 @@ async fn repositories_plans_and_operations() {
     core.stop.cancel();
 }
 
+/// What a plan that stays on the disk of its folders leaves out is told in the count of a draft, less what it leaves out
+/// anyway; one that does not backs it up.
+#[tokio::test]
+async fn what_is_on_another_disk_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let top = std::fs::canonicalize(dir.path()).unwrap();
+    // Every machine has other filesystems in it.
+    let dev = vec!["/dev".to_string()];
+    let roots = crate::config::Roots {
+        backup: dev.clone(),
+        ..crate::config::Roots::default()
+    };
+    let core = start_on(crate::store::tests::store_with(&top, roots), &top, None, false, None).await;
+    let count = async |more: Value| {
+        let mut document = json!({"paths": dev});
+        document.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let (status, _, body) = call(&core.socket, "POST", "/api/v1/plans/dry-run", &[], &document.to_string()).await;
+        assert_eq!(status, 200, "{}", parsed(&body));
+        parsed(&body)["other_disks"].as_array().unwrap().clone()
+    };
+    let shm = json!("/dev/shm");
+    assert!(count(json!({"one_file_system": true})).await.contains(&shm));
+    assert_eq!(count(json!({"one_file_system": false})).await, [] as [Value; 0]);
+    let without = json!({"one_file_system": true, "excludes": ["/dev/shm"]});
+    assert!(!count(without).await.contains(&shm));
+}
+
 /// The repositories of this machine among the folders of a plan are told where they matter: with the plan,
 /// in the count of a draft, and before a restore, which does not go over them.
 #[tokio::test]
@@ -1708,8 +1735,8 @@ async fn the_repositories_among_the_files_are_told() {
     let (_, _, body) = call(socket, "POST", "/api/v1/plans/dry-run", &[], &document.to_string()).await;
     let counted = parsed(&body);
     assert_eq!(
-        (&counted["files"], &counted["made_up"]),
-        (&files, &json!([made_up])),
+        (&counted["files"], &counted["made_up"], &counted["other_disks"]),
+        (&files, &json!([made_up]), &json!([])),
         "{counted}"
     );
     std::fs::remove_file(&mountinfo).unwrap();

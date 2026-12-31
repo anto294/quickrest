@@ -3795,8 +3795,11 @@ async fn a_dry_run_from_the_terminal() {
     let told = show::dry_run("Data", &far, None, &names);
     let says = "\n! Not counted, since they do not answer: /mnt/n\\u{1b}as, /mnt/b. The server of the share";
     assert!(told.contains(says), "{told}");
-    let many = json!({"files": 1, "bytes": 5, "folders": [], "made_up": ["/a", "/b", "/c", "/d", "/e", "/f", "/g"]});
+    let many = json!({"files": 1, "bytes": 5, "folders": [], "made_up": ["/a", "/b", "/c", "/d", "/e", "/f", "/g"],
+        "other_disks": ["/ho\u{1b}me", "/mnt/nas"]});
     let told = show::dry_run("Data", &many, None, &names);
+    let says = "\n! Not backed up, since the plan stays on the same disk: /ho\\u{1b}me, /mnt/nas. Each is another disk";
+    assert!(told.contains(says), "{told}");
     assert!(
         told.contains("Left out by itself: /a, /b, /c, /d, /e, and 2 more. The system"),
         "{told}"

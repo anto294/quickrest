@@ -371,7 +371,12 @@ def scan(opts, pos):
             if any(p.endswith("/*") and f"{root}/".startswith(p[:-1]) for p in excluded):
                 folders[:] = []
                 continue
-            folders[:] = [f for f in folders if not any(fnmatch(f, p) for p in excluded)]
+            folders[:] = [f for f in folders if not any(fnmatch(f, p) or os.path.join(root, f) == p for p in excluded)]
+            if "one-file-system" in opts:
+                for folder in list(folders):
+                    if os.lstat(os.path.join(root, folder)).st_dev != os.lstat(source).st_dev:
+                        folders.remove(folder)
+                        out({"other_disk": os.path.join(root, folder)})
             dirs += len(folders)
             for name in names:
                 if any(fnmatch(name, p) for p in excluded):

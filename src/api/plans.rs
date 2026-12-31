@@ -32,7 +32,8 @@ pub(super) async fn save_new_plan(State(app): State<App>, body: Bytes) -> Respon
 /// others, bytes}], missing: the folders that are not there, links: [{path, to}], those that are
 /// links and would be backed up as such, with where they lead (paths::links_alone), repositories:
 /// [{path, plan, left_out}], those of this machine that are in the folders (held.rs), made_up: the folders
-/// in them that a backup leaves out, for the system makes up what they have (ground::made_up), errors,
+/// in them that a backup leaves out, for the system makes up what they have (ground::made_up), other_disks: the
+/// folders in them of which a plan that stays on the disk of its folders has nothing, since they are on another, errors,
 /// unreadable: [{item, error}], silent: the folders, and the shares in them, that do not answer (alive.rs) and are not
 /// counted, truncated}. A folder that is in another one of the plan says so
 /// (inside) and is not counted twice in the total.
@@ -121,7 +122,10 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
     let missing: Vec<&String> = sources.paths.iter().filter(gone).collect();
     // A share inside them is not backed up at all by a plan that stays on the disk of its folders.
     let of_it = |path: &&String| sources.paths.contains(path) || !sources.one_file_system;
-    let uncounted: Vec<&String> = silent.iter().filter(of_it).collect();
+    let (uncounted, on_others): (Vec<&String>, Vec<&String>) = silent.iter().partition(of_it);
+    let mut others: Vec<&String> = scan.other_disks.iter().chain(on_others).collect();
+    // The first ones are named: /home before /boot/grub2/x86_64-efi.
+    others.sort_by_key(|path| (path.matches('/').count(), *path));
     Json(json!({
         "files": total(|c| c.files),
         "dirs": total(|c| c.dirs),
@@ -132,6 +136,7 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
         "links": links_told(&links),
         "repositories": held,
         "made_up": made_up.iter().map(|place| &place.path).collect::<Vec<_>>(),
+        "other_disks": others,
         "errors": scan.errors,
         "unreadable": scan.unreadable,
         "silent": uncounted,

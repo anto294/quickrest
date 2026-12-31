@@ -813,6 +813,8 @@ pub struct Scan {
     pub errors: u64,
     /// The first of them.
     pub unreadable: Vec<Unreadable>,
+    /// With --one-file-system, the folders of which nothing is taken, since what is there is on another disk.
+    pub other_disks: Vec<String>,
     /// Whether the time ran out before the end.
     pub truncated: bool,
 }
@@ -1735,6 +1737,8 @@ impl Restic {
                         partial = None;
                         scan.folders.push(counted);
                     }
+                } else if let Some(path) = data.get("other_disk").and_then(Value::as_str) {
+                    scan.other_disks.push(path.to_string());
                 } else if let Some(item) = data.get("item").and_then(Value::as_str) {
                     partial = None;
                     if scan.unreadable.len() < SCAN_UNREADABLE {
@@ -2976,6 +2980,32 @@ exit 3
         assert_eq!(err.code, "dry_run_unavailable");
     }
 
+    /// What is on another disk than its folder is left out by the real engine when it stays on one, and the folder
+    /// where it is is told, whether the folder that is counted is its own or not; else nothing is.
+    async fn counts_one_disk(restic: &Restic) {
+        let count = async |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+            let counted = restic.scan(&args, Duration::from_secs(30)).await.unwrap();
+            (
+                counted.other_disks,
+                counted.folders.iter().map(|folder| folder.others).sum::<u64>(),
+            )
+        };
+        // Of every machine, and never empty: it has ptmx.
+        let pts = "/dev/pts".to_string();
+        let (told, less) = count(&["--one-file-system", "--", "/dev"]).await;
+        let (none, all) = count(&["--", "/dev"]).await;
+        assert!(
+            told.contains(&pts) && !told.contains(&"/dev".to_string()) && none.is_empty(),
+            "{told:?} {none:?}"
+        );
+        assert!(less < all, "{less} of {all}");
+        let (told, _) = count(&["--one-file-system", "--", "/dev", "/dev/pts"]).await;
+        assert!(!told.contains(&pts), "{told:?}");
+        let (told, _) = count(&["--one-file-system", "--exclude=/dev/pts", "--", "/dev"]).await;
+        assert!(!told.contains(&pts), "{told:?}");
+    }
+
     /// The groups of patterns counted apart by the real engine say what leaving out some of them
     /// leaves, as leaving them out does: whichever they are, one inside another too.
     async fn counts_apart(restic: &Restic, data: &Path) {
@@ -3473,6 +3503,7 @@ exit 3
         assert_eq!((scan.folders[0].files, scan.folders[0].bytes, scan.errors), (1, 7, 0));
         assert_eq!(scan.folders[0].apart, []);
         counts_apart(&restic, &data).await;
+        counts_one_disk(&restic).await;
         not_by_number(&restic, dir.path()).await;
         std::fs::remove_file(data.join("skipped.tmp")).unwrap();
         let cancel = CancellationToken::new();

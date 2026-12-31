@@ -16,8 +16,10 @@ const COUNT_WAIT_MS = 1500;
 const COUNT_WAITS = 45;
 // How often a count that runs looks whether its page is still there.
 const COUNT_WATCH_MS = 500;
-// How many of the folders that the system makes up are named.
+// How many are named of the folders that the system makes up, and of those on other disks: a machine with
+// btrfs may have ten subvolumes.
 const MADE_UP_NAMED = 5;
+const OTHERS_NAMED = 10;
 // The fields that a count says what is wrong with.
 const COUNTED = ["paths", "excludes", "iexcludes", "exclude_larger_than"];
 
@@ -61,12 +63,20 @@ function repositoriesTold(repos, onleave = null) {
   ];
 }
 
-// What the backups leave out by themselves for no file of it is on a disk: the first folders by name, a machine
-// with many containers has some for each.
-function madeUpTold(paths) {
-  const [named, more] = [paths.slice(0, MADE_UP_NAMED), paths.length - MADE_UP_NAMED];
+// Folders in words: the first ones by name, up to most; a machine with many containers has some for each.
+function someFolders(paths, most) {
+  const [named, more] = [paths.slice(0, most), paths.length - most];
   if (more > 0) named.push(t("plan.and_more", { count: more }));
-  return paths.length ? el("p", { class: "muted small", text: t("dry_run.made_up", { paths: named.join(", ") }) }) : null;
+  return named.join(", ");
+}
+
+// What the backups leave out: what is on other disks, when the plan stays on the one of its folders, and may
+// be more than one thinks (a subvolume of btrfs is another too); and what is on none, by itself.
+function leftOutTold(others, madeUp) {
+  return [
+    others.length ? banner("info", t("dry_run.other_disks", { paths: someFolders(others, OTHERS_NAMED) })) : null,
+    madeUp.length ? el("p", { class: "muted small", text: t("dry_run.made_up", { paths: someFolders(madeUp, MADE_UP_NAMED) }) }) : null,
+  ];
 }
 
 // What is left of a folder counted once the presets chosen are left out: { files, bytes }.
@@ -150,7 +160,7 @@ function folderCount(draft, auto, onchange, onproblems, onfollow, onleave) {
       hollow.length ? banner("warning", t("dry_run.no_files", { paths: hollow.join(", ") })) : null,
       (data.links || []).map(({ path, to }) => banner("warning", t("dry_run.link", { path, to }), button(t("dry_run.follow"), () => onfollow(path, to), "secondary small"))),
       repositoriesTold(data.repositories || [], onleave),
-      madeUpTold(data.made_up || []),
+      leftOutTold(data.other_disks || [], data.made_up || []),
       data.errors ? banner("warning", t("dry_run.unreadable", { count: data.errors, n: number(data.errors) })) : null,
       data.errors ? el("ul", { class: "mono small muted" }, data.unreadable.map((item) => el("li", { text: `${item.item}: ${item.error}` }))) : null,
     ].flat().filter(Boolean);

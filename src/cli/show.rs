@@ -2166,8 +2166,8 @@ pub fn restore_name(plan: &str) -> String {
 // ---------------------------
 //   Dry run in words
 // ---------------------------
-/// How many of the folders that the system makes up are named, as in the page.
-const MADE_UP_NAMED: usize = 5;
+/// How many are named of the folders on other disks, and of those that the system makes up, as in the page.
+const LEFT_OUT_NAMED: [(&str, &str, usize); 2] = [("!", "other_disks", 10), (" ", "made_up", 5)];
 
 /// What a backup of a plan would hold. keep: the words of the command that would save the
 /// fields it was counted with, None when they are the plan's own.
@@ -2202,14 +2202,20 @@ pub fn dry_run(plan: &str, counted: &Value, keep: Option<&str>, names: &Names) -
     }
     shown.push_str(&links(counted));
     shown.push_str(&repositories(counted, names));
-    let all = list(&counted["made_up"]);
-    let mut made_up: Vec<String> = all.iter().take(MADE_UP_NAMED).map(|path| clean(&plain(path))).collect();
-    if all.len() > MADE_UP_NAMED {
-        let more = all.len() - MADE_UP_NAMED;
-        made_up.push(text("plan.and_more", &[("count", more.to_string())]));
-    }
-    if !made_up.is_empty() {
-        let _ = writeln!(shown, "  {}", text("dry_run.made_up", &[("paths", made_up.join(", "))]));
+    for (mark, key, most) in LEFT_OUT_NAMED {
+        let all = list(&counted[key]);
+        let mut first: Vec<String> = all.iter().take(most).map(|path| clean(&plain(path))).collect();
+        if all.len() > most {
+            let more = all.len() - most;
+            first.push(text("plan.and_more", &[("count", more.to_string())]));
+        }
+        if !first.is_empty() {
+            let _ = writeln!(
+                shown,
+                "{mark} {}",
+                text(&format!("dry_run.{key}"), &[("paths", first.join(", "))])
+            );
+        }
     }
     if counted["errors"].as_u64().is_some_and(|errors| errors > 0) {
         let errors = plain(&counted["errors"]);
