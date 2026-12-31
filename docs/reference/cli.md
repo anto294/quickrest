@@ -68,7 +68,7 @@ link, when something cannot be read, and when the count was cut.
 | `quickrest snapshots PLAN` | the snapshots of a plan, newest first |
 | `quickrest ls PLAN [PATH]` | a folder of a snapshot |
 | `quickrest find PLAN NAME` | a file by a part of its name, or a pattern in quotes (`'*.pdf'`), in every snapshot |
-| `quickrest diff PLAN [FROM [TO]]` | what changed between two snapshots; unless they are given, the one before the newest and the newest |
+| `quickrest diff PLAN [FROM [TO]]` | what changed between two snapshots; unless they are given, the newest of the plan and the one before it |
 | `quickrest cat PLAN PATH` | a file of a snapshot as it is, or a folder as an archive (tar, or `--zip`), to standard output |
 | `quickrest restore PLAN PATH...` | restores files or folders into a new folder; with `--preview`, says what it would write and writes nothing |
 | `quickrest pin PLAN SNAPSHOT` | keeps a snapshot whatever the retention says, here and in the copies |

@@ -4520,8 +4520,14 @@ test("the snapshots of the plan that was here before are listed, each said to be
   let own = 0;
   await answerWith(page, "/api/v1/repos/*/snapshots?*", (answer) => {
     const [one] = answer.snapshots;
-    const made = (n, plan) => ({ ...one, id: `${n}`.repeat(64), short_id: `${n}`.repeat(8), time: new Date(Date.UTC(2026, 11, 20 + n, 3)).toISOString(), plan, pinned: false });
-    answer.snapshots = [made(1, "gone0000"), made(2, "gone0000"), made(3, null), ...(own ? [made(4, one.plan)] : [])];
+    const made = (n, plan, paths = one.paths) => ({ ...one, id: `${n}`.repeat(64), short_id: `${n}`.repeat(8), time: new Date(Date.UTC(2026, 11, 20 + n, 3)).toISOString(), plan, paths, pinned: false });
+    answer.snapshots = [made(1, "gone0000"), made(2, "gone0000"), made(3, null, ["/srv/films"]), ...(own ? [made(4, one.plan)] : [])];
+  });
+  const compared = [];
+  await page.route("**/api/v1/repos/*/diff?*", (route) => {
+    const asked = new URL(route.request().url()).searchParams;
+    compared.push([asked.get("from"), asked.get("to")].map((id) => id[0]).join(" to "));
+    return route.fulfill({ json: { changes: [], statistics: {}, truncated: false } });
   });
   await logIn(page);
   await openPlan(page);
@@ -4537,6 +4543,15 @@ test("the snapshots of the plan that was here before are listed, each said to be
     expect(await overflows(page)).toEqual([]);
     expect(await faintWords(page, "#view table.list .state")).toEqual([]);
   }
+  // Each beside the one before it of its plan, or of the same folders; not the only one of others.
+  const changes = page.locator("#view table.list tbody tr").getByRole("button", { name: "Changes" });
+  await expect(changes).toHaveCount(2);
+  for (const n of [0, 1]) {
+    await changes.nth(n).click();
+    await expect.poll(() => compared.length).toBe(n + 1);
+    await page.keyboard.press("Escape");
+  }
+  expect(compared).toEqual(["2 to 4", "1 to 2"]);
 });
 
 test("before the snapshots of an imported repository are the plan's, it is said how many go, and which folders go with them", async ({ page }) => {

@@ -3163,6 +3163,36 @@ async fn a_new_plan_is_the_pages() {
     );
 }
 
+/// What the last backup changed is told beside the one before it of the same plan, or of the same folders: not beside that
+/// of another job that wrote into the same repository.
+#[test]
+fn a_snapshot_is_compared_with_one_of_its_own() {
+    let of = |plan: Option<&str>, folder: &str| json!({"plan": plan, "paths": [folder]});
+    let (own, gone, alone) = (Some("aaaa0000"), Some("gone0000"), None);
+    for (list, pair) in [
+        (vec![], None),
+        (vec![of(own, "/a")], Some((0, None))),
+        // Of the plan first, whatever its folders were; films are of another job.
+        (
+            vec![of(alone, "/films"), of(own, "/a"), of(alone, "/a"), of(own, "/b")],
+            Some((1, Some(3))),
+        ),
+        // The first of a plan made again, beside the last of the one before it.
+        (
+            vec![of(own, "/a"), of(alone, "/films"), of(gone, "/a"), of(gone, "/a")],
+            Some((0, Some(2))),
+        ),
+        (vec![of(own, "/a"), of(gone, "/b")], Some((0, None))),
+        // None of the plan yet.
+        (
+            vec![of(alone, "/films"), of(alone, "/a"), of(alone, "/films")],
+            Some((0, Some(2))),
+        ),
+    ] {
+        assert_eq!(super::compared(&list, "aaaa0000"), pair, "{list:?}");
+    }
+}
+
 /// How a made up service answers a save, by its number: the status, None for never.
 type Answers = fn(usize) -> Option<u16>;
 

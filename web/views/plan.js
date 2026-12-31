@@ -368,7 +368,12 @@ async function snapshotsPane(pane, plan) {
     }, "secondary small", "history");
     compare.disabled = true;
     const ordered = [...snaps].sort(byAge);
-    const previous = (snap) => ordered[ordered.indexOf(snap) - 1];
+    // What changed is told beside the one before it of the same plan or, for the first of a plan and for one that no
+    // plan made, of the same folders: several jobs may have written into one repository, each its own.
+    const previous = (snap) => {
+      const older = ordered.slice(0, ordered.indexOf(snap)).reverse();
+      return older.find((one) => snap.plan && one.plan === snap.plan) || older.find((one) => sameValue(one.paths, snap.paths));
+    };
     // Comparing reads the files' names (restorers); deleting is for admins; with neither, nothing to choose.
     const canCompare = can("restore") && !protect;
     const canForget = can("admin") && !protect && !appendOnlyRepo(repo);

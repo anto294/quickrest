@@ -1041,21 +1041,30 @@ async fn service_log(asked: &Asked, service: &Service, console: &mut Console<'_>
 //   diff
 // ---------------------------
 /// Print what changed between two snapshots: unless they are given, the one before the newest
-/// and the newest.
+/// and the newest (compared).
 async fn diff(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
     let names = names(service).await?;
-    let (_, repo) = place(&names, asked)?;
+    let (plan, repo) = place(&names, asked)?;
     // Newest first.
     let list = service.ask("GET", &format!("/api/v1/repos/{repo}/snapshots"), None).await?;
-    let known = |at: usize| list[at]["id"].as_str().map(str::to_string);
+    let all = list.as_array().map(Vec::as_slice).unwrap_or_default();
+    let known = |at: usize| all[at]["id"].as_str().map(str::to_string);
     let given = |word: usize| Some(asked.word(word)).filter(|id| !id.is_empty() && *id != "latest");
-    let newest = known(0).ok_or_else(|| Halt::Failed("there is no snapshot.".into()))?;
+    let (newest, before) = compared(all, &plan).unzip();
+    let newest = newest
+        .and_then(known)
+        .ok_or_else(|| Halt::Failed("there is no snapshot.".into()))?;
     let to = given(2).map_or_else(|| newest.clone(), str::to_string);
     let from = match (given(1), asked.word(1)) {
         (Some(id), _) => id.to_string(),
-        (None, "") => {
-            known(1).ok_or_else(|| Halt::Failed("there is only one snapshot: nothing to compare it with.".into()))?
-        }
+        (None, "") => before.flatten().and_then(known).ok_or_else(|| {
+            Halt::Failed(if all.len() == 1 {
+                "there is only one snapshot: nothing to compare it with.".into()
+            } else {
+                "no older snapshot is of the same plan, or of the same folders. To compare two others: quickrest diff PLAN FROM TO"
+                    .into()
+            })
+        })?,
         (None, _) => newest,
     };
     let path = format!("/api/v1/repos/{repo}/diff?from={}&to={}", escaped(&from), escaped(&to));
@@ -1066,6 +1075,23 @@ async fn diff(asked: &Asked, service: &Service, console: &mut Console<'_>) -> St
         console.say(&show::diff(&changes, &list, &from, &to));
     }
     Ok(EXIT_OK)
+}
+
+// ---------------------------
+//   compared
+// ---------------------------
+/// Which two snapshots are compared unless they are given, by their places in the list (the newest first): the newest of
+/// the plan, or of all when it has none, and the one before it of the same plan or, for the first of a plan and for one
+/// that no plan made, of the same folders, as on the page (previous, in web/views/plan.js). Several jobs may have written
+/// into one repository, each its own.
+fn compared(list: &[Value], plan: &str) -> Option<(usize, Option<usize>)> {
+    let first = (!list.is_empty()).then_some(0);
+    let newest = list.iter().position(|one| one["plan"] == plan).or(first)?;
+    let one = &list[newest];
+    let older = || list.iter().enumerate().skip(newest + 1);
+    let of_plan = older().find(|(_, other)| one["plan"].is_string() && other["plan"] == one["plan"]);
+    let before = of_plan.or_else(|| older().find(|(_, other)| other["paths"] == one["paths"]));
+    Some((newest, before.map(|(at, _)| at)))
 }
 
 // ---------------------------
