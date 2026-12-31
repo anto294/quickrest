@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 use futures_util::StreamExt as _;
 use tokio::time::Instant;
 
-use crate::config::Storage;
+use crate::config::{OF_LOGIN, Storage};
 use crate::engine::ahead::newest_first;
+use crate::rclone::TOKEN;
 use crate::recovery::{Keys, KitStorage, RepoKeys};
 use crate::store::KeyMissing;
 
@@ -23,17 +24,6 @@ use super::{
 const NOT_SAVED: &str = "config_backup_missing";
 /// The code of a storage or a repository that did not answer in time.
 const TOO_LONG: &str = "test_timeout";
-/// The options of a storage that say who logs in and what is trusted there, and not where its repositories are.
-const OF_LOGIN: [&str; 8] = [
-    "account",
-    "client_id",
-    "email",
-    "host_keys",
-    "http_proxy",
-    "socks_proxy",
-    "user",
-    "username",
-];
 /// How many repositories of a storage of a kit are looked into at once.
 const KIT_AT_ONCE: usize = 3;
 /// How long the storages of a kit are looked into: a server that does not answer must not keep the
@@ -272,7 +262,7 @@ async fn from_repository(parts: &Arc<Parts>, data: &Value, paused: bool) -> Resu
     let saved = last_saved(parts, storage, path, &keys.global, &CancellationToken::new()).await;
     let saved = saved.map_err(refused)?;
     let bundle = read_saved(parts, &saved, &keys.global).await.map_err(refused)?;
-    let summary = bring_back(parts, &saved, &bundle, &keys, paused).await?;
+    let summary = bring_back(parts, &saved, &bundle, (&keys, paused), &[storage]).await?;
     Ok(Json(summary).into_response())
 }
 
@@ -428,9 +418,18 @@ async fn read_saved(parts: &Parts, saved: &Saved, key: &str) -> Result<Value, Un
     }
 }
 
-/// Put a configuration that was read in force: what came back, with where it was and when it was saved.
-async fn bring_back(parts: &Parts, saved: &Saved, bundle: &Value, keys: &Keys, paused: bool) -> Result<Value, Response> {
-    let restored = parts.store.restore_bundle(bundle, keys, paused).await;
+/// Put a configuration that was read in force: what came back, with where it was and when it was saved. used are the
+/// storages here in which a repository was opened now: those of the configuration at the same places go on with their
+/// logins.
+async fn bring_back(
+    parts: &Parts,
+    saved: &Saved,
+    bundle: &Value,
+    (keys, paused): (&Keys, bool),
+    used: &[&Storage],
+) -> Result<Value, Response> {
+    let logins = logins_of_now(used, &bundle["config"]["storages"]);
+    let restored = parts.store.restore_bundle(bundle, keys, paused, &logins).await;
     let mut summary = restored.map_err(|err| store_error(parts, err))?;
     parts.engine.resize();
     parts.logs.add(
@@ -449,6 +448,26 @@ async fn bring_back(parts: &Parts, saved: &Saved, bundle: &Value, keys: &Keys, p
         "host": bundle["host"],
     });
     Ok(summary)
+}
+
+// ---------------------------
+//   logins_of_now
+// ---------------------------
+/// Which of the storages of a configuration that comes back (documents) take the login of one that is here and lets one in
+/// now (used): each with its ID and that of the one here.
+///
+/// The login that was saved may be of long ago: a password that was changed since, the sign-in to a cloud that takes each
+/// but once. With it the storage that the configuration has just been read from would let nobody in any more. Of more than
+/// one at the same place it is the one with that same user, and none when none is.
+pub(super) fn logins_of_now(used: &[&Storage], documents: &Value) -> Vec<(String, String)> {
+    let all = documents.as_array().map_or(&[][..], Vec::as_slice);
+    let of = |here: &&Storage| {
+        let there: Vec<&Value> = all.iter().filter(|one| same_place(here, one, false)).collect();
+        let same = there.iter().find(|one| same_place(here, one, true));
+        let one = same.or(there.first().filter(|_| there.len() == 1))?;
+        Some((one["id"].as_str()?.to_string(), here.id.clone()))
+    };
+    used.iter().filter_map(of).collect()
 }
 
 // ---------------------------
@@ -491,11 +510,17 @@ async fn from_kit(parts: &Arc<Parts>, kit: &Value, paused: bool) -> Result<Respo
     let looks = here
         .iter()
         .map(|(storages, wanted)| look_into(parts, storages, wanted, &keys.global, until));
-    let mut found = Vec::new();
-    for looked in futures_util::future::join_all(looks).await.into_iter().flatten() {
-        match looked {
-            Ok(saved) => found.push(saved),
-            Err(problem) => unread.push(problem),
+    let (mut found, mut used) = (Vec::new(), Vec::new());
+    for (storage, looked) in futures_util::future::join_all(looks).await {
+        // Of the logins of the kit, which is as old as the configuration or older, the one that changes as it is used.
+        let of_now =
+            |storage: &&Storage| !added.contains(&storage.id) || storage.secret_names.iter().any(|name| name == TOKEN);
+        used.extend(storage.filter(of_now));
+        for one in looked {
+            match one {
+                Ok(saved) => found.push(saved),
+                Err(problem) => unread.push(problem),
+            }
         }
     }
     found.sort_by_cached_key(|saved| newest_first(&saved.snapshot));
@@ -507,7 +532,7 @@ async fn from_kit(parts: &Arc<Parts>, kit: &Value, paused: bool) -> Result<Respo
                 continue;
             }
         };
-        let summary = bring_back(parts, saved, &bundle, &keys, paused).await;
+        let summary = bring_back(parts, saved, &bundle, (&keys, paused), &used).await;
         if summary.is_err() {
             take_away(parts, &added).await;
         }
@@ -524,9 +549,9 @@ async fn from_kit(parts: &Arc<Parts>, kit: &Value, paused: bool) -> Result<Respo
     Err(error_with(409, "kit_leads_nowhere", &json!(unread)))
 }
 
-/// Whether a storage is where one of a kit was: equal to it but for its login (OF_LOGIN), and in all with
-/// whole. Its secrets and its certificates are its own.
-fn same_place(storage: &Storage, wanted: &KitStorage, whole: bool) -> bool {
+/// Whether a storage is where one of a kit or of a configuration was (its document): equal to it but for its login
+/// (OF_LOGIN), and in all with whole. Its secrets and its certificates are its own.
+fn same_place(storage: &Storage, document: &Value, whole: bool) -> bool {
     let of_place = |options: &Value| {
         let mut options = options.as_object().cloned().unwrap_or_default();
         options.retain(|name, _| whole || !OF_LOGIN.contains(&name.as_str()));
@@ -535,8 +560,8 @@ fn same_place(storage: &Storage, wanted: &KitStorage, whole: bool) -> bool {
     let storage = json!(storage);
     ["kind", "location", "rclone_type"]
         .iter()
-        .all(|field| storage[*field] == wanted.document[*field])
-        && of_place(&storage["options"]) == of_place(&wanted.document["options"])
+        .all(|field| storage[*field] == document[*field])
+        && of_place(&storage["options"]) == of_place(&document["options"])
 }
 
 /// A storage of a kit here, as the ones to try in their order: the one that is here and equal to it, with the
@@ -548,9 +573,9 @@ async fn have_storage(parts: &Parts, wanted: &KitStorage, added: &mut Vec<String
         .config()
         .storages
         .iter()
-        .filter(|storage| same_place(storage, wanted, false))
+        .filter(|storage| same_place(storage, &wanted.document, false))
         .cloned()
-        .partition(|storage| same_place(storage, wanted, true));
+        .partition(|storage| same_place(storage, &wanted.document, true));
     let own = parts.store.save_storage(None, &wanted.document).await?;
     added.push(own.id.clone());
     storages.push(own);
@@ -566,14 +591,16 @@ async fn take_away(parts: &Parts, added: &[String]) {
 }
 
 /// Look for the configuration in the repositories of a storage of a kit, until a time, in the first of storages
-/// (have_storage) that can be used: what was found in each, or the problem of a place that could not be read.
-async fn look_into(
+/// (have_storage) that can be used: that one, when a repository was opened in it, and what was found in each of them, or
+/// the problem of a place that could not be read. A cloud that lets one in may show nothing of what is there: to another
+/// access than the one that made it, as Google does.
+async fn look_into<'a>(
     parts: &Arc<Parts>,
-    storages: &[Storage],
+    storages: &'a [Storage],
     wanted: &KitStorage,
     key: &str,
     until: Instant,
-) -> Vec<Result<Saved, Value>> {
+) -> (Option<&'a Storage>, Vec<Result<Saved, Value>>) {
     let mut problems = Vec::new();
     let mut usable = None;
     for storage in storages {
@@ -591,7 +618,7 @@ async fn look_into(
     let Some(storage) = usable else {
         // What the kit says is wrong with is told, once.
         problems.truncate(1);
-        return problems.into_iter().map(Err).collect();
+        return (None, problems.into_iter().map(Err).collect());
     };
     let cancel = CancellationToken::new();
     let looks: Vec<_> = wanted
@@ -606,12 +633,13 @@ async fn look_into(
             }
         })
         .collect();
-    let looked = futures_util::stream::iter(looks)
+    let looked: Vec<Result<Saved, Value>> = futures_util::stream::iter(looks)
         .buffer_unordered(KIT_AT_ONCE)
         .collect()
         .await;
     cancel.cancel();
-    looked
+    let is_open = |one: &Result<Saved, Value>| one.as_ref().err().is_none_or(|problem| problem["code"] == NOT_SAVED);
+    (looked.iter().any(is_open).then_some(storage), looked)
 }
 
 /// Test a storage, until a time: the problem of one that cannot be used.

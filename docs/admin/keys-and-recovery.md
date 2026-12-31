@@ -142,8 +142,12 @@ taken and of when it is, and which storages could not be looked into, where a ne
 storages nothing is changed.
 
 If a login, a certificate or the host key of a server changed after the kit was saved, add that storage
-first, as it is now: one that is here at the same address is used where the kit's is refused. If the address
-changed too, go on by hand.
+first, as it is now: one that is here at the same address is used where the kit's is refused, and the
+configuration that comes back goes on with its login. If the address changed too, go on by hand.
+
+So it always is with **Jottacloud** and **Box**: their sign-in is good for one use, and QuickRest gets another one
+with each, so the one of the kit was used long ago. Add the storage first, signed in to with the same account, then
+give the kit. The sign-in to Google Drive, OneDrive or Dropbox that the kit has goes on working, unless it was withdrawn.
 
 **By hand**, with a printed kit or the global key alone:
 
@@ -181,7 +185,8 @@ asked to. In the page choose the last one from before.
 
 Once, before you need it: install QuickRest in a VM, bring the configuration back with the kit and with
 the **schedules paused** (its plans would back up to the same repositories otherwise), restore a file. Then
-delete the VM.
+delete the VM. With Jottacloud or Box add the storage in the VM first, signed in to from there: one sign-in to them does
+not serve two machines, and the one of the first would have to be made again.
 
 ## Secrets at rest
 

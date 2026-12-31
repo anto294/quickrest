@@ -33,7 +33,8 @@ able to use the access.
 Back in QuickRest, press **Choose the file** and pick the one just downloaded. QuickRest reads the ID and
 the secret from it.
 
-The file holds a secret: do not send it to anybody. Once the storage works you can delete it.
+The file holds a secret: do not send it to anybody. Once the storage works you can delete it: the
+[recovery kit](../admin/keys-and-recovery.md#recovery-kit) has what is in it.
 
 ### 3. Turn on the Google Drive API
 

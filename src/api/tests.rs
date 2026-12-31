@@ -1,6 +1,7 @@
 //! Tests, and a client over a Unix socket the gateway's tests use too.
+use super::keyring::logins_of_now;
 use super::*;
-use crate::config::Roots;
+use crate::config::{Roots, Storage};
 use crate::containers::{Containers, Here};
 use crate::engine::ahead::made_at;
 use crate::procs::LogBuffer;
@@ -3237,6 +3238,29 @@ async fn a_storage_with_the_login_of_now_is_used_in_the_place_of_the_kits() {
         assert_eq!(ids, here);
     }
     core.stop.cancel();
+}
+
+/// The storage here that lets one in now gives its login to the one of the configuration at its place, whoever logged in
+/// there then; of two at one place, to that of the same user, and else to none.
+#[test]
+fn whose_login_is_kept() {
+    let storage = |id: &str, host: &str, user: &str| {
+        let document = json!({"name": id, "kind": "rclone", "rclone_type": "sftp", "options": {"host": host, "user": user}});
+        crate::config::storage_from_json(&document, id, None).unwrap()
+    };
+    let here = [storage("here0001", "nas.lan", "anna"), storage("here0002", "off.lan", "me")];
+    let of = |back: &[Storage]| logins_of_now(&here.iter().collect::<Vec<_>>(), &json!(back));
+    let pair = |back: &str, here: &str| (back.to_string(), here.to_string());
+    let (ann, bob) = (storage("back0001", "nas.lan", "ann"), storage("back0002", "nas.lan", "bob"));
+    let off = storage("back0003", "off.lan", "me");
+    assert_eq!(
+        of(&[ann.clone(), off.clone()]),
+        [pair("back0001", "here0001"), pair("back0003", "here0002")]
+    );
+    assert_eq!(of(&[ann.clone(), bob, off.clone()]), [pair("back0003", "here0002")]);
+    let anna = storage("back0004", "nas.lan", "anna");
+    assert_eq!(of(&[ann, anna, off])[0], pair("back0004", "here0001"));
+    assert!(of(&[storage("back0005", "nas.lan.example", "anna")]).is_empty() && of(&[]).is_empty());
 }
 
 #[tokio::test]

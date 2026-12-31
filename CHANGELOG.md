@@ -24,6 +24,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `quickrest config check` and `config apply` say what comes of a change to a plan, as the page and `quickrest change-plan` do: which folders no backup will have in time, where the backups made until now stay, a copy that is no longer made. They said that a list was another one, cut short when it was long.
 - With **Back up first** the page says what that backup does not hold: a file that the plan leaves out today, when the older backup has it, is replaced for good.
 - The guide says that `apt purge` deletes the passwords of the repositories with the settings: without a recovery kit the backups cannot be opened again. It said so of the install script alone.
+- **After a lost machine the storage that the configuration was read from could let nobody in any more.** When a password was changed after the last backup, or for Jottacloud and Box always, one adds the storage first with the login of now, then gives the recovery kit. The configuration came back with the login of then in its place: the plans were there, and every backup failed. The login that has just opened a repository stays. See [Bring a configuration back](docs/admin/keys-and-recovery.md#bring-a-configuration-back).
 
 ## [0.3.16] - 2026-12-31
 

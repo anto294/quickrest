@@ -892,8 +892,15 @@ impl Store {
     /// configuration replaces this one, the global key is the one it was opened with, and the
     /// other keys given (from the recovery kit) go to their repositories. With paused, every
     /// plan comes back with its schedule off (a trial beside the install that still runs, or a
-    /// machine whose folders are to be looked at first). What it holds, and what is still missing.
-    pub async fn restore_bundle(&self, bundle: &Value, keys: &recovery::Keys, paused: bool) -> Result<Value, StoreError> {
+    /// machine whose folders are to be looked at first). Of logins each is a storage of the bundle and one that is here,
+    /// whose login it takes: that one lets one in now. What it holds, and what is still missing.
+    pub async fn restore_bundle(
+        &self,
+        bundle: &Value,
+        keys: &recovery::Keys,
+        paused: bool,
+        logins: &[(String, String)],
+    ) -> Result<Value, StoreError> {
         let _guard = self.save_lock.lock().await;
         let current = self.config();
         if !current.plans.is_empty() {
@@ -919,6 +926,22 @@ impl Store {
                 plan.enabled = false;
             }
         }
+        // As rclone has them by now: some services take each but once.
+        let (vault, tokens) = (self.vault(), self.rclone.tokens());
+        let mut of_now = BTreeMap::new();
+        for (id, here) in logins {
+            let back = restored.storages.iter_mut().find(|storage| storage.id == *id);
+            let (Some(back), Some(here)) = (back, current.storage(here)) else {
+                continue;
+            };
+            back.take_login(here);
+            let mut secrets = vault.storage_secrets(&here.id, &here.secret_names);
+            if let (Some(token), Some(renewed)) = (secrets.get_mut(TOKEN), tokens.get(&here.id)) {
+                token.clone_from(renewed);
+            }
+            of_now.insert(id.clone(), secrets);
+        }
+        restored.derive();
         let secrets = &bundle["secrets"];
         let mut change = Change {
             global_password: Some(keys.global.clone()),
@@ -933,15 +956,11 @@ impl Store {
             ..Change::default()
         };
         for storage in &restored.storages {
-            let values = storage
-                .secret_names
-                .iter()
-                .filter_map(|n| {
-                    secrets["storages"][&storage.id][n]
-                        .as_str()
-                        .map(|v| (n.clone(), Some(v.to_string())))
-                })
-                .collect();
+            let saved = |name: &String| secrets["storages"][&storage.id][name].as_str().map(str::to_string);
+            let of_now = of_now.get(&storage.id);
+            let secret = |name: &String| of_now.map_or_else(|| saved(name), |secrets| secrets.get(name).cloned());
+            let names = storage.secret_names.iter();
+            let values = names.filter_map(|name| Some((name.clone(), Some(secret(name)?)))).collect();
             change.storages.insert(
                 storage.id.clone(),
                 StorageChange {
@@ -1819,7 +1838,7 @@ pub mod tests {
                 of("a-plan-of-before", "", "recovery-key-2"),
             ],
         };
-        let summary = fresh.restore_bundle(&bundle, &keys, false).await.unwrap();
+        let summary = fresh.restore_bundle(&bundle, &keys, false, &[]).await.unwrap();
         assert_eq!(summary["plans"], 3);
         assert!(fresh.config().plans.iter().all(|plan| plan.enabled) && summary["paused"] == false);
         assert_eq!(summary["own_keys_missing"], json!([own.replicas[0].id]));
@@ -1836,12 +1855,12 @@ pub mod tests {
         assert_eq!(recovery_keys, ["recovery-key-1", "", "", ""]);
         // Once it has plans, never again.
         assert!(matches!(
-            fresh.restore_bundle(&bundle, &keys, false).await,
+            fresh.restore_bundle(&bundle, &keys, false, &[]).await,
             Err(StoreError::Invalid(409, "config_not_empty", _))
         ));
         // Paused: every plan comes back with its schedule off, the rest the same.
         let trial = store_in(&dir.path().join("c"));
-        let summary = trial.restore_bundle(&bundle, &keys, true).await.unwrap();
+        let summary = trial.restore_bundle(&bundle, &keys, true, &[]).await.unwrap();
         assert_eq!((summary["plans"].clone(), summary["paused"].clone()), (json!(3), json!(true)));
         let config = trial.config();
         assert!(config.plans.len() == 3 && config.plans.iter().all(|plan| !plan.enabled));
@@ -2523,7 +2542,7 @@ pub mod tests {
         };
         // Each said once: the storage's secret, the global key, the own key, the recovery key.
         assert_eq!(
-            codes(into.restore_bundle(&bundle, &keys, false).await.unwrap_err()),
+            codes(into.restore_bundle(&bundle, &keys, false, &[]).await.unwrap_err()),
             vec!["secret_multiline"; 4]
         );
         // A storage's secret that is only too long is said as too long, with its limit.
@@ -2724,6 +2743,62 @@ pub mod tests {
         assert_eq!(keys, ["copy-key-67890", "global-key-123"]);
     }
 
+    /// The configuration that comes back has the logins of the day when it was saved. A storage that is here, and lets one
+    /// in now, gives its own to the one at its place: the password typed since, and the sign-in as rclone renewed it. The
+    /// others have what was saved.
+    #[tokio::test]
+    async fn a_login_that_works_now_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let nas = |name: &str, user: &str, pass: &str| json!({"name": name, "kind": "rclone", "rclone_type": "sftp", "limit_upload": 100, "options": {"host": "nas.lan", "user": user}, "secrets": {"pass": pass}});
+        let cloud = |token: &str| json!({"name": "Cloud", "kind": "rclone", "rclone_type": "drive", "options": {"client_id": "mine"}, "secrets": {"client_secret": "secret", "token": token}});
+        let old = store_in(&dir.path().join("old"));
+        let mut ids = Vec::new();
+        for document in [
+            nas("Nas", "ann", "long ago"),
+            nas("Other", "bob", "bob's"),
+            cloud("{\"t\":\"used\"}"),
+        ] {
+            ids.push(old.save_storage(None, &document).await.unwrap().id);
+        }
+        old.set_global_key("global-key-123").await.unwrap();
+        let bundle = recovery::bundle(&old.config(), &old.vault(), "h");
+        let store = store_in(&dir.path().join("new"));
+        let mut logins = Vec::new();
+        for (id, document) in [
+            (&ids[0], nas("Nas now", "anna", "today")),
+            (&ids[2], cloud("{\"t\":\"new\"}")),
+        ] {
+            logins.push((id.clone(), store.save_storage(None, &document).await.unwrap().id));
+        }
+        // rclone took it, and has another one by now.
+        let conf = std::fs::read_to_string(&store.rclone.conf).unwrap();
+        assert!(conf.contains("{\"t\":\"new\"}"), "{conf}");
+        std::fs::write(&store.rclone.conf, conf.replace("{\"t\":\"new\"}", "{\"t\":\"renewed\"}")).unwrap();
+        let keys = recovery::Keys {
+            global: "global-key-123".into(),
+            repos: Vec::new(),
+        };
+        store.restore_bundle(&bundle, &keys, false, &logins).await.unwrap();
+        let (config, vault) = store.config_and_vault();
+        let secret = |n: usize, name: &str| vault.storage_secrets(&ids[n], &[name.to_string()]).remove(name).unwrap();
+        let options = |n: usize| json!(config.storage(&ids[n]).unwrap().options);
+        assert_eq!(options(0), json!({"host": "nas.lan", "user": "anna"}));
+        assert_eq!(options(1), json!({"host": "nas.lan", "user": "bob"}));
+        assert_eq!(
+            (secret(0, "pass"), secret(1, "pass")),
+            ("today".to_string(), "bob's".to_string())
+        );
+        assert_eq!(secret(2, TOKEN), "{\"t\":\"renewed\"}");
+        assert_eq!(store.rclone.tokens()[&ids[2]], "{\"t\":\"renewed\"}");
+        // All else is as it was saved, and those that were here are gone.
+        let names: Vec<(&str, i64)> = config
+            .storages
+            .iter()
+            .map(|one| (one.name.as_str(), one.limit_upload))
+            .collect();
+        assert_eq!(names, [("Nas", 100), ("Other", 100), ("Cloud", 0)]);
+    }
+
     /// A kit that was saved before the two changed place, or after the configuration was: each repository comes
     /// back with the keys that open it, though in the kit they are under the ID of the other.
     #[tokio::test]
@@ -2748,7 +2823,7 @@ pub mod tests {
         ] {
             let fresh = store_in(&dir.path().join(at));
             let (keys, _) = recovery::read_kit(kit).unwrap();
-            let summary = fresh.restore_bundle(bundle, &keys, false).await.unwrap();
+            let summary = fresh.restore_bundle(bundle, &keys, false, &[]).await.unwrap();
             assert_eq!(summary["own_keys_missing"], json!([]), "{at}");
             assert_eq!(&places_of(&fresh, &plan.id), places, "{at}");
         }

@@ -683,6 +683,18 @@ impl Retention {
     }
 }
 
+/// The options of a storage that say who logs in and what is trusted there, and not where its repositories are.
+pub const OF_LOGIN: [&str; 8] = [
+    "account",
+    "client_id",
+    "email",
+    "host_keys",
+    "http_proxy",
+    "socks_proxy",
+    "user",
+    "username",
+];
+
 // ---------------------------
 //   Storage
 // ---------------------------
@@ -741,6 +753,16 @@ pub struct Storage {
 //   Storage impl
 // ---------------------------
 impl Storage {
+    /// Take the login of another one at the same place: who logs in, which secrets that takes, what is trusted there.
+    pub fn take_login(&mut self, of: &Self) {
+        let of_login = |name: &str| OF_LOGIN.contains(&name);
+        self.options.retain(|name, _| !of_login(name));
+        let login = of.options.iter().filter(|(name, _)| of_login(name));
+        self.options.extend(login.map(|(name, value)| (name.clone(), value.clone())));
+        self.secret_names.clone_from(&of.secret_names);
+        self.ca_cert.clone_from(&of.ca_cert);
+    }
+
     /// Where its machine answers once awake: a REST server's address, or the host and port of an
     /// rclone storage on the network (SFTP, FTP, SMB, WebDAV); None for the others.
     pub fn wake_address(&self) -> Option<(String, u16)> {
