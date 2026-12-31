@@ -4483,7 +4483,7 @@ test("the snapshot that a restore can be undone from says so in the list, and th
   expect(await faintWords(page, "tr .state")).toEqual([]);
   // What a retention would do counts it among those that stay.
   const left = await page.evaluate(async () => {
-    const answer = [{ time: "2026-12-31T10:00:00Z", before_restore: true }, { time: "2026-12-31T09:00:00Z", pinned: true }, { time: "2026-12-31T08:00:00Z" }];
+    const answer = [{ time: "2026-12-31T10:00:00Z", before_restore: true }, { time: "2026-12-31T09:00:00Z", pinned: true }, { time: "2026-12-31T08:00:00Z" }].map((snap) => ({ ...snap, plan: "x" }));
     const real = window.api;
     window.api = async () => ({ ok: true, data: answer });
     const times = await snapshotTimes("x");
@@ -4491,6 +4491,46 @@ test("the snapshot that a restore can be undone from says so in the list, and th
     return times.map((time) => time.pinned);
   });
   expect(left).toEqual([true, true, false]);
+});
+
+test("before the snapshots of an imported repository are the plan's, it is said how many go, and which folders go with them", async ({ page }) => {
+  // Three folders, each with a snapshot a night for thirty nights, as three jobs of restic make them; the plan backs up one.
+  const day = (n, hour) => new Date(Date.UTC(2026, 11, 30 - n, hour)).toISOString();
+  let folders = ["/srv/home", "/srv/films", "/srv/photos"];
+  await answerWith(page, "/api/v1/repos/*/snapshots?*", (answer) => {
+    const [one] = answer.snapshots;
+    const others = folders.flatMap((folder, i) => Array.from({ length: 30 }, (_, n) => ({ ...one, id: `${i}${n}`.padStart(64, "a"), short_id: `${i}${n}`.padStart(8, "a"), time: day(n, 1 + i), paths: [folder], plan: null, pinned: false })));
+    answer.snapshots = [{ ...one, time: day(-1, 1), paths: ["/srv/home"], pinned: false }, ...others];
+  });
+  let forget = true;
+  await answerWith(page, "/api/v1/config", (config) => {
+    for (const plan of config.plans) Object.assign(plan, { forget, retention: { keep_last: 0, keep_hourly: 0, keep_daily: 7, keep_weekly: 4, keep_monthly: 12, keep_yearly: 0, keep_within: "" } });
+  });
+  await logIn(page);
+  await openPlan(page);
+  const dialog = page.locator("#dialog");
+  const ask = async () => {
+    await page.getByRole("button", { name: "Make them the plan's" }).click();
+    await expect(dialog).toBeVisible();
+    return (await dialog.locator("p.muted").allTextContents()).filter((text) => text);
+  };
+  const said = await ask();
+  // The numbers are those of restic for the same nights: the last of each day, week and month, and the oldest.
+  expect(said[0]).toMatch(/^The plan's retention will count these 90 snapshots as its own/);
+  expect(said[1]).toMatch(/^8\d of the 91 snapshots there are go after the next backup\.$/);
+  expect(said[2]).toBe("It counts them all together, whatever folders they have, and the older ones go in time. This plan does not back up /srv/films, /srv/photos: then no backup has that any more. To keep it, leave these snapshots as they are, or pin one that has it first.");
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, "#dialog p")).toEqual([]);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  // Many folders: some are named, the others counted.
+  folders = Array.from({ length: 8 }, (_, n) => `/srv/${n}`);
+  await page.reload();
+  expect((await ask())[2]).toContain("does not back up /srv/0, /srv/1, /srv/2, /srv/3, /srv/4 and 3 more: ");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  // A plan that keeps everything takes nothing away.
+  forget = false;
+  await page.reload();
+  expect(await ask()).toHaveLength(1);
 });
 
 test("a snapshot that another machine made of the same plan says so in the list", async ({ page }) => {
@@ -5534,9 +5574,12 @@ test("the retention says what restic would do to the snapshots there are", async
   // (restic 0.20.0, forget --dry-run): the oldest stays too while a count is not used up, and
   // a month is as long as it is.
   const newest = Date.UTC(2026, 11, 20, 12);
-  await page.route(/\/api\/v1\/repos\/[a-z0-9]{8}\/snapshots$/, (route) => route.fulfill({
-    json: Array.from({ length: 40 }, (_, n) => ({ id: String(n).padStart(64, "0"), time: new Date(newest - n * 86_400_000).toISOString() })),
-  }));
+  // Beside those of an imported repository that the plan did not make: the retention leaves them, whatever it says.
+  await page.route(/\/api\/v1\/repos\/[a-z0-9]{8}\/snapshots$/, (route) => {
+    const plan = route.request().url().match(/repos\/([a-z0-9]{8})\//)[1];
+    const at = (n, whose) => ({ id: `${whose || "f"}${n}`.padStart(64, "0"), plan: whose, time: new Date(newest - n * 86_400_000).toISOString() });
+    return route.fulfill({ json: [...Array.from({ length: 40 }, (_, n) => at(n, plan)), ...[50, 51, 52].map((n) => at(n, null)), at(60, "zzzz9999")] });
+  });
   await logIn(page);
   await openPlan(page);
   await page.getByRole("button", { name: "Edit", exact: true }).first().click();

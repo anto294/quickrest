@@ -138,12 +138,13 @@ function retentionTimeline(policy) {
 const ACTUAL_SHOWN = 240;
 
 // The times of a plan's snapshots in its repository, newest first; null when they cannot be
-// read. A pinned snapshot's time says so (its property pinned): no policy removes it, nor for a week one made before a
+// read. Those of an imported one that the plan did not make are none of them: the retention leaves them.
+// A pinned snapshot's time says so (its property pinned): no policy removes it, nor for a week one made before a
 // restore over the files.
 async function snapshotTimes(planId) {
   const answer = await api("GET", `/api/v1/repos/${planId}/snapshots`);
   if (!answer.ok || !Array.isArray(answer.data)) return null;
-  return answer.data.filter((s) => !s.plan || s.plan === planId).map((s) => Object.assign(new Date(s.time), { pinned: Boolean(s.pinned || s.before_restore) })).sort((a, b) => b - a);
+  return answer.data.filter((s) => s.plan === planId).map((s) => Object.assign(new Date(s.time), { pinned: Boolean(s.pinned || s.before_restore) })).sort((a, b) => b - a);
 }
 
 // What a policy would do to the snapshots there are (times newest first): a square each,

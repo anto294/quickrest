@@ -2113,6 +2113,7 @@
   "sign_in.step": "Sign in.",
   "sign_in.title": "Access to {name}",
   "snapshot.added": "Added",
+  "snapshot.adopt_folders": "It counts them all together, whatever folders they have, and the older ones go in time. This plan does not back up {folders}: then no backup has that any more. To keep it, leave these snapshots as they are, or pin one that has it first.",
   "snapshot.adopt_text": "The plan's retention will count these {n} snapshots as its own, and may remove them at its next run. They are also copied to the plan's copies.",
   "snapshot.adopt_text_one": "The plan's retention will count this snapshot as its own, and may remove it at its next run. It is also copied to the plan's copies.",
   "snapshot.adopt_title": "Make the snapshots the plan's",

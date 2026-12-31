@@ -593,7 +593,7 @@ Nothing in the repository changes until the plan's first backup, after which it 
 there are not the plan's**: its retention leaves them alone, so a short retention never
 removes years of history. To let the retention count them, use **Make them the plan's** on
 the plan's page (admin, password again; not on append-only storages nor with
-`PROTECT_SNAPSHOTS`).
+`PROTECT_SNAPSHOTS`): [what comes of it](restore.md#make-imported-snapshots-the-plans) is said first.
 
 If the repository holds a QuickRest configuration and this install has no plans yet, the page
 offers to bring every plan and storage back at once instead (see

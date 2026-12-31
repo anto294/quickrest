@@ -2827,6 +2827,49 @@ async fn a_folder_taken_out_of_a_plan_is_told() {
     assert!(out.contains(&format!("\n! {films}: {stay}")), "{out}");
 }
 
+/// Before the snapshots of others become a plan's, the terminal names the folders of theirs that no backup has any more once
+/// the retention took the older ones away: those that the plan does not back up.
+#[test]
+fn what_no_backup_has_once_all_are_the_plans() {
+    let one = |plan: Value, paths: &[&str]| json!({"plan": plan, "paths": paths});
+    let names = |more: Value| {
+        let mut plan = json!({"id": "p", "paths": ["/srv/docs"], "forget": true, "retention": {"keep_daily": 7}});
+        plan.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        show::Names {
+            config: json!({"plans": [plan]}),
+        }
+    };
+    let said = |snapshots: Value, more: Value| show::adopted("p", &snapshots, &names(more));
+    let others = [
+        one(Value::Null, &["/srv/docs/old", "/srv/photos"]),
+        one(json!("another"), &["/srv/films"]),
+        one(Value::Null, &["/srv/photos"]),
+    ];
+    let text = said(json!(others), json!({})).unwrap();
+    assert!(
+        text.contains("This plan does not back up /srv/films, /srv/photos: then no backup has that any more."),
+        "{text}"
+    );
+    // Of a plan that has backups, what the last one has.
+    let mine = [
+        one(json!("p"), &["/srv/photos", "/srv/films/new"]),
+        others[0].clone(),
+        others[1].clone(),
+    ];
+    assert!(
+        said(json!(mine), json!({}))
+            .unwrap()
+            .contains("does not back up /srv/docs/old, /srv/films: ")
+    );
+    // The same folders, or a plan that keeps everything: nothing goes.
+    assert_eq!(said(json!([one(Value::Null, &["/srv/docs"])]), json!({})), None);
+    for keeps_all in [json!({"forget": false}), json!({"retention": {}})] {
+        assert_eq!(said(json!(others), keeps_all), None);
+    }
+    let many: Vec<Value> = (0..8).map(|n| one(Value::Null, &[&format!("/srv/{n}")])).collect();
+    assert!(said(json!(many), json!({})).unwrap().contains("/srv/3, /srv/4 and 3 more: "));
+}
+
 /// Of a folder that is not there, a name with a slip in it perhaps, a plan says so as it is saved, and not at its first
 /// backup.
 #[tokio::test]
@@ -4432,9 +4475,14 @@ async fn the_small_ones_from_the_terminal() {
         code == EXIT_FAILED && err.contains("There is no snapshot of this plan") && err.contains("then --snapshot ID"),
         "{err}"
     );
+    // Before the password: what the retention would take out of every backup, where the plan does not back it up.
+    let [data, docs] = ["data", "data/docs"].map(|path| bench.path(path));
+    bench.ok(&["change-plan", "Again", &format!("paths={docs}")]).await;
     let (code, _, err) = bench.run(&["adopt", "Again"]).await;
+    let (first, second) = err.split_once('\n').unwrap();
+    assert!(first.contains(&format!("does not back up {data}: ")), "{first}");
     assert!(
-        code == EXIT_FAILED && err.starts_with("The retention of the plan will count"),
+        code == EXIT_FAILED && second.starts_with("The retention of the plan will count"),
         "{err}"
     );
     bench.ok(&["adopt", "Again", "--password", &password]).await;

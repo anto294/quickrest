@@ -860,9 +860,13 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
         }
         "adopt" => {
             let names = names(service).await?;
-            let (_, repo) = place(&names, asked)?;
-            let path = format!("/api/v1/repos/{repo}/snapshots/adopt");
-            return operate(asked, service, console, stop, &names, &path, None).await;
+            let (plan, repo) = place(&names, asked)?;
+            let path = format!("/api/v1/repos/{repo}/snapshots");
+            let all = service.ask("GET", &path, None).await?;
+            if let Some(after) = show::adopted(&plan, &all, &names) {
+                console.note(&after);
+            }
+            return operate(asked, service, console, stop, &names, &format!("{path}/adopt"), None).await;
         }
         "maintain" => return protected::maintain(asked, service, console, stop).await,
         "restic" => return protected::restic(asked, service, console, stop).await,

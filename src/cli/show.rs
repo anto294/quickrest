@@ -1898,6 +1898,41 @@ pub fn left_behind(before: &Value, names: &Names) -> String {
     format!("The backups made until now stay {}.", place(before, names))
 }
 
+/// The folders named when the snapshots of others become a plan's (adopted): the rest are counted.
+const FOLDERS_NAMED: usize = 5;
+
+/// What is said before the snapshots that a plan did not make become its own: which folders of theirs it does not back
+/// up, since no backup has them any more once the retention took the older ones away, as the page says (adoptMeans in
+/// web/views/plan.js). snapshots: every one of the repository, the newest first.
+pub fn adopted(plan: &str, snapshots: &Value, names: &Names) -> Option<String> {
+    let plan = list(&names.config["plans"]).iter().find(|one| one["id"] == plan)?;
+    if retention(&plan["retention"], plan["forget"] == true) == text("retention.everything", &[]) {
+        return None;
+    }
+    let folders = |one: &Value| -> Vec<String> { list(&one["paths"]).iter().map(plain).collect() };
+    let of_plan = |one: &&Value| one["plan"] == plan["id"];
+    let (own, others): (Vec<&Value>, Vec<&Value>) = list(snapshots).iter().partition(of_plan);
+    // What the plan backs up is what its own last one has; before the first, what it says.
+    let still = folders(own.first().copied().unwrap_or(plan));
+    let mut lost: Vec<String> = others
+        .into_iter()
+        .flat_map(folders)
+        .filter(|path| !within(path, &still))
+        .collect();
+    lost.sort_unstable();
+    lost.dedup();
+    let more = lost.len().saturating_sub(FOLDERS_NAMED);
+    lost.truncate(FOLDERS_NAMED);
+    if lost.is_empty() {
+        return None;
+    }
+    let mut shown = clean(&lost.join(", "));
+    if more > 0 {
+        let _ = write!(shown, " {}", text("plan.and_more", &[("count", more.to_string())]));
+    }
+    Some(text("snapshot.adopt_folders", &[("folders", shown)]))
+}
+
 /// What is said of a plan that does not back up some folder any more, or other things than before: the retention counts
 /// the snapshots that have it together with the new ones, as the page says before it saves (sourceMeans in
 /// web/changes.js). before is the plan as it was; None when it leaves nothing out.

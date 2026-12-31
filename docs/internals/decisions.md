@@ -793,6 +793,8 @@ The import page first opens the repository with the password typed and says what
 
 The snapshots that were there are not the plan's: every forget and every copy is told the plan's tag, so its retention leaves them alone and they stay for good, to browse, restore or delete by hand. That is the safe start, since a retention of seven days applied to five years of history removes nearly all of it. An admin can make them the plan's on its page: its tag is added to each (and the tag of a plan of another install taken away), restic writing each again under a new ID. From then on the retention counts them and may remove them, so the request asks for the password again and, under four eyes, a second admin, like every change that lets snapshots go. Not on a storage that refuses deletions nor with `PROTECT_SNAPSHOTS`, where restic could not remove the snapshots it writes again.
 
+Restic by itself counts the snapshots of each machine and set of folders apart; a plan counts all of its own together, since its folders change with it. A repository that three jobs of a night wrote into is where the two differ: made the plan's, 82 of 91 snapshots went at the next backup, and the folders of one job were in none of those left. Up to version 0.3.16 the page said only that some may go. To count them apart from then on was the alternative, and then a plan whose folders change would keep every old set for ever. So the request says what comes of it, before the password: how many go, and which folders the plan does not back up.
+
 A repository at the top of its storage cannot be imported as it is: a plan's repository is a folder inside its storage. The storage is then set one folder above.
 
 ## Dry run of a plan: restic's own scanner, in the engine

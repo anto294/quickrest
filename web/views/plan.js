@@ -234,6 +234,30 @@ const ADDED_SHOWN = 30;
 //   Snapshots
 // ---------------------------
 
+// The folders named when those of others become a plan's: the rest are counted.
+const FOLDERS_NAMED = 5;
+
+// What comes of making the snapshots that a plan did not make its own, a sentence each: how many of all go at the next
+// backup, and the folders that no backup has any more once the retention took the older ones away. snapshots: every one
+// of the repository.
+function adoptMeans(plan, snapshots) {
+  if (!plan.forget || keepsAll(plan.retention)) return [];
+  const newest = [...snapshots].sort(byAge).reverse();
+  const kept = keptBy(plan.retention, newest.map((snap) => new Date(snap.time)), true);
+  newest.forEach((snap, i) => (snap.pinned || snap.before_restore) && kept.add(i));
+  const gone = newest.length - kept.size;
+  // What the plan backs up is what its own last one has; before the first, what it says.
+  const own = newest.find((snap) => snap.plan === plan.id);
+  const still = own ? own.paths : plan.paths;
+  const others = newest.filter((snap) => snap.plan !== plan.id).flatMap((snap) => snap.paths || []);
+  const lost = [...new Set(others)].filter((path) => !still.some((folder) => isUnder(path, folder))).sort();
+  const more = lost.length > FOLDERS_NAMED ? ` ${t("plan.and_more", { count: lost.length - FOLDERS_NAMED })}` : "";
+  return [
+    gone > 0 ? t("changes.fewer", { count: gone, n: number(gone), total: number(newest.length) }) : "",
+    lost.length ? t("snapshot.adopt_folders", { folders: `${lost.slice(0, FOLDERS_NAMED).join(", ")}${more}` }) : "",
+  ].filter(Boolean);
+}
+
 // The snapshots of one of a plan's repositories, with browse, restore and forget.
 async function snapshotsPane(pane, plan) {
   const repos = STATE.config.repos.filter((r) => r.plan === plan.id);
@@ -282,7 +306,8 @@ async function snapshotsPane(pane, plan) {
     // alone until an admin makes them the plan's, with the password again.
     const foreign = answer.data.snapshots.filter((s) => s.plan !== plan.id).length;
     if (foreign) {
-      const adopt = () => withReauth(t("snapshot.adopt_title"), t("snapshot.adopt_text", { count: foreign, n: number(foreign) }), t("action.adopt"), async (headers) => {
+      const said = [t("snapshot.adopt_text", { count: foreign, n: number(foreign) }), ...adoptMeans(plan, answer.data.snapshots)];
+      const adopt = () => withReauth(t("snapshot.adopt_title"), el("div", { class: "stack" }, said.map((text) => el("p", { class: "muted", text }))), t("action.adopt"), async (headers) => {
         const sent = await api("POST", `/api/v1/repos/${repo}/snapshots/adopt`, undefined, headers);
         if (!sent.ok) return errorText(sent.data);
         closeDialog();
