@@ -847,7 +847,7 @@
   "error.other_disk": "Backed up, but one of its folders is not on the disk it was on before, and what is there may not be what you want to keep: is the disk mounted? None of the older backups was removed. If it is meant to be so, open the plan and save it.",
   "error.own_key_missing": "The key of this repository is not here: enter it, from the recovery kit.",
   "error.part_silent": "Backed up without some of its folders: they do not answer, for the server of the share that they are on is off, perhaps. None of the older backups was removed. Once it is back, the next backup has them again. The log says which they are.",
-  "error.part_unmounted": "Backed up without some of its folders: the disk or the share they are on is not mounted, and they are empty. None of the older backups was removed. Mount it, or leave the folder out when it is away for good. The log says which they are.",
+  "error.part_unmounted": "Backed up without some of its folders: the disk or the share they are on is not mounted, and they are empty. None of the older backups was removed. Mount it. When it is away for good, restore what you need of it first, then leave the folder out: from then on its older backups go in time. The log says which they are.",
   "error.passphrase_required": "Enter the passphrase of the file.",
   "error.passphrase_too_short": "The passphrase needs at least 12 characters.",
   "error.passphrase_wrong": "This passphrase does not open the file.",

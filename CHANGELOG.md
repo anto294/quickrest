@@ -18,6 +18,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - While the retention of an imported plan was changed, the page counted the snapshots that the plan did not make among those that go. The retention leaves them alone.
 - A plan deleted, or a copy taken out, says when what stays in the storage opens with **a key of its own**, which the next recovery kit does not have: who then threw the old kit away had backups that nobody opens. A change of the global key says that the backups which no plan has any more keep the old one. With a key of its own for each repository, the page says that the kit alone does not bring the plans back.
 - After a change of the global key the configuration in the repositories was sealed with the old one until the next backup: a machine that was lost in between did not get its plans back with the new recovery kit. It is saved again at once.
+- When a disk is gone for good, the page and the guide said to take its folder out of the plan. They say what comes first: to restore what is needed of it, for its older backups go in time from then on.
 
 ## [0.3.16] - 2026-12-31
 

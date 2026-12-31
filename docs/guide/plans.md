@@ -428,7 +428,9 @@ reads `/etc/fstab`:
   [recovery point objective](../getting-started/concepts.md#recovery-point-objective-rpo), the report and
   the metrics.
 
-When the disk is away for good, take its folder out of the plan, or leave it out. When the files are
+When the disk is away for good, first [restore](restore.md) what you need of it, or [pin](restore.md#pin-a-snapshot)
+the last snapshot that has it; then take its folder out of the plan, or leave it out. From then on the retention goes on,
+and the older backups, which are all that is left of that disk, go in time. When the files are
 few, or none, because you want it so, open the plan and save it; from a terminal, any change of it
 with `quickrest change-plan` does, and so does any change in its file for a plan of the
 [configuration as code](../admin/config-as-code.md).
@@ -449,7 +451,8 @@ most:
 
 The page and the backups of the other plans go on meanwhile. A machine that sleeps can be
 [woken before each operation](storages.md#wake-on-lan), when the storage is on it. When the share is
-away for good, unmount it, and take its folder out of the plan.
+away for good, unmount it, and take its folder out of the plan, [as for a disk](#when-a-disk-is-not-mounted): what you
+need of it is restored first.
 
 ### Runs and restarts
 
