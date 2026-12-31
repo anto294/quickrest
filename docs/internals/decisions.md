@@ -587,6 +587,8 @@ A database's files copied while it runs may not open again, and a snapshot of th
 
 QuickRest starts the dump itself and streams its output into `restic backup --stdin`, as one file named after the database. restic's own `--stdin-from-command` was not used: the dump would inherit restic's environment, the repository's password with it. The dump gets only `PATH` and the database's password (`PGPASSWORD`, `MYSQL_PWD`, given to `docker exec -e` by name, not by value, so it is on no command line). restic's stdin is closed only when the dump ended well; when the dump fails, restic is stopped first, so no snapshot holds half a dump, and the error is the dump's own.
 
+What a dump program does by itself is not taken for granted where data may be lost without an error. Up to version 0.3.16 the character set was left to `mysqldump`, and that of MySQL 5.7 reads with `utf8`, which has three bytes for a letter at most; so does a newer one where an option file says so, as many an old guide has it. Each emoji was a `?` in the dump, which ended well. It is asked for `utf8mb4` now: what comes from any other set has its place there, so nobody loses by it.
+
 Without a password, the dump runs as a user the database lets in by its socket (`runuser -u postgres` here, `--user postgres` in a container), as PostgreSQL is usually set. The password, when one is needed, is a secret of the plan: encrypted in the vault, never sent back, and in the recovery bundle so a machine rebuilt can dump again. The programs are found at fixed paths, run without a shell, each value one argument, every name checked first.
 
 ## Append-only storages

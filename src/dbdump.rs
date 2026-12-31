@@ -194,6 +194,9 @@ fn dump_args(db: &Database) -> (&'static str, Vec<String>) {
         (program, args)
     } else {
         let program = if db.kind == "mariadb" { "mariadb-dump" } else { "mysqldump" };
+        // Every letter there is. Up to version 5.7 of MySQL the program reads them with three bytes at most unless it is told,
+        // as any does where an option file says utf8: a "?" for each emoji then, and not a word of it.
+        args.push("--default-character-set=utf8mb4".into());
         // One consistent moment for InnoDB tables, read row by row, with the code stored in them.
         args.extend(["--single-transaction", "--quick", "--routines", "--triggers"].map(String::from));
         // The events of the scheduler only when asked: they need a privilege of their own.
@@ -560,6 +563,7 @@ pub(crate) mod tests {
                 "MYSQL_PWD",
                 "mysql-1",
                 "mysqldump",
+                "--default-character-set=utf8mb4",
                 "--single-transaction",
                 "--quick",
                 "--routines",
