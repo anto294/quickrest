@@ -14,7 +14,7 @@
 
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde_json::{Value, json};
 
 /// What asks restic to say how far it is, and how many times a second.
@@ -144,8 +144,16 @@ fn count_of(line: &str, bytes: Option<u64>) -> Option<Value> {
 // ---------------------------
 /// The bytes in the line that says how large what is copied is.
 fn size_of(line: &str) -> Option<u64> {
-    let found = SIZE.captures(line)?;
-    let unit = ["", "Ki", "Mi", "Gi", "Ti"]
+    bytes_in(&SIZE.captures(line)?)
+}
+
+// ---------------------------
+//   bytes_in
+// ---------------------------
+/// The bytes of a size as people read it, "228.899 MiB": its number is the first group of what was found, and what stands
+/// before the B, if anything, the second.
+pub fn bytes_in(found: &Captures<'_>) -> Option<u64> {
+    let unit = ["", "Ki", "Mi", "Gi", "Ti", "Pi"]
         .iter()
         .position(|unit| *unit == found.get(2).map_or("", |unit| unit.as_str()))?;
     let size: f64 = found.get(1)?.as_str().parse().ok()?;

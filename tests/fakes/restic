@@ -284,10 +284,30 @@ def words_in(file):
         return None
 
 
-def stay(words):
-    """Stop here for as long as a file counts-wait in FAKE_RESTIC_STATE holds these words."""
+def carries(tell):
+    """With a file carries in FAKE_RESTIC_STATE say how fast rclone goes by it, as restic passes its words on, and how far
+    this is (tell); whether it is there."""
+    words = words_in(Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "carries")
+    if words is None:
+        return False
+    print(f"rclone: 2026/12/31 12:39:31 NOTICE:    93.832 MiB / 118.052 MiB, 79%, {words}, ETA 9s", file=sys.stderr, flush=True)
+    tell()
+    return True
+
+
+def carry(tell):
+    """Say it (carries) again and again, for as long as that file is there."""
+    until = time.monotonic() + 60
+    while carries(tell) and time.monotonic() < until:
+        time.sleep(0.02)
+
+
+def stay(words, tell=lambda: None):
+    """Stop here for as long as a file counts-wait in FAKE_RESTIC_STATE holds these words. Meanwhile rclone may say how
+    fast it goes (carries)."""
     waits, until = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "counts-wait", time.monotonic() + 120
     while words_in(waits) == words and time.monotonic() < until:
+        carries(tell)
         time.sleep(0.02)
 
 
@@ -297,8 +317,9 @@ def count(what, total):
     then all of them ("all packs copied")."""
     if os.environ.get("RESTIC_PROGRESS_FPS"):
         done = max(total // 4, 1)
-        print(f"[0:00]          0 {what}\n[0:20] {100 * done / total:.2f}%  {done} / {total} {what}", flush=True)
-        stay(what)
+        now = f"[0:20] {100 * done / total:.2f}%  {done} / {total} {what}"
+        print(f"[0:00]          0 {what}\n{now}", flush=True)
+        stay(what, lambda: print(now, flush=True))
     print(f"[0:21] 100.00%  {total} / {total} {what}", flush=True)
     stay(f"all {what}")
 
@@ -578,6 +599,7 @@ def main():
         for err in closed:
             errors += 1
             fault(err.filename, err)
+        carry(lambda: out({"message_type": "status", "percent_done": 0.5, "total_bytes": size, "bytes_done": size // 2}))
         # With a file backup-slow in FAKE_RESTIC_STATE it takes its seconds, with these files read already.
         slow = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "backup-slow"
         if slow.exists():
@@ -833,6 +855,8 @@ def main():
                     count += remove(path)
             return count
 
+        if not dry:
+            carry(lambda: out({"message_type": "status", "percent_done": 0.5, "total_bytes": written, "bytes_restored": written // 2}))
         if "delete" in opts and target.is_dir():
             deleted = unexpected(target, base)
         out({"message_type": "summary", "files_restored": restored, "total_files": restored, "files_skipped": skipped,

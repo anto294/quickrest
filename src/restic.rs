@@ -39,6 +39,7 @@ use crate::config::REST_ENV;
 use crate::counts::{self, Counts, Told};
 use crate::paths::free_space;
 use crate::procs::{Line, Lines, Running, new_session, new_session_at};
+use crate::rclone;
 use crate::storage::read_small;
 
 /// Done.
@@ -51,6 +52,12 @@ pub const EXIT_NO_REPO: i32 = 10;
 pub const EXIT_LOCKED: i32 = 11;
 /// Wrong password.
 pub const EXIT_WRONG_PASSWORD: i32 = 12;
+/// How many connections restic opens to a folder of this machine, when it is told nothing else.
+const CONNECTIONS: u64 = 2;
+/// How many to any other storage.
+const CONNECTIONS_FAR: u64 = 5;
+/// How large it makes a pack, in MiB, when it is told nothing else.
+const PACK_SIZE: u64 = 16;
 /// How long restic waits for a lock held by another run before it gives up.
 const RETRY_LOCK: &str = "5m";
 /// The same when somebody waits for the answer (Target::asked): well under the gateway's limit,
@@ -520,6 +527,16 @@ impl Target {
         (!self.ca_cert.is_empty() && self.url.starts_with("rclone:")).then_some(self.ca_cert.as_str())
     }
 
+    /// How many bytes restic has under way there at once, a pack for each of its connections: so much it reads ahead of what
+    /// a backup sends, and a restore fetches together.
+    pub fn under_way(&self) -> u64 {
+        let given = self.options.iter().find_map(|option| option.split_once(".connections="));
+        let given = given.and_then(|(_, connections)| connections.parse::<u64>().ok());
+        let far = ["rclone:", "rest:"].iter().any(|kind| self.url.starts_with(kind));
+        let pack = u64::try_from(self.pack_size).ok().filter(|size| *size > 0);
+        given.unwrap_or(if far { CONNECTIONS_FAR } else { CONNECTIONS }) * (pack.unwrap_or(PACK_SIZE) << 20)
+    }
+
     /// The values a log must never show. Not the name of the user of a REST server: more often than not it is
     /// an everyday word ("backup"), that the paths of the files hold too, and nobody would read there what
     /// went wrong with which. Where it stands in an address it is hidden with its password (USERINFO).
@@ -529,6 +546,16 @@ impl Target {
             .chain(kept.map(|(_, value)| value.clone()))
             .collect()
     }
+}
+
+// ---------------------------
+//   rclone_tells
+// ---------------------------
+/// Whether rclone is asked to say how much it carries during a command (rclone::SAYS_HOW_FAST): one that is told how fast it
+/// goes, through one rclone. Of two at once, one for each side of a copy, nobody could tell which one says it.
+fn rclone_tells(command: &str, target: &Target, source: Option<&Target>) -> bool {
+    let sides = std::iter::once(target).chain(source);
+    rclone::CARRYING.contains(&command) && sides.filter(|side| side.url.starts_with("rclone:")).count() == 1
 }
 
 // ---------------------------
@@ -1028,6 +1055,9 @@ impl Restic {
         if counts::is_asked(command_of(args)) {
             command.env(counts::ASKED.0, counts::ASKED.1);
         }
+        if rclone_tells(command_of(args), target, source) {
+            command.envs(rclone::SAYS_HOW_FAST);
+        }
         new_session_at(&mut command, target.low_priority);
         if input {
             command.stdin(std::process::Stdio::piped());
@@ -1488,6 +1518,13 @@ impl Restic {
                 }
                 line = lines_rx.recv(), if stderr_open => match line {
                     Some(text) => {
+                        // For the page alone: the log would be full of them.
+                        if let Some(speed) = rclone::carried(&text) {
+                            if let Some(on_json) = on_json.as_mut() {
+                                on_json(&json!({"message_type": rclone::CARRIED, "bytes_per_second": speed}));
+                            }
+                            continue;
+                        }
                         let text = ASK_RESTIC.replace(&text, "").into_owned();
                         if let Some(code) = refusal.as_mut().and_then(|refusal| refusal.hears(&text)) {
                             running.stop(Signal::SIGINT).await;
@@ -3187,6 +3224,82 @@ exit 3
         assert_eq!(backup(&[]).await, [0, 1, 0]);
         std::fs::write(&file, "other").unwrap();
         assert_eq!(backup(&["--ignore-inode"]).await, [0, 1, 0]);
+    }
+
+    /// How much restic has under way to a storage at once: by its connections and the size of its packs.
+    #[test]
+    fn under_way_at_once() {
+        let of = |url: &str, options: &[&str], pack_size: i64| {
+            let options = options.iter().map(|option| (*option).to_string()).collect();
+            let to = Target {
+                options,
+                pack_size,
+                ..target(url)
+            };
+            to.under_way() >> 20
+        };
+        assert_eq!((of("/r", &[], 0), of("rest:https://nas.lan/r", &[], 0)), (32, 80));
+        assert_eq!((of("rclone:box:r", &[], 0), of("rclone:box:r", &[], 128)), (80, 640));
+        assert_eq!(of("rclone:box:r", &["x=1", "rclone.connections=8"], 128), 1024);
+        assert_eq!(of("/r", &["local.connections=4"], 4), 16);
+    }
+
+    /// Rclone is asked how much it carries by what says how fast it goes, where one alone would say it.
+    #[test]
+    fn when_rclone_tells() {
+        let (cloud, disk) = (target("rclone:box:r"), target("/r"));
+        for command in ["backup", "restore"] {
+            assert!(
+                rclone_tells(command, &cloud, None) && !rclone_tells(command, &disk, None),
+                "{command}"
+            );
+        }
+        assert!(rclone_tells("copy", &cloud, Some(&disk)) && rclone_tells("copy", &disk, Some(&cloud)));
+        assert!(!rclone_tells("copy", &cloud, Some(&cloud)) && !rclone_tells("copy", &disk, Some(&disk)));
+        assert!(!rclone_tells("snapshots", &cloud, None) && !rclone_tells("prune", &cloud, None));
+    }
+
+    /// The engine's own rclone says how much it carries while restic backs up through it, in the words that rclone::carried
+    /// knows, and none of them is in the log. Skipped as real_engine is.
+    #[tokio::test]
+    async fn real_engine_says_how_much_it_carries() {
+        let Ok(binary) = std::env::var("QUICKREST_TEST_ENGINE") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let folder = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        std::fs::create_dir(folder("data")).unwrap();
+        let mut noise = vec![0; 6 << 20];
+        getrandom::fill(&mut noise).unwrap();
+        std::fs::write(dir.path().join("data/noise"), noise).unwrap();
+        std::fs::write(folder("rclone.conf"), "[box]\ntype = local\n").unwrap();
+        let env = [
+            ("PATH", "/nonexistent".to_string()),
+            ("HOME", folder("home")),
+            ("RESTIC_CACHE_DIR", folder("cache")),
+            ("RCLONE_CONFIG", folder("rclone.conf")),
+        ];
+        let env = env.map(|(name, value)| (name.to_string(), value)).into();
+        let restic = Restic::new(&binary, env, Arc::new(|_: &str| {})).engine();
+        let (mut to, never) = (target(&format!("rclone:box:{}", folder("remote"))), CancellationToken::new());
+        restic.json(&to, &["init"], &never).await.unwrap();
+        // Six seconds, at a MiB a second.
+        (to.bwlimit, to.pack_size) = ("1M".into(), 4);
+        let args = ["--json".to_string(), "backup".into(), folder("data")];
+        let (mut speeds, mut texts) = (Vec::new(), Vec::new());
+        let mut on_json = |line: &Value| {
+            if line["message_type"] == rclone::CARRIED {
+                speeds.push(line["bytes_per_second"].as_u64().unwrap());
+            }
+        };
+        let mut on_text = |text: &str| texts.push(text.to_string());
+        let ran = restic
+            .run(&to, &args, Some(&mut on_json), Some(&mut on_text), None, false, &never)
+            .await
+            .unwrap();
+        assert_eq!((ran.exit_code, ran.stderr.len(), texts.len()), (EXIT_OK, 0, 0), "{texts:?}");
+        let near = |speed: &u64| (300_000..4_000_000).contains(speed);
+        assert!(speeds.len() >= 2 && speeds.iter().any(near), "{speeds:?}");
     }
 
     /// The real restic says how far a copy, a check and a prune are, once a second, in the words that crate::counts knows;

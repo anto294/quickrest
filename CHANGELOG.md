@@ -8,6 +8,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - The documentation of an earlier release, and of main, is read on docs.drsprojects.app too: [every version](https://docs.drsprojects.app/quickrest/versions/). The README and the map of the documentation lead there; they led to the archive at `anto294.github.io/quickrest`, which stays.
 
+### Fixed
+
+- **A backup to a slow storage was shown at 0 B/s, and now and then at thirty times its speed.** Restic reads ahead of what it sends, then waits until whole packs are written: with large packs on a slow line it counted nothing for minutes, while data went out all the time. While a storage is waited for, the speed is now that of what really goes to it or comes from it, as rclone tells it, until the last pack is written: once all the files were read it said 0. For a REST server, where nobody tells it, it is the average from one group of packs to the next. The same goes for restores and copies. The time that is left goes by that average too: it grew by days while it waited, and fell again.
+
 ## [0.3.15] - 2026-12-30
 
 ### Added

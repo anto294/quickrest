@@ -30,6 +30,9 @@
 //! (sync_into): "rclone sync" one way only, from the remote into that copy, never back. rclone
 //! deletes in the copy what the remote no longer has, after every transfer went well (its
 //! default), so a failed run leaves the copy as complete as it was.
+//!
+//! While restic backs up, copies or restores through rclone, only rclone knows how fast that really goes: it is asked to
+//! say it every other second (SAYS_HOW_FAST), and carried reads it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -53,6 +56,16 @@ use crate::providers;
 use crate::restic::Redactor;
 use crate::storage;
 
+/// The variables that have rclone say how much it carries while it serves restic, in one line every other second.
+pub const SAYS_HOW_FAST: [(&str, &str); 3] = [
+    ("RCLONE_STATS", "2s"),
+    ("RCLONE_STATS_LOG_LEVEL", "NOTICE"),
+    ("RCLONE_STATS_ONE_LINE", "true"),
+];
+/// The commands of restic's during which it is asked to: those that say how fast they go.
+pub const CARRYING: [&str; 3] = ["backup", "copy", "restore"];
+/// The message_type of what it says, among those of restic's.
+pub const CARRIED: &str = "carried";
 /// The head of an encrypted rclone.conf, as rclone writes it.
 const ENCRYPTED_HEAD: &str = "# Encrypted rclone configuration File\n\nRCLONE_ENCRYPT_V0:\n";
 /// The mark of an encrypted rclone.conf's data.
@@ -278,6 +291,23 @@ fn sftp_code(text: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+// ---------------------------
+//   carried
+// ---------------------------
+/// How many bytes a second rclone carries, by the line in which it says so (SAYS_HOW_FAST), as restic passes it on; None for
+/// any other line.
+///
+/// ```text
+/// rclone: 2026/12/31 12:39:31 NOTICE:    93.832 MiB / 118.052 MiB, 79%, 2.521 MiB/s, ETA 9s
+/// ```
+pub fn carried(line: &str) -> Option<u64> {
+    static HOW_FAST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^rclone: [^A-Z]*NOTICE: +[^,]+ / [^,]+, [^,]+, (\d+(?:\.\d+)?) ([KMGTP]i)?B/s, ETA ")
+            .expect("a valid pattern")
+    });
+    crate::counts::bytes_in(&HOW_FAST.captures(line)?)
 }
 
 // ---------------------------
@@ -896,6 +926,32 @@ impl Rclone {
 pub mod tests {
     //! Tests, and the helper other modules' tests use to run the fake rclone.
     use super::*;
+
+    /// What rclone says that it carries, in bytes a second; any other line is one for the log.
+    #[test]
+    fn what_it_carries() {
+        let line = |words: &str| format!("rclone: 2026/12/31 12:39:31 NOTICE:    93.832 MiB / 118.052 MiB, 79%, {words}");
+        for (words, bytes) in [
+            ("2.500 MiB/s, ETA 9s", 2_621_440),
+            ("512 KiB/s, ETA 1h2m9s (xfr#3/5)", 524_288),
+            ("1.250 GiB/s, ETA 0s", 1_342_177_280),
+            ("12 B/s, ETA -", 12),
+            ("0 B/s, ETA -", 0),
+        ] {
+            assert_eq!(carried(&line(words)), Some(bytes), "{words}");
+        }
+        // Before the first pack.
+        let nothing = "rclone: 2026/12/31 12:38:57 NOTICE:           0 B / 0 B, -, 0 B/s, ETA -";
+        assert_eq!(carried(nothing), Some(0));
+        for other in [
+            "rclone: 2026/12/31 12:39:31 ERROR : data/ab: 9 MiB / 18 MiB, 50%, 2.500 MiB/s, ETA 9s",
+            "rclone: 2026/12/31 12:39:31 NOTICE: Config file not found - using defaults",
+            &line("2.500 MiB/s, ETA 9s")["rclone: ".len()..],
+            "Load(<data/ab>) returned error, retrying after 1s: 2.500 MiB/s, ETA 9s",
+        ] {
+            assert_eq!(carried(other), None, "{other}");
+        }
+    }
 
     /// An Rclone running the fake, writing its file in folder.
     pub fn fake_rclone(folder: &std::path::Path) -> Rclone {
