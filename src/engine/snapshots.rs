@@ -1,6 +1,7 @@
 //! Removing snapshots (now or after a delay), pinning them and adopting those of an
 //! imported repository.
 
+use super::undo::is_one;
 use super::{
     ADOPT_CHUNK, ARCHIVE, CONFIG_TAG, EXIT_OK, Engine, OpError, OpResult, Operation, PIN_TAG, Plan, RESTORE, RETENTION_WAITS,
     Repo, SOURCE_QUICKREST, SOURCE_RESTIC, Target, Value, config, first_id, has_tag, is_pinned, json, local_time, lock,
@@ -8,14 +9,22 @@ use super::{
 };
 
 // ---------------------------
-//   ids_in
+//   snapshots_in
 // ---------------------------
-/// The IDs of the snapshots that restic forget (with --json) says to "keep" or to "remove", of every group.
-fn ids_in(stdout: &[u8], what: &str) -> Vec<String> {
+/// The snapshots that restic forget (with --json) says to "keep" or to "remove", of every group.
+fn snapshots_in(stdout: &[u8], what: &str) -> Vec<Value> {
     let groups: Value = serde_json::from_slice(stdout).unwrap_or(Value::Null);
     let groups = groups.as_array().into_iter().flatten();
     let snapshots = groups.filter_map(|group| group.get(what).and_then(Value::as_array)).flatten();
-    let ids = snapshots.filter_map(|snapshot| snapshot.get("id").and_then(Value::as_str));
+    snapshots.cloned().collect()
+}
+
+// ---------------------------
+//   ids_of
+// ---------------------------
+/// The IDs of some snapshots, as restic lists them.
+fn ids_of(snapshots: &[Value]) -> Vec<String> {
+    let ids = snapshots.iter().filter_map(|snapshot| snapshot["id"].as_str());
     ids.map(str::to_string).collect()
 }
 
@@ -64,9 +73,10 @@ impl Engine {
     }
 
     /// restic forget with the plan's retention, on its snapshots only; how many were removed.
-    /// With deletions that wait (or some written down before), delayed_forget does it. None is, with a
-    /// warning, while the newest snapshot is dated later than now (ahead.rs), or somebody else makes snapshots of
-    /// the plan too (elsewhere.rs); nor while the plan is restored.
+    /// With deletions that wait (or some written down before), or a snapshot that is left for a restore to be
+    /// undone (undo.rs), delayed_forget does it. None is, with a warning, while the newest snapshot is dated
+    /// later than now (ahead.rs), or somebody else makes snapshots of the plan too (elsewhere.rs); nor while
+    /// the plan is restored.
     pub(super) async fn forget(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<u64> {
         if self.retention_left(op, &plan.id) {
             return Ok(0);
@@ -81,9 +91,9 @@ impl Engine {
             op.warn("made_elsewhere", &words);
             return Ok(0);
         }
-        let delay = self.delete_delay();
-        if delay > 0 || self.deletions.has(&repo.id) {
-            return self.delayed_forget(op, plan, repo, target, delay).await;
+        let (delay, undo) = (self.delete_delay(), self.undo_times(&plan.id).await);
+        if delay > 0 || self.deletions.has(&repo.id) || !undo.is_empty() {
+            return self.delayed_forget(op, plan, repo, target, (delay, &undo)).await;
         }
         let mut args = vec![
             "forget".to_string(),
@@ -130,24 +140,31 @@ impl Engine {
         if outcome.exit_code != EXIT_OK {
             return Err(OpError::failed(&outcome.code("forget_failed"), &outcome.error_text()));
         }
-        let kept = ids_in(&outcome.stdout, "keep");
+        let mut kept = snapshots_in(&outcome.stdout, "keep");
         // None would be every one of them for a copy.
         if kept.is_empty() {
             return Err(OpError::failed("no_snapshot", "the retention keeps nothing"));
         }
-        Ok(kept)
+        let undo = self.undo_times(&plan.id).await;
+        kept.extend(
+            snapshots_in(&outcome.stdout, "remove")
+                .into_iter()
+                .filter(|one| is_one(one, &undo)),
+        );
+        Ok(ids_of(&kept))
     }
 
     /// The retention when deletions wait: what restic would remove (a dry run) is written
     /// down, due delay hours from now; only what waited its time, and was not kept, is
-    /// forgotten. How many were removed; the summary says how many wait.
+    /// forgotten. How many were removed; the summary says how many wait. Those made at one of the times undo are left
+    /// (undo.rs).
     pub(super) async fn delayed_forget(
         &self,
         op: &Operation,
         plan: &Plan,
         repo: &Repo,
         target: &Target,
-        delay: i64,
+        (delay, undo): (i64, &[i64]),
     ) -> OpResult<u64> {
         let mut args = vec![
             "forget".to_string(),
@@ -163,7 +180,14 @@ impl Engine {
         if outcome.exit_code != EXIT_OK {
             return Err(OpError::failed(&outcome.code("forget_failed"), &outcome.error_text()));
         }
-        let remove = ids_in(&outcome.stdout, "remove");
+        let (left, remove): (Vec<Value>, Vec<Value>) = snapshots_in(&outcome.stdout, "remove")
+            .into_iter()
+            .partition(|one| is_one(one, undo));
+        for one in ids_of(&left) {
+            let id: String = one.chars().take(8).collect();
+            self.log(op, &format!("Left for a week, to undo a restore: {id}"), SOURCE_QUICKREST);
+        }
+        let remove = ids_of(&remove);
         let now = now_seconds();
         let marked = self
             .deletions

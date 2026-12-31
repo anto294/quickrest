@@ -242,7 +242,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 
 | Method and path | Role | Does |
 |---|---|---|
-| `GET /api/v1/repos/{repo}/snapshots` | V | its snapshots; `elsewhere` is `true` for one of the plan that [another QuickRest](../admin/troubleshooting.md#two-machines-with-the-same-plans) made |
+| `GET /api/v1/repos/{repo}/snapshots` | V | its snapshots; `elsewhere` is `true` for one of the plan that [another QuickRest](../admin/troubleshooting.md#two-machines-with-the-same-plans) made, and `before_restore` for one made [before a restore over the files](../guide/restore.md#safeguards-of-a-restore-over-files), which the retention leaves for a week |
 | `POST /api/v1/repos/{repo}/test` | O | test the repository |
 | `POST /api/v1/repos/{repo}/check`, `prune`, `verify`, `stats`, `unlock` | O | check, prune, restore test, measure, unlock |
 | `POST /api/v1/repos/{repo}/use` | A | let this copy take the place of the repository of its plan: `{"keep": true}` (or nothing) keeps that one as a copy, `false` leaves it out of the plan. The two change IDs, so the plan's own repository still has the plan's, and each keeps its keys and what is known of it. The answer is that of a plan saved, `{"plan", "tested"}`. `409` when the copy does not open (with the code of why), has no snapshot of the plan (`copy_empty`), an operation of the plan is queued or runs (`plan_busy`), or the plan was changed while the copy was looked at (`changed_elsewhere`) |

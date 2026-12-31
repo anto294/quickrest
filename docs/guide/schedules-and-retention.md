@@ -156,6 +156,8 @@ the snapshots there now: "N of M stay, K removed".
 ### What the retention never removes
 
 - **Pinned** snapshots (tag `qr-pin`): see [pinned snapshots](restore.md#pin-a-snapshot).
+- For a week, the snapshot made [before a restore over the files](restore.md#safeguards-of-a-restore-over-files),
+  from which that restore can be undone.
 - Snapshots that are **not the plan's**: those of an imported repository until made the
   plan's, and anything else in the repository without the plan's tag.
 - Anything on an **append-only** storage: there it runs only as a maintenance with a login

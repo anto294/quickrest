@@ -3561,6 +3561,79 @@ async fn the_backup_before_a_restore_leaves_its_snapshot() {
     assert_eq!((there.len(), there.contains(&oldest)), (2, false));
 }
 
+/// A restore over the files is undone from the backup made before it, for a week: the backups that come meanwhile do not take
+/// that one away, here or in a copy, whatever the counts of the retention say and also when deletions wait.
+#[tokio::test]
+async fn a_restore_can_be_undone_for_a_week() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let far = local_storage(&engine.store, dir.path(), "far").await;
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["replicas"] = json!([{"storage": far, "path": "copy"}]);
+    let copy = engine.store.save_plan(Some(&plan), &document).await.unwrap().replicas[0]
+        .id
+        .clone();
+    let of = |repo: &str| engine.store.target(engine.store.config().repo(repo).unwrap(), None).unwrap();
+    let (init, never) = (["init".to_string()], CancellationToken::new());
+    let made = engine.restic.run(&of(&copy), &init, None, None, None, false, &never).await;
+    assert_eq!(made.unwrap().exit_code, 0);
+    let ids = async |repo: &str| -> Vec<String> {
+        let own = format!("--tag=qr-plan-{plan}");
+        let listed = engine.restic.json(&of(repo), &["snapshots", &own], &never).await.unwrap();
+        let ids = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|one| one["id"].as_str().unwrap().to_string());
+        ids.collect()
+    };
+    let file = dir.path().join("data/docs/a.txt");
+    let backup = async |words: &str| {
+        std::fs::write(&file, words).unwrap();
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        op
+    };
+    backup("of last month").await;
+    let oldest = ids(&repo).await[0].clone();
+    // A week of work that is in no backup, and a restore that was not what one wanted.
+    std::fs::write(&file, "a week of work").unwrap();
+    let docs = file.parent().unwrap();
+    let back = json!({"snapshot": oldest, "paths": [docs], "into": "in_place", "existing": "replace", "backup_first": true});
+    let op = run(&engine, RESTORE, &repo, None, back).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    let before = op.row().summary.unwrap()["backup_snapshot"].as_str().unwrap().to_string();
+    // The retention keeps two: the last ones of the four that follow, and the one of before besides.
+    for words in ["one", "two", "three"] {
+        backup(words).await;
+    }
+    let log = backup("four").await.with_log()["log"].to_string();
+    let left = format!("Left for a week, to undo a restore: {}", &before[..8]);
+    assert_eq!(log.matches(&left).count(), 2, "{log}");
+    for repo in [&repo, &copy] {
+        let there = ids(repo).await;
+        assert_eq!(
+            (there.len(), there.contains(&before), there.contains(&oldest)),
+            (3, true, false),
+            "{there:?}"
+        );
+    }
+    let undo = json!({"snapshot": before, "paths": [docs], "into": "in_place", "existing": "replace", "backup_first": false});
+    assert_eq!(run(&engine, RESTORE, &copy, None, undo).await.status(), SUCCESS);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "a week of work");
+    // Where deletions wait it is not among those that do.
+    engine.store.save_settings(&json!({"delete_delay": 24})).await.unwrap();
+    backup("five").await;
+    let waiting = engine.deletions.list().into_iter().filter(|one| one.repo == repo);
+    let waiting = waiting.map(|one| one.snapshot).collect::<Vec<_>>();
+    assert!(waiting.len() == 1 && !waiting.contains(&before), "{waiting:?}");
+    // After the week it is one as the others.
+    engine.history.set_meta(&format!("undo:{plan}"), "[]").unwrap();
+    engine.store.save_settings(&json!({"delete_delay": 0})).await.unwrap();
+    backup("six").await;
+    assert!(!ids(&repo).await.contains(&before) && !ids(&copy).await.contains(&before));
+}
+
 #[tokio::test]
 async fn restores_over_the_files_in_place() {
     let dir = tempfile::tempdir().unwrap();

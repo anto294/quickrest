@@ -4437,6 +4437,31 @@ test("a storage in a folder that is not there yet is ready, and says who makes i
   await expect(card).toHaveCount(0);
 });
 
+test("the snapshot that a restore can be undone from says so in the list, and the retention leaves it", async ({ page }) => {
+  await answerWith(page, "/api/v1/repos/*/snapshots?*", (answer) => {
+    const [one] = answer.snapshots;
+    answer.snapshots = [one, { ...one, id: "d".repeat(64), short_id: "dddddddd", before_restore: true }];
+  });
+  await logIn(page);
+  await openPlan(page);
+  const mark = page.locator("tr").filter({ has: page.locator(".state", { hasText: "Before a restore" }) });
+  await expect(mark).toHaveCount(1);
+  await expect(mark).toContainText("dddddddd");
+  await expect(mark.locator(".state", { hasText: "Before a restore" })).toHaveAttribute("title", /it undoes that\. The retention leaves it for a week/);
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, "tr .state")).toEqual([]);
+  // What a retention would do counts it among those that stay.
+  const left = await page.evaluate(async () => {
+    const answer = [{ time: "2026-12-31T10:00:00Z", before_restore: true }, { time: "2026-12-31T09:00:00Z", pinned: true }, { time: "2026-12-31T08:00:00Z" }];
+    const real = window.api;
+    window.api = async () => ({ ok: true, data: answer });
+    const times = await snapshotTimes("x");
+    window.api = real;
+    return times.map((time) => time.pinned);
+  });
+  expect(left).toEqual([true, true, false]);
+});
+
 test("a snapshot that another machine made of the same plan says so in the list", async ({ page }) => {
   let others = 1;
   await answerWith(page, "/api/v1/repos/*/snapshots?*", (answer) => {

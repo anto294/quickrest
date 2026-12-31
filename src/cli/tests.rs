@@ -2764,6 +2764,27 @@ async fn a_new_storage_starts_as_in_the_page() {
     assert!(shown.contains("options.hard_delete=true\n"), "{shown}");
 }
 
+/// The list says which snapshot was made before a restore over the files, for that to be undone.
+#[test]
+fn what_a_restore_can_be_undone_from_is_marked() {
+    let one =
+        |id: &str, more: &str| json!({"id": id.repeat(64), "plan": "main0000", "time": "2026-12-31T10:00:00Z", more: true});
+    let all = json!([one("a", "none"), one("b", "before_restore"), one("c", "pinned")]);
+    let told = show::snapshots(&all, "main0000");
+    let of = |id: &str| {
+        told.lines()
+            .find(|line| line.starts_with(&id.repeat(8)))
+            .unwrap()
+            .trim_end()
+            .to_string()
+    };
+    assert!(
+        of("b").ends_with(" Before a restore") && of("c").ends_with(" pinned"),
+        "{told}"
+    );
+    assert!(!of("a").contains("restore"), "{told}");
+}
+
 /// What a command may not change, and what it says to who tries.
 #[tokio::test]
 async fn a_plan_a_command_may_not_change() {

@@ -385,6 +385,7 @@ async function snapshotsPane(pane, plan) {
           choosing ? el("td", { class: "pick" }, box) : null,
           el("td", { title: snap.time }, new Date(snap.time).toLocaleString(I18N.locale, { dateStyle: "medium", timeStyle: "short" }),
             snap.pinned ? el("div", { class: "small block" }, el("span", { class: "state ok", title: t("snapshot.pinned_help") }, icon("pin"), t("snapshot.pinned"))) : null,
+            snap.before_restore ? el("div", { class: "small block" }, el("span", { class: "state", title: t("snapshot.before_restore_help") }, icon("restore"), t("snapshot.before_restore"))) : null,
             snap.elsewhere ? el("div", { class: "small block" }, el("span", { class: "state warn", title: t("snapshot.elsewhere_help") }, icon("warning"), t("snapshot.elsewhere"))) : null,
             deletion ? el("div", { class: "small block" }, deletionState(deletion)) : null),
           el("td", { class: "mono", text: snap.short_id }),

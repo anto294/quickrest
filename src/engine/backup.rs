@@ -382,6 +382,7 @@ impl Engine {
                 op.phase("backup");
                 let backed = self.backup_once(op, plan, repo, &target, copy, stands).await;
                 self.remember_made(op, plan, backed.is_ok()).await;
+                self.remember_undo(op, plan).await;
                 backed
             }
             .await;

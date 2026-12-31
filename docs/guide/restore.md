@@ -15,6 +15,8 @@ chosen above the list), newest first, with its time, ID, size and what changed:
 
 - **New files**, **Changed files**: compared with the snapshot before.
 - **Pinned**: kept by every retention.
+- **Before a restore**: made just before a [restore over the files](#safeguards-of-a-restore-over-files), which can be
+  undone from it. The retention leaves it for a week.
 - **Not made here**: another QuickRest has the same plan, and the retention waits
   ([what to do](../admin/troubleshooting.md#two-machines-with-the-same-plans)).
 
@@ -242,7 +244,9 @@ Activity says for which operation, only for:
 - **The password again**, and with [four eyes](../admin/safeguards.md) on, the approval of a
   second admin who sees where the restore writes and how.
 - **Back up first** (ticked): the plan backs up the files as they are now before anything is
-  written, so the restore itself can be undone from that snapshot. It makes no copies, since you wait:
+  written, so the restore itself can be undone from that snapshot. The list of the snapshots marks it
+  **Before a restore**, and the retention leaves it for a week, here and in the copies, whatever other
+  backups are made; to have it for longer, [pin it](#pin-a-snapshot). It makes no copies, since you wait:
   the next backup does. If that backup fails, nothing is restored: untick it when there is nothing to
   keep of the files that are there now. It is unticked by itself when the plan's own repository is
   lost, or its disk away, and you restore from a copy.

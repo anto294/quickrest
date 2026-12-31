@@ -16,6 +16,7 @@ use super::{
 use crate::clock::younger;
 use crate::deletions::SHORT_ID;
 use crate::engine::ahead::made_at;
+use crate::engine::undo::is_one;
 use crate::restoring::{self, Request};
 
 // ---------------------------
@@ -79,6 +80,7 @@ pub(super) async fn get_snapshots(
         .map(|repo| repo.plan.clone())
         .unwrap_or_default();
     let known = parts.engine.known(&plan, None).await;
+    let undo = parts.engine.undo_times(&plan).await;
     let mut snapshots: Vec<Value> = data
         .as_array()
         .into_iter()
@@ -96,6 +98,10 @@ pub(super) async fn get_snapshots(
             // One of the plan that another QuickRest made: what the retention waits for, and somebody looks for here.
             if view["plan"] == plan && known.as_ref().is_some_and(|known| known.is_elsewhere(item)) {
                 view["elsewhere"] = json!(true);
+            }
+            // One that the retention leaves for a while, for a restore over the files to be undone.
+            if view["plan"] == plan && is_one(item, &undo) {
+                view["before_restore"] = json!(true);
             }
             view
         })

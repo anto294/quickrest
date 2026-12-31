@@ -126,6 +126,7 @@ mod still;
 #[cfg(test)]
 mod tests;
 pub mod turns;
+pub mod undo;
 mod upkeep;
 
 pub use stands::lacks;

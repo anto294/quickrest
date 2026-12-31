@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+
+- **A restore over the files can be undone, also after other backups.** With **Back up first** the files were backed up as they were before anything was written over them, "this restore can then be undone from that snapshot". But the retention counted that snapshot as any other, and of two made in one day it keeps the later: the next backup of that day took it away, and what was there before the restore was in no backup. The retention leaves it for a week now, in the repository and in the copies, whatever other backups are made, and the list of the snapshots marks it **Before a restore**.
+
 ## [0.3.16] - 2026-12-31
 
 ### Changed
