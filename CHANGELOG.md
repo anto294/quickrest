@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.16] - 2026-12-31
+
 ### Changed
 
 - The documentation of an earlier release, and of main, is read on docs.drsprojects.app too: [every version](https://docs.drsprojects.app/quickrest/versions/). The README and the map of the documentation lead there; they led to the archive at `anto294.github.io/quickrest`, which stays.
@@ -790,7 +792,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.15...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.16...HEAD
+[0.3.16]: https://github.com/anto294/quickrest/compare/v0.3.15...v0.3.16
 [0.3.15]: https://github.com/anto294/quickrest/compare/v0.3.14...v0.3.15
 [0.3.14]: https://github.com/anto294/quickrest/compare/v0.3.13...v0.3.14
 [0.3.13]: https://github.com/anto294/quickrest/compare/v0.3.12...v0.3.13
