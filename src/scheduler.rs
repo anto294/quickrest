@@ -904,11 +904,11 @@ mod tests {
         let deletions = &engine.deletions;
         deletions.ask(&repo, &["aaaaaaaa11111111".into()], "ann", 0, 0).await.unwrap();
         deletions
-            .retention(&repo, &plan, &["bbbbbbbb22222222".into()], 0, 0)
+            .retention(&repo, &plan, &[("bbbbbbbb22222222".into(), None)], 0, 0)
             .await
             .unwrap();
         deletions
-            .retention(&repo, "gone0000", &["cccccccc33333333".into()], 0, 0)
+            .retention(&repo, "gone0000", &[("cccccccc33333333".into(), None)], 0, 0)
             .await
             .unwrap();
         scheduler.tick(at(5, 7)).await;
@@ -1161,7 +1161,7 @@ mod tests {
         #[allow(clippy::cast_precision_loss)]
         let midnight = at(0, 0) as f64;
         crate::archives::tests::made(&archives, "rrrr0000", b"a file", midnight);
-        let snapshots = ["aaaaaaaa11111111".to_string(), "bbbbbbbb22222222".to_string()];
+        let snapshots = ["aaaaaaaa11111111", "bbbbbbbb22222222"].map(|id| (id.to_string(), None));
         let deletions = &engine.deletions;
         deletions
             .retention("rrrr0000", "pppp0000", &snapshots, at(0, 0), 1)

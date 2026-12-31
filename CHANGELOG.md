@@ -20,6 +20,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - After a change of the global key the configuration in the repositories was sealed with the old one until the next backup: a machine that was lost in between did not get its plans back with the new recovery kit. It is saved again at once.
 - When a disk is gone for good, the page and the guide said to take its folder out of the plan. They say what comes first: to restore what is needed of it, for its older backups go in time from then on.
 - In the terminal, that the copies of a plan keep the snapshots about to be deleted was said on a line that went away before anybody could read it.
+- With delayed deletions, a snapshot that was kept in the repository of its plan went from the copy all the same: the next backup copied it there again, for it to wait and to go once more, with a notification each time. It is kept in every repository of the plan now.
 
 ## [0.3.16] - 2026-12-31
 

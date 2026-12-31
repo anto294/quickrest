@@ -1,5 +1,6 @@
 use super::pace::Pace;
 use super::*;
+use crate::deletions::Deletion;
 use crate::history::Filter;
 use crate::procs::tests::program;
 use crate::rclone::tests::fake_rclone_reading;
@@ -2704,7 +2705,7 @@ async fn deletions_wait() {
     engine.deletions.done(&repo, &[before[1].clone()]).await.unwrap();
     engine
         .deletions
-        .retention(&repo, &plan, &[before[0].clone(), before[1].clone()], 0, 0)
+        .retention(&repo, &plan, &[0, 1].map(|n| (before[n].clone(), None)), 0, 0)
         .await
         .unwrap();
     let forget = run(&engine, FORGET, &repo, Some(&plan), Value::Null).await;
@@ -5818,6 +5819,53 @@ async fn a_copy_does_not_take_again_what_it_forgot() {
     store.save_plan(Some(&plan.id), &document).await.unwrap();
     assert_eq!(backup().await, held(&plan.id).len() - 3);
     assert_eq!(held(&copy).len(), held(&plan.id).len());
+}
+
+/// With deletions that wait, one that is kept in the repository is kept in its copy too. Gone from there it would be copied
+/// again by the next backup, to wait and to go once more, with a notification each time.
+#[tokio::test]
+async fn what_is_kept_is_kept_in_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repos, _) = plan_with_a_copy(dir.path()).await;
+    let told = Arc::new(Mutex::new(0));
+    let count = Arc::clone(&told);
+    engine.set_on_delayed(Box::new(move |_, many, _| *count.lock().unwrap() += many));
+    engine.force_delete_delay(1);
+    let store = Arc::clone(&engine.store);
+    let mut document = serde_json::to_value(store.config().plan(&repos[0]).unwrap()).unwrap();
+    document["retention"] = json!({"keep_last": 1, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0});
+    store.save_plan(Some(&repos[0]), &document).await.unwrap();
+    let backup = async || {
+        let op = run(&engine, BACKUP, &repos[0], Some(&repos[0]), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    };
+    // The first waits in both; it is kept in the repository alone.
+    backup().await;
+    let waits = || engine.deletions.list();
+    assert_eq!((waits().len(), *told.lock().unwrap()), (2, 2));
+    let first = waits().into_iter().find(|one| one.repo == repos[0]).unwrap();
+    engine.deletions.keep(&[first.id], "ann").await.unwrap();
+    assert!(waits().iter().all(|one| one.kept_by == "ann"), "{:?}", waits());
+    // It went from the copy all the same, as with a version before: copied there again, it stays.
+    let there = waits().into_iter().find(|one| one.repo == repos[1]).unwrap().snapshot;
+    let target = store.target(store.config().repo(&repos[1]).unwrap(), None).unwrap();
+    let forget = ["forget".to_string(), "--".into(), there.clone()];
+    let never = CancellationToken::new();
+    engine
+        .restic
+        .run(&target, &forget, None, None, None, false, &never)
+        .await
+        .unwrap();
+    engine.deletions.done(&repos[1], &[there]).await.unwrap();
+    backup().await;
+    let of_first = |one: &Deletion| one.made == first.made;
+    assert!(
+        waits().iter().filter(|one| of_first(one)).all(|one| one.kept_by == "ann"),
+        "{:?}",
+        waits()
+    );
+    assert_eq!(waits().iter().filter(|one| of_first(one)).count(), 2);
+    assert_eq!(*told.lock().unwrap(), 4, "the second one alone is new, in both");
 }
 
 /// A repair writes the snapshots of a damaged repository again, without what it has lost. The copy keeps its whole ones,

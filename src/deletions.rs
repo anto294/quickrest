@@ -8,8 +8,10 @@
 //! A deletion of the retention is looked at again at each run of it: a snapshot the
 //! retention no longer removes (it was changed, or the snapshot is gone) is dropped from the
 //! list; one kept stays kept until then (the retention never removes it, a deletion chosen
-//! in the page of that snapshot starts a new wait). A deletion chosen in the page that is
-//! kept is dropped.
+//! in the page of that snapshot starts a new wait). It is kept in every repository of the plan
+//! that has the same backup: gone from a copy alone, it would be copied there again by the next
+//! backup, to wait and to go once more, with a notification each time. A deletion chosen in the
+//! page that is kept is dropped.
 //!
 //! The list is deletions.json in the core's folder: it holds no secret. A file that cannot
 //! be read is logged and set aside: the deletions it held do not happen (the retention
@@ -55,6 +57,10 @@ pub struct Deletion {
     pub plan: Option<String>,
     /// The snapshot's ID.
     pub snapshot: String,
+    /// When the snapshot was made, in nanoseconds: the same in the plan's repository and in its copies, where it has
+    /// another ID. None for a deletion chosen in the page, or written down up to 0.3.16.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made: Option<i64>,
     /// When it was written down (Unix seconds).
     pub asked: i64,
     /// When it is deleted, at the earliest.
@@ -68,6 +74,12 @@ pub struct Deletion {
     #[serde(default)]
     pub tried: i64,
 }
+
+// ---------------------------
+//   Removed
+// ---------------------------
+/// A snapshot that a retention would remove: its ID, and when it was made (Deletion::made).
+pub type Removed = (String, Option<i64>);
 
 // ---------------------------
 //   Failure
@@ -262,6 +274,7 @@ impl Deletions {
                     repo: repo.to_string(),
                     plan: None,
                     snapshot: (*snapshot).clone(),
+                    made: None,
                     asked: now,
                     due,
                     by: by.to_string(),
@@ -281,34 +294,57 @@ impl Deletions {
     /// its deletions no longer in remove are dropped, those new are written down (due delay
     /// hours from now, up to MAX_DELETIONS), and those due and not kept are to be deleted now
     /// (a snapshot chosen in the page waits for its own time). One written down later than now, by a
-    /// clock that was wrong, would wait for years: its wait starts again.
-    pub async fn retention(&self, repo: &str, plan: &str, remove: &[String], now: i64, delay: i64) -> Result<Marked, Failure> {
+    /// clock that was wrong, would wait for years: its wait starts again. One that is kept in another
+    /// repository of the plan is kept here too.
+    pub async fn retention(
+        &self,
+        repo: &str,
+        plan: &str,
+        remove: &[Removed],
+        now: i64,
+        delay: i64,
+    ) -> Result<Marked, Failure> {
         let (marked, changed) = {
             let mut items = lock(&self.items);
             let before = items.len();
             let ours = |d: &Deletion| d.repo == repo && d.plan.as_deref() == Some(plan);
             let of_another_time = |d: &Deletion| d.kept_by.is_empty() && d.asked > now + SLACK;
-            let removed = |d: &Deletion| remove.iter().any(|s| same_snapshot(&d.snapshot, s));
+            let removed = |d: &Deletion| remove.iter().any(|(s, _)| same_snapshot(&d.snapshot, s));
             items.retain(|d| !ours(d) || (removed(d) && !of_another_time(d)));
             let mut changed = items.len() != before;
             let mut marked = Marked::default();
-            for snapshot in remove {
-                let known = items.iter().any(|d| d.repo == repo && same_snapshot(&d.snapshot, snapshot));
-                if known || items.len() >= MAX_DELETIONS {
+            for (snapshot, made) in remove {
+                let known = |d: &&mut Deletion| d.repo == repo && same_snapshot(&d.snapshot, snapshot);
+                if let Some(known) = items.iter_mut().find(known) {
+                    // Written down by a version that did not say when it was made.
+                    if known.plan.is_some() && made.is_some() && known.made.is_none() {
+                        known.made = *made;
+                        changed = true;
+                    }
                     continue;
                 }
+                if items.len() >= MAX_DELETIONS {
+                    continue;
+                }
+                let kept = |d: &&Deletion| d.plan.as_deref() == Some(plan) && made.is_some() && d.made == *made;
+                let kept_by = items
+                    .iter()
+                    .filter(kept)
+                    .map(|d| d.kept_by.clone())
+                    .find(|who| !who.is_empty());
+                marked.added += usize::from(kept_by.is_none());
                 items.push(Deletion {
                     id: random::choice(ID_ALPHABET, 12),
                     repo: repo.to_string(),
                     plan: Some(plan.to_string()),
                     snapshot: snapshot.clone(),
+                    made: *made,
                     asked: now,
                     due: now + delay * 3600,
                     by: "retention".into(),
-                    kept_by: String::new(),
+                    kept_by: kept_by.unwrap_or_default(),
                     tried: 0,
                 });
-                marked.added += 1;
                 changed = true;
             }
             for d in items.iter().filter(|d| ours(d) && d.kept_by.is_empty()) {
@@ -363,19 +399,22 @@ impl Deletions {
     }
 
     /// Keep the snapshots of the deletions ids: one chosen in the page is dropped, one of the
-    /// retention waits no more (kept by who). How many were kept, each with its repository
-    /// and snapshot.
-    pub async fn keep(&self, ids: &[String], who: &str) -> io::Result<Vec<(String, String)>> {
-        let kept: Vec<(String, String)> = {
+    /// retention waits no more (kept by who), nor does the same backup in the other repositories
+    /// of its plan. What was kept, each with its repository, its snapshot and whether it is one of ids.
+    pub async fn keep(&self, ids: &[String], who: &str) -> io::Result<Vec<(String, String, bool)>> {
+        let kept: Vec<(String, String, bool)> = {
             let mut items = lock(&self.items);
-            let wanted = |d: &Deletion| ids.contains(&d.id) && d.kept_by.is_empty();
-            let kept = items
-                .iter()
-                .filter(|d| wanted(d))
-                .map(|d| (d.repo.clone(), d.snapshot.clone()))
-                .collect();
+            let of_then = |d: &Deletion| Some((d.plan.clone()?, d.made?));
+            let asked = |d: &Deletion| ids.contains(&d.id) && d.kept_by.is_empty();
+            let backups: Vec<(String, i64)> = items.iter().filter(|d| asked(d)).filter_map(of_then).collect();
+            let wanted = |d: &Deletion| {
+                let same = || of_then(d).is_some_and(|one| backups.contains(&one));
+                d.kept_by.is_empty() && (ids.contains(&d.id) || same())
+            };
+            let told = |d: &Deletion| (d.repo.clone(), d.snapshot.clone(), ids.contains(&d.id));
+            let kept = items.iter().filter(|d| wanted(d)).map(told).collect();
             items.retain(|d| !(wanted(d) && d.plan.is_none()));
-            for d in items.iter_mut().filter(|d| ids.contains(&d.id) && d.kept_by.is_empty()) {
+            for d in items.iter_mut().filter(|d| wanted(d)) {
                 d.kept_by = who.to_string();
             }
             kept
@@ -433,6 +472,54 @@ mod tests {
     const B: &str = "bbbbbbbb22222222";
     const C: &str = "cccccccc33333333";
 
+    /// Snapshots that a retention would remove, made one after the other.
+    fn removed(ids: &[&str]) -> Vec<Removed> {
+        ids.iter()
+            .zip(1..)
+            .map(|(id, made)| ((*id).to_string(), Some(made)))
+            .collect()
+    }
+
+    /// One that is kept in a repository is kept in the copies of its plan too, where it has another ID: when it waits
+    /// there already, and when it is copied there again. Not another backup, nor that of another plan.
+    #[tokio::test]
+    async fn kept_in_every_repository_of_its_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let (list, _) = Deletions::open(dir.path());
+        let of = |repo: &str| -> Vec<(String, String)> {
+            let mine = list.list().into_iter().filter(|d| d.repo == repo);
+            mine.map(|d| (d.snapshot, d.kept_by)).collect()
+        };
+        // Written down by a version before, and seen again since.
+        let before = vec![(A.to_string(), None), (B.to_string(), None)];
+        list.retention("main", "p1", &before, 0, 1).await.unwrap();
+        list.retention("main", "p1", &removed(&[A, B]), 10, 1).await.unwrap();
+        list.retention("copy", "p1", &removed(&["a-copied", "b-copied"]), 10, 1)
+            .await
+            .unwrap();
+        list.retention("other", "p2", &removed(&["a-another"]), 10, 1).await.unwrap();
+        let first = list.list().into_iter().find(|d| d.snapshot == A).unwrap().id;
+        let kept = list.keep(&[first], "ann").await.unwrap();
+        let told = |repo: &str, snapshot: &str, asked: bool| (repo.to_string(), snapshot.to_string(), asked);
+        assert_eq!(kept, [told("main", A, true), told("copy", "a-copied", false)]);
+        let who = |snapshot: &str, who: &str| (snapshot.to_string(), who.to_string());
+        assert_eq!(of("copy"), [who("a-copied", "ann"), who("b-copied", "")]);
+        assert_eq!(of("other"), [who("a-another", "")]);
+        // Made again in the copy, under one more ID: nothing new waits.
+        list.done("copy", &["a-copied".into(), "b-copied".into()]).await.unwrap();
+        let marked = list.retention("copy", "p1", &removed(&["a-copied2"]), 20, 0).await.unwrap();
+        assert_eq!(marked, Marked::default());
+        assert_eq!(of("copy"), [who("a-copied2", "ann")]);
+        // Of two whose times nobody knows, none is taken for the other.
+        list.retention("main", "p3", &[(C.into(), None)], 0, 1).await.unwrap();
+        let third = list.list().into_iter().find(|d| d.snapshot == C).unwrap().id;
+        list.keep(&[third], "ann").await.unwrap();
+        list.retention("last", "p3", &[("c-copied".into(), None)], 0, 1)
+            .await
+            .unwrap();
+        assert_eq!(of("last"), [who("c-copied", "")]);
+    }
+
     /// A deletion chosen in the page waits its time, is queued once within RETRY_AFTER, and
     /// a kept one is dropped; the list survives a restart, a broken one is set aside.
     #[tokio::test]
@@ -464,7 +551,7 @@ mod tests {
         let id = list.list().iter().find(|d| d.snapshot == B).unwrap().id.clone();
         assert_eq!(
             list.keep(&[id.clone(), "nope".into()], "carl").await.unwrap(),
-            [("r1".to_string(), B.to_string())]
+            [("r1".to_string(), B.to_string(), true)]
         );
         assert!(list.keep(&[id], "carl").await.unwrap().is_empty());
         list.done("r1", &[A.into()]).await.unwrap();
@@ -489,20 +576,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (list, _) = Deletions::open(dir.path());
         let years = 3650 * 86400;
-        list.retention("r1", "p1", &[A.into(), B.into()], years, 1).await.unwrap();
+        list.retention("r1", "p1", &removed(&[A, B]), years, 1).await.unwrap();
         let kept = list.list().into_iter().find(|d| d.snapshot == B).unwrap().id;
         list.keep(&[kept], "ann").await.unwrap();
-        let marked = list.retention("r1", "p1", &[A.into(), B.into()], 1000, 1).await.unwrap();
+        let marked = list.retention("r1", "p1", &removed(&[A, B]), 1000, 1).await.unwrap();
         assert_eq!((marked.added, marked.waiting, marked.next), (1, 1, Some(4600)));
         assert_eq!(
             list.list().iter().map(|d| (d.asked, d.kept_by.as_str())).collect::<Vec<_>>(),
             [(1000, ""), (years, "ann")]
         );
         // Written down a little later than now, by a clock that was put right since: it keeps its wait.
-        let marked = list
-            .retention("r1", "p1", &[A.into(), B.into()], 1000 - SLACK, 1)
-            .await
-            .unwrap();
+        let marked = list.retention("r1", "p1", &removed(&[A, B]), 1000 - SLACK, 1).await.unwrap();
         assert_eq!((marked.added, marked.next), (0, Some(4600)));
         // Queued by the clock of then, and not made.
         assert_eq!(list.due(years, |_| true).await.unwrap().len(), 1);
@@ -535,7 +619,7 @@ mod tests {
     async fn retention_deletions() {
         let dir = tempfile::tempdir().unwrap();
         let (list, _) = Deletions::open(dir.path());
-        let marked = list.retention("r1", "p1", &[A.into(), B.into()], 0, 1).await.unwrap();
+        let marked = list.retention("r1", "p1", &removed(&[A, B]), 0, 1).await.unwrap();
         assert_eq!(
             marked,
             Marked {
@@ -546,10 +630,7 @@ mod tests {
             }
         );
         // Without a delay (it was turned off): written down and due at once.
-        let marked = list
-            .retention("r1", "p1", &[A.into(), B.into(), C.into()], 100, 0)
-            .await
-            .unwrap();
+        let marked = list.retention("r1", "p1", &removed(&[A, B, C]), 100, 0).await.unwrap();
         assert_eq!((marked.now, marked.added, marked.waiting), (vec![C.to_string()], 1, 2));
         let due = list.due(3600, |_| true).await.unwrap();
         assert_eq!(
@@ -564,17 +645,17 @@ mod tests {
         assert_eq!(list.keep(&[a.id], "ann").await.unwrap().len(), 1);
         assert_eq!(list.list().iter().filter(|d| d.kept_by == "ann").count(), 1);
         // The retention no longer removes C; B is due; A is kept.
-        let marked = list.retention("r1", "p1", &[A.into(), B.into()], 3600, 1).await.unwrap();
+        let marked = list.retention("r1", "p1", &removed(&[A, B]), 3600, 1).await.unwrap();
         assert_eq!((marked.now, marked.added, marked.waiting), (vec![B.to_string()], 0, 0));
         assert!(list.list().iter().all(|d| d.snapshot != C));
         // Chosen in the page: its own wait, the retention's deletion gone.
         list.ask("r1", &[A.into()], "bob", 3600, 5).await.unwrap();
         let a = list.list().into_iter().find(|d| d.snapshot == A).unwrap();
         assert_eq!((a.plan, a.due, a.kept_by.as_str()), (None, 3600 + 5 * 3600, ""));
-        let marked = list.retention("r1", "p1", &[A.into(), B.into()], 3700, 1).await.unwrap();
+        let marked = list.retention("r1", "p1", &removed(&[A, B]), 3700, 1).await.unwrap();
         assert_eq!(marked.now, [B]);
         // The list is full: no more are written down, a choice is refused.
-        let many: Vec<String> = (0..MAX_DELETIONS).map(|n| format!("{n:016x}")).collect();
+        let many: Vec<Removed> = (0..MAX_DELETIONS).map(|n| (format!("{n:016x}"), None)).collect();
         let marked = list.retention("r2", "p2", &many, 0, 1).await.unwrap();
         assert_eq!(marked.added, MAX_DELETIONS - 2);
         assert_eq!(

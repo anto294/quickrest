@@ -1,12 +1,15 @@
 //! Removing snapshots (now or after a delay), pinning them and adopting those of an
 //! imported repository.
 
+use super::ahead::made_at;
+use super::elsewhere::exactly;
 use super::undo::is_one;
 use super::{
     ADOPT_CHUNK, ARCHIVE, CONFIG_TAG, EXIT_OK, Engine, OpError, OpResult, Operation, PIN_TAG, Plan, RESTORE, RETENTION_WAITS,
     Repo, SOURCE_QUICKREST, SOURCE_RESTIC, Target, Value, config, first_id, has_tag, is_pinned, json, local_time, lock,
     now_seconds, same_snapshot, snapshot_id,
 };
+use crate::deletions::Removed;
 
 // ---------------------------
 //   snapshots_in
@@ -187,7 +190,8 @@ impl Engine {
             let id: String = one.chars().take(8).collect();
             self.log(op, &format!("Left for a week, to undo a restore: {id}"), SOURCE_QUICKREST);
         }
-        let remove = ids_of(&remove);
+        let made = |one: &Value| Some((one["id"].as_str()?.to_string(), made_at(one).and_then(exactly)));
+        let remove: Vec<Removed> = remove.iter().filter_map(made).collect();
         let now = now_seconds();
         let marked = self
             .deletions

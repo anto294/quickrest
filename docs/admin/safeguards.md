@@ -20,7 +20,8 @@ are set in the environment, where the page cannot undo them.
 No snapshot is deleted at once: a deletion chosen in the page, and what a plan's retention
 would remove, waits the delay set, and a notification says which snapshots will go and when.
 Until then **anyone who may run operations can keep them** (**Keep**), and the retention will
-not delete them; deleting them by hand later starts a new wait.
+not delete them, neither in that repository nor in the plan's other ones; deleting them by hand
+later starts a new wait.
 
 - **Settings → Safeguards → Delayed deletions**: off (delete at once, the default), or a delay
   in hours or days, up to 30 days.

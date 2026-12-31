@@ -987,7 +987,8 @@ pub(super) async fn get_deletions(State(app): State<App>) -> Response {
 //   post_keep_deletions
 // ---------------------------
 /// Keep the snapshots of some deletions that wait ({ids}): written to the audit log, one
-/// line each. How many were kept; not_found when none was waiting.
+/// line each, and one for each other repository of the plan where the same backup is kept with it.
+/// How many of those asked for were kept; not_found when none was waiting.
 pub(super) async fn post_keep_deletions(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
     let parts = &app.parts;
     let data = match read_json(&body) {
@@ -1007,14 +1008,14 @@ pub(super) async fn post_keep_deletions(State(app): State<App>, headers: HeaderM
         Ok(kept) if kept.is_empty() => error(404, "not_found"),
         Ok(kept) => {
             let config = parts.store.config();
-            for (repo, snapshot) in &kept {
+            for (repo, snapshot, _) in &kept {
                 let name = config.repo(repo).map_or(repo.as_str(), |r| r.name.as_str());
                 parts.logs.add(
                     SOURCE_AUDIT,
                     &format!("Snapshot {snapshot} of {name} kept by {who:?}: not deleted"),
                 );
             }
-            Json(json!({"kept": kept.len()})).into_response()
+            Json(json!({"kept": kept.iter().filter(|(_, _, asked)| *asked).count()})).into_response()
         }
         Err(err) => {
             parts.logs.add(
