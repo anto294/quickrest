@@ -236,6 +236,11 @@ backups; so does what was deleted in the storage, until everything can be read a
 it out with a [pattern](#filters), as `lost+found`. The filters are for the backup: what they leave out is downloaded all
 the same.
 
+On a server reached by SFTP the links are followed: what each leads to is downloaded in its place, the whole server for one
+that leads to `/`, and a folder forty times over for one that leads back to it. A pipe is waited for, and holds the backup for hours.
+**skip links**, among the advanced options of the storage (`options.skip_links=true` from the terminal), leaves out links,
+pipes and all that is neither a file nor a folder. It is for a storage that is backed up: not for one with repositories, where a folder may be behind a link.
+
 Google's own documents are downloaded as files of Office (`.docx`, `.xlsx`, `.pptx`). Its forms, sites and maps cannot be,
 and are in no backup.
 
