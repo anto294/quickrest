@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Changed
+
+- The documentation of an earlier release, and of main, is read on docs.drsprojects.app too: [every version](https://docs.drsprojects.app/quickrest/versions/). The README and the map of the documentation lead there; they led to the archive at `anto294.github.io/quickrest`, which stays.
+
 ## [0.3.15] - 2026-12-30
 
 ### Added
