@@ -316,11 +316,26 @@ function withHourCycle(locale) {
   return locale.includes("-u-") ? `${locale}-hc-${cycle}` : `${locale}-u-hc-${cycle}`;
 }
 
+// How long to wait before a file of the page's own is asked for again: the first time, and at most.
+const ASK_AGAIN_MS = [500, 8000];
+
+// What a file of the page's own holds (its texts, the list of the providers). Without them it is an
+// empty shell: one that does not arrive, as while a phone changes network, is asked for until it does,
+// or so many times: null then.
+async function ownFile(path, times = Infinity) {
+  for (let turn = 1, wait = ASK_AGAIN_MS[0]; ; turn += 1, wait = Math.min(2 * wait, ASK_AGAIN_MS[1])) {
+    const answer = await fetch(path).catch(() => null);
+    const held = answer && answer.ok ? await answer.json().catch(() => null) : null;
+    if (held || turn >= times) return held;
+    await new Promise((resolve) => setTimeout(resolve, wait));
+  }
+}
+
 // Read the texts of the language in use, then put them in the page.
 async function loadI18n() {
   const wanted = (savedLanguage() || navigator.language || "en").slice(0, 2).toLowerCase();
   const lang = LANGUAGES.includes(wanted) ? wanted : "en";
-  const load = async (code) => (await fetch(`/static/i18n/${code}.json`)).json();
+  const load = (code) => ownFile(`/static/i18n/${code}.json`);
   const en = await load("en");
   I18N.strings = lang === "en" ? en : Object.assign({}, en, await load(lang));
   I18N.lang = lang;

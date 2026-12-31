@@ -3751,6 +3751,28 @@ test("containers are chosen by name, and what they keep goes into the plan", asy
   });
 });
 
+test("a file of the page's own that does not arrive is asked for again", async ({ page }) => {
+  // Each fails once, as on a phone that changes network while the page opens.
+  let failed = new Set();
+  await page.route(/\/static\/(i18n\/en|providers|brands)\.json$/, (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (failed.has(path)) return route.fallback();
+    failed.add(path);
+    return route.abort();
+  });
+  await logIn(page);
+  expect([...failed]).toEqual(["/static/i18n/en.json"]);
+  failed = new Set();
+  await page.goto("/#/storages/new");
+  await page.reload();
+  await expect(page.getByRole("dialog", { name: "New storage" }).getByRole("button", { name: /^Google Drive/ })).toBeVisible();
+  expect([...failed].sort()).toEqual(["/static/brands.json", "/static/i18n/en.json", "/static/providers.json"]);
+  // Without the logos, which something in the browser may keep out, the page does as well.
+  await page.route("**/static/brands.json", (route) => route.abort());
+  await page.reload();
+  await expect(page.getByRole("dialog", { name: "New storage" }).getByRole("button", { name: /^Google Drive/ })).toBeVisible();
+});
+
 test("the containers of a plan stand still while their files are read, when it says so", async ({ page }) => {
   let mode = "basic";
   let may = true;
