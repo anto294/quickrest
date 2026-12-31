@@ -2651,6 +2651,7 @@ details > summary {
 
 .hero-text {
   flex: 1 1 18rem;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 0.35rem;
@@ -6435,5 +6436,100 @@ body.login-page {
   .progress.unknown i {
     width: 100%;
     opacity: 0.4;
+  }
+}
+
+/* A button alone in its row, on a narrow screen or with large text: its words go on two lines, not out of the box. */
+.actions > button,
+.setting-control > button,
+.banner-actions > button,
+.banner-actions > .button {
+  max-width: 100%;
+  white-space: normal;
+}
+
+/* ---------------------------
+   The colors of the system
+   --------------------------- */
+
+/* In Windows' high contrast, for one, the browser draws the page in the colors that the system says and takes its
+   backgrounds away, and what was said by one of these alone was not said at all: a switch was not there. What is on or
+   chosen has the colors of a selection; the marks of a state, and the bars, keep their own, each with a line around it. */
+@media (forced-colors: active) {
+  .nav-item.on,
+  .settings-item.on,
+  .segmented button.on,
+  .chip.on,
+  .preset.on,
+  .outline-row[aria-current],
+  .palette-list li.on {
+    forced-color-adjust: none;
+    background: Highlight !important;
+    color: HighlightText !important;
+  }
+
+  .nav-item.on *,
+  .settings-item.on *,
+  .segmented button.on *,
+  .preset.on *,
+  .outline-row[aria-current] :not(.outline-mark),
+  .palette-list li.on * {
+    color: HighlightText !important;
+  }
+
+  .toggle .track {
+    forced-color-adjust: none;
+    background: Canvas;
+    outline: 1px solid CanvasText;
+  }
+
+  .toggle .track::after {
+    background: CanvasText;
+  }
+
+  .toggle input:checked + .track {
+    background: Highlight;
+  }
+
+  .toggle input:checked + .track::after {
+    background: HighlightText;
+  }
+
+  .toggle input:focus-visible + .track {
+    outline: 3px solid Highlight;
+  }
+
+  .dot,
+  .strip i,
+  .heat i,
+  .heat-key,
+  .legend i,
+  .actual i,
+  .timeline-month i,
+  .day-track i,
+  .next-list i,
+  .progress,
+  .progress i,
+  .meter,
+  .meter > i,
+  .share-bar,
+  .share-bar i,
+  .outline-mark,
+  .rule-mark.met::before {
+    forced-color-adjust: none;
+  }
+
+  .progress,
+  .meter,
+  .share-bar {
+    background: Canvas;
+    outline: 1px solid CanvasText;
+  }
+
+  .strip i,
+  .heat i,
+  .heat-key,
+  .legend i {
+    border: 1px solid CanvasText;
   }
 }

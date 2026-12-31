@@ -5495,6 +5495,40 @@ test("who approves a change to a plan reads what changes in it", async ({ page }
   expect(await overflows(page)).toEqual([]);
 });
 
+test("in the colors of the system what is on, or chosen, still shows", async ({ page, browserName }) => {
+  test.skip(browserName === "webkit", "it has no such colors");
+  await page.emulateMedia({ forcedColors: "active" });
+  await logIn(page);
+  const back = (node) => node.evaluate((one) => getComputedStyle(one).backgroundColor);
+  // The browser takes the backgrounds away: each of these was the same as what is beside it.
+  await page.goto("/#/plans/new");
+  const kinds = page.locator(".segmented").first().getByRole("radio");
+  await expect(kinds.first()).toBeVisible();
+  expect(await back(kinds.nth(0))).not.toBe(await back(kinds.nth(1)));
+  await kinds.nth(1).click();
+  await expect.poll(async () => (await back(kinds.nth(1))) !== (await back(kinds.nth(0)))).toBe(true);
+  await page.goto("/#/settings/safeguards");
+  const track = page.locator(".toggle .track").first();
+  await expect(track).toBeVisible();
+  const drawn = await track.evaluate((one) => [getComputedStyle(one).outlineStyle, getComputedStyle(one).backgroundColor !== getComputedStyle(one, "::after").backgroundColor]);
+  expect(drawn).toEqual(["solid", true]);
+  await page.goto("/#/dashboard");
+  const square = page.locator(".heat i.ok").first();
+  await expect(square).toBeVisible();
+  expect(await back(square)).not.toBe(await back(page.locator(".heat i:not(.ok)").first()));
+});
+
+test("nothing goes out of its box on the narrowest phone", async ({ page }) => {
+  await logIn(page);
+  await page.setViewportSize({ width: 320, height: 640 });
+  const plan = await page.evaluate(() => STATE.config.plans[0].id);
+  for (const route of ["dashboard", `plans/${plan}`, "plans/new", "storages", "activity/calendar", "settings/access", "settings/backup", "settings/keys", "settings/safeguards", "settings/notifications"]) {
+    await page.goto(`/#/${route}`);
+    await expect(page.locator("#view > *").first()).toBeVisible();
+    await expect.poll(() => overflows(page), route).toEqual([]);
+  }
+});
+
 test("the retention says what restic would do to the snapshots there are", async ({ page }) => {
   // 40 daily snapshots; how many stay is what the engine itself answers for these policies
   // (restic 0.20.0, forget --dry-run): the oldest stays too while a count is not used up, and
