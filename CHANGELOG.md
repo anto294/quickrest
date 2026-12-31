@@ -11,6 +11,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - A plan saved with a folder that is not there says so at once, in the page and in the terminal (exit code 3): a name with a slip in it was told by the first backup, at night.
 - A sign-in to a cloud that was renewed in the very moment in which a storage was saved could be lost: the renewed token was written over with the one of before. Of the services that take each but once, as Jottacloud, one had to sign in again.
 - Four texts of the page led where nothing was any more, or told of what cannot be done: how to allow the backups from snapshots was said to be in the README, the copies of the state in a tab with another name, the update from the page to be for APT alone, and the password to be another way in where only the provider logs in.
+- **Update now** says what becomes of the backups that run, and names them: they were said to resume, but a first backup reads all of its files again, for days when there are many.
 
 ## [0.3.16] - 2026-12-31
 

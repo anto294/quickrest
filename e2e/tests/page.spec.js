@@ -936,7 +936,9 @@ test("the alerts close with the last of them, and stay open while the page is re
 test("an install from the package repository, with apt, dnf or pacman, can be updated from the page", async ({ page }) => {
   let kind = "";
   let allowed = false;
+  let running = [];
   await answerWith(page, "/api/v1/status", (status) => {
+    status.operations = running;
     status.update = { ...status.update, kind, from_repository: true, newer: true, can_install: allowed, from_ui: allowed, current: "0.0.1", latest: { version: "9.9.9", url: "https://github.com/anto294/quickrest/releases/tag/v9.9.9" } };
   });
   for (const installed of ["apt", "dnf", "pacman"]) {
@@ -959,8 +961,20 @@ test("an install from the package repository, with apt, dnf or pacman, can be up
     const confirm = page.getByRole("dialog", { name: "Update to QuickRest 9.9.9" });
     await expect(confirm).toContainText("installs the new release from the package repository, checked against the repository's key");
     await expect(confirm).not.toContainText("APT");
+    await expect(confirm).not.toContainText("Under way now");
     expect(await overflows(page)).toEqual([]);
     await confirm.getByRole("button", { name: "Cancel" }).click();
+    // A backup that it would stop is named: a first one may have read for days. One that waits is not.
+    const plan = await page.evaluate(() => STATE.config.plans[0].id);
+    const op = { plan, repo: plan, trigger: "manual", queued: 1, progress: {} };
+    running = [{ ...op, id: 9001, kind: "backup", status: "running", started: 1 }, { ...op, id: 9002, kind: "check", status: "running", started: 1 }];
+    await page.reload();
+    await showAlerts(page);
+    await page.getByRole("button", { name: "Update now" }).first().click();
+    await expect(confirm.locator(".banner")).toHaveText("Under way now: Documents. If it has run for hours or days, let it end first.");
+    expect(await overflows(page)).toEqual([]);
+    await confirm.getByRole("button", { name: "Cancel" }).click();
+    running = [];
   }
 });
 

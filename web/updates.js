@@ -74,10 +74,19 @@ function howToUpdate(u) {
 //   From the page
 // ---------------------------
 
+// What an update does, and the backups that it would stop: a first one may have read for days.
+function updateText() {
+  const running = ((STATE.status && STATE.status.operations) || []).filter((op) => op.kind === "backup" && op.status === "running");
+  const names = [...new Set(running.map((op) => planName(op.plan)))].join(", ");
+  return el("div", { class: "stack" },
+    el("p", { class: "muted", text: t("update.confirm") }),
+    names ? banner("warning", t("update.under_way", { names })) : null);
+}
+
 // Ask for the password, start the update, then wait for the new version to answer.
 function startUpdate() {
   const u = updateState();
-  withReauth(t("update.title", { version: u.latest.version }), t("update.confirm"), t("action.update_now"), async (headers) => {
+  withReauth(t("update.title", { version: u.latest.version }), updateText(), t("action.update_now"), async (headers) => {
     const answer = await api("POST", "/api/v1/update/install", undefined, headers);
     if (!answer.ok) return errorText(answer.data);
     waitForUpdate(u.current);
