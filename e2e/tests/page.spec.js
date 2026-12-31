@@ -2621,6 +2621,23 @@ test("what was typed before the page asks for the first setup is not sent", asyn
   expect(sent).toEqual([]);
 });
 
+test("a provider that cannot be reached is told with the other way in, where there is one", async ({ page }) => {
+  let passwords = true;
+  await page.route("**/api/v1/auth", (route) => route.fulfill({ json: { enabled: true, source: "file", username: "", totp: false, local_login: passwords, sso: { enabled: true, name: "Keycloak" }, four_eyes: false } }));
+  const [error, password] = [page.locator("#login-error"), page.getByLabel("Password", { exact: true })];
+  await page.goto("/login?sso_error=sso_unavailable");
+  await expect(error).toHaveText("The provider cannot be reached: try again, or log in with the password.");
+  await expect(password).toBeVisible();
+  // Only the provider logs in: no password is asked for, nor told of.
+  passwords = false;
+  await page.goto("/login?sso_error=sso_unavailable&again=1");
+  await expect(error).toHaveText(/^The provider cannot be reached: try again in a moment\. .*WEBUI_LOCAL_LOGIN=true\.$/);
+  await expect(password).toBeHidden();
+  await page.goto("/login?sso_error=sso_expired");
+  await expect(error).toHaveText("The sign-in took too long, or was started elsewhere: try again.");
+  expect(await overflows(page)).toEqual([]);
+});
+
 test("a login page whose script did not come sends nothing by itself", async ({ page }) => {
   await page.route("**/static/login.js", (route) => route.abort());
   await page.goto("/login");

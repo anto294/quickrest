@@ -10,6 +10,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - **A folder taken out of a plan goes from its backups too, in time, and that is said now.** The page said that the snapshots that hold it keep it. They do, but the retention counts all the snapshots of a plan together, and removes the older ones as new ones are made: who made a first backup in stages, putting the next folders in the place of those done, lost the first stages within days, each backup a success. The page says so before it saves, `quickrest change-plan` once it has, and the guide says [how a first backup is made in stages](docs/guide/plans.md#folders-of-this-machine): add the folders, and leave those that are done.
 - A plan saved with a folder that is not there says so at once, in the page and in the terminal (exit code 3): a name with a slip in it was told by the first backup, at night.
 - A sign-in to a cloud that was renewed in the very moment in which a storage was saved could be lost: the renewed token was written over with the one of before. Of the services that take each but once, as Jottacloud, one had to sign in again.
+- Four texts of the page led where nothing was any more, or told of what cannot be done: how to allow the backups from snapshots was said to be in the README, the copies of the state in a tab with another name, the update from the page to be for APT alone, and the password to be another way in where only the provider logs in.
 
 ## [0.3.16] - 2026-12-31
 

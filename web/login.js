@@ -58,10 +58,12 @@ function showSso(status) {
   }
 }
 
-// The provider's login failed: the server sends the page back with ?sso_error=<code>.
-function showSsoError(error) {
+// The provider's login failed: the server sends the page back with ?sso_error=<code>. Where only
+// the provider logs in, the password is not told as another way.
+function showSsoError(error, status) {
   const code = new URLSearchParams(location.search).get("sso_error");
-  if (code && /^[a-z_]{1,40}$/.test(code)) error.textContent = t(`error.${code}`);
+  const alone = code === "sso_unavailable" && status.local_login === false;
+  if (code && /^[a-z_]{1,40}$/.test(code)) error.textContent = t(alone ? "error.sso_unavailable_only" : `error.${code}`);
 }
 
 // The first setup instead of the login: the code of the log, and the password twice.
@@ -121,7 +123,7 @@ async function prepare(form, error) {
   const setup = status.enabled === false;
   if (setup) showSetup(form);
   else showSso(status);
-  showSsoError(error);
+  showSsoError(error, status);
   return { setup, password: status.local_login !== false };
 }
 
