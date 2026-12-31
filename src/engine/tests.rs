@@ -5820,6 +5820,64 @@ async fn a_copy_does_not_take_again_what_it_forgot() {
     assert_eq!(held(&copy).len(), held(&plan.id).len());
 }
 
+/// A repair writes the snapshots of a damaged repository again, without what it has lost. The copy keeps its whole ones,
+/// though the retention keeps one alone of two of the same moment; also when it takes from a repository that lets
+/// nothing go only those that the retention keeps.
+#[tokio::test]
+async fn a_repair_takes_nothing_from_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repos, _) = plan_with_a_copy(dir.path()).await;
+    let (store, docs) = (Arc::clone(&engine.store), dir.path().join("data/docs"));
+    let keep = async |last: u64| {
+        let mut document = serde_json::to_value(store.config().plan(&repos[0]).unwrap()).unwrap();
+        document["retention"] = json!({"keep_last": last, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0});
+        store.save_plan(Some(&repos[0]), &document).await.unwrap();
+    };
+    // Which snapshots of a repository have the first file, the oldest first.
+    let have = |repo: &str| -> Vec<bool> {
+        let folder = PathBuf::from(&store.config().repo(repo).unwrap().url);
+        let told: Value = serde_json::from_str(&std::fs::read_to_string(folder.join("repo.json")).unwrap()).unwrap();
+        let mut all: Vec<&Value> = told["snapshots"].as_array().unwrap().iter().collect();
+        all.retain(|one| !one["tags"].to_string().contains(crate::config::CONFIG_TAG));
+        all.sort_by_key(|one| ahead::made_at(one));
+        let file = docs.join("a.txt");
+        let of = |one: &&Value| {
+            folder
+                .join("data")
+                .join(one["id"].as_str().unwrap())
+                .join(file.strip_prefix("/").unwrap())
+        };
+        all.iter().map(|one| of(one).exists()).collect()
+    };
+    std::fs::remove_file(docs.join("a.txt")).unwrap();
+    std::fs::write(docs.join("b.txt"), "since then").unwrap();
+    std::fs::write(dir.path().join("lost"), "a.txt").unwrap();
+    let repair = json!({"args": ["repair", "snapshots", "--forget"]});
+    let op = run(&engine, COMMAND, &repos[0], Some(&repos[0]), repair).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert_eq!(repos.each_ref().map(|repo| have(repo)), [[false], [true]]);
+    let backup = async || {
+        let told = run(&engine, BACKUP, &repos[0], Some(&repos[0]), Value::Null).await.with_log();
+        assert_eq!(told["status"], SUCCESS, "{told}");
+        assert!(
+            told["log"].to_string().contains("1 of the snapshots are not copied to "),
+            "{told}"
+        );
+    };
+    keep(3).await;
+    backup().await;
+    backup().await;
+    assert_eq!(
+        repos.each_ref().map(|repo| have(repo)),
+        [[false, false, false], [true, false, false]]
+    );
+    keep(4).await;
+    let near = store.config().repo(&repos[0]).unwrap().storage.clone();
+    store.edit_config(|config| config.storages.iter_mut().find(|s| s.id == near).unwrap().append_only = true);
+    backup().await;
+    assert_eq!(have(&repos[1]), [true, false, false, false]);
+}
+
 /// Beside a snapshot dated years ahead, which the retention would keep in the place of the one just made,
 /// the copy of a repository that lets nothing go takes them all, and forgets none.
 #[tokio::test]

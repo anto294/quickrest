@@ -218,9 +218,19 @@ they add is whole, and what is damaged stays so.
    writes those snapshots again without the parts that are lost: a file of them may then be shorter, or
    empty, and the log names each one. A check after it goes well.
 
-A plan with a [copy](../guide/plans.md#where-storage-folder-key) has the same snapshots there: restore
-from the copy what is lost here, before the last step. An
-[append-only storage](safeguards.md#append-only-storages) refuses a repair from QuickRest: it is made on
+A plan with a [copy](../guide/plans.md#copies-3-2-1) has the same snapshots there, whole: restore from the copy
+what is lost here. A repair of the repository leaves the copies as they are, and what it wrote again is not copied to
+them. Up to 0.3.16 it was, beside the good ones, and the retention could then keep it in their place: with such a
+version, update QuickRest before the last step.
+
+To have every snapshot whole in both again, [let the copy take the place of the repository](#a-storage-that-is-lost)
+instead of repairing it. Then, in **Edit → Where**, take the damaged one out of the plan and **Add a copy** in another
+folder: the next backup brings everything there. It takes as long as a first copy.
+
+When it is a copy that is damaged, the steps are the same, with `--copy STORAGE` after `check` and after `restic`.
+After the last one the next backups bring there again, from the repository, the snapshots that it has whole.
+
+An [append-only storage](safeguards.md#append-only-storages) refuses a repair from QuickRest: it is made on
 its server, with restic.
 
 ### A storage that is lost

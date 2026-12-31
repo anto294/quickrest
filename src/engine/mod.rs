@@ -116,6 +116,7 @@ use crate::store::{KeyMissing, Store};
 use self::turns::{Exclusive, Shared, Turns};
 
 pub mod ahead;
+mod apart;
 mod archive;
 mod backup;
 pub mod elsewhere;

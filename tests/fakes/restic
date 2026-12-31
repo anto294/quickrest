@@ -550,6 +550,7 @@ def main():
             "hostname": opts.get("host", ["?"])[0],
             "paths": pos,
             "tags": opts.get("tag", []),
+            "tree": secrets.token_hex(32),
         }
         if opts.get("time", ["now"]) != ["now"]:
             snap["time"] = opts["time"][0].replace(" ", "T") + "+00:00"
@@ -889,9 +890,9 @@ def main():
     elif command == "copy":
         source_folder, source = load(os.environ["RESTIC_FROM_REPOSITORY"], os.environ.get("RESTIC_FROM_PASSWORD", ""))
         tags = opts.get("tag", [])
-        # As restic: a snapshot is there already when one with the same first ID (its
-        # "original", else its ID) and the same tags is; a tag changed makes it copied again.
-        first = lambda s: (s.get("original") or s["id"], tuple(sorted(s["tags"])))
+        # As restic: a snapshot is there already when one with the same first ID (its "original", else
+        # its ID), the same tags and the same contents is; a tag changed, or a repair, makes it copied again.
+        first = lambda s: (s.get("original") or s["id"], tuple(sorted(s["tags"])), s.get("tree"))
         have = {first(s) for s in data["snapshots"]}
         # Those named, else those with the tags.
         chosen = lambda s: any(s["id"].startswith(p) for p in pos) if pos else all(t in s["tags"] for t in tags)
@@ -939,6 +940,27 @@ def main():
         print(f"modified {changed} snapshots" if changed else "no snapshots were modified")
     elif command == "stats":
         out({"total_size": 1234, "total_uncompressed_size": 2000, "snapshots_count": len(data["snapshots"]), "compression_ratio": 1.6})
+    elif command == "repair" and pos[:1] == ["snapshots"]:
+        # With a file lost in FAKE_RESTIC_STATE the files of its name are gone from the repository. As restic, each
+        # snapshot that has one is written again without it: at the same time, under a new ID, and "original" is the one
+        # that it had until now, whatever that said.
+        lost, changed = words_in(Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "lost"), 0
+        for snap in data["snapshots"]:
+            root = folder / "data" / snap["id"]
+            files = [entry for entry in root.rglob("*") if entry.name == lost]
+            if not files:
+                continue
+            for entry in files:
+                entry.unlink()
+                print(f'file "/{entry.relative_to(root)}": removed missing content')
+            old = snap["id"]
+            snap.update(original=old, id=secrets.token_hex(32), tree=secrets.token_hex(32))
+            snap["short_id"] = snap["id"][:8]
+            root.rename(folder / "data" / snap["id"])
+            print(f"saved new snapshot {snap['short_id']}\nremoved old snapshot {old[:8]}")
+            changed += 1
+        save(folder, data)
+        print(f"modified {changed} snapshots" if changed else "no snapshots were modified")
     elif command == "repair" and pos[:1] == ["packs"]:
         # A copy of each pack where it runs, as the real one, and where that was.
         for ident in pos[1:]:

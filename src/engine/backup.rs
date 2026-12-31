@@ -1003,19 +1003,23 @@ impl Engine {
                     // dated later than now the retention would keep that, and the one just made would not
                     // be copied; it waits in the copy too. So it does with some that were not made here.
                     let chosen = forget && self.keeps_all(repo).is_some() && self.keeps_all(&replica).is_none();
-                    // With --verbose it says how many bytes there are to copy.
-                    let args = if chosen
+                    // Those that there are now: one that is made while these are copied may not be among them.
+                    let upto = self.made_last(plan).await;
+                    let wanted = if chosen
                         && self.ahead(op, plan, repo, &source).await.is_none()
                         && self.made_elsewhere(op, plan, &source).await.is_none()
                     {
-                        let kept = self.kept_by_retention(op, plan, &source).await?;
-                        let words = ["copy", "--verbose", "--"].map(str::to_string);
-                        words.into_iter().chain(kept).collect()
+                        Some(self.kept_by_retention(op, plan, &source).await?)
                     } else {
-                        vec!["copy".to_string(), "--verbose".into(), format!("--tag={}", plan.tag())]
+                        None
                     };
-                    // Those that there are now: one that is made while these are copied may not be among them.
-                    let upto = self.made_last(plan).await;
+                    let to = (&replica_target, replica.name.as_str());
+                    let which = match self.to_copy(op, plan, wanted, &source, to).await? {
+                        Some(ids) => ["--".to_string()].into_iter().chain(ids).collect(),
+                        None => vec![format!("--tag={}", plan.tag())],
+                    };
+                    // With --verbose it says how many bytes there are to copy.
+                    let args: Vec<String> = ["copy", "--verbose"].map(str::to_string).into_iter().chain(which).collect();
                     // The backup may have filled the disk that is copied from.
                     self.restic.settle_lock(&source, &op.cancel).await;
                     // Of the last copy alone, when it lacks this snapshot and no other, the time left is all there is.

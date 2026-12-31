@@ -349,6 +349,14 @@ The keys are in `secrets.json` and the places in `config.json`, and two files ca
 
 The repository of before stays as a copy unless one says no. If its storage is gone for good each backup then ends with a warning, which is what it should do: the plan has one copy less than was wanted. The button is in the notice of a repository that is not there, and otherwise in the menu of the copy: somebody who loses no disk never has to think of it.
 
+## A repair leaves the copies as they are
+
+`restic repair snapshots` writes a snapshot of a damaged repository again without what was lost: it has less in it and another ID, and is of the same moment. To `restic copy` that is one which the copy lacks. Up to version 0.3.16 the next backup put it there, beside the whole one, and of two that are of the same moment the retention keeps either: a repository repaired as the guide says took good snapshots out of its own copy, and the day of a damaged repository is what the copy is for. Tried with five of them, two were gone after one backup.
+
+So a snapshot that was written again is not copied where there is one of its moment with other contents (`engine/apart.rs`). It is known by its time, to the nanosecond, and by its tree; the ID that restic remembers is the one that it had before the last writing, not the first, so a pin before the repair would hide it. Which of the two is the whole one no list says, and nobody has to know: each repository keeps its own, and nothing is lost. After a repair of the copy the repository has the snapshots as their backups left them, and they are copied as any that it lacks; there the retention may take the whole one of the two, and the next backup copies it once more, until it stays.
+
+The copy is asked for its snapshots only when some of the repository were written again. In most repositories none ever was.
+
 ## A damaged history is put aside, and stops no backup
 
 No operation starts without a row in history.db: what ran and is written nowhere would be a backup that nobody can account for. Up to version 0.3.12 that made of a damaged database, as a power cut leaves it on a disk that lies about what it wrote, the end of every backup. With its first page gone QuickRest did not start at all, and systemd tried again for ever; with another page gone it started, refused each operation, and told people to look at the free space.
