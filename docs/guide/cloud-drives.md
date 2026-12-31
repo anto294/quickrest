@@ -152,7 +152,9 @@ Yandex Disk.
 
 None of these was tried with a real account so far. A report of one that works, or does not, is welcome.
 
-**Jottacloud** signs in with a personal login token, made in its security settings: paste it in the form.
+**Jottacloud** signs in with a personal login token, made in its security settings: paste it in the form. What QuickRest
+sees of it is its **Archive**. To back up what is in another part, as **Sync**, add one more storage, with `Jotta` as its
+**device** and `Sync` as its **mountpoint**, among the advanced options.
 
 ## Zoho WorkDrive
 
