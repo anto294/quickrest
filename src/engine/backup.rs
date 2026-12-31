@@ -23,6 +23,8 @@ use crate::restic::{FileError, is_full};
 
 /// The meta key, before the ID of a plan, of what its backups were made of (Before).
 const BACKED_UP: &str = "backed_up:";
+/// The history's key of the storage and the folder that the local copy of a plan is of, with the plan's ID.
+const STAGED: &str = "staged:";
 /// The sets of folders kept: more than the disks of a plan that come and go.
 const SETS_KEPT: usize = 8;
 
@@ -36,6 +38,8 @@ pub(super) struct Brought {
     folder: PathBuf,
     /// The files and the folders that could not be read there.
     unread: FileErrors,
+    /// Whether it is another folder than the last backup had: how many files that one had says nothing of it.
+    other: bool,
 }
 
 /// What a backup leaves out for no file of it is on a disk, in words; None when there is nothing of it.
@@ -489,6 +493,9 @@ impl Engine {
         };
         let _works = op.works_in(vec![copy.to_string_lossy().into_owned()]);
         let (excluded, top) = (crate::held::left_out(&plan.into()), copy.to_string_lossy().into_owned());
+        let of = format!("{}:{}", plan.source, plan.source_path);
+        let was = self.staged(&plan.id, None).await;
+        let other = was.as_ref().is_some_and(|was| *was != of);
         let outcome = rclone
             .sync_into(
                 &remote,
@@ -497,6 +504,7 @@ impl Engine {
                 &config::download_limit(&storage),
                 &redact,
                 &|path| excluded(&format!("{top}/{path}")),
+                other,
                 &mut on_stats,
                 &mut on_message,
                 &op.cancel,
@@ -533,6 +541,9 @@ impl Engine {
             unbrought.count = unread.count;
             unbrought.end(self, op, "download");
         }
+        if was.as_ref() != Some(&of) {
+            self.staged(&plan.id, Some(of)).await;
+        }
         let files = last.get("transfers").and_then(Value::as_u64).unwrap_or(0);
         let size = last.get("bytes").and_then(Value::as_u64).unwrap_or(0);
         let deleted = last.get("deletes").and_then(Value::as_u64).unwrap_or(0);
@@ -560,7 +571,19 @@ impl Engine {
         Ok(Brought {
             folder: copy,
             unread: unbrought,
+            other,
         })
+    }
+
+    /// Which storage and which folder of it the local copy of a plan is of, None when nobody wrote it down; now is what
+    /// it is of from now on.
+    async fn staged(&self, plan: &str, now: Option<String>) -> Option<String> {
+        let (history, key) = (Arc::clone(&self.history), format!("{STAGED}{plan}"));
+        let kept = tokio::task::spawn_blocking(move || match now {
+            Some(now) => history.set_meta(&key, &now).map(|()| None),
+            None => history.get_meta(&key),
+        });
+        kept.await.ok().and_then(Result::ok).flatten()
     }
 
     /// One run of restic backup: of the plan's folders, or of its local copy when it backs up a storage. Its
@@ -612,9 +635,12 @@ impl Engine {
         stands: &BTreeMap<String, Stand>,
         still: &mut Option<Stopped>,
     ) -> OpResult<()> {
+        let before = match &copy {
+            Some(copy) if copy.other => Stood::default(),
+            _ => self.compared_with(op, plan, target).await,
+        };
         let (copy, unbrought) = copy.map(|copy| (copy.folder, copy.unread)).unzip();
         let unbrought = unbrought.unwrap_or_default();
-        let before = self.compared_with(op, plan, target).await;
         // A local copy is backed up as "." from inside it: its content is at the top of the
         // snapshot, as it is in the storage, whatever STAGING_DIR is.
         let (mut present, links, looked, silent) = if copy.is_some() {

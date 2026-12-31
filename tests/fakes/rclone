@@ -29,7 +29,7 @@ first folder; one called "closed-a-b.lan" has them too, and does not show them t
 new or changed, deletes what is gone), writing JSON log lines with "stats" on stderr as rclone
 does with --use-json-log. A missing source folder, or a remote as lsjson refuses, fails (exit 3).
 Files and folders whose name begins with "closed" cannot be read there: it goes through all of it three
-times, says each time which they are, deletes nothing in DEST and fails (exit 1). Of one whose name
+times, says each time which they are, deletes nothing in DEST (but with --ignore-errors) and fails (exit 1). Of one whose name
 begins with "twice" it says that there is another one with that name. With a file "away" in
 FAKE_RCLONE_ROOT lsjson finds the server off. Of a "mega" it compares the size alone, as rclone of those that
 keep no time that it could set. "copy ... --files-from-raw=FILE" brings the files named in FILE alone, with
@@ -163,8 +163,8 @@ def sync(args):
             log("error", f"Attempt {attempt}/3 failed with {len(closed)} errors and: {closed[-1][2]}")
         log("notice", f"Failed to sync with {len(closed)} errors: last error was: {closed[-1][2]}")
         log("notice", "stats", stats={"bytes": moved, "transfers": moved, "checks": seen - moved, "errors": len(closed)})
-        sys.exit(1)
-    for here, dirs, files in os.walk(dest, topdown=False) if args[0] == "sync" else []:
+    deletes = args[0] == "sync" and (not closed or "--ignore-errors" in args)
+    for here, dirs, files in os.walk(dest, topdown=False) if deletes else []:
         for name in files + dirs:
             inside = os.path.normpath(os.path.relpath(os.path.join(here, name), dest))
             if inside not in wanted:
@@ -174,6 +174,8 @@ def sync(args):
                 else:
                     os.remove(full)
                 log("info", "Deleted", object=inside)
+    if closed:
+        sys.exit(1)
     log("notice", "stats", stats={"bytes": moved, "totalBytes": moved, "transfers": moved, "totalTransfers": moved, "deletes": 0, "eta": None})
 
 

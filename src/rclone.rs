@@ -1035,8 +1035,8 @@ impl Rclone {
     ///
     /// Files and folders of the storage that cannot be read, a link that leads nowhere or a document that is too large to be
     /// exported, stop none of the others: they are what it gives (Unread), with the second of two of one name, less those
-    /// left_out of the backup. What was here of them stays as it is, and nothing is deleted here then. It is an error when
-    /// nothing came at all, or when something else went wrong too.
+    /// left_out of the backup. What was here of them stays as it is, and nothing is deleted here then, unless what is here is
+    /// of another folder (other). It is an error when nothing came at all, or when something else went wrong too.
     ///
     /// Of some services rclone compares no time (providers::compares_times): a file that changed and is as large as before
     /// it leaves as it was here, and the backups would have the old one for good. Those are looked for, and downloaded again.
@@ -1050,6 +1050,7 @@ impl Rclone {
         bwlimit: &str,
         redact: &Redactor,
         left_out: &(dyn Fn(&str) -> bool + Send + Sync),
+        other: bool,
         on_stats: OnStats<'_>,
         on_message: OnMessage<'_>,
         cancel: &CancellationToken,
@@ -1069,7 +1070,10 @@ impl Rclone {
             before = stats.clone();
             on_stats(stats);
         };
-        let args = ["sync".to_string(), "--create-empty-src-dirs".into()];
+        let mut args = vec!["sync".to_string(), "--create-empty-src-dirs".into()];
+        if other {
+            args.push("--ignore-errors".into());
+        }
         let mut unread = self.bring(&bringing, &args, &mut first, on_message).await?;
         if providers::compares_times(&remote.kind, &remote.options) {
             return Ok(unread);
@@ -1870,6 +1874,7 @@ pub mod tests {
                 "512K",
                 &redact,
                 &|_| false,
+                false,
                 &mut |s| stats.push(s.clone()),
                 &mut |m| messages.push(m.to_string()),
                 &cancel,
@@ -1890,6 +1895,7 @@ pub mod tests {
                 "",
                 &redact,
                 &|_| false,
+                false,
                 &mut |_| {},
                 &mut |_| {},
                 &cancel,
@@ -1907,6 +1913,7 @@ pub mod tests {
                 "",
                 &redact,
                 &|_| false,
+                false,
                 &mut |_| {},
                 &mut |_| {},
                 &cancel,
@@ -1925,7 +1932,18 @@ pub mod tests {
             dir.path().join("k"),
         );
         let err = absent
-            .sync_into(&cloud, "", &copy, "", &redact, &|_| false, &mut |_| {}, &mut |_| {}, &cancel)
+            .sync_into(
+                &cloud,
+                "",
+                &copy,
+                "",
+                &redact,
+                &|_| false,
+                false,
+                &mut |_| {},
+                &mut |_| {},
+                &cancel,
+            )
             .await
             .unwrap_err();
         assert_eq!(err.code, "rclone_missing");
@@ -1968,6 +1986,7 @@ pub mod tests {
                 "",
                 &redact,
                 &|path| path.starts_with("closed"),
+                false,
                 &mut on_stats,
                 &mut on_message,
                 &cancel,

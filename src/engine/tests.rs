@@ -3188,6 +3188,24 @@ async fn what_a_storage_does_not_give_stops_nothing_else() {
         let lacks = (told["status"].clone(), told["summary"]["lacks"].clone(), kept().await);
         assert_eq!(lacks, (json!(WARNING), json!(true), held), "{told}");
     }
+    // With another folder in its place none of the first stays in the copy, also when some of it cannot be read.
+    let other = dir.path().join("remote/Other");
+    std::fs::create_dir(&other).unwrap();
+    for name in ["mine.txt", "closed.txt"] {
+        std::fs::write(other.join(name), "x").unwrap();
+    }
+    document["source_path"] = json!("Other");
+    engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+    let told = backup().await;
+    assert_eq!(
+        told["error"],
+        json!("Cannot download closed.txt: Open failed: permission denied"),
+        "{told}"
+    );
+    let copy = std::fs::read_dir(dir.path().join("staging").join(&plan.id)).unwrap();
+    assert_eq!(copy.map(|one| one.unwrap().file_name()).collect::<Vec<_>>(), ["mine.txt"]);
+    // How many files the first had is no matter of it, and the retention goes on.
+    assert!(told["summary"].get("lacks").is_none() && kept().await == 2, "{told}");
     // When nothing at all can be read there is nothing to go on with.
     std::fs::create_dir(dir.path().join("remote/Closed")).unwrap();
     std::fs::write(dir.path().join("remote/Closed/closed.txt"), "x").unwrap();
@@ -3208,7 +3226,7 @@ async fn what_a_storage_does_not_give_stops_nothing_else() {
         (json!(FAILED), json!("download_failed"))
     );
     assert!(
-        told["error"].as_str().unwrap().contains("connection refused") && kept().await == 5,
+        told["error"].as_str().unwrap().contains("connection refused") && kept().await == 2,
         "{told}"
     );
 }
