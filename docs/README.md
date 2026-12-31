@@ -64,14 +64,17 @@ and why, read [Concepts](getting-started/concepts.md), then
 ## Versions of this documentation
 
 The documentation lives in the source repository and is versioned with it. It is read on
-[docs.drsprojects.app/quickrest](https://docs.drsprojects.app/quickrest/), which shows the
-latest release. The archive at
-[anto294.github.io/quickrest](https://anto294.github.io/quickrest/versions.html) keeps the others:
+[docs.drsprojects.app/quickrest](https://docs.drsprojects.app/quickrest/):
 
-- its top leads every page to the same page on docs.drsprojects.app;
-- each release keeps its own copy, as it was published, at `/v<version>/`;
+- its top shows the latest release;
+- each release before it keeps its own copy, as it was in that release, at `/v<version>/`;
 - **dev** follows the main branch, and may describe what is not released yet;
-- every page has a version picker, and **Every version** lists them all.
+- every page has a version picker, and
+  [Every version](https://docs.drsprojects.app/quickrest/versions/) lists them all.
+
+An archive of the same copies stays at
+[anto294.github.io/quickrest](https://anto294.github.io/quickrest/versions.html): its top leads
+every page to the same page on docs.drsprojects.app.
 
 On GitHub, pick a tag in the branch menu to read the files of that release.
 

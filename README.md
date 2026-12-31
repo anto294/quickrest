@@ -34,8 +34,8 @@ every option when you need it.
 </p>
 
 📖 **Documentation:** [docs.drsprojects.app/quickrest](https://docs.drsprojects.app/quickrest/),
-or in [docs/](docs/README.md). The copy of each release is kept at
-[anto294.github.io/quickrest](https://anto294.github.io/quickrest/versions.html).
+or in [docs/](docs/README.md). Each release keeps its own copy:
+[every version](https://docs.drsprojects.app/quickrest/versions/).
 
 ## What it does
 

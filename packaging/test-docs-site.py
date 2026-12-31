@@ -78,4 +78,11 @@ listed = {page["file"] for section in sections for page in section["pages"]}
 left_out = sorted({path.relative_to(root).as_posix() for path in (root / "docs").rglob("*.md")} - listed)
 failed += bool(left_out)
 print(f"{'FAILED' if left_out else 'ok    '} every page of docs/ is in {docs_site.MANIFEST}: {', '.join(left_out) or 'none is left out'}")
+
+# Where every version is read. The README and the map of the documentation named the archive on GitHub Pages
+# alone, when docs.drsprojects.app had the latest release and no other.
+EVERY_VERSION = "https://docs.drsprojects.app/quickrest/versions/"
+silent = [name for name in ("README.md", "docs/README.md") if EVERY_VERSION not in (root / name).read_text(encoding="utf-8")]
+failed += bool(silent)
+print(f"{'FAILED' if silent else 'ok    '} who looks for another version is sent to {EVERY_VERSION}: {', '.join(silent) or 'by both pages'}")
 raise SystemExit(1 if failed else 0)
