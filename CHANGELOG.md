@@ -29,6 +29,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Going back to a copy of the configuration ended the sign-in to Jottacloud and Box: the token of the copy, used long ago, was written over the one that rclone had renewed since, and each of these is good for one use. A storage that has not changed keeps the one of now.
 - A configuration brought back on another machine names the folders that QuickRest may not use there yet, with the command that lets them in: which folders it may use is a setting of the machine, and is lost with it. A recovery kit whose storage was a folder outside of them said only "Outside REPO_ROOTS", and a plan with one that it was no longer valid.
 - The guide has how a backup is read with restic alone when its storage is reached with rclone, from what the recovery kit says: it had it for a folder and a REST server. See [Restore without QuickRest](docs/guide/restore.md#restore-without-quickrest).
+- The guide says what a [hook](docs/guide/databases-snapshots-hooks.md#in-the-services-sandbox) cannot do in the sandbox of the packaged service, and how it is done instead: `mount` is refused there, and works through systemd.
 
 ## [0.3.16] - 2026-12-31
 

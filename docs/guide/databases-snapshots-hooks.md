@@ -172,6 +172,21 @@ A hook has ended when its own program ends. What it started in the background go
 waited for: start a service with `systemctl start` or `docker start`, or send the output of a
 program started by hand elsewhere (`app >/dev/null 2>&1 &`), since nobody reads it any more.
 
+### In the service's sandbox
+
+Where a package or the install script put QuickRest, a hook runs in the [sandbox of the
+service](../getting-started/install.md#what-the-service-is-allowed-to-do), as root with fewer powers. It starts and stops
+services with `systemctl`, runs a command as another user (`sudo -u postgres …`), asks Docker, and writes in most
+folders. Three things that work in a terminal do not in a hook:
+
+- **`mount` and `umount`.** Have systemd do it: for `/mnt/nas`, with a line in `/etc/fstab`,
+  `systemctl start mnt-nas.mount` and `systemctl stop mnt-nas.mount`.
+- **Writing in `/etc`, `/usr` and `/boot`**, which are read-only there.
+- **Leaving a file in `/tmp` or `/var/tmp` for others**: the service has both of its own. Use another folder.
+
+A command that needs all of root's powers is started outside of it with `systemd-run --wait --pipe COMMAND`, and ends as
+that command does.
+
 ### Example: a consistent copy of an SQLite database
 
 ```sh
