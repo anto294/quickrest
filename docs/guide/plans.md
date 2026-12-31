@@ -243,7 +243,8 @@ backed up, not for one with repositories, where a folder may be behind a link. T
 followed too: **skip shortcuts** leaves them out.
 
 Google's own documents are downloaded as files of Office (`.docx`, `.xlsx`, `.pptx`). Its forms, sites and maps
-cannot be, and are in no backup.
+cannot be, and are in no backup. Nor can the notebooks of OneNote that are in a OneDrive: each backup names them among
+what it lacks, until a pattern leaves them out. Export them from OneNote to have them.
 
 ### Filters
 

@@ -126,8 +126,8 @@ It is chosen when the storage is made, and stays so, for the two begin from diff
 storage that only holds backups.
 
 The whole of it is what you find in **My files**. What others share with you is in it only when you added a shortcut to
-it there. rclone cannot read the **Personal Vault**: each backup names it among what it lacks, until its name, among the
-[patterns](plans.md#filters) of the plan, leaves it out.
+it there. rclone cannot read the **Personal Vault**, nor the notebooks of OneNote: each backup names them among what it
+lacks, until their names, among the [patterns](plans.md#filters) of the plan, leave them out.
 
 ### An account of work or school
 

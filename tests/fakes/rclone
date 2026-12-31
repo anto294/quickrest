@@ -30,7 +30,9 @@ new or changed, deletes what is gone), writing JSON log lines with "stats" on st
 does with --use-json-log. A missing source folder, or a remote as lsjson refuses, fails (exit 3).
 Files and folders whose name begins with "closed" cannot be read there: it goes through all of it three
 times, says each time which they are, deletes nothing in DEST (but with --ignore-errors) and fails (exit 1). Those that are
-in a line of the file of --exclude-from it does not look at, neither there nor in DEST. Of one whose name
+in a line of the file of --exclude-from it does not look at, neither there nor in DEST. Of a "onedrive" one that ends
+with ".one" is a notebook of OneNote: it is not told of, but for with RCLONE_ONEDRIVE_EXPOSE_ONENOTE_FILES, and cannot be
+read then either. Of one whose name
 begins with "twice" it says that there is another one with that name. With a file "away" in
 FAKE_RCLONE_ROOT lsjson finds the server off. Of a "mega" it compares the size alone, as rclone of those that
 keep no time that it could set. "copy ... --files-from-raw=FILE" brings the files named in FILE alone, with
@@ -128,9 +130,12 @@ def sync(args):
     total = sum(len(files) for _, _, files in os.walk(folder))
     for here, dirs, files in os.walk(folder):
         relative = os.path.relpath(here, folder)
-        for name in [name for name in dirs + files if name.startswith("closed")]:
+        notebook = lambda name: parser.get(remote, "type") == "onedrive" and name.endswith(".one")
+        if os.environ.get("RCLONE_ONEDRIVE_EXPOSE_ONENOTE_FILES") != "true":
+            files[:] = [name for name in files if not notebook(name)]
+        for name in [name for name in dirs + files if name.startswith("closed") or notebook(name)]:
             inside = os.path.normpath(os.path.join(relative, name))
-            why = "Open failed: permission denied"
+            why = "can't open a OneNote file" if notebook(name) else "Open failed: permission denied"
             kind, says = "*b2.Object", f"Failed to copy: failed to open source object: {why}"
             if name in dirs:
                 kind, says = "string", f'error reading source directory: error listing "{inside}": permission denied'

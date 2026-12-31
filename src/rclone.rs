@@ -118,6 +118,9 @@ const LOOKED_AT_ONCE: usize = 4096;
 const UNREAD_KEPT: usize = 1000;
 /// The characters that mean something in a pattern of rclone's.
 const OF_PATTERNS: [char; 7] = ['*', '?', '[', ']', '{', '}', '\\'];
+/// What has rclone tell of what it leaves out of its listings without a word: the notebooks of OneNote, which nobody can
+/// download from a OneDrive. They are among what a download did not bring, then.
+const TELLS_ALL: [(&str, &str); 1] = [("RCLONE_ONEDRIVE_EXPOSE_ONENOTE_FILES", "true")];
 /// How rclone's message of a file that it could not bring begins, and that of a folder that it could not list.
 const NOT_BROUGHT: [&str; 2] = ["Failed to copy: ", "error reading source directory: "];
 /// What it says before the reason of the storage: it is what a file that cannot be read has in any case.
@@ -1210,6 +1213,7 @@ impl Rclone {
             .args(&args)
             .env_clear()
             .envs(self.env.clone())
+            .envs(TELLS_ALL)
             .envs(self.cert_env(bringing.remote))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
@@ -2182,6 +2186,44 @@ pub mod tests {
             .unwrap();
         assert_eq!((brought.count, brought.items.len()), (1001, UNREAD_KEPT));
         assert!(copy.join("gone").exists());
+    }
+
+    /// The notebooks of OneNote, which rclone cannot download and says nothing of by itself, are among what is told not to have
+    /// come.
+    #[tokio::test]
+    async fn the_notebooks_of_onenote_are_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("remote");
+        let rclone = fake_rclone_reading(dir.path(), &root);
+        let drive = remote("cccc0000", "cccc0000", "onedrive");
+        rclone
+            .write(std::slice::from_ref(&drive), &BTreeMap::new(), &BTreeSet::new())
+            .await
+            .unwrap();
+        std::fs::create_dir_all(root.join("Documents")).unwrap();
+        for name in ["letter.docx", "Notes.one"] {
+            std::fs::write(root.join("Documents").join(name), "x").unwrap();
+        }
+        let (redact, cancel) = (Redactor::new([""; 0]), CancellationToken::new());
+        let copy = dir.path().join("copy");
+        let brought = rclone
+            .sync_into(
+                &drive,
+                "",
+                &copy,
+                "",
+                &redact,
+                &|_| false,
+                false,
+                &mut |_| {},
+                &mut |_| {},
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let told: Vec<String> = brought.items.iter().map(|one| format!("{}: {}", one.item, one.why)).collect();
+        assert_eq!(told, ["Documents/Notes.one: can't open a OneNote file"]);
+        assert!(copy.join("Documents/letter.docx").exists());
     }
 
     /// A path is a pattern of rclone's for itself alone.
