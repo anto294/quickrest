@@ -117,7 +117,8 @@ sudo quickrest restore Documents /srv/documents --in-place
 ```
 
 A backup that runs before the files are back [ends with a warning](../guide/plans.md#when-a-disk-is-not-mounted),
-and nothing is removed.
+and nothing is removed. Its snapshot is the newest then, and lacks the files: the restore says so, and asks for the ID of
+another, among those that `sudo quickrest snapshots Documents` lists: `--snapshot 1a2b3c4d`.
 
 ### Secrets
 

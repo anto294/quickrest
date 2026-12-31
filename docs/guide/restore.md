@@ -419,9 +419,10 @@ Not possible on an append-only storage or with `PROTECT_SNAPSHOTS=true`.
 
 ## Make imported snapshots the plan's
 
-On a plan made from an imported repository, **Make them the plan's** adds the plan's tag to
-the snapshots that were there, so its retention counts them (and may remove them at its next
-run) and they are copied to its copies. Admins, password again.
+On a plan made from an imported repository, or made again after a lost machine without its [recovery
+kit](../admin/keys-and-recovery.md), **Make them the plan's** adds the plan's tag to the snapshots that were there, so
+its retention counts them (and may remove them at its next run) and they are copied to its copies. A copy that has some
+of them already, from the plan of before, has them made the plan's too. Admins, password again.
 
 The [retention](schedules-and-retention.md#retention) counts them all together, whatever folders and machines they are
 of. Where several jobs wrote into one repository, each with folders of its own, it keeps the last snapshot of each day

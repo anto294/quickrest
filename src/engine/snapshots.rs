@@ -10,6 +10,7 @@ use super::{
     now_seconds, same_snapshot, snapshot_id,
 };
 use crate::deletions::Removed;
+use std::collections::HashSet;
 
 // ---------------------------
 //   snapshots_in
@@ -475,6 +476,9 @@ impl Engine {
     ///
     /// restic writes each again with a new ID and removes the old, so nothing is adopted
     /// where nothing may be removed. The configuration's own snapshots are no plan's.
+    ///
+    /// A copy that has some of them already, from the plan that this one takes the place of, has them made the plan's
+    /// too: else each would be copied there a second time, and the first would stay for good.
     pub(super) async fn adopt(&self, op: &Operation) -> OpResult<()> {
         if self.protect_snapshots {
             return Err(OpError::failed("snapshots_protected", ""));
@@ -483,17 +487,76 @@ impl Engine {
         if let Some(code) = self.keeps_all(&repo) {
             return Err(OpError::failed(code, ""));
         }
-        let tag = format!("{}{}", config::PLAN_TAG_PREFIX, repo.plan);
-        let _alone = self.exclusive(op, &repo.id).await?;
-        let target = self.with_key_now(&target, &repo.id);
-        self.start(op);
-        let listed = self.restic.json(&target, &["snapshots"], &op.cancel).await?;
-        let others: Vec<&Value> = listed
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|s| !has_tag(s, CONFIG_TAG) && !has_tag(s, &tag))
+        let others = {
+            let _alone = self.exclusive(op, &repo.id).await?;
+            let target = self.with_key_now(&target, &repo.id);
+            self.start(op);
+            let others = self.not_of_plan(op, &target, &repo.plan).await?;
+            self.make_of_plan(op, &target, &repo.plan, &others).await?;
+            others
+        };
+        // Also those made since the plan has backups here, as by a script that went on until today.
+        self.take_as_they_are(&repo.plan, false).await;
+        self.log(op, &format!("{} snapshots are now the plan's", others.len()), SOURCE_RESTIC);
+        op.summary(|s| {
+            s.insert("adopted".into(), json!(others.len()));
+        });
+        // What is done to a copy is of that copy alone.
+        let config = self.store.config();
+        let copies = config.repos.iter().filter(|r| r.plan == repo.plan && r.id != repo.id);
+        let copies: Vec<Repo> = copies
+            .filter(|_| repo.id == repo.plan && !others.is_empty())
+            .cloned()
             .collect();
+        for copy in copies {
+            match self.adopt_in_copy(op, &copy, &others).await {
+                Ok(0) => {}
+                Ok(count) => self.log(op, &format!("{count} of them in {} too", copy.name), SOURCE_RESTIC),
+                Err(OpError::Cancelled) => return Err(OpError::Cancelled),
+                Err(err) => {
+                    let why = format!("Not looked for in {}: {} {}", copy.name, err.code(), err.text());
+                    self.log(op, &why, SOURCE_RESTIC);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Of the snapshots of a repository that were made a plan's, those that a copy of it has make them the plan's there
+    /// too: how many. The same are of the same moment, with the same contents.
+    async fn adopt_in_copy(&self, op: &Operation, copy: &Repo, adopted: &[Value]) -> OpResult<usize> {
+        if let Some(name) = self.waits_for_disk(&copy.id) {
+            return Err(OpError::failed("disk_absent", &name));
+        }
+        // First: until it is awake, a share of its machine does not answer.
+        self.wake_repo(op, &copy.id).await;
+        let (copy, target) = self.repo(op, &copy.id).await?;
+        let _alone = self.exclusive(op, &copy.id).await?;
+        let target = self.with_key_now(&target, &copy.id);
+        let same: HashSet<_> = adopted.iter().map(|one| (made_at(one), one["tree"].as_str())).collect();
+        let mut there = self.not_of_plan(op, &target, &copy.plan).await?;
+        there.retain(|one| made_at(one).is_some() && same.contains(&(made_at(one), one["tree"].as_str())));
+        if there.is_empty() {
+            return Ok(0);
+        }
+        if let Some(code) = self.keeps_all(&copy) {
+            return Err(OpError::failed(code, ""));
+        }
+        self.make_of_plan(op, &target, &copy.plan, &there).await?;
+        Ok(there.len())
+    }
+
+    /// The snapshots of a repository that are not a plan's: another's, or of restic alone.
+    async fn not_of_plan(&self, op: &Operation, target: &Target, plan: &str) -> OpResult<Vec<Value>> {
+        let tag = format!("{}{plan}", config::PLAN_TAG_PREFIX);
+        let mut listed = self.restic.json(target, &["snapshots"], &op.cancel).await?;
+        let mut others = listed.as_array_mut().map(std::mem::take).unwrap_or_default();
+        others.retain(|s| !has_tag(s, CONFIG_TAG) && !has_tag(s, &tag));
+        Ok(others)
+    }
+
+    /// Put a plan's tag on snapshots of a repository.
+    async fn make_of_plan(&self, op: &Operation, target: &Target, plan: &str, others: &[Value]) -> OpResult<()> {
         // The tags of plans that are no more (another install's), taken away with it.
         let mut stale: Vec<&str> = others
             .iter()
@@ -506,18 +569,12 @@ impl Engine {
         stale.dedup();
         let ids: Vec<&str> = others.iter().filter_map(|s| s.get("id").and_then(Value::as_str)).collect();
         for chunk in ids.chunks(ADOPT_CHUNK) {
-            let mut args = vec!["tag".to_string(), format!("--add={tag}")];
+            let mut args = vec!["tag".to_string(), format!("--add={}{plan}", config::PLAN_TAG_PREFIX)];
             args.extend(stale.iter().map(|t| format!("--remove={t}")));
             args.push("--".into());
             args.extend(chunk.iter().map(|id| (*id).to_string()));
-            self.restic(op, &target, &args, None, None).await?;
+            self.restic(op, target, &args, None, None).await?;
         }
-        // Also those made since the plan has backups here, as by a script that went on until today.
-        self.take_as_they_are(&repo.plan, false).await;
-        self.log(op, &format!("{} snapshots are now the plan's", ids.len()), SOURCE_RESTIC);
-        op.summary(|s| {
-            s.insert("adopted".into(), json!(ids.len()));
-        });
         Ok(())
     }
 

@@ -2594,6 +2594,77 @@ async fn adopts_imported_snapshots() {
     assert_eq!(tags().await.len(), 2);
 }
 
+/// After a lost machine a plan made again has the snapshots of the one before, in its repository and in the copy: they are
+/// made its own in both, and the next backup copies none of them a second time. One that the copy alone has stays as it is.
+#[tokio::test]
+async fn what_is_made_the_plans_is_so_in_its_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, [main, copy], _) = plan_with_a_copy(dir.path()).await;
+    let never = CancellationToken::new();
+    let target = |repo: &str| engine.store.target(engine.store.config().repo(repo).unwrap(), None).unwrap();
+    let docs = dir.path().join("data/docs").to_string_lossy().into_owned();
+    let alone = ["backup", "--tag=qr-plan-gone0000", "--", &docs].map(str::to_string);
+    let made = engine
+        .restic
+        .run(&target(&copy), &alone, None, None, None, false, &never)
+        .await;
+    assert_eq!(made.unwrap().exit_code, 0);
+    // The plan that each is of, by its time.
+    let plans = async |repo: &str| {
+        let list = engine.restic.json(&target(repo), &["snapshots"], &never).await.unwrap();
+        let of = |s: &Value| {
+            s["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let list = list.as_array().unwrap().iter().filter(|s| !has_tag(s, CONFIG_TAG));
+        list.map(|s| (s["time"].as_str().unwrap().to_string(), of(s)))
+            .collect::<Vec<_>>()
+    };
+    let (own, gone) = (format!("qr-plan-{main}"), "qr-plan-gone0000");
+    for repo in [&main, &copy] {
+        let ids = engine.restic.json(&target(repo), &["snapshots"], &never).await.unwrap();
+        let ids = ids
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| has_tag(s, &own))
+            .map(|s| s["id"].as_str().unwrap().to_string());
+        let args = [format!("--add={gone}"), format!("--remove={own}"), "--".into()]
+            .into_iter()
+            .chain(ids);
+        let args: Vec<String> = ["tag".to_string()].into_iter().chain(args).collect();
+        let done = engine.restic.run(&target(repo), &args, None, None, None, false, &never).await;
+        assert_eq!(done.unwrap().exit_code, 0);
+    }
+    assert_eq!((plans(&main).await.len(), plans(&copy).await.len()), (1, 2));
+    let op = run(&engine, ADOPT, &main, None, Value::Null).await;
+    assert_eq!(
+        (op.status(), &op.row().summary.unwrap()["adopted"]),
+        (SUCCESS.to_string(), &json!(1)),
+        "{}",
+        op.with_log()
+    );
+    let of = |plans: &[(String, String)]| plans.iter().map(|(_, plan)| plan.clone()).collect::<Vec<_>>();
+    assert_eq!(of(&plans(&main).await), std::slice::from_ref(&own));
+    let (mut there, mut both) = (of(&plans(&copy).await), [gone.to_string(), own.clone()]);
+    there.sort();
+    both.sort();
+    assert_eq!(there, both);
+    let made = run(&engine, BACKUP, &main, Some(&main), Value::Null).await;
+    assert_eq!(made.status(), SUCCESS, "{}", made.with_log());
+    assert_eq!(
+        (plans(&main).await.len(), plans(&copy).await.len()),
+        (2, 3),
+        "{}",
+        made.with_log()
+    );
+}
+
 /// A plan at low priority: restic runs at the lowest niceness for its backup, its
 /// retention and the copy to its replica; a check of the same repository does not.
 #[tokio::test]
