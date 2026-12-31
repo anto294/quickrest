@@ -51,7 +51,7 @@ The rows of the past that a table of MariaDB keeps when it is made `WITH SYSTEM 
 of now are.
 
 The snapshot holds one file, named after the database (the page shows "In the snapshot as
-…"). To restore, download it and load it with `psql`, `pg_restore`, `mysql` or `mariadb`.
+…"). To restore, download it and [load it](restore.md#restore-a-database) with `psql`, `mysql` or `mariadb`.
 
 ### On this machine
 

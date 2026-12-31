@@ -311,9 +311,27 @@ there afterwards; if the restore then writes nothing there, the file takes its n
 
 ### Restore a database
 
-A plan of a database holds one file, the dump (shown as "In the snapshot as …"). Download it,
-or restore it into a folder, then load it with the database's own tool (`psql`,
-`pg_restore`, `mysql`, `mariadb`).
+A plan of a database holds one file, the dump (shown as "In the snapshot as …"): SQL, in plain text.
+Download it, or restore it into a folder, then load it with the database's own tool, `psql`, `mysql` or
+`mariadb` (`pg_restore` is for dumps of another kind). For a database in a container see
+[below](#the-data-of-a-container).
+
+```bash
+# PostgreSQL, one database: it is made first, empty, with its owner. The roles are not in the dump
+sudo -u postgres createdb --owner=cloud nextcloud
+sudo -u postgres psql -d nextcloud < postgresql-nextcloud.sql
+# PostgreSQL, every database, with the roles
+sudo -u postgres psql -d postgres < postgresql-all-databases.sql
+# MySQL, MariaDB: the dump makes the database by itself
+sudo mariadb < mariadb-shop.sql
+# every database, with the users: the server takes them once it is told to, or started again
+sudo mariadb < mariadb-all-databases.sql && sudo mariadb -e "FLUSH PRIVILEGES"
+```
+
+Of every database PostgreSQL says that the role `postgres` exists already: that is as it should be. Load a dump into a
+server of the same major version: that of every database of MySQL or MariaDB has the tables of the server itself too.
+A `mariadb` or `mysql` that is older than the program that made the dump may stop at its first line (`Unknown command
+'\-'`): that line is for the newer ones alone, so load the file without it, `tail -n +2 mariadb-shop.sql | sudo mariadb`.
 
 ### Restore without QuickRest
 
@@ -372,7 +390,8 @@ other. The containers must not run meanwhile.
    ```
 
    PostgreSQL says that the role and the database that the new container made by itself exist
-   already: that is as it should be.
+   already: that is as it should be. MySQL and MariaDB take the users that were in the dump once they start
+   again: `docker compose restart db`.
 5. **Start them**: `docker compose start`.
 
 ## Restore tests
