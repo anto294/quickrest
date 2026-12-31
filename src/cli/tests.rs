@@ -4048,7 +4048,16 @@ async fn snapshots_and_files_with_a_password() {
     );
     bench.ok(&[&["delete-snapshots", "Data", &all[0]], &with[..]].concat()).await;
     assert_eq!(ids().await.len(), 1);
-    // The same backups in the other repositories of a plan are said to stay, or to come back.
+    // The same backups in the other repositories of a plan are said to stay, or to come back: before the password is
+    // asked, on a line that stays.
+    let far = local_storage(&bench.core.parts.store, bench.dir.path(), "far").await;
+    bench.change(json!({"replicas": [{"storage": far, "path": "copy"}]})).await;
+    let (_, _, err) = bench.run(&["delete-snapshots", "Data", &all[1]]).await;
+    assert!(
+        err.contains("keep them: Data → far. To leave none, delete them there too.\nThis deletes snapshots"),
+        "{err}"
+    );
+    bench.change(json!({"replicas": []})).await;
     let repos = json!([{"id": "main0000", "plan": "main0000", "name": "Data"}, {"id": "copy0000", "plan": "main0000", "name": "Data → Cloud"}, {"id": "alone000", "plan": "alone000", "name": "Alone"}]);
     let names = Names {
         config: json!({"repos": repos}),
