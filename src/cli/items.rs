@@ -484,16 +484,8 @@ pub(super) async fn change(
             // What it is now, as the service keeps it.
             let mut changes = fields::changes(kind, &before, &answer[kind.word()], &names);
             changes.extend(secrets);
-            if kind == Kind::Plan
-                && ["storage", "path"]
-                    .iter()
-                    .any(|field| before[*field] != answer["plan"][*field])
-            {
-                changes.push(show::left_behind(&before, &names));
-            }
             if kind == Kind::Plan {
-                changes.extend(show::no_more(&before, &answer["plan"], &names));
-                changes.extend(show::copies_left(&before, &answer["plan"], &names));
+                changes.extend(show::comes_of(&before, &answer["plan"], &names));
             }
             let code = saved(kind, Some(changes), &answer, names, asked, service, console).await;
             for line in &taken {

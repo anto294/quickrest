@@ -220,7 +220,7 @@ homelab box and a fleet of offices.
 |---|---|
 | `quickrest config apply` | has the service apply the file now, prints what changed and what cannot be used, and exits with an error unless all of it is in force |
 | `quickrest config apply FILE` | applies a file once, on an install without `CONFIG_AS_CODE`: nothing in it stays the file's own |
-| `quickrest config check FILE` | prints what the file would change in the configuration in force; exits with an error on any problem |
+| `quickrest config check FILE` | prints what the file would change in the configuration in force, and [what comes of it](../guide/plans.md#change-a-plan): a folder that no backup will have, where the backups made until now stay; exits with an error on any problem |
 | `quickrest config export` | prints the configuration in force as such a file (no secret) |
 
 Run them as root, or as the user the core runs as. `apply` needs the service running; `check`

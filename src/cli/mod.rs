@@ -37,7 +37,7 @@ use self::allow::Place;
 use self::fields::Kind;
 use self::person::Person;
 use self::show::Names;
-pub use self::show::{check_text, clean, text};
+pub use self::show::{check_text, clean, key_goes, text};
 use self::table::{
     ALL, Asked, BACKUP_FIRST, COMMANDS, CONFIG_APPLY, CONFIG_RECOVER, COPY, CREATE, Choice, DAYS_AHEAD, DAYS_BACK, EXISTING,
     FOLLOW, IN_PLACE, JSON, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT, SOURCE, TO, WITHOUT_DISK, YES, ZIP, command_help, help,
@@ -302,6 +302,18 @@ pub fn plan_as_command(config: Value, id: &str) -> Option<(String, Vec<&'static 
     let names = Names { config };
     let plan = names.config["plans"].as_array()?.iter().find(|plan| plan["id"] == id)?;
     Some((fields::command_of(plan, &names), fields::secrets_of(plan)))
+}
+
+// ---------------------------
+//   comes_of
+// ---------------------------
+/// What comes of a change of a plan (before, now), a sentence each, as `quickrest change-plan` says it; config is the
+/// configuration that its storages have their names in.
+pub fn comes_of(before: &Value, now: &Value, config: Value) -> Vec<String> {
+    let told = show::comes_of(before, now, &Names { config });
+    told.into_iter()
+        .map(|line| line.trim_start_matches("! ").to_string())
+        .collect()
 }
 
 // ---------------------------

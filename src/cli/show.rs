@@ -1892,15 +1892,27 @@ fn place(at: &Value, names: &Names) -> String {
     format!("on {}, in {}", clean(&storage), clean(&plain(&at["path"])))
 }
 
+/// What comes of a change of a plan, a line each: where the backups made until now stay, which folders no backup will
+/// have, what becomes of a copy. before is the plan as it was.
+pub fn comes_of(before: &Value, now: &Value, names: &Names) -> Vec<String> {
+    let moved = ["storage", "path"].iter().any(|field| before[*field] != now[*field]);
+    let stay = moved.then(|| left_behind(before, names));
+    let folders = no_more(before, now, names);
+    stay.into_iter()
+        .chain(folders)
+        .chain(copies_left(before, now, names))
+        .collect()
+}
+
 /// What is said of a plan whose repository is somewhere else from now on; before is the plan as
 /// it was.
-pub fn left_behind(before: &Value, names: &Names) -> String {
+fn left_behind(before: &Value, names: &Names) -> String {
     format!("The backups made until now stay {}.", place(before, names))
 }
 
 /// What is said of each copy that a plan has no more: where what was copied stays, and that its key goes out of the
 /// recovery kit when it is its own. One that is the plan's repository now is no loss.
-pub fn copies_left(before: &Value, now: &Value, names: &Names) -> Vec<String> {
+fn copies_left(before: &Value, now: &Value, names: &Names) -> Vec<String> {
     let there = |at: &Value| (plain(&at["storage"]), plain(&at["path"]));
     let still = list(&now["replicas"]);
     let gone = |copy: &&Value| still.iter().all(|one| one["id"] != copy["id"]) && there(copy) != there(now);
@@ -1918,7 +1930,7 @@ pub fn copies_left(before: &Value, now: &Value, names: &Names) -> Vec<String> {
 
 /// That the keys of repositories that no plan has any more go out of the recovery kit, when one of them has its own; the
 /// global one stays.
-fn key_goes<'a>(mut repositories: impl Iterator<Item = &'a Value>) -> String {
+pub fn key_goes<'a>(mut repositories: impl Iterator<Item = &'a Value>) -> String {
     if repositories.any(|one| one["own_key"] == true) {
         format!(" {}", text("key.goes", &[]))
     } else {
@@ -1964,7 +1976,7 @@ pub fn adopted(plan: &str, snapshots: &Value, names: &Names) -> Option<String> {
 /// What is said of a plan that does not back up some folder any more, or other things than before: the retention counts
 /// the snapshots that have it together with the new ones, as the page says before it saves (sourceMeans in
 /// web/changes.js). before is the plan as it was; None when it leaves nothing out.
-pub fn no_more(before: &Value, now: &Value, names: &Names) -> Option<String> {
+fn no_more(before: &Value, now: &Value, names: &Names) -> Option<String> {
     let paths = |plan: &Value| -> Vec<String> { list(&plan["paths"]).iter().map(plain).collect() };
     let still = paths(now);
     let gone: Vec<String> = paths(before).into_iter().filter(|path| !within(path, &still)).collect();
