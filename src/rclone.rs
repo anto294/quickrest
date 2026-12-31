@@ -575,12 +575,7 @@ impl Rclone {
         secrets: &BTreeMap<String, BTreeMap<String, String>>,
         changed_tokens: &BTreeSet<String>,
     ) -> Result<(), RcloneError> {
-        let kept = self.tokens();
-        let mut text = String::new();
-        // A value of more than one line would be more lines of the file, an option the page
-        // never offers among them: never written. Every way in refuses one, so only a vault
-        // filled before it did can hold one; the file is written without it, and then said.
-        let mut left_out: Vec<String> = Vec::new();
+        let mut sections: Vec<(&Remote, BTreeMap<String, String>)> = Vec::new();
         for remote in remotes {
             let mut section: BTreeMap<String, String> = remote.options.clone();
             section.insert("type".into(), remote.kind.clone());
@@ -591,12 +586,6 @@ impl Rclone {
                     value.clone()
                 };
                 section.insert(name.clone(), value);
-            }
-            if !changed_tokens.contains(&remote.id)
-                && section.contains_key(TOKEN)
-                && let Some(token) = kept.get(&remote.name)
-            {
-                section.insert(TOKEN.into(), token.clone());
             }
             if remote.kind == "ftp" && !section.contains_key("pass") {
                 // rclone's FTP reveals its password even when there is none, and an empty one
@@ -620,6 +609,25 @@ impl Rclone {
             if remote.kind == JOTTACLOUD {
                 section.insert("configVersion".into(), "1".into());
             }
+            sections.push((remote, section));
+        }
+        // Read last: a program run for each password takes its time, and a backup that goes on meanwhile may have its
+        // token renewed in it. The one of before would be written over that, and some services take each but once.
+        let kept = self.tokens();
+        for (remote, section) in &mut sections {
+            if !changed_tokens.contains(&remote.id)
+                && section.contains_key(TOKEN)
+                && let Some(token) = kept.get(&remote.name)
+            {
+                section.insert(TOKEN.into(), token.clone());
+            }
+        }
+        let mut text = String::new();
+        // A value of more than one line would be more lines of the file, an option the page
+        // never offers among them: never written. Every way in refuses one, so only a vault
+        // filled before it did can hold one; the file is written without it, and then said.
+        let mut left_out: Vec<String> = Vec::new();
+        for (remote, section) in sections {
             let _ = writeln!(text, "[{}]", remote.name);
             for (key, value) in section {
                 if !crate::text::printable(&key) || !crate::text::printable(&value) {
@@ -1410,6 +1418,18 @@ pub mod tests {
         std::fs::write(&rclone.conf, text.replace("{\"a\":1}", "{\"a\":2}")).unwrap();
         rclone.write(&remotes, &secrets, &BTreeSet::new()).await.unwrap();
         assert!(std::fs::read_to_string(&rclone.conf).unwrap().contains("{\"a\":2}"));
+        // One that is renewed while the file is being written, by a backup that goes on, is kept too.
+        let mut meanwhile = secrets.clone();
+        meanwhile
+            .get_mut("bbbb2222")
+            .unwrap()
+            .insert("pass".into(), "token renewed".into());
+        rclone.write(&remotes, &meanwhile, &BTreeSet::new()).await.unwrap();
+        let written = std::fs::read_to_string(&rclone.conf).unwrap();
+        assert!(
+            written.contains("token = {\"a\":2,\"renewed\":true}\n") && written.contains("pass = obscured-dewener nekot\n"),
+            "{written}"
+        );
         rclone
             .write(&remotes, &secrets, &["aaaa1111".to_string()].into_iter().collect())
             .await

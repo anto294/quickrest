@@ -14,6 +14,8 @@ that is not one, and "plain" one that is not encrypted. The secret must not be i
 token that is there already must not be sent. The services of BY_NAME send the browser back to "localhost", any other
 to 127.0.0.1, and Citrix ShareFile by a page of rclone's own, which sends it on here: as those of rclone do.
 
+While the password "token renewed" is obscured another rclone renews its tokens in the same file.
+
 FAKE_RCLONE_FAIL=1 makes lsjson fail; so does a remote that is missing, or whose name or host starts with "bad".
 A host starting with "noanswer", "refused" or "nohost" fails to connect as Go words it: no answer
 (only with a --contimeout of less than a minute, as the test of a storage gives; without one the
@@ -225,6 +227,11 @@ def main():
         return
     if args[:2] == ["obscure", "-"]:
         value = sys.stdin.read()
+        if value == "token renewed":
+            with open(os.environ["RCLONE_CONFIG"], "r+", encoding="utf-8") as conf:
+                text = re.sub(r"(token = \{.*)\}", r'\1,"renewed":true}', conf.read())
+                conf.seek(0)
+                conf.write(text)
         print("obscured-" + value[::-1])
         return
     if args[:2] == ["about", "--json"]:
