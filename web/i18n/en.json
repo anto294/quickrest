@@ -1732,7 +1732,7 @@
   "report.within": "Within the objective",
   "report.worst_gap": "Longest gap",
   "restore.backup_first": "Back up first",
-  "restore.backup_first_help": "The plan backs up the files as they are now before anything is written: this restore can then be undone from that snapshot, which the retention leaves for a week.",
+  "restore.backup_first_help": "The plan backs up the files as they are now before anything is written: this restore can then be undone from that snapshot, which the retention leaves for a week. What the plan leaves out of its backups is not in it.",
   "restore.backup_first_lost": "The plan's own repository cannot be used now, so nothing can be backed up before the files are written over.",
   "restore.change_add": "Added",
   "restore.change_delete": "Deleted",

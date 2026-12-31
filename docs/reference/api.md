@@ -275,7 +275,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `POST /api/v1/operations/remove` | A | remove operations from the history |
 | `GET /api/v1/logs?since=` | V | the last 2,000 lines of the log since QuickRest started, oldest first: `[{"seq", "time", "source", "text"}]`; with `since`, the `seq` of the last line read, only those after it. The numbers go on from one start to the next |
 | `GET /api/v1/deletions` | V | deletions waiting |
-| `POST /api/v1/deletions/keep` | O | keep snapshots waiting to be deleted |
+| `POST /api/v1/deletions/keep` | O | keep snapshots waiting to be deleted (`{"ids": [...]}`): in every repository of the plan that has the same backup, for those of a retention. `{"kept"}` counts those that were asked for |
 
 ### Keys and state
 
@@ -301,7 +301,9 @@ Both key routes answer when the change is over, with what became of each reposit
 ```
 
 - `ok`: the repository opens with the new key, and QuickRest uses it. With the code
-  `key_old_kept` the old key opens it too, since it could not be removed.
+  `key_old_kept` the old key opens it too, since it could not be removed; with `config_backup_failed`
+  the [configuration](../admin/keys-and-recovery.md#the-configuration-in-the-repositories) that is saved there is
+  still sealed with the old one, until the next backup.
 - not `ok`: the repository keeps the key it had, and `code` says why, for example
   `repo_not_free` (another operation held it for 20 seconds) or `repo_wrong_password`. In a
   change of the global key, the old one is then the repository's own key.
