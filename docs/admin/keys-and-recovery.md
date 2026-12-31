@@ -142,6 +142,11 @@ and key is there again. A plan made after the kit was saved comes back too. It s
 taken and of when it is, and which storages could not be looked into, where a newer one may be. In the
 storages nothing is changed.
 
+**The settings of the machine do not come back**: what is in `/etc/quickrest/env`, or in the environment of the
+container, is of the machine that is lost. So are the folders that QuickRest may use. A plan or a storage whose
+folder is closed on the new machine says so, and gives [the command that lets it in](../reference/cli.md#allow-a-folder).
+Where you have changed that file, keep a copy of it beside the kit. The logins and the certificate of the page are new too.
+
 If a login, a certificate or the host key of a server changed after the kit was saved, add that storage
 first, as it is now: one that is here at the same address is used where the kit's is refused, and the
 configuration that comes back goes on with its login. If the address changed too, go on by hand.

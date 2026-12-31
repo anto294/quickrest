@@ -1103,11 +1103,18 @@ function bringBackByHand(paused) {
   ];
 }
 
+// How root lets QuickRest use the folders of the storages that could not be looked into because they are closed to it on
+// this machine: what may be used is a setting of the machine, and of a lost one it is lost too. "" when none is.
+function outsideText(problems) {
+  const closed = (problems || []).filter((problem) => problem.code === "repo_outside_roots" && problem.params.path).map((problem) => problem.params.path);
+  return closed.length ? t("bring_back.outside", { command: allowing("REPO_ROOTS", STATE.config.roots.repo, closed, "--storage") }) : "";
+}
+
 // Ask for the password, bring a configuration back from what where() says, and tell what came.
 function askToBringBack(intro, where) {
   withReauth(t("bring_back.title"), intro, t("action.bring_back"), async (headers) => {
     const answer = await api("POST", "/api/v1/recovery/restore", where(), headers);
-    if (!answer.ok) return errorText(answer.data);
+    if (!answer.ok) return [errorText(answer.data), outsideText(answer.data.problems)].filter(Boolean).join("\n");
     closeDialog();
     const result = answer.data;
     if (result.running) {
@@ -1121,7 +1128,7 @@ function askToBringBack(intro, where) {
     if (result.paused) toast(t("bring_back.paused_done"), "warning");
     if ((result.own_keys_missing || []).length) toast(t("bring_back.keys_missing", { names: result.own_keys_missing.map((id) => repoName(id)).join(", ") }), "warning");
     for (const problem of result.problems || []) toast(problemText(problem), "warning");
-    if ((result.unread || []).length) toast([t("bring_back.unread"), ...result.unread.map(problemText)].join("\n"), "warning");
+    if ((result.unread || []).length) toast([t("bring_back.unread"), ...result.unread.map(problemText), outsideText(result.unread)].filter(Boolean).join("\n"), "warning");
     await refresh();
     go("plans");
     return "";

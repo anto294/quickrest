@@ -247,6 +247,7 @@
   "bring_back.kit_help": "Its file says where the repositories are, and opens them.",
   "bring_back.kit_of": "Recovery kit of {host}, saved {time}: {storages}.",
   "bring_back.not_empty": "For when this machine is lost: on a new, empty install it brings every plan and storage back from a repository and the global key. This install already has plans, so it is not offered here: to replace them, import a file or restore a copy above.",
+  "bring_back.outside": "On this machine QuickRest may not use that folder yet. Root lets it in: {command}",
   "bring_back.own_keys": "Keys of their own (optional)",
   "bring_back.own_keys_help": "One per line, as <repository ID>=<key>, from the recovery kit.",
   "bring_back.path": "Folder of a repository",

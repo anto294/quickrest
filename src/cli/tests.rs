@@ -2827,6 +2827,24 @@ async fn a_folder_taken_out_of_a_plan_is_told() {
     assert!(out.contains(&format!("\n! {films}: {stay}")), "{out}");
 }
 
+/// A configuration that comes back on another machine names the folders that root has not let QuickRest use there, with the
+/// command that does.
+#[test]
+fn folders_that_are_closed_on_a_new_machine() {
+    let outside = |path: &str| json!({"code": "path_outside_roots", "field": "paths", "params": {"path": path}});
+    let config = |plans: Value, storages: Value| Names {
+        config: json!({"plans": plans, "storages": storages}),
+    };
+    let plans = json!([{"problems": [outside("/srv/my photos"), outside("/opt/app")]}, {"problems": [outside("/opt/app"), {"code": "other"}]}, {"problems": []}]);
+    let storages = json!([{"location": "/mnt/backup", "problems": [{"code": "repo_outside_roots", "field": "location", "params": {}}]}, {"location": "/srv/x", "problems": []}]);
+    assert_eq!(
+        show::not_allowed(&config(plans, storages)),
+        "! On this machine QuickRest may not back up /opt/app, '/srv/my photos'. To let it: sudo quickrest allow --restart /opt/app '/srv/my photos'\n\
+         ! On this machine QuickRest may not keep backups in /mnt/backup. To let it: sudo quickrest allow --restart --storage /mnt/backup\n"
+    );
+    assert_eq!(show::not_allowed(&config(json!([{"problems": []}]), json!([{}]))), "");
+}
+
 /// What a plan leaves in a storage opens with a key of its own only as long as somebody has it: the next recovery kit has not.
 #[tokio::test]
 async fn the_key_of_what_is_left_behind() {

@@ -3178,6 +3178,20 @@ async fn a_kit_that_leads_nowhere_leaves_nothing() {
         why("disk", "repo_outside_roots"),
     ];
     assert_eq!(told, expected);
+    // Which folder it is, for who can open it on this machine; and how, in the terminal.
+    let answer = lost.bring_back(&elsewhere).await.1;
+    let closed = answer["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|one| one["field"] == "disk")
+        .unwrap();
+    assert_eq!(closed["params"], json!({"path": "/etc"}));
+    let said = crate::cli::error_text(&answer);
+    assert!(
+        said.ends_with("Root lets it in: sudo quickrest allow --restart --storage /etc"),
+        "{said}"
+    );
     assert_eq!(ids(), here);
     lost.core.stop.cancel();
 }

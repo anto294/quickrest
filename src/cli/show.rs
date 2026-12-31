@@ -1,5 +1,6 @@
 //! What the commands print: the service's answers as text, in the words of the page.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use serde_json::Value;
@@ -151,9 +152,21 @@ pub fn error_text(data: &Value) -> String {
     if !problems.iter().any(again) {
         lines.insert(0, text_of(&format!("error.{code}"), &data["params"]));
     }
+    let closed = problems.iter().filter(|problem| problem["code"] == "repo_outside_roots");
+    let closed = closed.filter_map(|problem| problem["params"]["path"].as_str());
+    let closed: Vec<String> = closed.map(|path| clean(&fields::quoted(path))).collect();
+    if !closed.is_empty() {
+        lines.push(text(
+            "bring_back.outside",
+            &[("command", format!("{LET_IN} --storage {}", closed.join(" ")))],
+        ));
+    }
     lines.extend(here(code));
     lines.join("\n")
 }
+
+/// The command by which root lets QuickRest use folders of the machine.
+const LET_IN: &str = "sudo quickrest allow --restart";
 
 /// How the command line does what the page has a button for, after the page's words on an error.
 fn here(code: &str) -> Option<String> {
@@ -2482,11 +2495,45 @@ pub fn recovered(done: &Value, names: &Names, paused: bool) -> String {
             let _ = writeln!(told, "  {}", problem_text(problem));
         }
     }
+    told.push_str(&not_allowed(names));
     told.push_str(if paused {
         "The schedules are off. When the files are back: quickrest resume PLAN\n"
     } else {
         "The schedules are on: bring the files back before the next backup (quickrest calendar), or quickrest pause PLAN.\n"
     });
+    told
+}
+
+/// The folders of plans and of storages that root does not let QuickRest use on this machine, a line for each of the two
+/// with the command that does; "" for none. What may be used is a setting of the machine, and no part of a configuration
+/// that comes back.
+pub fn not_allowed(names: &Names) -> String {
+    let closed = |kind: &str, code: &str| -> BTreeSet<String> {
+        let folder = |one: &Value, problem: &Value| match problem["params"]["path"].as_str() {
+            Some(path) => path.to_string(),
+            None => plain(&one["location"]),
+        };
+        let all = list(&names.config[kind]).iter();
+        let of = all.flat_map(|one| list(&one["problems"]).iter().map(move |problem| (one, problem)));
+        of.filter(|(_, problem)| problem["code"] == code)
+            .map(|(one, problem)| folder(one, problem))
+            .collect()
+    };
+    let mut told = String::new();
+    for (folders, what, how) in [
+        (closed("plans", "path_outside_roots"), "back up", ""),
+        (closed("storages", "repo_outside_roots"), "keep backups in", " --storage"),
+    ] {
+        if !folders.is_empty() {
+            let words: Vec<String> = folders.iter().map(|folder| clean(&fields::quoted(folder))).collect();
+            let _ = writeln!(
+                told,
+                "! On this machine QuickRest may not {what} {}. To let it: {LET_IN}{how} {}",
+                words.join(", "),
+                words.join(" ")
+            );
+        }
+    }
     told
 }
 

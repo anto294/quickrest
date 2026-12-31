@@ -22,6 +22,8 @@ use super::{
 
 /// The code of a repository in which no configuration was saved.
 const NOT_SAVED: &str = "config_backup_missing";
+/// The code of a storage in a folder that root does not let QuickRest use on this machine.
+const OUTSIDE: &str = "repo_outside_roots";
 /// The code of a storage or a repository that did not answer in time.
 const TOO_LONG: &str = "test_timeout";
 /// How many repositories of a storage of a kit are looked into at once.
@@ -497,7 +499,12 @@ async fn from_kit(parts: &Arc<Parts>, kit: &Value, paused: bool) -> Result<Respo
                 let (code, params) =
                     problem.map_or_else(|| (code.to_string(), Value::Null), |it| (it.code, Value::Object(it.params)));
                 Unread::coded(409, &code).log(parts, name);
-                unread.push(not_read(name, &code, params));
+                let mut problem = not_read(name, &code, params);
+                // The folder that is closed on this machine, for who can open it.
+                if code == OUTSIDE {
+                    problem["params"]["path"] = wanted.document["location"].clone();
+                }
+                unread.push(problem);
             }
             Err(err) => {
                 take_away(parts, &added).await;

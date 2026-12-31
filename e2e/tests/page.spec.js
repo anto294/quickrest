@@ -5338,6 +5338,7 @@ test("a configuration comes back with the file of the recovery kit, on an instal
   let answer = { status: 409, json: { error: "kit_leads_nowhere", problems: [
     { field: "Nas", code: "storage_refused", params: { address: "nas.lan:22" } },
     { field: "Cloud/documents", code: "config_backup_missing", params: {} },
+    { field: "Disk", code: "repo_outside_roots", params: { path: "/mnt/backup" } },
   ] } };
   await page.route("**/api/v1/recovery/restore", (route) => {
     sent.push(route.request().postDataJSON());
@@ -5379,10 +5380,14 @@ test("a configuration comes back with the file of the recovery kit, on an instal
   // Why of each place, one under the other.
   const alert = dialog.getByRole("alert");
   await expect(alert).toContainText("No configuration could be read with this kit.");
-  expect((await alert.innerText()).split("\n").slice(-2)).toEqual([
+  // For a folder that is closed to QuickRest on the new machine, how root opens it.
+  const lines = (await alert.innerText()).split("\n").slice(-4);
+  expect(lines.slice(0, 3)).toEqual([
     "Nas: The server refuses the connection at nas.lan:22: nothing listens on that port, or a firewall refuses it.",
     "Cloud/documents: There is no QuickRest configuration in this repository.",
+    "Disk: Outside REPO_ROOTS.",
   ]);
+  expect(lines[3]).toMatch(/^On this machine QuickRest may not use that folder yet\. Root lets it in: REPO_ROOTS=.*:\/mnt\/backup$/);
   expect(await overflows(page)).toEqual([]);
   answer = { status: 200, json: { plans: 1, storages: 1, paused: true, problems: [], own_keys_missing: [], unread: [{ field: "Nas", code: "test_timeout", params: {} }], from: { host: "old-server", time: "2025-12-25T03:00:00.123456789+01:00", storage: "Cloud", path: "documents" } } };
   await dialog.getByRole("button", { name: "Bring it back" }).click();

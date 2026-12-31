@@ -337,7 +337,8 @@ looked into, as problems with the name of each in `field`. After 100 seconds the
 
 With a kit, `kit_invalid` (400) is a document that is no kit; `kit_without_config` (409) one without a
 repository that the global key opens; `kit_leads_nowhere` (409) says in `problems` why nothing was found in
-each place. The storages that were added to look are then taken away again.
+each place; for a storage in a folder that is closed on this machine (`repo_outside_roots`), `params.path` is the
+folder. The storages that were added to look are then taken away again.
 
 ## Examples
 
