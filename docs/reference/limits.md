@@ -120,6 +120,8 @@ Two kinds of default appear below:
 | Paths of one restore | 1–100 |
 | Preview of a restore | stopped after 90 seconds (it then says it is partial); one at a time; the first 5,000 changes, 200 shown in the page |
 | Folders a rollback keeps though the snapshot does not hold them | 500; with more, the rollback is refused |
+| A snapshot made [before a restore over the files](../guide/restore.md#safeguards-of-a-restore-over-files) | the retention leaves it for a week, the last 50 of each plan |
+| Files and folders [of a storage](../guide/plans.md#a-folder-of-a-storage) that cannot be downloaded | the first 50 are named in the log, and all are counted; with more than 1,000, what was deleted in the storage stays in the local copy until they are fewer |
 | A download straight from a backup that stands still, as one left paused | ends after an hour |
 | Files prepared for download | one at a time; refused when less than 512 MiB would be left on their disk; begun again after a restart, up to three times |
 | Signing in to a cloud from the page | one at a time, within 30 minutes; the storage saved within an hour after it |
