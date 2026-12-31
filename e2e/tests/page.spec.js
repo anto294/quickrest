@@ -4533,6 +4533,51 @@ test("before the snapshots of an imported repository are the plan's, it is said 
   expect(await ask()).toHaveLength(1);
 });
 
+test("a key of its own goes out of the recovery kit with the plan, or with the copy, and that is said", async ({ page }) => {
+  let own = true;
+  await answerWith(page, "/api/v1/config", (config) => Object.assign(config.plans[0], { own_key: own }));
+  await logIn(page);
+  await openPlan(page);
+  const dialog = page.locator("#dialog");
+  const ask = async () => {
+    await page.getByRole("button", { name: "More", exact: true }).first().click();
+    await page.getByRole("menuitem", { name: "Delete" }).click();
+    const text = await dialog.locator("p").first().textContent();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    return text;
+  };
+  const goes = "A key of its own opens them, which the next recovery kit will not have any more: keep the kit that has it, or show that key first and write it down.";
+  expect(await ask()).toBe(`The plan goes; its backups stay in the storage, and can be brought back. ${goes}`);
+  own = false;
+  await page.reload();
+  expect(await ask()).toBe("The plan goes; its backups stay in the storage, and can be brought back.");
+  const told = await page.evaluate(() => {
+    const copy = { id: "copyone1", storage: STATE.config.storages[0].id, path: "far" };
+    return [true, false].map((own_key) => planChanges({ ...STATE.config.plans[0], replicas: [{ ...copy, own_key }] }, { ...STATE.config.plans[0], replicas: [] })[0].means);
+  });
+  expect(told.map((means) => means.endsWith(goes))).toEqual([true, false]);
+  expect(told[1]).toMatch(/^The copies made so far stay in .* \/ far\. No new one is made there\.$/);
+});
+
+test("with a key of its own for each repository the kit does not bring the plans back, and that is said", async ({ page }) => {
+  let own = () => true;
+  await answerWith(page, "/api/v1/config", (config) => {
+    const [one] = config.repos;
+    config.repos = [one, { ...one, id: "another1" }].map((repo, i) => ({ ...repo, own_key: own(i) }));
+  });
+  await logIn(page);
+  await page.goto("/#/settings/keys");
+  const notice = page.locator(".banner", { hasText: "Every repository has a key of its own" });
+  await expect(notice).toContainText("Keep an export of the state too (Settings, Configuration).");
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".banner")).toEqual([]);
+  // One on the global key has it.
+  own = (i) => i === 1;
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Show the recovery kit" })).toBeVisible();
+  await expect(notice).toHaveCount(0);
+});
+
 test("a snapshot that another machine made of the same plan says so in the list", async ({ page }) => {
   let others = 1;
   await answerWith(page, "/api/v1/repos/*/snapshots?*", (answer) => {

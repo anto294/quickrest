@@ -151,7 +151,7 @@ function planChanges(was, now, times = null) {
   for (const replica of was.replicas || []) {
     const same = copyOf(now.replicas, replica.id);
     const main = placeText(replica) === placeText(now);
-    if (!same) add("plan.replica", placeText(replica), "", main ? { means: t("changes.copy_is_main") } : { means: t("changes.copy_gone", { where: placeText(replica) }), warn: true });
+    if (!same) add("plan.replica", placeText(replica), "", main ? { means: t("changes.copy_is_main") } : { means: [t("changes.copy_gone", { where: placeText(replica) }), replica.own_key ? t("key.goes") : ""].filter(Boolean).join(" "), warn: true });
     else if (placeText(same) !== placeText(replica)) add("plan.replica", placeText(replica), placeText(same), movedMeans(replica, same, times));
   }
   for (const replica of now.replicas || []) if (!copyOf(was.replicas, replica.id)) add("plan.replica", "", placeText(replica));

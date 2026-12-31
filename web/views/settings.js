@@ -818,12 +818,16 @@ function keysPane(pane) {
   }), "secondary small", "eye") : null;
   const change = button(set ? t("action.change_key") : t("action.set_key"), () => globalKeyDialog(), set ? "secondary small" : "small", "key");
   const kitState = el("span", { class: `state ${kit.state === "saved" ? "ok" : "late"}`, text: t(`kit.state_${kit.state || "unsaved"}`) });
+  // The configuration is saved in the repositories that the global key opens: with none of them a lost machine has only the keys.
+  const { repos } = STATE.config;
+  const nowhere = repos.length > 0 && repos.every((repo) => repo.own_key);
   pane.append(el("div", { class: "stack" },
     settingGroup("key", t("key.global_title"),
       settingRow(t("key.global_title"), set ? t("help.key_global_short") : t("help.global_key_first"), inline(keyState, reveal, change))),
     settingGroup("shield", t("kit.title"),
       settingRow(t("kit.title"), t("kit.help"), inline(kitState, button(t("action.show_kit"), showRecoveryKit, "secondary small", "shield"))),
-      (kit.missing_recovery_keys || []).length ? banner("warning", t("kit.missing_recovery", { names: kit.missing_recovery_keys.map(repoName).join(", ") })) : ""),
+      (kit.missing_recovery_keys || []).length ? banner("warning", t("kit.missing_recovery", { names: kit.missing_recovery_keys.map(repoName).join(", ") })) : "",
+      nowhere ? banner("warning", t("kit.no_configuration")) : ""),
     settingGroup("security", t("sealing.title"), sealingRow())));
 }
 

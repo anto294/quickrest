@@ -1898,6 +1898,34 @@ pub fn left_behind(before: &Value, names: &Names) -> String {
     format!("The backups made until now stay {}.", place(before, names))
 }
 
+/// What is said of each copy that a plan has no more: where what was copied stays, and that its key goes out of the
+/// recovery kit when it is its own. One that is the plan's repository now is no loss.
+pub fn copies_left(before: &Value, now: &Value, names: &Names) -> Vec<String> {
+    let there = |at: &Value| (plain(&at["storage"]), plain(&at["path"]));
+    let still = list(&now["replicas"]);
+    let gone = |copy: &&Value| still.iter().all(|one| one["id"] != copy["id"]) && there(copy) != there(now);
+    let words = |copy: &Value| {
+        let storage = names.name("storages", &plain(&copy["storage"]));
+        let at = format!("{} / {}", clean(&storage), clean(&plain(&copy["path"])));
+        format!(
+            "! {}{}",
+            text("changes.copy_gone", &[("where", at)]),
+            key_goes([copy].into_iter())
+        )
+    };
+    list(&before["replicas"]).iter().filter(gone).map(words).collect()
+}
+
+/// That the keys of repositories that no plan has any more go out of the recovery kit, when one of them has its own; the
+/// global one stays.
+fn key_goes<'a>(mut repositories: impl Iterator<Item = &'a Value>) -> String {
+    if repositories.any(|one| one["own_key"] == true) {
+        format!(" {}", text("key.goes", &[]))
+    } else {
+        String::new()
+    }
+}
+
 /// The folders named when the snapshots of others become a plan's (adopted): the rest are counted.
 const FOLDERS_NAMED: usize = 5;
 
@@ -1976,11 +2004,9 @@ pub fn stays(kind: Kind, document: &Value, names: &Names) -> String {
     if kind == Kind::Storage {
         return "What is in it stays.".into();
     }
-    let places: Vec<String> = std::iter::once(document)
-        .chain(list(&document["replicas"]))
-        .map(|at| place(at, names))
-        .collect();
-    format!("Its backups stay {}.", places.join("; "))
+    let all = || std::iter::once(document).chain(list(&document["replicas"]));
+    let places: Vec<String> = all().map(|at| place(at, names)).collect();
+    format!("Its backups stay {}.{}", places.join("; "), key_goes(all()))
 }
 
 /// The changes a file of configuration as code made, one a line; "" when it was not all applied.

@@ -493,6 +493,7 @@ pub(super) async fn change(
             }
             if kind == Kind::Plan {
                 changes.extend(show::no_more(&before, &answer["plan"], &names));
+                changes.extend(show::copies_left(&before, &answer["plan"], &names));
             }
             let code = saved(kind, Some(changes), &answer, names, asked, service, console).await;
             for line in &taken {

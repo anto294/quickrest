@@ -2827,6 +2827,37 @@ async fn a_folder_taken_out_of_a_plan_is_told() {
     assert!(out.contains(&format!("\n! {films}: {stay}")), "{out}");
 }
 
+/// What a plan leaves in a storage opens with a key of its own only as long as somebody has it: the next recovery kit has not.
+#[tokio::test]
+async fn the_key_of_what_is_left_behind() {
+    let bench = Bench::new().await;
+    let far = local_storage(&bench.core.parts.store, bench.dir.path(), "far").await;
+    let goes = "A key of its own opens them, which the next recovery kit will not have any more: ";
+    let copies = json!([{"storage": far, "path": "copy", "own_key": true, "password": "a-key-of-its-own"}]);
+    for (replicas, own) in [
+        (json!([{"storage": far, "path": "copy"}]), false),
+        (json!([]), false),
+        (copies, true),
+    ] {
+        bench.change(json!({"replicas": replicas})).await;
+        let (code, _, err) = bench.run(&["delete-plan", "Data"]).await;
+        assert!(
+            code == EXIT_USAGE && err.contains("Its backups stay on disk, in main"),
+            "{err}"
+        );
+        assert_eq!(err.contains(goes), own, "{err}");
+    }
+    let (_, out, _) = bench.run(&["change-plan", "Data", "replicas="]).await;
+    let stay = "\n! The copies made so far stay in far / copy. No new one is made there. ";
+    assert!(out.contains(&format!("{stay}{goes}")), "{out}");
+    bench.ok(&["change-plan", "Data", "replicas=far:copy2"]).await;
+    let (_, out, _) = bench.run(&["change-plan", "Data", "replicas="]).await;
+    assert!(
+        out.contains("! The copies made so far stay in far / copy2. ") && !out.contains(goes),
+        "{out}"
+    );
+}
+
 /// Before the snapshots of others become a plan's, the terminal names the folders of theirs that no backup has any more once
 /// the retention took the older ones away: those that the plan does not back up.
 #[test]

@@ -16,6 +16,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - In the high contrast colors of the system the switches of the page were not there at all, and nothing said which page, choice or part of a plan was the one chosen, nor how each of the last days went. And on a phone 320 pixels wide a button went out of its box.
 - **Make them the plan's** says what comes of it. The retention counts all the snapshots of a plan together, whatever folders they have: a repository that several jobs of restic wrote into, each with folders of its own, kept the last snapshot of each day alone once it was the plan's, and the folders of the other jobs could be in no backup after the next one. The page says first how many go at the next backup, and which folders the plan does not back up; `quickrest adopt` names those too.
 - While the retention of an imported plan was changed, the page counted the snapshots that the plan did not make among those that go. The retention leaves them alone.
+- A plan deleted, or a copy taken out, says when what stays in the storage opens with **a key of its own**, which the next recovery kit does not have: who then threw the old kit away had backups that nobody opens. A change of the global key says that the backups which no plan has any more keep the old one. With a key of its own for each repository, the page says that the kit alone does not bring the plans back.
 
 ## [0.3.16] - 2026-12-31
 

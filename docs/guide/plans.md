@@ -535,7 +535,7 @@ compression), whether it is restorable and when that was tested, and the actions
 | Pause / Resume | admin | turns the schedule off or on |
 | Duplicate | admin | opens a new plan with the choices of this one ([above](#duplicate-a-plan)) |
 | Copy as a command or a file | admin | the plan to be made again on another machine: the [command](../reference/cli.md#plans-and-storages) of the terminal, or a file of [configuration as code](../admin/config-as-code.md) |
-| Edit, Delete | admin | deleting the plan stops what runs for it, and leaves its backups in the storage, where they can be brought back |
+| Edit, Delete | admin | deleting the plan stops what runs for it, and leaves its backups in the storage, where they can be brought back with their key: one of its own goes out of the [recovery kit](../admin/keys-and-recovery.md#recovery-kit) |
 | Restic console | admin | restic commands on the plan's repositories ([below](#restic-console)) |
 | Change the key | admin | a new key for a repository |
 | Make it the main repository | admin | the copy [takes the place](../admin/troubleshooting.md#a-storage-that-is-lost) of the plan's repository, for a storage that is lost |
