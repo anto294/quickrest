@@ -311,6 +311,19 @@ Take the ID of a snapshot of the plan: its tag begins with `qr-plan-`, and its f
 one tagged `qr-config` is QuickRest's [own configuration](../admin/keys-and-recovery.md#the-configuration-in-the-repositories),
 sealed, and it is often the newest of all: `latest` would bring back that one file.
 
+That is all for a folder, and for a REST server without a login; the login of one is in the kit under the names of
+two more variables to export, `RESTIC_REST_USERNAME` and `RESTIC_REST_PASSWORD`. The address of any other storage begins
+with `rclone:` and eight letters and digits. restic then goes through [rclone](https://rclone.org), a recent one, and wants a
+remote of that name. The kit has in that storage the kind (`rclone_type`), the `options` and the `secrets`; write them
+one after the other:
+
+```bash
+rclone config create k3x9q2ab sftp host=nas.lan user=backup pass='the password' --obscure
+```
+
+Where the sign-in to a cloud that the kit has is not taken any more, `rclone config` makes another one, for a remote of
+the same name.
+
 To bring QuickRest itself back after losing the machine, see
 [Keys and recovery](../admin/keys-and-recovery.md#after-losing-the-machine).
 

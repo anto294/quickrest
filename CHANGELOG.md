@@ -27,6 +27,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - **After a lost machine the storage that the configuration was read from could let nobody in any more.** When a password was changed after the last backup, or for Jottacloud and Box always, one adds the storage first with the login of now, then gives the recovery kit. The configuration came back with the login of then in its place: the plans were there, and every backup failed. The login that has just opened a repository stays. See [Bring a configuration back](docs/admin/keys-and-recovery.md#bring-a-configuration-back).
 - Going back to a copy of the configuration ended the sign-in to Jottacloud and Box: the token of the copy, used long ago, was written over the one that rclone had renewed since, and each of these is good for one use. A storage that has not changed keeps the one of now.
 - A configuration brought back on another machine names the folders that QuickRest may not use there yet, with the command that lets them in: which folders it may use is a setting of the machine, and is lost with it. A recovery kit whose storage was a folder outside of them said only "Outside REPO_ROOTS", and a plan with one that it was no longer valid.
+- The guide has how a backup is read with restic alone when its storage is reached with rclone, from what the recovery kit says: it had it for a folder and a REST server. See [Restore without QuickRest](docs/guide/restore.md#restore-without-quickrest).
 
 ## [0.3.16] - 2026-12-31
 
