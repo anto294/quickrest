@@ -170,9 +170,10 @@ lasts, on either side.
 1. **Find the other one.** The log of the backup names the last snapshots that were not made here, with the
    machine and the number of files. The name may be the same one, on a copy.
 2. **Stop it**, or pause its plans: **Pause** in the list of its plans, or `sudo quickrest pause PLAN`.
-3. **Delete its snapshots**: on the plan's page, **Choose them** in the notice over the list takes all of them,
-   then **Delete**. There, and in `quickrest snapshots PLAN`, each says *Not made here*. To keep them instead,
-   open the plan and save it: from then on they count as its own.
+3. **Delete its snapshots**, on the machine that is to go on: on the plan's page, **Choose them** in the notice over
+   the list takes all of them, then **Delete**. There, and in `quickrest snapshots PLAN`, each says *Not made here*.
+   Both machines say it, each of the other: on the one that you stop, delete nothing, for those are the good ones. To
+   keep them instead, open the plan and save it: from then on they count as its own.
 
 The next backup applies the retention again. A machine that was brought back to an earlier day, from a backup or
 a snapshot of the whole machine, is another matter: it has made the snapshots of the days in between itself,
