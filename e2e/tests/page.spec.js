@@ -4554,6 +4554,20 @@ test("the snapshots of the plan that was here before are listed, each said to be
   expect(compared).toEqual(["2 to 4", "1 to 2"]);
 });
 
+test("the buttons beside a snapshot do not touch each other", async ({ page }) => {
+  await answerWith(page, "/api/v1/repos/*/snapshots?*", (answer) => {
+    const [one] = answer.snapshots;
+    answer.snapshots = [2, 1].map((n) => ({ ...one, id: `${n}`.repeat(64), short_id: `${n}`.repeat(8), time: new Date(Date.UTC(2026, 11, 20 + n, 3)).toISOString(), pinned: false }));
+  });
+  await logIn(page);
+  await openPlan(page);
+  const buttons = page.locator("#view table.list tbody tr").first().getByRole("button");
+  await expect(buttons).toHaveText(["Pin", "Changes", "Browse"]);
+  const rooms = await buttons.evaluateAll((all) => all.slice(1).map((button, i) => button.getBoundingClientRect().left - all[i].getBoundingClientRect().right));
+  expect(Math.min(...rooms)).toBeGreaterThan(4);
+  expect(await overflows(page)).toEqual([]);
+});
+
 test("before the snapshots of an imported repository are the plan's, it is said how many go, and which folders go with them", async ({ page }) => {
   // Three folders, each with a snapshot a night for thirty nights, as three jobs of restic make them; the plan backs up one.
   const day = (n, hour) => new Date(Date.UTC(2026, 11, 30 - n, hour)).toISOString();

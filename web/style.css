@@ -2036,6 +2036,13 @@ kbd {
   white-space: nowrap;
 }
 
+/* On a phone a row is a card, which keeps its buttons apart by itself. */
+@media (min-width: 641px) {
+  td.row-actions > * + * {
+    margin-inline-start: 0.4rem;
+  }
+}
+
 .file-counts {
   display: inline-flex;
   gap: 0.5rem;
