@@ -116,9 +116,16 @@ Browse or Find). Then choose **where to**:
 | **A folder I choose** | writes into a folder of your choice, made if it is not there | the folder is inside `RESTORE_INPLACE_ROOTS` |
 | **Where they were** | puts the files back at the paths they were backed up from | those paths are inside `RESTORE_INPLACE_ROOTS`, and still among the folders the plan backs up |
 
-A new folder is restored at once. Ownership, permissions and times are restored as they were. The owner
-is a number (the UID, and the GID of the group): on another machine the same number may be somebody
-else's, so make its users with the numbers they had, or change the owner afterwards.
+A new folder is restored at once. Ownership, permissions and times are restored as they were, and so are ACLs,
+extended attributes, and links. The owner is a number (the UID, and the GID of the group): on another machine
+the same number may be somebody else's, so make its users with the numbers they had, or change the owner
+afterwards.
+
+Two things are not put back by the packaged service and by the container, which do not have the permission: device
+nodes, and the capabilities of a program (`setcap`). The restore names each one and ends as failed, with all the
+rest in its place: make them again by hand. Of a socket there is nothing in a backup, since the program that uses it
+makes it. Up to 0.3.16 the packaged service could not put back the setuid and setgid bits either: the folders that a
+group shares (`chmod g+s`) came back closed to everybody but their owner.
 
 **The environment decides, not the page.** A restore over existing files is closed until root
 allows it, folder by folder:

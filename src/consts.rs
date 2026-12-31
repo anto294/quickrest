@@ -274,6 +274,32 @@ mod tests {
         assert!(parts["strategy"]["matrix"]["part"].as_vec().is_some_and(|all| all.len() > 1));
     }
 
+    /// The sandbox of the packaged service leaves a restore what it needs to put the files back as they were: any owner,
+    /// and any mode. RestrictSUIDSGID refuses the whole mode of a folder that a group shares (2775), which then came back
+    /// closed to everybody but its owner. The image keeps the same capabilities. CI tries it in the sandbox itself.
+    #[test]
+    fn a_restore_may_give_back_any_mode() {
+        let unit = include_str!("../packaging/quickrest.service");
+        let set: Vec<&str> = unit.lines().filter(|line| !line.starts_with('#')).collect();
+        assert!(!set.iter().any(|line| line.starts_with("RestrictSUIDSGID")));
+        let kept = set
+            .iter()
+            .find_map(|line| line.strip_prefix("CapabilityBoundingSet="))
+            .unwrap();
+        let compose = include_str!("../packaging/docker-compose.yml");
+        let given = compose
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("cap_add: ["))
+            .unwrap();
+        for capability in ["DAC_OVERRIDE", "CHOWN", "FOWNER", "FSETID"] {
+            assert!(kept.split(' ').any(|one| one == format!("CAP_{capability}")), "{kept}");
+            assert!(
+                given.trim_end_matches(']').split(", ").any(|one| one == capability),
+                "{given}"
+            );
+        }
+    }
+
     /// A new install takes no login over plain HTTP: the env file of the packages and the
     /// compose file turn FORCE_HTTPS on, since the program's default stays off for the
     /// installs that are already behind a proxy speaking plain HTTP.

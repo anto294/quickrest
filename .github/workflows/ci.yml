@@ -237,6 +237,20 @@ jobs:
           systemd-analyze verify /usr/lib/systemd/system/quickrest-update.path /usr/lib/systemd/system/quickrest-update.service
           test "$(stat -c '%a %G' /var/log/quickrest)" = "750 adm"
           sudo logrotate --debug /etc/logrotate.d/quickrest
+          # In its sandbox the service may write what a restore has to: any owner, and any mode, also
+          # that of a folder that a group shares and that of a program that runs as its owner.
+          sudo mkdir -p /run/systemd/system/quickrest.service.d
+          printf '%s\n' '[Service]' 'ExecStart=' "ExecStart=/bin/sh -c 'mkdir -p /srv/tried/team; touch /srv/tried/tool; chown 1234:5678 /srv/tried/*; chmod 2775 /srv/tried/team; chmod 4755 /srv/tried/tool; touch /srv/tried/done; exec sleep infinity'" \
+            | sudo tee /run/systemd/system/quickrest.service.d/tried.conf >/dev/null
+          sudo systemctl daemon-reload
+          sudo systemctl restart quickrest.service
+          for _ in $(seq 50); do test -e /srv/tried/done && break; sleep 0.1; done
+          stat -c '%a %u:%g %n' /srv/tried/*
+          test "$(stat -c '%a %u:%g' /srv/tried/team)" = "2775 1234:5678"
+          test "$(stat -c '%a %u:%g' /srv/tried/tool)" = "4755 1234:5678"
+          sudo rm -r /run/systemd/system/quickrest.service.d /srv/tried
+          sudo systemctl daemon-reload
+          sudo systemctl restart quickrest.service
           # The settings are the admin's: an update keeps them, asks nothing and leaves no
           # second file, since the package does not hold /etc/quickrest/env.
           sudo grep -q '^FORCE_HTTPS=true$' /etc/quickrest/env

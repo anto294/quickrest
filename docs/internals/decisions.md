@@ -18,6 +18,14 @@ The packaged unit has `NoNewPrivileges`, and the compose file had the same as an
 
 So the core and the gateway set `no_new_privs` on themselves, before anything else: by then the profile is in place, alone. It holds for all that they start, and also where nobody thought of the option, in a container started by hand or under another init system. The option is out of the compose file, and who still has it is told on the dashboard: at its start the core sends a signal that nobody minds to a program of its own, and sees whether it may. To itself would not be enough: on some systems only what is started inside the container has the two profiles, with no option at all. Podman's rules were corrected for both in June 2026, and are in no release yet as this is written. Where the signal is refused the core does not wait for its programs when it is asked to stop: they end with the container.
 
+## A restore may give back any mode
+
+Up to version 0.3.16 the packaged unit had `RestrictSUIDSGID`, with which no program of the service may set the setuid or the setgid bit. A folder that a group shares has that bit (`chmod g+s`, mode 2775, as for Samba or for a repository of git), and what is refused is the whole change of the mode: such a folder came back as restic had made it, 0700, closed to everybody but its owner, and the restore ended as failed. Nobody had seen it, for all the tests run outside of the unit.
+
+The line is out. What it kept from a core taken over is little: it is root, and what it may write, `/root` and the crontabs of `/var/spool` included, gives root to whoever writes there without any such bit. A program of root's with the setuid bit is in the backups only where it was on the machine, and the folder of the restores is closed to the others, as `/srv/quickrest` is. A second try of each mode without the bits was the alternative, and a restore that gives back something else than what was there. CI writes such modes in the sandbox of the package.
+
+The capabilities to make a device node (`CAP_MKNOD`) and to give a program its own (`CAP_SETFCAP`) are not asked for: both are rare among what is backed up, and the restore says which it could not make.
+
 ## The environment sets the roots
 
 A gateway taken over can send any configuration, so the folders the core may read and write (`BACKUP_ROOTS`, `RESTORE_ROOTS`, `RESTORE_INPLACE_ROOTS`, `REPO_ROOTS`) come from the environment of the core, never from the API.

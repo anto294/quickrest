@@ -401,8 +401,10 @@ The packaged unit runs the core as root inside a systemd sandbox: no new privile
 capabilities to read and restore files (`CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE`,
 `CAP_CHOWN`, `CAP_FOWNER`, `CAP_FSETID`, `CAP_SETUID`, `CAP_SETGID`, `CAP_KILL`),
 `ProtectSystem=full`, `PrivateTmp`, `PrivateDevices`, no namespaces, only Unix and IP
-sockets. `systemd-analyze security quickrest` rates it about 4.3, "OK".
+sockets. `systemd-analyze security quickrest` rates it about 4.5, "OK".
 
+- It may set the setuid and the setgid bit, for a restore to give back
+  [any mode](../guide/restore.md#restore), as that of the folders that a group shares.
 - Backups from ZFS or btrfs snapshots need more, and are off until you
   [add a drop-in](../guide/databases-snapshots-hooks.md#allow-it).
 - `podman exec` is not allowed at all: the dump of a database in a Podman container goes
