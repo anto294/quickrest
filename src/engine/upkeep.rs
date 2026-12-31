@@ -752,8 +752,10 @@ impl Engine {
         for run in runs {
             let run = self.sparing(op, request, repo, target, run).await?;
             let args = run.args(&request.snapshot, &repo.plan, false);
+            op.fetches(target);
             let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
                 Some("status") => op.progress(progress_of(data)),
+                Some(crate::rclone::CARRIED) => op.carried(data),
                 Some("error") => {
                     unwritten.add(self, op, "restore", data);
                 }

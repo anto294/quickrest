@@ -689,8 +689,10 @@ impl Engine {
         let (mut unread, mut closed) = (FileErrors::default(), Vec::new());
         let known = looked.as_ref().map(Looked::known).unwrap_or_default();
         let had = |error: &FileError| known.contains(&error.item) || !error.denied() && plan.paths.contains(&error.item);
+        op.sends(target);
         let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
             Some("status") => op.progress(progress_of(data)),
+            Some(crate::rclone::CARRIED) => op.carried(data),
             Some("error") => closed.extend(unread.add(self, op, "read", data).filter(had).map(|error| error.item)),
             Some("summary") => op.backed_up(data),
             _ => {}
@@ -870,8 +872,10 @@ impl Engine {
         args.extend(plan.tags.iter().map(|t| format!("--tag={t}")));
         args.extend(["--stdin".to_string(), format!("--stdin-filename={}", db.file_name())]);
         let mut unread = FileErrors::default();
+        op.sends(target);
         let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
             Some("status") => op.progress(progress_of(data)),
+            Some(crate::rclone::CARRIED) => op.carried(data),
             Some("error") => {
                 unread.add(self, op, "read", data);
             }

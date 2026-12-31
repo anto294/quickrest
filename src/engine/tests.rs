@@ -1,3 +1,4 @@
+use super::pace::Pace;
 use super::*;
 use crate::history::Filter;
 use crate::procs::tests::program;
@@ -1958,6 +1959,17 @@ async fn backs_up_database_dumps() {
         dumps[0]
     );
     assert!(dumps[0].contains("INSERT INTO t VALUES (99);"));
+    // What rclone says that it carries is told of a dump too.
+    let carries = dir.path().join("carries");
+    std::fs::write(&carries, "2.500 MiB/s").unwrap();
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan.id), "manual", Value::Null)
+        .await
+        .unwrap();
+    until(|| op.public()["progress"]["bytes_per_second"] == 2_621_440).await;
+    assert!(lock(&op.state).pace.is_like(&Pace::sending(32 << 20)));
+    std::fs::remove_file(&carries).unwrap();
+    assert_eq!(soon(&op).await.0, SUCCESS);
     // The restore test reads the dump back (there is no file here to compare it with).
     let op = run(&engine, VERIFY, &repo, None, Value::Null).await;
     assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
@@ -6429,6 +6441,19 @@ async fn how_fast_it_goes_is_told() {
     let status = json!({"message_type": "status", "total_bytes": 100, "bytes_restored": 30, "bytes_skipped": 20});
     let restored = progress_of(&status);
     assert_eq!((&restored["bytes_done"], &restored["total_bytes"]), (&json!(50), &json!(100)));
+    // What is none it leaves out: nothing done yet, or nothing but what was there already; and before it knows of how many.
+    for (status, done) in [
+        (json!({"total_bytes": 100}), json!(0)),
+        (json!({"total_bytes": 100, "bytes_skipped": 20}), json!(20)),
+        (json!({"total_bytes": 100, "bytes_done": 7}), json!(7)),
+        (json!({"seconds_elapsed": 1}), Value::Null),
+    ] {
+        assert_eq!(
+            progress_of(&status).get("bytes_done").cloned().unwrap_or_default(),
+            done,
+            "{status}"
+        );
+    }
     let dir = tempfile::tempdir().unwrap();
     let (engine, repo, plan) = setup(dir.path()).await;
     let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
@@ -6443,6 +6468,45 @@ async fn how_fast_it_goes_is_told() {
     assert!((50_000..=480_000).contains(&speed), "{speed}");
     op.phase("replicas");
     assert_eq!(told(1_000_000), None);
+}
+
+/// What rclone says that it carries (2.5 MiB a second here) is told while a backup, its copy and a restore go on, and is not
+/// in their logs.
+#[tokio::test]
+async fn what_rclone_carries_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, [repo, _], mut back) = plan_with_a_copy(dir.path()).await;
+    back["backup_first"] = json!(false);
+    let (carries, waits) = (dir.path().join("carries"), dir.path().join("counts-wait"));
+    let said = |op: &Operation| op.public()["progress"]["bytes_per_second"].clone();
+    // Two connections to a disk, and packs of 16 MiB.
+    for (kind, params, phase, by) in [
+        (BACKUP, Value::Null, "backup", Pace::sending(32 << 20)),
+        (BACKUP, Value::Null, "replicas", Pace::default()),
+        (RESTORE, back, "restore", Pace::fetching(32 << 20)),
+    ] {
+        if phase == "replicas" {
+            std::fs::write(&waits, "packs copied").unwrap();
+        } else {
+            std::fs::write(&carries, "2.500 MiB/s").unwrap();
+        }
+        let op = engine.submit(kind, &repo, Some(&repo), "manual", params).await.unwrap();
+        until(|| op.public()["progress"]["phase"] == phase && op.public()["progress"]["bytes_done"].is_number()).await;
+        if phase == "replicas" {
+            // When it carries nothing the copy goes by its own count, as before.
+            std::fs::write(&carries, "0 B/s").unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(said(&op), (8 << 20) / 80);
+        }
+        std::fs::write(&carries, "2.500 MiB/s").unwrap();
+        until(|| said(&op) == 2_621_440).await;
+        assert!(lock(&op.state).pace.is_like(&by), "{phase}: {:?}", lock(&op.state).pace);
+        std::fs::remove_file(&carries).unwrap();
+        let _ = std::fs::remove_file(&waits);
+        let (status, told) = soon(&op).await;
+        assert_eq!(status, SUCCESS, "{told}");
+        assert!(!told["log"].to_string().contains("NOTICE"), "{told}");
+    }
 }
 
 /// Wait until something is so, which has to be soon.

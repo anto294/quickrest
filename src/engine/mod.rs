@@ -672,10 +672,30 @@ impl Operation {
         state.progress = progress;
     }
 
+    /// Restic is about to back up to target: how fast it goes is measured by what is sent there.
+    fn sends(&self, target: &Target) {
+        lock(&self.state).pace = pace::Pace::sending(target.under_way());
+    }
+
+    /// Restic is about to restore from target: how fast it goes is measured by what comes from there.
+    fn fetches(&self, target: &Target) {
+        lock(&self.state).pace = pace::Pace::fetching(target.under_way());
+    }
+
+    /// Hear how much rclone carries (rclone::carried).
+    fn carried(&self, told: &Value) {
+        if let Some(speed) = told["bytes_per_second"].as_u64() {
+            lock(&self.state).pace.carries(Instant::now(), speed);
+        }
+    }
+
     /// Set the progress by a count of restic's (crate::counts): whole when that count is all that is left to do, else it is
     /// a step of some. Of how many bytes there are to copy it is known how large they all are, and how many packs are done.
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn counts(&self, count: &Value, whole: bool) {
+        if count["message_type"] == crate::rclone::CARRIED {
+            return self.carried(count);
+        }
         let number = |key: &str| count[key].as_u64().unwrap_or(0);
         let (what, done, total) = (count["what"].as_str().unwrap_or_default(), number("done"), number("total"));
         if what.is_empty() {
@@ -704,9 +724,15 @@ impl Operation {
                 progress.insert("bytes_done".into(), json!((bytes * share) as u64));
                 progress.insert("estimate_bytes".into(), json!(bytes as u64));
             }
-            if let Some((speed, left)) = lock(&self.state).pace.counts(Instant::now(), one) {
+            let now = Instant::now();
+            let mut state = lock(&self.state);
+            if let Some(carried) = state.pace.carried(now).filter(|carried| *carried > 0) {
+                progress.insert("bytes_per_second".into(), json!(carried));
+            }
+            if let Some((speed, left)) = state.pace.counts(now, one) {
                 if let Some(bytes) = bytes {
-                    progress.insert("bytes_per_second".into(), json!((bytes * speed / total as f64) as u64));
+                    let speed = json!((bytes * speed / total as f64) as u64);
+                    progress.entry("bytes_per_second").or_insert(speed);
                 }
                 if let Some(left) = left {
                     let key = if whole {
@@ -2681,6 +2707,11 @@ fn progress_of(data: &Value) -> Map<String, Value> {
     if let Some(restored) = bytes("bytes_restored") {
         let done = restored.saturating_add(bytes("bytes_skipped").unwrap_or(0));
         progress.insert("bytes_done".into(), json!(done));
+    } else if progress.contains_key("total_bytes") {
+        // It says nothing of none, which may be so for minutes: until the first packs of a restore are there.
+        progress
+            .entry("bytes_done")
+            .or_insert_with(|| json!(bytes("bytes_skipped").unwrap_or(0)));
     }
     if let Some(current) = data.get("current_files").and_then(Value::as_array).and_then(|c| c.first()) {
         let text = current.as_str().map_or_else(|| current.to_string(), str::to_string);
