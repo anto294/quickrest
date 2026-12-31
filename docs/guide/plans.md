@@ -230,19 +230,21 @@ each file; off frees the space after each backup but downloads everything every 
 the folder: the page shows the room left there.
 
 What cannot be downloaded stops none of the rest: a file or a folder that the login may not read, a link that leads
-nowhere, a document of Google that is too large to be exported, the second of two with one name in the same folder, as
-Google Drive allows. The backup ends with a warning, and names them. What the copy had of them stays in it, and in the
-backups; so does what was deleted in the storage, until everything can be read again. To be told no more of one, leave
-it out with a [pattern](#filters), as `lost+found`. The filters are for the backup: what they leave out is downloaded all
-the same.
+nowhere, a document of Google that is too large to be exported, the second of two with one name in the same folder,
+as Google Drive allows. The backup ends with a warning, and names them. What the copy had of them stays in it, and
+in the backups; so does what was deleted in the storage, until everything can be read again. To be told no more of
+one, leave it out with a [pattern](#filters), as `lost+found`. The filters are for the backup: what they leave out
+is downloaded all the same.
 
-On a server reached by SFTP the links are followed: what each leads to is downloaded in its place, the whole server for one
-that leads to `/`, and a folder forty times over for one that leads back to it. A pipe is waited for, and holds the backup for hours.
-**skip links**, among the advanced options of the storage (`options.skip_links=true` from the terminal), leaves out links,
-pipes and all that is neither a file nor a folder. It is for a storage that is backed up: not for one with repositories, where a folder may be behind a link.
+**On a server reached by SFTP the links are followed**: what each leads to is downloaded in its place, the whole
+server for one that leads to `/`, and a folder forty times over for one that leads back to it. A pipe is waited for,
+and holds the backup for hours. **skip links**, among the advanced options of the storage (`options.skip_links=true`
+from the terminal), leaves out links, pipes and all that is neither a file nor a folder. It is for a storage that is
+backed up, not for one with repositories, where a folder may be behind a link. The shortcuts of Google Drive are
+followed too: **skip shortcuts** leaves them out.
 
-Google's own documents are downloaded as files of Office (`.docx`, `.xlsx`, `.pptx`). Its forms, sites and maps cannot be,
-and are in no backup.
+Google's own documents are downloaded as files of Office (`.docx`, `.xlsx`, `.pptx`). Its forms, sites and maps
+cannot be, and are in no backup.
 
 ### Filters
 
