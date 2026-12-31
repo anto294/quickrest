@@ -23,6 +23,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - With delayed deletions, a snapshot that was kept in the repository of its plan went from the copy all the same: the next backup copied it there again, for it to wait and to go once more, with a notification each time. It is kept in every repository of the plan now.
 - `quickrest config check` and `config apply` say what comes of a change to a plan, as the page and `quickrest change-plan` do: which folders no backup will have in time, where the backups made until now stay, a copy that is no longer made. They said that a list was another one, cut short when it was long.
 - With **Back up first** the page says what that backup does not hold: a file that the plan leaves out today, when the older backup has it, is replaced for good.
+- The guide says that `apt purge` deletes the passwords of the repositories with the settings: without a recovery kit the backups cannot be opened again. It said so of the install script alone.
 
 ## [0.3.16] - 2026-12-31
 

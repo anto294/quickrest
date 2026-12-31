@@ -300,8 +300,9 @@ sudo apt update && sudo apt install quickrest
 `gpg --show-keys /etc/apt/keyrings/drsprojects.gpg` shows the key you have.
 
 **Remove:** `sudo apt remove quickrest` keeps the settings and the data;
-`sudo apt purge quickrest` removes them and the `quickrest` user too. The repositories that
-hold the backups are never touched. Installed again after `remove`, QuickRest starts if it was
+`sudo apt purge quickrest` removes them and the `quickrest` user too, and with them the passwords
+of the repositories: without a [recovery kit](../admin/keys-and-recovery.md#recovery-kit) the
+backups cannot be opened again. The repositories that hold the backups are never touched. Installed again after `remove`, QuickRest starts if it was
 on before.
 
 **From the repository before.** Until 0.3.7 QuickRest had an APT repository of its own, at
