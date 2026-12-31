@@ -36,12 +36,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use base64::Engine as _;
 use crypto_secretbox::aead::{Aead as _, KeyInit as _};
+use jiff::Timestamp;
 use nix::sys::signal::Signal;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -107,6 +108,10 @@ const STATS_EVERY: &str = "2s";
 const SYNC_LINE_LIMIT: usize = 256 * 1024;
 /// The error lines of a download kept for its error message.
 const SYNC_ERRORS_KEPT: usize = 10;
+/// Two times of a file that are less than so many seconds from each other are the same: a disk with FAT keeps the even ones.
+const SAME_TIME: i64 = 3;
+/// How many files of a listing are compared with those here at once.
+const LOOKED_AT_ONCE: usize = 4096;
 /// How many of the files that a download did not bring are kept by name; the others are counted.
 const UNREAD_KEPT: usize = 1000;
 /// How rclone's message of a file that it could not bring begins, and that of a folder that it could not list.
@@ -137,6 +142,96 @@ const SAME_NAME: &str = "another one in the same folder has the same name";
 const SOME_LEFT: [i32; 5] = [1, 3, 4, 5, 6];
 
 // ---------------------------
+//   Bringing
+// ---------------------------
+/// A download: from where, into which folder, and how.
+struct Bringing<'a> {
+    /// The remote.
+    remote: &'a Remote,
+    /// Its folder, with the remote's name before it.
+    from: &'a str,
+    /// The folder here.
+    dest: &'a Path,
+    /// rclone's --bwlimit, "" for none.
+    bwlimit: &'a str,
+    /// Takes the secrets out of what is said.
+    redact: &'a Redactor,
+    /// What the backup leaves out, and is not missed.
+    left_out: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    /// Stops it.
+    cancel: &'a CancellationToken,
+}
+
+// ---------------------------
+//   Listed
+// ---------------------------
+/// A file as rclone lists it.
+#[derive(Debug)]
+struct Listed {
+    /// Its path in the folder listed.
+    path: String,
+    /// Its size, -1 when it has none before it is read.
+    size: i64,
+    /// Its time.
+    mod_time: Timestamp,
+}
+
+// ---------------------------
+//   Listed impl
+// ---------------------------
+impl Listed {
+    /// The one in a line of "rclone lsjson": an array of JSON, with one to a line.
+    fn of(line: &str) -> Option<Self> {
+        let one: Value = serde_json::from_str(line.trim().trim_end_matches(',')).ok()?;
+        Some(Self {
+            path: one["Path"].as_str()?.to_string(),
+            size: one["Size"].as_i64()?,
+            mod_time: one["ModTime"].as_str()?.parse().ok()?,
+        })
+    }
+
+    /// Whether what is here of it, in dest, is as large and of another time. One that is of now, when the listing began, is of
+    /// a service that has no time to tell; and one whose name is no path in dest is left alone. Blocking.
+    fn is_other(&self, dest: &Path, began: Timestamp) -> bool {
+        let inside = Path::new(&self.path)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)));
+        if !inside || self.path.contains(['\n', '\r']) || apart(self.mod_time, began) < SAME_TIME || self.mod_time > began {
+            return false;
+        }
+        std::fs::symlink_metadata(dest.join(&self.path)).is_ok_and(|here| {
+            let time = here.modified().ok().and_then(|time| Timestamp::try_from(time).ok());
+            here.is_file()
+                && i64::try_from(here.len()) == Ok(self.size)
+                && time.is_some_and(|time| apart(time, self.mod_time) >= SAME_TIME)
+        })
+    }
+}
+
+/// How far two times are from each other, in seconds.
+fn apart(one: Timestamp, other: Timestamp) -> i64 {
+    (one.as_second() - other.as_second()).abs()
+}
+
+/// The statistics of a download with those of the one before it, of which it is the rest.
+fn with_those_before(stats: &Value, before: &Value) -> Value {
+    let mut both = stats.clone();
+    for key in [
+        "bytes",
+        "totalBytes",
+        "transfers",
+        "totalTransfers",
+        "checks",
+        "totalChecks",
+        "deletes",
+    ] {
+        let sum = stats[key].as_u64().unwrap_or(0) + before[key].as_u64().unwrap_or(0);
+        both[key] = json!(sum);
+    }
+    both
+}
+
+// ---------------------------
 //   Unread
 // ---------------------------
 /// What a download did not bring while all the rest is here: files and folders of the storage that cannot be read.
@@ -146,6 +241,8 @@ pub struct Unread {
     pub items: Vec<FileError>,
     /// How many they are.
     pub count: u64,
+    /// How many more there are that the backup leaves out: they are not missed.
+    pub left_out: u64,
 }
 
 // ---------------------------
@@ -190,7 +287,11 @@ impl Attempt {
 
     /// One that did not come, and why: once, though more is said of it.
     fn lacks(&mut self, object: &str, why: &str, left_out: &dyn Fn(&str) -> bool) {
-        if left_out(object) || self.unread.items.iter().any(|one| one.item == object) {
+        if left_out(object) {
+            self.unread.left_out += 1;
+            return;
+        }
+        if self.unread.items.iter().any(|one| one.item == object) {
             return;
         }
         self.unread.count += 1;
@@ -936,7 +1037,10 @@ impl Rclone {
     /// exported, stop none of the others: they are what it gives (Unread), with the second of two of one name, less those
     /// left_out of the backup. What was here of them stays as it is, and nothing is deleted here then. It is an error when
     /// nothing came at all, or when something else went wrong too.
-    // The parts of a download: all needed, none worth a struct.
+    ///
+    /// Of some services rclone compares no time (providers::compares_times): a file that changed and is as large as before
+    /// it leaves as it was here, and the backups would have the old one for good. Those are looked for, and downloaded again.
+    // The parts of a download: all needed, none worth a struct for who asks.
     #[allow(clippy::too_many_arguments)]
     pub async fn sync_into(
         &self,
@@ -950,29 +1054,84 @@ impl Rclone {
         on_message: OnMessage<'_>,
         cancel: &CancellationToken,
     ) -> Result<Unread, RcloneError> {
-        let mut args: Vec<String> = vec![
-            "sync".into(),
-            "--use-json-log".into(),
+        let from = format!("{}:{path}", remote.name);
+        let bringing = Bringing {
+            remote,
+            from: &from,
+            dest,
+            bwlimit,
+            redact,
+            left_out,
+            cancel,
+        };
+        let mut before = Value::Null;
+        let mut first = |stats: &Value| {
+            before = stats.clone();
+            on_stats(stats);
+        };
+        let args = ["sync".to_string(), "--create-empty-src-dirs".into()];
+        let mut unread = self.bring(&bringing, &args, &mut first, on_message).await?;
+        if providers::compares_times(&remote.kind, &remote.options) {
+            return Ok(unread);
+        }
+        let changed = self.changed_alike(&bringing, unread.count + unread.left_out > 0).await?;
+        if changed.is_empty() {
+            return Ok(unread);
+        }
+        on_message(&format!(
+            "Downloaded again, for they are as large as before and of another time: {}",
+            changed.len()
+        ));
+        let failed = |err: std::io::Error| RcloneError::new(err.to_string(), "download_failed");
+        let folder = self.conf.parent().unwrap_or_else(|| Path::new("/"));
+        let mut list = tempfile::Builder::new()
+            .prefix("changed-")
+            .tempfile_in(folder)
+            .map_err(failed)?;
+        std::io::Write::write_all(&mut list, changed.join("\n").as_bytes()).map_err(failed)?;
+        let args = [
+            "copy".to_string(),
+            "--ignore-times".into(),
+            format!("--files-from-raw={}", list.path().display()),
+        ];
+        let mut both = |stats: &Value| on_stats(&with_those_before(stats, &before));
+        let again = self.bring(&bringing, &args, &mut both, on_message).await?;
+        for one in again.items {
+            if unread.items.iter().all(|known| known.item != one.item) {
+                unread.count += 1;
+                unread.items.push(one);
+            }
+        }
+        Ok(unread)
+    }
+
+    /// Run the command of rclone that args begin, from a folder of a remote into one here.
+    async fn bring(
+        &self,
+        bringing: &Bringing<'_>,
+        args: &[String],
+        on_stats: OnStats<'_>,
+        on_message: OnMessage<'_>,
+    ) -> Result<Unread, RcloneError> {
+        let mut args = args.to_vec();
+        args.extend([
+            "--use-json-log".to_string(),
             format!("--stats={STATS_EVERY}"),
             "--stats-log-level=NOTICE".into(),
-            "--create-empty-src-dirs".into(),
-        ];
-        if !bwlimit.is_empty() {
-            args.push(format!("--bwlimit={bwlimit}"));
-        }
-        // After "--" neither address is read as an option.
-        args.extend([
-            "--".into(),
-            format!("{}:{path}", remote.name),
-            dest.to_string_lossy().into_owned(),
         ]);
+        if !bringing.bwlimit.is_empty() {
+            args.push(format!("--bwlimit={}", bringing.bwlimit));
+        }
+        let here = bringing.dest.to_string_lossy();
+        // After "--" neither address is read as an option.
+        args.extend(["--".to_string(), bringing.from.to_string(), here.to_string()]);
         let mut command = Command::new(&self.binary);
         command
             .args(&self.prefix)
             .args(&args)
             .env_clear()
             .envs(self.env.clone())
-            .envs(self.cert_env(remote))
+            .envs(self.cert_env(bringing.remote))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .current_dir("/");
@@ -984,11 +1143,11 @@ impl Rclone {
         );
         let mut lines = Lines::new(running.child().stderr.take().expect("piped"), SYNC_LINE_LIMIT);
         let mut errors: Vec<String> = Vec::new();
-        let (mut heard, here) = (Heard::default(), dest.to_string_lossy());
+        let mut heard = Heard::default();
         loop {
             let line = tokio::select! {
                 line = lines.next() => line,
-                () = cancel.cancelled() => {
+                () = bringing.cancel.cancelled() => {
                     running.stop(Signal::SIGINT).await;
                     return Err(RcloneError::new("cancelled", "cancelled"));
                 }
@@ -997,8 +1156,8 @@ impl Rclone {
             let Line::Text(text) = line else { continue };
             let entry: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             let message = entry.get("msg").and_then(Value::as_str).map_or(text.as_str(), str::trim);
-            let message = redact.apply(message);
-            heard.line(&entry, &message, &here, left_out);
+            let message = bringing.redact.apply(message);
+            heard.line(&entry, &message, &here, bringing.left_out);
             if let Some(stats) = entry.get("stats").filter(|s| s.is_object()) {
                 on_stats(stats);
                 continue;
@@ -1007,7 +1166,7 @@ impl Rclone {
             let message = if object.is_empty() {
                 message
             } else {
-                redact.apply(&format!("{object}: {message}"))
+                bringing.redact.apply(&format!("{object}: {message}"))
             };
             if is_error(entry.get("level").and_then(Value::as_str).unwrap_or_default()) {
                 if errors.len() >= SYNC_ERRORS_KEPT {
@@ -1019,7 +1178,7 @@ impl Rclone {
         }
         let status = tokio::select! {
             status = running.wait() => status.map_err(|err| RcloneError::new(err.to_string(), "download_failed"))?,
-            () = cancel.cancelled() => {
+            () = bringing.cancel.cancelled() => {
                 running.stop(Signal::SIGINT).await;
                 return Err(RcloneError::new("cancelled", "cancelled"));
             }
@@ -1028,6 +1187,53 @@ impl Rclone {
             let ended = || format!("rclone exited with code {}", status.code().unwrap_or(-1));
             RcloneError::new(errors.last().cloned().unwrap_or_else(ended), "download_failed")
         })
+    }
+
+    /// The files of a folder of a remote that are as large as what is here of them, and of another time. some_unread: some of
+    /// them could not be read already, and are told or not missed; else each has to be listed.
+    async fn changed_alike(&self, bringing: &Bringing<'_>, some_unread: bool) -> Result<Vec<String>, RcloneError> {
+        let args = ["lsjson", "--recursive", "--files-only", "--no-mimetype", "--", bringing.from];
+        let env = self.cert_env(bringing.remote);
+        let pairs: Vec<(&str, &str)> = env.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+        let began = Timestamp::now();
+        let mut running = self.start(&args, None, &pairs)?;
+        let mut lines = Lines::new(running.child().stdout.take().expect("piped"), SYNC_LINE_LIMIT);
+        let stderr = running.child().stderr.take().expect("piped");
+        let said = tokio::spawn(async move {
+            crate::procs::read_start(stderr, usize::try_from(OUTPUT_LIMIT).unwrap_or(usize::MAX)).await
+        });
+        let (mut changed, mut listed) = (Vec::new(), Vec::new());
+        loop {
+            let line = tokio::select! {
+                line = lines.next() => line,
+                () = bringing.cancel.cancelled() => {
+                    running.stop(Signal::SIGINT).await;
+                    return Err(RcloneError::new("cancelled", "cancelled"));
+                }
+            };
+            let ended = !matches!(line, Ok(Some(_)));
+            if let Ok(Some(Line::Text(text))) = line {
+                listed.extend(Listed::of(&text));
+            }
+            if ended || listed.len() >= LOOKED_AT_ONCE {
+                let (dest, some) = (bringing.dest.to_path_buf(), std::mem::take(&mut listed));
+                let look = move || {
+                    let other = some.into_iter().filter(|one| one.is_other(&dest, began));
+                    other.map(|one| one.path).collect::<Vec<_>>()
+                };
+                changed.extend(tokio::task::spawn_blocking(look).await.unwrap_or_default());
+            }
+            if ended {
+                break;
+            }
+        }
+        let status = running.wait().await;
+        if some_unread || matches!(status, Ok(status) if status.success()) {
+            return Ok(changed);
+        }
+        let said = said.await.unwrap_or_default();
+        let said = bringing.redact.apply(crate::text::telling(&String::from_utf8_lossy(&said)));
+        Err(RcloneError::new(said, "download_failed"))
     }
 
     /// Sign in to Jottacloud with a personal login token: the options of the remote (TOKEN,
@@ -1723,6 +1929,133 @@ pub mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, "rclone_missing");
+    }
+
+    /// Of a service of which rclone compares no time, a file that changed and is as large as before is brought all the same,
+    /// newer or older; not one that is as it was, nor one of now, and it is all told as one download.
+    #[tokio::test]
+    async fn a_change_that_keeps_the_size_is_brought() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rclone = fake_rclone(dir.path());
+        let (mega, b2) = (remote("cccc0000", "cccc0000", "mega"), remote("dddd0000", "dddd0000", "b2"));
+        rclone
+            .write(&[mega.clone(), b2.clone()], &BTreeMap::new(), &BTreeSet::new())
+            .await
+            .unwrap();
+        let (root, copy) = (dir.path().join("remote"), dir.path().join("copy"));
+        for folder in [&root.join("Docs/sub"), &copy] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        rclone
+            .env
+            .insert("FAKE_RCLONE_ROOT".into(), root.to_string_lossy().into_owned());
+        let now = std::time::SystemTime::now();
+        // Written so many hours ago.
+        let write = |name: &str, text: &str, hours: u64| {
+            let file = root.join("Docs").join(name);
+            std::fs::write(&file, text).unwrap();
+            let file = std::fs::File::open(&file).unwrap();
+            file.set_modified(now - Duration::from_secs(hours * 3600)).unwrap();
+        };
+        let bring = async |from: &Remote| {
+            let (mut stats, mut messages) = (Value::Null, Vec::new());
+            let (redact, cancel) = (Redactor::new([""; 0]), CancellationToken::new());
+            let (mut on_stats, mut on_message) = (|s: &Value| stats = s.clone(), |m: &str| messages.push(m.to_string()));
+            let brought = rclone.sync_into(
+                from,
+                "Docs",
+                &copy,
+                "",
+                &redact,
+                &|path| path.starts_with("closed"),
+                &mut on_stats,
+                &mut on_message,
+                &cancel,
+            );
+            let unread = brought.await.unwrap();
+            assert!(unread.items.is_empty() && unread.count == 0, "{unread:?}");
+            let said = messages.into_iter().find(|said| said.contains("as large as before"));
+            (stats["transfers"].as_u64().unwrap(), said)
+        };
+        let held = |name: &str| std::fs::read_to_string(copy.join(name)).unwrap();
+        for (name, hours) in [("newer", 9), ("sub/older", 9), ("same", 9), ("untimed", 9)] {
+            write(name, "one", hours);
+        }
+        assert_eq!(bring(&mega).await, (4, None));
+        assert_eq!(bring(&mega).await, (0, None));
+        write("newer", "two", 1);
+        write("sub/older", "two", 90);
+        write("same", "two", 9);
+        write("untimed", "two", 9);
+        write("longer", "as new", 1);
+        let said = "Downloaded again, for they are as large as before and of another time: 2";
+        assert_eq!(bring(&mega).await, (3, Some(said.to_string())));
+        assert_eq!(
+            ["newer", "sub/older", "same", "untimed"].map(held),
+            ["two", "two", "one", "one"]
+        );
+        assert_eq!(bring(&mega).await, (0, None));
+        // So it is beside a folder that cannot be listed, which the backup leaves out.
+        std::fs::create_dir(root.join("Docs/closed")).unwrap();
+        write("same", "six", 2);
+        assert_eq!(bring(&mega).await, (1, Some(said.replace('2', "1"))));
+        assert_eq!(held("same"), "six");
+        std::fs::remove_dir(root.join("Docs/closed")).unwrap();
+        // Nobody lists one more time what rclone compares by itself: the server is off for a listing.
+        write("newer", "six", 1);
+        std::fs::write(root.join("away"), "").unwrap();
+        assert_eq!(bring(&b2).await, (2, None));
+        assert!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().starts_with("changed-"))
+        );
+    }
+
+    /// Which files of a listing are looked at one more time: those that are here as large and of another time, by a name that is
+    /// one in the copy.
+    #[test]
+    fn what_is_as_large_and_of_another_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("copy");
+        std::fs::create_dir(&copy).unwrap();
+        let began: Timestamp = "2026-12-31T22:00:00Z".parse().unwrap();
+        let made: Timestamp = "2026-12-30T10:00:00Z".parse().unwrap();
+        let made = u64::try_from(made.as_second()).unwrap();
+        for file in [copy.join("a"), copy.join("b\nc"), dir.path().join("outside")] {
+            std::fs::write(&file, "12345").unwrap();
+            let file = std::fs::File::open(&file).unwrap();
+            file.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(made))
+                .unwrap();
+        }
+        let other = |path: &str, size: i64, time: &str| {
+            let line = format!(
+                " {},\n",
+                json!({"Path": path, "Name": "x", "Size": size, "ModTime": time, "IsDir": false})
+            );
+            Listed::of(&line).unwrap().is_other(&copy, began)
+        };
+        for (path, size, time, is) in [
+            ("a", 5, "2026-12-31T10:00:00+01:00", true),
+            ("a", 5, "2026-12-29T10:00:00.5Z", true),
+            ("a", 5, "2026-12-30T10:00:02Z", false),
+            ("a", 4, "2026-12-31T10:00:00Z", false),
+            ("a", -1, "2026-12-31T10:00:00Z", false),
+            // Of now, or of a clock that is ahead.
+            ("a", 5, "2026-12-31T21:59:59Z", false),
+            ("a", 5, "2027-01-01T10:00:00Z", false),
+            ("gone", 5, "2026-12-31T10:00:00Z", false),
+            ("../outside", 5, "2026-12-31T10:00:00Z", false),
+            ("b\nc", 5, "2026-12-31T10:00:00Z", false),
+        ] {
+            assert_eq!(other(path, size, time), is, "{path} {size} {time}");
+        }
+        assert!(
+            ["[", "]", "", "{}", r#"{"Path": "a", "Size": 5}"#]
+                .iter()
+                .all(|line| Listed::of(line).is_none())
+        );
     }
 
     /// Files that cannot be read are told from a download that failed, by the lines of the real rclone.

@@ -225,9 +225,9 @@ For backing up a cloud drive or a remote server (remote to local, or remote to r
    (`staging/` in the configuration folder by default);
 2. it backs up that copy to the plan's repository.
 
-**Keep the copy between backups** (on by default) downloads only what changed next time; off
-frees the space after each backup but downloads everything every time. The copy takes as much
-space as the folder: the page shows the room left there.
+**Keep the copy between backups** (on by default) downloads only what changed next time, by the size and the time of
+each file; off frees the space after each backup but downloads everything every time. The copy takes as much space as
+the folder: the page shows the room left there.
 
 What cannot be downloaded stops none of the rest: a file or a folder that the login may not read, a link that leads
 nowhere, a document of Google that is too large to be exported, the second of two with one name in the same folder, as
