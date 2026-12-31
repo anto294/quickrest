@@ -5415,6 +5415,29 @@ test("every field of a plan that changes is told, and a secret only that it does
     return [to({ retention: last }), to({ retention: last, path: "elsewhere" }), to({ retention: last, forget: false })];
   });
   expect(fewer).toEqual(["35 of the 40 snapshots there are go after the next backup.", "", ""]);
+  // A folder that the plan has no more: its snapshots go in time with the others, and it is said so, unless nothing
+  // removes any or the plan leaves them where they are. One that another folder holds says nothing.
+  const gone = await page.evaluate(() => {
+    const plan = { ...STATE.config.plans[0], paths: ["/srv/films", "/srv/music"], forget: true, source: "", database: {} };
+    const says = (more) => {
+      const found = planChanges(plan, { ...plan, ...more }).find((change) => change.name === t("plan.paths"));
+      return [found.after, found.means || "", Boolean(found.warn)];
+    };
+    const next = { paths: ["/srv/photos"] };
+    const told = [says(next), says({ ...next, forget: false }), says({ ...next, path: "elsewhere" }), says({ paths: ["/srv"] }), says({ paths: [], source: "abcd1234" }), says({ paths: [], source: "abcd1234", forget: false })];
+    STATE.status.protect = true;
+    return [...told, says(next)];
+  });
+  const [go, stay] = [/^New snapshots will not have it, and the older ones go in time: .* leave it in the plan, or pin a snapshot that has it\.$/, "The snapshots that hold it keep it. New ones will not have it."];
+  expect(gone).toEqual([
+    ["/srv/photos", expect.stringMatching(go), true],
+    ["/srv/photos", stay, true],
+    ["/srv/photos", stay, true],
+    ["/srv", "", false],
+    [expect.any(String), expect.stringMatching(/^New snapshots hold this instead, and the older ones go in time: /), true],
+    [expect.any(String), "New snapshots hold this instead. Those made so far stay as they are.", true],
+    ["/srv/photos", stay, true],
+  ]);
 });
 
 test("who approves a change to a plan reads what changes in it", async ({ page }) => {

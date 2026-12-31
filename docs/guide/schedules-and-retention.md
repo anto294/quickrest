@@ -115,6 +115,10 @@ The retention says which snapshots of the plan stay; the others are removed by a
 which runs after each successful backup (on by default) and on each copy. The space they took
 is freed by the next **prune**.
 
+All the snapshots of a plan are counted together, whatever folders they have. So a folder that is taken out of a plan
+is in no backup any more once the snapshots that have it were removed. To [make a first backup in
+stages](plans.md#folders-of-this-machine), add folders to the plan, and leave those that are done.
+
 ### Presets
 
 | Preset | Keeps |

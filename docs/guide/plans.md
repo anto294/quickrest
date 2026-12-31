@@ -65,8 +65,10 @@ and waits for **Save the changes**:
   the plan no longer shows or cleans them. The next backup starts from zero in the new place,
   unless you brought the repository there yourself: then the plan goes on with it. A backup that is
   under way ends, and begins again there;
-- **folders no longer backed up**, or another source: the snapshots that hold them keep them, new
-  ones will not have them;
+- **folders no longer backed up**, or another source: new snapshots will not have them, and the older
+  ones go in time, for the retention counts them all together: then no backup has them. To keep them,
+  leave them in the plan, or [pin](restore.md#pin-a-snapshot) a snapshot. Where nothing is ever
+  removed, the older ones stay;
 - **a copy** taken away, or moved to another folder: a backup that is copying to it ends, and begins
   again without it;
 - **no more backups, checks or restore tests by themselves**: a schedule turned off.
@@ -121,6 +123,13 @@ ends with a warning.
 or other times than at the backup before. Each snapshot has all of them all the same, and is restored
 by itself. Of a FAT or an exFAT, as most cards and USB disks are, the size and the time of the last write
 decide, when all the folders of the plan are on such disks: they keep nothing more of a file.
+
+**A first backup of many terabytes can be made in stages.** Begin with the folders that matter most and, once a
+backup is over, **add** the next ones to the plan, beside those that it has: what is backed up already is neither
+read nor sent again. Do not put them in the place of those: the [retention](schedules-and-retention.md#retention)
+counts all the snapshots of a plan together, whatever folders they have, and removes the older ones in time, with the
+folders that only they had. The page and the terminal say so when a folder is taken out of a plan. Where that is what
+you want, and its last backup is to stay, [pin the snapshot](restore.md#pin-a-snapshot).
 
 ### Containers
 

@@ -48,12 +48,20 @@ function movedMeans(was, now, times) {
   return times && !times.length ? {} : { means: t("changes.moved", { where: placeText(was) }), warn: true };
 }
 
+// Whether the snapshots made so far stay as they are, whatever is backed up from now on: nothing removes any, or the
+// plan leaves them where they are. Else the retention counts them together with the new ones, and they go in time, those
+// too that have what the new ones lack. On a storage that refuses deletions it does so at its maintenance.
+function oldOnesStay(was, now) {
+  return !now.forget || keepsAll(now.retention) || Boolean(STATE.status && STATE.status.protect) || placeText(was) !== placeText(now);
+}
+
 // Other files: folders gone from the list, unless another one of it holds them.
 function sourceMeans(was, now, times) {
   if (sourceWords(was) === sourceWords(now) || (times && !times.length)) return {};
-  if (!ofFolders(was) || !ofFolders(now)) return { means: t("changes.other_source"), warn: true };
+  const after = oldOnesStay(was, now) ? "stay" : "go";
+  if (!ofFolders(was) || !ofFolders(now)) return { means: t(`changes.other_source_${after}`), warn: true };
   const gone = was.paths.filter((path) => !now.paths.some((other) => isUnder(path, other)));
-  return gone.length ? { means: t("changes.folders_gone"), warn: true } : {};
+  return gone.length ? { means: t(`changes.folders_gone_${after}`), warn: true } : {};
 }
 
 // A schedule taken away, of the backups or of a task: key says what no longer happens.

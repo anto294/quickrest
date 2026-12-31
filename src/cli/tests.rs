@@ -2785,6 +2785,48 @@ fn what_a_restore_can_be_undone_from_is_marked() {
     assert!(!of("a").contains("restore"), "{told}");
 }
 
+/// A folder that a plan does not back up any more goes from its backups too, in time, for the retention counts all of them
+/// together: the command that takes it out says so, and that it stays where nothing is removed.
+#[tokio::test]
+async fn a_folder_taken_out_of_a_plan_is_told() {
+    let bench = Bench::new().await;
+    let [docs, films, music] = ["docs", "films", "docs/music"].map(|name| bench.path(&format!("data/{name}")));
+    for folder in [&films, &music] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let change = |fields: &[&str]| {
+        let words: Vec<String> = ["change-plan", "Data"]
+            .iter()
+            .chain(fields)
+            .map(ToString::to_string)
+            .collect();
+        let bench = &bench;
+        async move { bench.run(&words.iter().map(String::as_str).collect::<Vec<_>>()).await }
+    };
+    let go = "New snapshots will not have it, and the older ones go in time: ";
+    let stay = "The snapshots that hold it keep it. New ones will not have it.\n";
+    let paths = |paths: &[&String]| paths.iter().map(|path| format!("paths={path}")).collect::<Vec<_>>();
+    // A part of what it has: the rest goes.
+    let (_, out, _) = change(&[&format!("paths={docs}")]).await;
+    assert!(out.contains(&format!("\n! {}: {go}", bench.path("data"))), "{out}");
+    // One more, or one that another one holds: nothing to say.
+    for now in [paths(&[&docs, &films, &music]), paths(&[&films, &docs])] {
+        let (code, out, _) = change(&now.iter().map(String::as_str).collect::<Vec<_>>()).await;
+        assert!(code == EXIT_OK && !out.contains("! "), "{out}");
+    }
+    // The next stage in the place of the first ones.
+    let (code, out, _) = change(&paths(&[&music]).iter().map(String::as_str).collect::<Vec<_>>()).await;
+    assert!(
+        code == EXIT_OK && out.contains(&format!("\n! {films}, {docs}: {go}")) && out.contains("\nData is changed."),
+        "{out}"
+    );
+    // Where the plan leaves them where they are, or nothing is removed, they stay.
+    let (_, out, _) = change(&[&format!("paths={films}"), "path=elsewhere"]).await;
+    assert!(out.contains(&format!("\n! {music}: {stay}")), "{out}");
+    let (_, out, _) = change(&[&format!("paths={docs}"), "forget=no"]).await;
+    assert!(out.contains(&format!("\n! {films}: {stay}")), "{out}");
+}
+
 /// What a command may not change, and what it says to who tries.
 #[tokio::test]
 async fn a_plan_a_command_may_not_change() {

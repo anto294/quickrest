@@ -491,6 +491,9 @@ pub(super) async fn change(
             {
                 changes.push(show::left_behind(&before, &names));
             }
+            if kind == Kind::Plan {
+                changes.extend(show::no_more(&before, &answer["plan"], &names));
+            }
             let code = saved(kind, Some(changes), &answer, names, asked, service, console).await;
             for line in &taken {
                 console.note(line);

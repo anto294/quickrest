@@ -7,6 +7,7 @@ use serde_json::Value;
 use super::fields::{self, Kind};
 use crate::alerts::texts;
 use crate::clock::local_text;
+use crate::config::within;
 use crate::containers::{database_name, runtime_name};
 use crate::engine::VERIFY;
 use crate::history::{CANCELLED, DONE, FAILED, INTERRUPTED, WARNING};
@@ -1895,6 +1896,28 @@ fn place(at: &Value, names: &Names) -> String {
 /// it was.
 pub fn left_behind(before: &Value, names: &Names) -> String {
     format!("The backups made until now stay {}.", place(before, names))
+}
+
+/// What is said of a plan that does not back up some folder any more, or other things than before: the retention counts
+/// the snapshots that have it together with the new ones, as the page says before it saves (sourceMeans in
+/// web/changes.js). before is the plan as it was; None when it leaves nothing out.
+pub fn no_more(before: &Value, now: &Value, names: &Names) -> Option<String> {
+    let paths = |plan: &Value| -> Vec<String> { list(&plan["paths"]).iter().map(plain).collect() };
+    let still = paths(now);
+    let gone: Vec<String> = paths(before).into_iter().filter(|path| !within(path, &still)).collect();
+    let differs = |fields: &[&str]| fields.iter().any(|field| before[*field] != now[*field]);
+    let everything = text("retention.everything", &[]);
+    let stay = retention(&now["retention"], now["forget"] == true) == everything
+        || names.config["protect"] == true
+        || differs(&["storage", "path"]);
+    let after = if stay { "stay" } else { "go" };
+    if !gone.is_empty() {
+        let words = text(&format!("changes.folders_gone_{after}"), &[]);
+        return Some(format!("! {}: {words}", clean(&gone.join(", "))));
+    }
+    // From a folder of a storage or from a database, to something else.
+    let other = paths(before).is_empty() && differs(&["paths", "source", "source_path", "database"]);
+    other.then(|| format!("! {}", text(&format!("changes.other_source_{after}"), &[])))
 }
 
 /// What is said once a copy took the place of the repository of a plan: where the plan backs up from now

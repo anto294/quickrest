@@ -137,7 +137,9 @@ sudo quickrest delete-plan Documents
   names: `options.host=nas.example.com`. A new one starts with the options that the page starts it with, so
   that [what a prune deletes](../guide/storages.md#what-a-prune-deletes) is gone.
 - Each one saved is tested, as in the page: what cannot be used is said, and the exit code is 3; so
-  it is for a plan with a folder that is a link, of which a backup would have the link alone.
+  it is for a plan with a folder that is not there, or that is a link, of which a backup would have the link alone.
+- **A folder taken out of a plan** is said too, with what becomes of the backups that have it:
+  [they go in time](../guide/schedules-and-retention.md#retention), as the retention removes them.
 
 **A secret is never written on the line of a command**: every user of the machine can read that
 line while the command runs, and the shell keeps it. It is refused there, also in an address
