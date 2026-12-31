@@ -47,6 +47,9 @@ database user then needs the `EVENT` privilege and a dump without it fails:
 GRANT EVENT ON *.* TO 'backup'@'localhost';
 ```
 
+The rows of the past that a table of MariaDB keeps when it is made `WITH SYSTEM VERSIONING` are not in the dump: those
+of now are.
+
 The snapshot holds one file, named after the database (the page shows "In the snapshot as
 …"). To restore, download it and load it with `psql`, `pg_restore`, `mysql` or `mariadb`.
 
