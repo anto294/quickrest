@@ -263,7 +263,7 @@ pub(super) async fn save_plan(State(app): State<App>, Path(id): Path<String>, he
 //   write_plan
 // ---------------------------
 /// Add or change a plan, then test its repositories: a new one (or one at a new address) is
-/// created when there is none. {plan, tested: by repository, links: as a dry run tells them}.
+/// created when there is none. {plan, tested: by repository, links and missing: as a dry run tells them}.
 pub(super) async fn write_plan(app: &App, id: Option<&str>, body: &Bytes, reauthenticated: bool) -> Response {
     let parts = &app.parts;
     let data = match read_json(body) {
@@ -281,17 +281,24 @@ pub(super) async fn write_plan(app: &App, id: Option<&str>, body: &Bytes, reauth
         Err(err) => return store_error(parts, err),
     };
     let tested = plan_saved(parts, &plan, &before).await;
-    let links = links_told(&links_now(&plan.paths).await);
+    let (links, missing) = looked_at_now(&plan.paths).await;
     let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
-    (status, Json(json!({"plan": plan, "tested": tested, "links": links}))).into_response()
+    let told = json!({"plan": plan, "tested": tested, "links": links_told(&links), "missing": missing});
+    (status, Json(told)).into_response()
 }
 
-/// Which of the folders of a plan just saved are links (paths::links_alone). One that does not answer is not
-/// looked at (alive.rs): the backup tells it.
-async fn links_now(paths: &[String]) -> Vec<(String, String)> {
+/// Which of the folders of a plan just saved are links (paths::links_alone), and which are not there: a name with a slip
+/// in it would be told by its first backup, at night. One that does not answer is not looked at (alive.rs): the backup
+/// tells it.
+async fn looked_at_now(paths: &[String]) -> (Vec<(String, String)>, Vec<String>) {
     let silent = alive::silent_still(paths, alive::GLANCE).await;
     let paths: Vec<String> = paths.iter().filter(|path| !silent.contains(path)).cloned().collect();
-    blocking(move || paths::links_alone(&paths)).await.unwrap_or_default()
+    let look = move || {
+        let links = paths::links_alone(&paths);
+        let missing = paths.into_iter().filter(|path| paths::nothing_at(path)).collect();
+        (links, missing)
+    };
+    blocking(look).await.unwrap_or_default()
 }
 
 // ---------------------------

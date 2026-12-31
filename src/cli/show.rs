@@ -2099,10 +2099,7 @@ pub fn dry_run(plan: &str, counted: &Value, keep: Option<&str>, names: &Names) -
     if cut {
         let _ = writeln!(shown, "! {}", text("dry_run.cut", &[]));
     }
-    let missing: Vec<String> = list(&counted["missing"]).iter().map(|path| clean(&plain(path))).collect();
-    if !missing.is_empty() {
-        let _ = writeln!(shown, "! {}", text("dry_run.missing", &[("paths", missing.join(", "))]));
-    }
+    shown.push_str(&missing(counted));
     let silent: Vec<String> = list(&counted["silent"]).iter().map(|path| clean(&plain(path))).collect();
     if !silent.is_empty() {
         let _ = writeln!(shown, "! {}", text("dry_run.silent", &[("paths", silent.join(", "))]));
@@ -2151,6 +2148,16 @@ pub fn links(told: &Value) -> String {
         let _ = writeln!(shown, "! {}", text("dry_run.link", &[("path", path), ("to", to)]));
     }
     shown
+}
+
+/// The folders of a plan that are not there, of a dry run or of a plan just saved; "" when all of them are.
+pub fn missing(told: &Value) -> String {
+    let missing = list(&told["missing"]);
+    if missing.is_empty() {
+        return String::new();
+    }
+    let paths = clean(&missing.iter().map(plain).collect::<Vec<_>>().join(", "));
+    format!("! {}\n", text("dry_run.missing", &[("paths", paths)]))
 }
 
 /// The repositories among the files of a plan, of a dry run: its own, which is left out, and those of other

@@ -8,6 +8,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - **A restore over the files can be undone, also after other backups.** With **Back up first** the files were backed up as they were before anything was written over them, "this restore can then be undone from that snapshot". But the retention counted that snapshot as any other, and of two made in one day it keeps the later: the next backup of that day took it away, and what was there before the restore was in no backup. The retention leaves it for a week now, in the repository and in the copies, whatever other backups are made, and the list of the snapshots marks it **Before a restore**.
 - **A folder taken out of a plan goes from its backups too, in time, and that is said now.** The page said that the snapshots that hold it keep it. They do, but the retention counts all the snapshots of a plan together, and removes the older ones as new ones are made: who made a first backup in stages, putting the next folders in the place of those done, lost the first stages within days, each backup a success. The page says so before it saves, `quickrest change-plan` once it has, and the guide says [how a first backup is made in stages](docs/guide/plans.md#folders-of-this-machine): add the folders, and leave those that are done.
+- A plan saved with a folder that is not there says so at once, in the page and in the terminal (exit code 3): a name with a slip in it was told by the first backup, at night.
 
 ## [0.3.16] - 2026-12-31
 

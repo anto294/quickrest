@@ -2827,6 +2827,26 @@ async fn a_folder_taken_out_of_a_plan_is_told() {
     assert!(out.contains(&format!("\n! {films}: {stay}")), "{out}");
 }
 
+/// Of a folder that is not there, a name with a slip in it perhaps, a plan says so as it is saved, and not at its first
+/// backup.
+#[tokio::test]
+async fn a_folder_that_is_not_there_is_told_at_once() {
+    let bench = Bench::new().await;
+    let docs = bench.path("data/docs");
+    let (gone, both) = (bench.path("data/gone"), format!("{docs},{docs}"));
+    let words = ["change-plan", "Data", &format!("paths+={gone}"), &format!("paths+={both}")];
+    let (code, out, _) = bench.run(&words).await;
+    let told = format!("\n! Not there now, a backup would leave them out: {gone}, {both}\n");
+    assert!(code == EXIT_WARNING && out.ends_with(&told), "{out}");
+    let answer = bench.json(&["change-plan", "Data", &format!("paths={docs}"), "--json"]).await;
+    assert_eq!((&answer["missing"], &answer["links"]), (&json!([]), &json!([])));
+    let (code, out, _) = bench.run(&["add-plan", "New", &format!("paths={gone}")]).await;
+    assert!(
+        code == EXIT_WARNING && out.ends_with(&format!(": {gone}\n")) && !out.contains("--create"),
+        "{out}"
+    );
+}
+
 /// What a command may not change, and what it says to who tries.
 #[tokio::test]
 async fn a_plan_a_command_may_not_change() {
