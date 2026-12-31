@@ -25,6 +25,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - With **Back up first** the page says what that backup does not hold: a file that the plan leaves out today, when the older backup has it, is replaced for good.
 - The guide says that `apt purge` deletes the passwords of the repositories with the settings: without a recovery kit the backups cannot be opened again. It said so of the install script alone.
 - **After a lost machine the storage that the configuration was read from could let nobody in any more.** When a password was changed after the last backup, or for Jottacloud and Box always, one adds the storage first with the login of now, then gives the recovery kit. The configuration came back with the login of then in its place: the plans were there, and every backup failed. The login that has just opened a repository stays. See [Bring a configuration back](docs/admin/keys-and-recovery.md#bring-a-configuration-back).
+- Going back to a copy of the configuration ended the sign-in to Jottacloud and Box: the token of the copy, used long ago, was written over the one that rclone had renewed since, and each of these is good for one use. A storage that has not changed keeps the one of now.
 
 ## [0.3.16] - 2026-12-31
 

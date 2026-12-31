@@ -662,6 +662,13 @@ impl Rclone {
 
     /// The OAuth token of each remote in the current file (rclone may have refreshed them).
     pub fn tokens(&self) -> BTreeMap<String, String> {
+        let token = |mut section: BTreeMap<String, String>| section.remove(TOKEN).filter(|token| !token.is_empty());
+        let sections = self.sections().into_iter();
+        sections.filter_map(|(name, section)| Some((name, token(section)?))).collect()
+    }
+
+    /// The remotes of the current file, by their names: the options of each, as rclone has them.
+    pub fn sections(&self) -> BTreeMap<String, BTreeMap<String, String>> {
         let Ok(Some(mut data)) = storage::read_small(&self.conf, OUTPUT_LIMIT) else {
             return BTreeMap::new();
         };
@@ -675,21 +682,17 @@ impl Rclone {
             };
             data = plain;
         }
-        let mut tokens = BTreeMap::new();
-        let mut section = String::new();
+        let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        let mut section = None;
         for line in String::from_utf8_lossy(&data).lines() {
             let line = line.trim();
             if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-                section = name.to_string();
-            } else if let Some((key, value)) = line.split_once('=')
-                && key.trim() == TOKEN
-                && !value.trim().is_empty()
-                && !section.is_empty()
-            {
-                tokens.insert(section.clone(), value.trim().to_string());
+                section = Some(sections.entry(name.to_string()).or_default());
+            } else if let (Some(section), Some((key, value))) = (section.as_mut(), line.split_once('=')) {
+                section.insert(key.trim().to_string(), value.trim().to_string());
             }
         }
-        tokens
+        sections
     }
 
     /// List a folder of a remote, "" for its top: an error when rclone cannot. A server that does not

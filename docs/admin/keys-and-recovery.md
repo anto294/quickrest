@@ -105,7 +105,8 @@ it: they belong to the install.
 A copy is also made **before every import or restore** (the newest 5 of those stay), and by
 hand with **Make a copy now** or `quickrest config copy` (kept until removed). Manual copies and those made before a
 change also hold the history. **Restore** goes back to a copy, with or without its history; a
-copy of the current state is made first, so it can be undone.
+copy of the current state is made first, so it can be undone. The sign-in to a cloud stays as it is now,
+for a storage that has not changed since: it is renewed as it is used.
 
 ### Export to a file, import from a file
 

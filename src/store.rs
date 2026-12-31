@@ -1003,7 +1003,9 @@ impl Store {
 
     /// Replace the whole configuration and every secret by those of a state document
     /// (selfbackup): what it holds, and what was dropped from its configuration. rclone.conf
-    /// is written again, every token from the state.
+    /// is written again, the tokens from the state; but that of a storage which is here as it was
+    /// then stays as it is now. rclone has renewed it since, and some services take each but once:
+    /// the one of the state would let nobody in, and be the only one left.
     pub async fn replace_state(&self, document: &Value) -> Result<Value, StoreError> {
         let _guard = self.save_lock.lock().await;
         let (restored, secrets, problems) =
@@ -1018,7 +1020,15 @@ impl Store {
             "plans": restored.plans.len(),
             "problems": problems,
         });
-        let tokens = restored.remotes.iter().map(|r| r.id.clone()).collect();
+        let here = self.rclone.sections();
+        let is_here = |remote: &config::Remote| {
+            here.get(&remote.name).is_some_and(|now| {
+                let same = |(name, value): (&String, &String)| now.get(name) == Some(value);
+                now.contains_key(TOKEN) && now.get("type") == Some(&remote.kind) && remote.options.iter().all(same)
+            })
+        };
+        let others = restored.remotes.iter().filter(|remote| !is_here(remote));
+        let tokens = others.map(|remote| remote.id.clone()).collect();
         let change = Change {
             replace: Some(secrets),
             ..Change::default()
@@ -2932,6 +2942,54 @@ pub mod tests {
         assert!(!read.is_finished(), "read halfway through a save");
         drop(swap);
         assert_eq!(read.join().unwrap()["reason"], "manual");
+    }
+
+    /// Going back to a copy of the state leaves the sign-in to a cloud as rclone has it by now, also where the
+    /// configuration cannot be read. A storage that is another one since, that is no more, or that never was on this
+    /// machine has the one of the copy.
+    #[tokio::test]
+    async fn a_copy_leaves_the_sign_in_of_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let cloud = |name: &str, client: &str, token: &str| json!({"name": name, "kind": "rclone", "rclone_type": "box", "options": {"client_id": client}, "secrets": {"token": format!("{{\"t\":\"{token}\"}}")}});
+        let mut ids = Vec::new();
+        for name in ["same", "changed", "gone"] {
+            ids.push(store.save_storage(None, &cloud(name, "mine", name)).await.unwrap().id);
+        }
+        let copy = store.state_document("host", "manual");
+        let conf = std::fs::read_to_string(&store.rclone.conf).unwrap();
+        std::fs::write(&store.rclone.conf, conf.replace("\"same\"", "\"renewed\"")).unwrap();
+        store
+            .save_storage(Some(&ids[1]), &cloud("changed", "another", "since"))
+            .await
+            .unwrap();
+        store.delete_storage(&ids[2]).await.unwrap();
+        let tokens = |store: &Store| {
+            let tokens = store.rclone.tokens();
+            let of = |id: &String| {
+                tokens
+                    .get(id)
+                    .map_or("", |token| token.split('"').nth(3).unwrap())
+                    .to_string()
+            };
+            ids.iter().map(of).collect::<Vec<_>>()
+        };
+        assert_eq!(tokens(&store), ["renewed", "since", ""]);
+        store.replace_state(&copy).await.unwrap();
+        assert_eq!(tokens(&store), ["renewed", "changed", "gone"]);
+        // It stays so when something else is saved, and after a copy that mends a broken install.
+        store.save_settings(&json!(store.config().settings)).await.unwrap();
+        store.write_rclone(&BTreeSet::new()).await.unwrap();
+        assert_eq!(tokens(&store)[0], "renewed");
+        drop(store);
+        std::fs::write(dir.path().join("config.json"), "{nope").unwrap();
+        let broken = store_in(dir.path());
+        assert!(broken.broken().is_some());
+        broken.replace_state(&copy).await.unwrap();
+        assert_eq!(tokens(&broken)[0], "renewed");
+        let elsewhere = store_in(&dir.path().join("elsewhere"));
+        elsewhere.replace_state(&copy).await.unwrap();
+        assert_eq!(tokens(&elsewhere), ["same", "changed", "gone"]);
     }
 
     #[tokio::test]
