@@ -38,7 +38,8 @@ no snapshot ever holds half a database.
 A MySQL or MariaDB dump holds the tables, the views, the routines and the triggers, read in
 one transaction (`--single-transaction`, so InnoDB tables are consistent without a lock), with every
 letter there is (`--default-character-set=utf8mb4`). Up to 0.3.16 this was left to the dump program:
-that of MySQL 5.7, or any where a `my.cnf` says `utf8`, wrote a `?` in the place of each emoji. The
+that of MySQL 5.7, or any where a `my.cnf` says `utf8`, wrote a `?` in the place of each emoji; and one
+held to rows of 16 MB, as Debian does, failed at a larger one ("Lost connection to server"). The
 events of the scheduler (`CREATE EVENT`) are dumped too when the plan's **Scheduled events
 too** is on (`events: true` in a YAML file). It is off unless you turn it on, since the
 database user then needs the `EVENT` privilege and a dump without it fails:

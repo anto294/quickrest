@@ -1998,7 +1998,9 @@ async fn backs_up_database_dumps() {
     assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
     let dumps = stored("mysql-db-1-all-databases.sql");
     assert!(
-        dumps[0].starts_with("-- container db-1 \n-- mysqldump --default-character-set=utf8mb4 --single-transaction"),
+        dumps[0].starts_with(
+            "-- container db-1 \n-- mysqldump --default-character-set=utf8mb4 --max-allowed-packet=1G --single-transaction"
+        ),
         "{}",
         dumps[0]
     );
