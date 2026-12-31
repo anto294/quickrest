@@ -301,10 +301,11 @@ async function snapshotsPane(pane, plan) {
     body.append(el("div", { class: "snapshot-source" },
       el("span", { class: "muted small", title: t("snapshot.read_help"), text: t("snapshot.read_at", { time: relative(answer.data.at) }) }),
       reread));
-    const snaps = answer.data.snapshots.filter((s) => !s.plan || s.plan === plan.id);
-    // Snapshots the plan did not make (an imported repository's): its retention leaves them
-    // alone until an admin makes them the plan's, with the password again.
-    const foreign = answer.data.snapshots.filter((s) => s.plan !== plan.id).length;
+    const snaps = answer.data.snapshots;
+    // Snapshots the plan did not make (an imported repository's, or those of the plan that was here before a
+    // machine was lost): its retention leaves them alone until an admin makes them the plan's, with the
+    // password again. They are listed as the others: to restore from them is what one is here for then.
+    const foreign = snaps.filter((s) => s.plan !== plan.id).length;
     if (foreign) {
       const said = [t("snapshot.adopt_text", { count: foreign, n: number(foreign) }), ...adoptMeans(plan, answer.data.snapshots)];
       const adopt = () => withReauth(t("snapshot.adopt_title"), el("div", { class: "stack" }, said.map((text) => el("p", { class: "muted", text }))), t("action.adopt"), async (headers) => {
@@ -411,6 +412,7 @@ async function snapshotsPane(pane, plan) {
           el("td", { title: snap.time }, new Date(snap.time).toLocaleString(I18N.locale, { dateStyle: "medium", timeStyle: "short" }),
             snap.pinned ? el("div", { class: "small block" }, el("span", { class: "state ok", title: t("snapshot.pinned_help") }, icon("pin"), t("snapshot.pinned"))) : null,
             snap.before_restore ? el("div", { class: "small block" }, el("span", { class: "state", title: t("snapshot.before_restore_help") }, icon("restore"), t("snapshot.before_restore"))) : null,
+            snap.plan !== plan.id ? el("div", { class: "small block" }, el("span", { class: "state", title: t("snapshot.other_help") }, icon("plans"), t("snapshot.other"))) : null,
             snap.elsewhere ? el("div", { class: "small block" }, el("span", { class: "state warn", title: t("snapshot.elsewhere_help") }, icon("warning"), t("snapshot.elsewhere"))) : null,
             deletion ? el("div", { class: "small block" }, deletionState(deletion)) : null),
           el("td", { class: "mono", text: snap.short_id }),

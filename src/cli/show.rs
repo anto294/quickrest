@@ -1567,6 +1567,8 @@ pub fn snapshots(snapshots: &Value, plan: &str) -> String {
                     "pinned".into()
                 } else if snapshot["before_restore"] == true {
                     text("snapshot.before_restore", &[])
+                } else if snapshot["plan"] != plan {
+                    text("snapshot.other", &[])
                 } else {
                     String::new()
                 },

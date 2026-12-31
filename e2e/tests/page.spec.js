@@ -4515,6 +4515,30 @@ test("the snapshot that a restore can be undone from says so in the list, and th
   expect(left).toEqual([true, true, false]);
 });
 
+test("the snapshots of the plan that was here before are listed, each said to be of another", async ({ page }) => {
+  // A plan deleted, or a machine lost, and the plan made again on the repository that was there: at first all are of the one before.
+  let own = 0;
+  await answerWith(page, "/api/v1/repos/*/snapshots?*", (answer) => {
+    const [one] = answer.snapshots;
+    const made = (n, plan) => ({ ...one, id: `${n}`.repeat(64), short_id: `${n}`.repeat(8), time: new Date(Date.UTC(2026, 11, 20 + n, 3)).toISOString(), plan, pinned: false });
+    answer.snapshots = [made(1, "gone0000"), made(2, "gone0000"), made(3, null), ...(own ? [made(4, one.plan)] : [])];
+  });
+  await logIn(page);
+  await openPlan(page);
+  for (own of [0, 1]) {
+    await page.reload();
+    const rows = page.locator("#view table.list tbody tr");
+    await expect(rows).toHaveCount(3 + own);
+    await expect(rows.locator(".state", { hasText: /^Of another plan$/ })).toHaveCount(3);
+    await expect(rows.first().locator(".state", { hasText: "Of another plan" })).toHaveCount(own ? 0 : 1);
+    await expect(page.locator("#view").getByText("3 snapshots here were not made by this plan")).toBeVisible();
+    // To browse them and to restore from them is what one is here for.
+    await expect(rows.last().getByRole("button", { name: "Browse" })).toBeEnabled();
+    expect(await overflows(page)).toEqual([]);
+    expect(await faintWords(page, "#view table.list .state")).toEqual([]);
+  }
+});
+
 test("before the snapshots of an imported repository are the plan's, it is said how many go, and which folders go with them", async ({ page }) => {
   // Three folders, each with a snapshot a night for thirty nights, as three jobs of restic make them; the plan backs up one.
   const day = (n, hour) => new Date(Date.UTC(2026, 11, 30 - n, hour)).toISOString();

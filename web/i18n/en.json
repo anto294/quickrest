@@ -2163,6 +2163,8 @@
   "snapshot.modifier_removed": "Removed",
   "snapshot.new": "New files",
   "snapshot.none": "No snapshot yet.",
+  "snapshot.other": "Of another plan",
+  "snapshot.other_help": "This plan did not make it: the plan that was here before did, or another QuickRest, or restic by itself. The retention leaves it alone. It is browsed and restored as the others are.",
   "snapshot.pinned": "Pinned",
   "snapshot.pinned_help": "No retention removes it, here or in the copies, and it is not deleted by hand until it is unpinned.",
   "snapshot.read_at": "Snapshots read from the repository {time}",

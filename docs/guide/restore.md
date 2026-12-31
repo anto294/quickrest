@@ -19,6 +19,9 @@ chosen above the list), newest first, with its time, ID, size and what changed:
   undone from it. The retention leaves it for a week.
 - **Not made here**: another QuickRest has the same plan, and the retention waits
   ([what to do](../admin/troubleshooting.md#two-machines-with-the-same-plans)).
+- **Of another plan**: made by restic alone, by another QuickRest, or by the plan that was on this repository before
+  and is no more. It is browsed and restored as the others, and the retention leaves it alone until you
+  [make it the plan's](#make-imported-snapshots-the-plans).
 
 QuickRest keeps the list and reads it again after each operation that may change it. What is
 changed from outside (another machine, restic by hand) shows within 6 hours, or at once with

@@ -4528,6 +4528,7 @@ async fn the_small_ones_from_the_terminal() {
         listed.contains("not made by this plan") && listed.ends_with("To make them the plan's: quickrest adopt PLAN\n"),
         "{listed}"
     );
+    assert!(listed.lines().nth(1).unwrap().ends_with("Of another plan"), "{listed}");
     let (code, _, err) = bench.run(&["ls", "Again"]).await;
     assert!(
         code == EXIT_FAILED && err.contains("There is no snapshot of this plan") && err.contains("then --snapshot ID"),
@@ -4544,6 +4545,7 @@ async fn the_small_ones_from_the_terminal() {
         "{err}"
     );
     bench.ok(&["adopt", "Again", "--password", &password]).await;
+    assert!(!bench.ok(&["snapshots", "Again"]).await.contains("Of another plan"));
 
     let ended = async || bench.json(&["operations", "--json"]).await.as_array().unwrap().len();
     let all = ended().await;
