@@ -30,6 +30,14 @@ const SETS_KEPT: usize = 8;
 /// lead, what they stand on, where that can be told, and those that do not answer.
 type Sources = (Vec<String>, Vec<(String, String)>, Option<Looked>, Vec<String>);
 
+/// The copy here of a storage's folder that a plan backs up, and what of it could not be brought.
+pub(super) struct Brought {
+    /// The folder.
+    folder: PathBuf,
+    /// The files and the folders that could not be read there.
+    unread: FileErrors,
+}
+
 /// What a backup leaves out for no file of it is on a disk, in words; None when there is nothing of it.
 fn told_made_up(places: &[MadeUp]) -> Option<String> {
     let named: Vec<&str> = places.iter().take(MISSING_NAMED).map(|place| place.path.as_str()).collect();
@@ -42,7 +50,7 @@ fn told_made_up(places: &[MadeUp]) -> Option<String> {
 
 /// Why a backup is not whole, in words: the folders of the plan that were not there, and what could
 /// not be read.
-fn incomplete(missing: &[String], unread: &FileErrors) -> String {
+fn incomplete(missing: &[String], unread: &[&FileErrors]) -> String {
     let mut said = Vec::new();
     if !missing.is_empty() {
         let named = missing.iter().take(MISSING_NAMED).cloned().collect::<Vec<_>>().join(", ");
@@ -51,7 +59,7 @@ fn incomplete(missing: &[String], unread: &FileErrors) -> String {
             more => format!("Missing: {named} (and {more} more)"),
         });
     }
-    said.extend(Some(unread.words()).filter(|words| !words.is_empty()));
+    said.extend(unread.iter().map(|unread| unread.words()).filter(|words| !words.is_empty()));
     if said.is_empty() {
         return "Some files could not be read".into();
     }
@@ -431,8 +439,10 @@ impl Engine {
         }
     }
 
-    /// Bring the folder of the plan's source storage into its local copy: the folder restic backs up.
-    pub(super) async fn download(&self, op: &Operation, plan: &Plan) -> OpResult<PathBuf> {
+    /// Bring the folder of the plan's source storage into its local copy: the folder restic backs up. What cannot be read
+    /// there stops nothing of the rest, less what the plan leaves out anyway; but it fails when the storage does not
+    /// answer any more, for then it is not a matter of some files.
+    pub(super) async fn download(&self, op: &Operation, plan: &Plan) -> OpResult<Brought> {
         let (rclone, staging) = self
             .sources
             .get()
@@ -478,6 +488,7 @@ impl Engine {
             }
         };
         let _works = op.works_in(vec![copy.to_string_lossy().into_owned()]);
+        let (excluded, top) = (crate::held::left_out(&plan.into()), copy.to_string_lossy().into_owned());
         let outcome = rclone
             .sync_into(
                 &remote,
@@ -485,13 +496,14 @@ impl Engine {
                 &copy,
                 &config::download_limit(&storage),
                 &redact,
+                &|path| excluded(&format!("{top}/{path}")),
                 &mut on_stats,
                 &mut on_message,
                 &op.cancel,
             )
             .await;
-        match outcome {
-            Ok(()) => {}
+        let unread = match outcome {
+            Ok(unread) => unread,
             Err(err) if err.code == "cancelled" => return Err(OpError::Cancelled),
             Err(err) => {
                 return Err(OpError::Failed {
@@ -501,6 +513,25 @@ impl Engine {
                     retry: err.code != "rclone_missing",
                 });
             }
+        };
+        let mut unbrought = FileErrors::default();
+        if unread.count > 0 {
+            let answers = tokio::select! {
+                answers = rclone.test(&remote, &plan.source_path) => answers,
+                () = op.cancel.cancelled() => return Err(OpError::Cancelled),
+            };
+            if let Some(away) = answers.err().filter(crate::rclone::RcloneError::is_away) {
+                return Err(OpError::Failed {
+                    code: "download_failed".into(),
+                    text: away.text,
+                    retry: true,
+                });
+            }
+            for error in unread.items {
+                unbrought.tell(self, op, "download", error);
+            }
+            unbrought.count = unread.count;
+            unbrought.end(self, op, "download");
         }
         let files = last.get("transfers").and_then(Value::as_u64).unwrap_or(0);
         let size = last.get("bytes").and_then(Value::as_u64).unwrap_or(0);
@@ -526,7 +557,10 @@ impl Engine {
                 retry: false,
             });
         }
-        Ok(copy)
+        Ok(Brought {
+            folder: copy,
+            unread: unbrought,
+        })
     }
 
     /// One run of restic backup: of the plan's folders, or of its local copy when it backs up a storage. Its
@@ -537,7 +571,7 @@ impl Engine {
         plan: &Plan,
         repo: &Repo,
         target: &Target,
-        copy: Option<PathBuf>,
+        copy: Option<Brought>,
         stands: &BTreeMap<String, Stand>,
     ) -> OpResult<()> {
         if plan.database.is_set() {
@@ -574,16 +608,19 @@ impl Engine {
         plan: &Plan,
         repo: &Repo,
         target: &Target,
-        copy: Option<PathBuf>,
+        copy: Option<Brought>,
         stands: &BTreeMap<String, Stand>,
         still: &mut Option<Stopped>,
     ) -> OpResult<()> {
+        let (copy, unbrought) = copy.map(|copy| (copy.folder, copy.unread)).unzip();
+        let unbrought = unbrought.unwrap_or_default();
+        let before = self.compared_with(op, plan, target).await;
         // A local copy is backed up as "." from inside it: its content is at the top of the
         // snapshot, as it is in the storage, whatever STAGING_DIR is.
         let (mut present, links, looked, silent) = if copy.is_some() {
-            (vec![".".to_string()], Vec::new(), None, Vec::new())
+            let looked = Looked::by_files(before, unbrought.count == 0);
+            (vec![".".to_string()], Vec::new(), Some(looked), Vec::new())
         } else {
-            let before = self.compared_with(op, plan, target).await;
             self.look_at_sources(plan, stands, before).await?
         };
         let missing: Vec<String> = if copy.is_some() {
@@ -723,8 +760,8 @@ impl Engine {
         unread.end(self, op, "read");
         self.keep_backed_up(plan, before, &present).await;
         op.summary(|summary| {
-            if unread.count > 0 {
-                summary.insert("file_errors".into(), json!(unread.count));
+            if unread.count + unbrought.count > 0 {
+                summary.insert("file_errors".into(), json!(unread.count + unbrought.count));
             }
             if unread.again > 0 {
                 summary.insert("files_again".into(), json!(unread.again));
@@ -733,7 +770,7 @@ impl Engine {
                 summary.insert("missing_paths".into(), json!(missing.len()));
             }
         });
-        let read = exit_code != EXIT_INCOMPLETE || unread.count == 0 && unread.again > 0;
+        let read = unbrought.count == 0 && (exit_code != EXIT_INCOMPLETE || unread.count == 0 && unread.again > 0);
         let files = op.counted("total_files_processed");
         let lack = looked.as_ref().and_then(|looked| looked.lacks(files, read, &closed));
         if let Some(lack) = &lack {
@@ -751,7 +788,7 @@ impl Engine {
             op.warn(lack.code, &lack.words);
         }
         if !read || !missing.is_empty() {
-            op.warn(INCOMPLETE, &incomplete(&missing, &unread));
+            op.warn(INCOMPLETE, &incomplete(&missing, &[&unbrought, &unread]));
         }
         // What was lost of files that are still here is there again; what was lost with it, a check says.
         if unread.again > 0 {
@@ -813,7 +850,7 @@ impl Engine {
     async fn look_at_sources(&self, plan: &Plan, stands: &BTreeMap<String, Stand>, before: Stood) -> OpResult<Sources> {
         let silent = self.silent_in(plan).await;
         let own: Vec<String> = plan.paths.iter().filter(|path| !silent.contains(path)).cloned().collect();
-        let missing = incomplete(&own, &FileErrors::default());
+        let missing = incomplete(&own, &[]);
         let (plan, roots, stands) = (plan.clone(), self.store.roots.backup.clone(), stands.clone());
         let disks = self.disks.get().cloned();
         let look = move || {

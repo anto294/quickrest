@@ -2399,7 +2399,11 @@ struct FileErrors {
 impl FileErrors {
     /// Add the one that an object of restic's tells of, that it could not verb ("read").
     fn add(&mut self, engine: &Engine, op: &Operation, verb: &str, data: &Value) -> Option<FileError> {
-        let error = FileError::of(data)?;
+        self.tell(engine, op, verb, FileError::of(data)?)
+    }
+
+    /// Add one.
+    fn tell(&mut self, engine: &Engine, op: &Operation, verb: &str, error: FileError) -> Option<FileError> {
         if error.stored_again() {
             self.again += 1;
             if self.again <= FILE_ERRORS_LOGGED {

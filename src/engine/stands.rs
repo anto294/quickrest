@@ -185,6 +185,17 @@ impl Looked {
         looked
     }
 
+    /// For a plan of a storage's folder, whose copy here stands on no disk of its own: how many files there are is
+    /// compared, with those of the last backup that had all of them (before). Where that is known by the repository
+    /// alone, only when some could not be read: a folder in a cloud may have been tidied since.
+    pub(super) fn by_files(before: Stood, read: bool) -> Self {
+        let there = before.there && !read;
+        Self {
+            before: Stood { there, ..before },
+            ..Self::default()
+        }
+    }
+
     /// Whether none of these folders has files with a number of their own.
     pub(super) fn unnumbered(&self, folders: &[String]) -> bool {
         !folders.is_empty() && folders.iter().all(|folder| self.unnumbered.contains(folder))
@@ -564,5 +575,25 @@ impl Engine {
             history.set_meta(&format!("{STOOD}{plan}"), &json!(stood).to_string())
         };
         let _ = tokio::task::spawn_blocking(accept).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Where nothing is remembered of a plan of a storage's folder, that it has far fewer files than the repository says
+    /// something only when some could not be read: else it was tidied.
+    #[test]
+    fn a_folder_of_a_storage_may_have_been_tidied() {
+        let before = Stood {
+            files: 100,
+            there: true,
+            ..Stood::default()
+        };
+        assert_eq!(Looked::by_files(before.clone(), true).lacks(10, true, &[]), None);
+        let lack = Looked::by_files(before.clone(), false).lacks(10, false, &[]);
+        assert_eq!(lack.map(|lack| lack.code), Some(INCOMPLETE));
+        assert_eq!(Looked::by_files(before, false).lacks(60, false, &[]), None);
     }
 }

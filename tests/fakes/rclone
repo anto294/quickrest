@@ -28,6 +28,10 @@ first folder; one called "closed-a-b.lan" has them too, and does not show them t
 "sync ... -- REMOTE:PATH DEST" makes DEST the same as FAKE_RCLONE_ROOT/PATH (copies what is
 new or changed, deletes what is gone), writing JSON log lines with "stats" on stderr as rclone
 does with --use-json-log. A missing source folder, or a remote as lsjson refuses, fails (exit 3).
+Files and folders whose name begins with "closed" cannot be read there: it goes through all of it three
+times, says each time which they are, deletes nothing in DEST and fails (exit 1). Of one whose name
+begins with "twice" it says that there is another one with that name. With a file "away" in
+FAKE_RCLONE_ROOT lsjson finds the server off.
 """
 
 import base64
@@ -92,6 +96,9 @@ def sync(args):
     parser = configparser.ConfigParser(interpolation=None)
     parser.read(os.environ.get("RCLONE_CONFIG", ""))
     folder = os.path.join(os.environ.get("FAKE_RCLONE_ROOT", "/nonexistent"), path)
+    if path == "Off":
+        log("critical", 'Failed to create file system for "x:Off": NewFs: couldn\'t connect SSH: dial tcp 192.0.2.1:22: connect: connection refused')
+        sys.exit(1)
     if remote not in parser or remote.startswith("bad") or not os.path.isdir(folder):
         log("error", "error reading source root directory: directory not found")
         sys.exit(3)
@@ -99,21 +106,50 @@ def sync(args):
         log("error", f"Failed to copy: write {dest}/a.bin: no space left on device")
         sys.exit(1)
     wanted = set()
-    moved = 0
+    moved = seen = 0
+    closed, twice = [], []
     total = sum(len(files) for _, _, files in os.walk(folder))
     for here, dirs, files in os.walk(folder):
         relative = os.path.relpath(here, folder)
+        for name in [name for name in dirs + files if name.startswith("closed")]:
+            inside = os.path.normpath(os.path.join(relative, name))
+            why = "Open failed: permission denied"
+            kind, says = "*b2.Object", f"Failed to copy: failed to open source object: {why}"
+            if name in dirs:
+                kind, says = "string", f'error reading source directory: error listing "{inside}": permission denied'
+            closed.append((inside, kind, says))
+            (dirs if name in dirs else files).remove(name)
+        twice += [os.path.normpath(os.path.join(relative, name)) for name in files if name.startswith("twice")]
         os.makedirs(os.path.join(dest, relative), exist_ok=True)
         wanted.add(os.path.normpath(relative))
         for name in files:
             inside = os.path.normpath(os.path.join(relative, name))
             wanted.add(inside)
+            seen += 1
             target = os.path.join(dest, inside)
             if not (os.path.isfile(target) and filecmp.cmp(os.path.join(here, name), target, shallow=False)):
                 shutil.copy2(os.path.join(here, name), target)
                 moved += 1
                 log("info", "Copied (new)", object=inside)
             log("notice", "stats", stats={"bytes": moved, "totalBytes": total, "transfers": moved, "totalTransfers": total, "eta": 0})
+
+    def tell_twice():
+        for inside in twice:
+            log("notice", "Duplicate object found in source - ignoring", object=inside, objectType="*b2.Object")
+
+    if not closed:
+        tell_twice()
+    else:
+        for attempt in (1, 2, 3):
+            tell_twice()
+            for inside, kind, says in closed:
+                log("error", says, object=inside, objectType=kind)
+            for what in ("files", "directories"):
+                log("error", f"not deleting {what} as there were IO errors", object=f"Local file system at {dest}", objectType="*local.Fs")
+            log("error", f"Attempt {attempt}/3 failed with {len(closed)} errors and: {closed[-1][2]}")
+        log("notice", f"Failed to sync with {len(closed)} errors: last error was: {closed[-1][2]}")
+        log("notice", "stats", stats={"bytes": moved, "transfers": moved, "checks": seen - moved, "errors": len(closed)})
+        sys.exit(1)
     for here, dirs, files in os.walk(dest, topdown=False):
         for name in files + dirs:
             inside = os.path.normpath(os.path.relpath(os.path.join(here, name), dest))
@@ -268,6 +304,9 @@ def main():
             return
         root = os.environ.get("FAKE_RCLONE_ROOT")
         entries = []
+        if root and os.path.exists(os.path.join(root, "away")):
+            print('2026/01/01 00:00:00 CRITICAL: Failed to create file system for "x:": NewFs: couldn\'t connect SSH: dial tcp 192.0.2.1:22: connect: connection refused', file=sys.stderr)
+            sys.exit(1)
         if root:
             folder = os.path.join(root, path)
             entries = [

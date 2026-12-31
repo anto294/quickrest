@@ -229,6 +229,16 @@ For backing up a cloud drive or a remote server (remote to local, or remote to r
 frees the space after each backup but downloads everything every time. The copy takes as much
 space as the folder: the page shows the room left there.
 
+What cannot be downloaded stops none of the rest: a file or a folder that the login may not read, a link that leads
+nowhere, a document of Google that is too large to be exported, the second of two with one name in the same folder, as
+Google Drive allows. The backup ends with a warning, and names them. What the copy had of them stays in it, and in the
+backups; so does what was deleted in the storage, until everything can be read again. To be told no more of one, leave
+it out with a [pattern](#filters), as `lost+found`. The filters are for the backup: what they leave out is downloaded all
+the same.
+
+Google's own documents are downloaded as files of Office (`.docx`, `.xlsx`, `.pptx`). Its forms, sites and maps cannot be,
+and are in no backup.
+
 ### Filters
 
 | Option | Default | Meaning |

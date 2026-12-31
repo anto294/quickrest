@@ -3093,6 +3093,126 @@ async fn a_storage_is_asked_why_where_restic_does_not_know() {
     assert_eq!((status.as_str(), code), (WARNING, &json!("storage_auth")), "{told}");
 }
 
+/// Files and folders of a storage that cannot be read there stop none of the others: a warning names them, and what was
+/// here of them stays in the backups. Those that the plan leaves out are not missed. When far fewer files came than there
+/// were, the retention waits; and with a storage that does not answer any more there is no backup.
+#[tokio::test]
+async fn what_a_storage_does_not_give_stops_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _, _) = setup(dir.path()).await;
+    let cloud = json!({"name": "Cloud", "kind": "rclone", "rclone_type": "b2"});
+    let cloud = engine.store.save_storage(None, &cloud).await.unwrap().id;
+    let photos = dir.path().join("remote/Photos");
+    std::fs::create_dir_all(&photos).unwrap();
+    for n in 0..12 {
+        std::fs::write(photos.join(format!("{n}.jpg")), "x").unwrap();
+    }
+    engine.set_sources(
+        Arc::new(fake_rclone_reading(dir.path(), &dir.path().join("remote"))),
+        dir.path().join("staging"),
+    );
+    let disk = local_storage(&engine.store, dir.path(), "disk2").await;
+    let extra = json!({"source": cloud, "source_path": "Photos", "retries": 0, "retention": {"keep_last": 2}});
+    let plan = plan_on(&engine.store, dir.path(), &disk, "photos", extra).await;
+    let target = engine
+        .store
+        .target(engine.store.config().repo(&plan.id).unwrap(), None)
+        .unwrap();
+    let never = CancellationToken::new();
+    let made = engine
+        .restic
+        .run(&target, &["init".into()], None, None, None, false, &never)
+        .await;
+    assert_eq!(made.unwrap().exit_code, 0);
+    let backup = async || run(&engine, BACKUP, &plan.id, Some(&plan.id), Value::Null).await.with_log();
+    let kept = async || {
+        let all = engine.restic.json(&target, &["snapshots"], &never).await.unwrap();
+        let of_plan = all.as_array().unwrap().iter().filter(|one| !has_tag(one, CONFIG_TAG));
+        of_plan.count()
+    };
+    let ended = |told: &Value| {
+        (
+            told["status"].clone(),
+            told["error_code"].clone(),
+            told["summary"]["total_files_processed"].clone(),
+        )
+    };
+    assert_eq!(ended(&backup().await), (json!(SUCCESS), Value::Null, json!(12)));
+    // One that was here is in the backup as it was; one that never was is not, nor is a whole folder.
+    std::fs::rename(photos.join("0.jpg"), photos.join("closed.jpg")).unwrap();
+    std::fs::create_dir(photos.join("closed-folder")).unwrap();
+    std::fs::write(photos.join("new.jpg"), "new").unwrap();
+    let told = backup().await;
+    assert_eq!(
+        ended(&told),
+        (json!(WARNING), json!("backup_incomplete"), json!(13)),
+        "{told}"
+    );
+    let why = told["error"].as_str().unwrap();
+    assert!(
+        why.starts_with("Cannot download closed") && why.ends_with("permission denied (and 1 more)"),
+        "{why}"
+    );
+    let log = told["log"].to_string();
+    for item in ["closed-folder", "closed.jpg"] {
+        assert_eq!(log.matches(&format!("Cannot download {item}: ")).count(), 1, "{log}");
+    }
+    assert_eq!(
+        (told["summary"]["file_errors"].clone(), told["summary"]["lacks"].clone()),
+        (json!(2), Value::Null)
+    );
+    // Of two with the same name one comes; and nothing is said of what is left out.
+    let mut document = serde_json::to_value(&plan).unwrap();
+    document["excludes"] = json!(["closed*"]);
+    engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+    assert_eq!(backup().await["status"], json!(SUCCESS));
+    std::fs::write(photos.join("twice.jpg"), "one").unwrap();
+    let told = backup().await;
+    let same = "Cannot download twice.jpg: another one in the same folder has the same name";
+    assert_eq!(
+        (told["status"].clone(), told["error"].clone()),
+        (json!(WARNING), json!(same)),
+        "{told}"
+    );
+    std::fs::remove_file(photos.join("twice.jpg")).unwrap();
+    // The retention went on until here. With the copy gone, and most files closed, it waits.
+    assert_eq!(kept().await, 2);
+    document["excludes"] = json!([]);
+    engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+    std::fs::remove_dir_all(dir.path().join("staging").join(&plan.id)).unwrap();
+    for n in 1..10 {
+        std::fs::rename(photos.join(format!("{n}.jpg")), photos.join(format!("closed-{n}.jpg"))).unwrap();
+    }
+    for held in 3..6 {
+        let told = backup().await;
+        let lacks = (told["status"].clone(), told["summary"]["lacks"].clone(), kept().await);
+        assert_eq!(lacks, (json!(WARNING), json!(true), held), "{told}");
+    }
+    // When nothing at all can be read there is nothing to go on with.
+    std::fs::create_dir(dir.path().join("remote/Closed")).unwrap();
+    std::fs::write(dir.path().join("remote/Closed/closed.txt"), "x").unwrap();
+    document["source_path"] = json!("Closed");
+    engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+    let told = backup().await;
+    assert_eq!(
+        (told["status"].clone(), told["error_code"].clone()),
+        (json!(FAILED), json!("download_failed"))
+    );
+    document["source_path"] = json!("Photos");
+    engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+    // Off in the middle: that is no matter of some files.
+    std::fs::write(dir.path().join("remote/away"), "").unwrap();
+    let told = backup().await;
+    assert_eq!(
+        (told["status"].clone(), told["error_code"].clone()),
+        (json!(FAILED), json!("download_failed"))
+    );
+    assert!(
+        told["error"].as_str().unwrap().contains("connection refused") && kept().await == 5,
+        "{told}"
+    );
+}
+
 /// Where restic cannot remove its own lock, the log of the operation says what the login has to be allowed.
 #[tokio::test]
 async fn a_lock_that_stays_is_explained() {
