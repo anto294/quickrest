@@ -406,15 +406,15 @@ pub async fn feed(dump: &Dump, stdin: ChildStdin) -> Fed {
     }
 }
 
-/// The error of a dump that ended with a code, by the last line of what it said.
+/// The error of a dump that ended with a code, by what it said: the last line that has one of the server's, else of the
+/// program's, else the last of all. The programs of PostgreSQL say after it what they were doing ("detail: Query was: …"), or ask
+/// whether the server runs.
 fn ended_badly(code: &str, said: &str) -> DumpError {
-    let last = said.trim().lines().last().unwrap_or_default();
-    let text = if last.is_empty() {
-        format!("the dump exited with {code}")
-    } else {
-        last.to_string()
-    };
-    DumpError::new("dump_failed", text)
+    let lines = || said.lines().map(str::trim).filter(|line| !line.is_empty());
+    let last_with = |marks: &[&str]| lines().rfind(|line| marks.iter().any(|mark| line.contains(mark)));
+    let why = last_with(&["ERROR:", "FATAL:", "PANIC:"]).or_else(|| last_with(&["error:", "failed: "]));
+    let text = why.or_else(|| lines().next_back()).map(str::to_string);
+    DumpError::new("dump_failed", text.unwrap_or_else(|| format!("the dump exited with {code}")))
 }
 
 /// The same as feed, for a dump asked of the daemon of its container.
@@ -821,6 +821,39 @@ pub(crate) mod tests {
         drop(read);
         let (err, _stdin) = feed(&exec("db-1"), stdin).await.unwrap_err();
         assert!(err.text.contains("restic stopped reading"), "{}", err.text);
+    }
+
+    /// Of what a dump program says as it fails the line that says why is told, by the words of the real ones: those of PostgreSQL
+    /// say after it what they were doing.
+    #[test]
+    fn why_a_dump_failed() {
+        let was = "pg_dump: detail: Query was: LOCK TABLE public.hidden IN ACCESS SHARE MODE";
+        let denied = "pg_dump: error: query failed: ERROR:  permission denied for table hidden";
+        let kept_apart =
+            "pg_dump: error: query failed: ERROR:  query would be affected by row-level security policy for table \"rows\"";
+        let refused = "connection to server at \"localhost\" (127.0.0.1), port 1 failed: Connection refused";
+        let asks = "\tIs the server running on that host and accepting TCP/IP connections?";
+        let view =
+            "mysqldump: Couldn't execute 'show create table `v`': SHOW VIEW command denied to user 'b'@'localhost' (1142)";
+        for (said, why) in [
+            (format!("{denied}\n{was}\n"), denied),
+            (
+                format!("{kept_apart}\n{was}\npg_dumpall: error: pg_dump failed on database \"shop\", exiting\n"),
+                kept_apart,
+            ),
+            (format!("pg_dump: error: {refused}\n{asks}\n{refused}\n{asks}\n"), refused),
+            // One of MySQL's that is no reason to stop, then the one that is.
+            (
+                format!(
+                    "mysqldump: Error: 'Access denied; you need the PROCESS privilege' when trying to dump tablespaces\n{view}"
+                ),
+                view,
+            ),
+            ("one\n  two  \n\n".into(), "two"),
+            (" \n".into(), "the dump exited with code 1"),
+        ] {
+            assert_eq!(ended_badly("code 1", &said).text, why);
+        }
     }
 
     /// Whether the database of the server itself is in a dump is seen as it passes by, however it is cut.
