@@ -825,7 +825,17 @@ def main():
         # With a file preview-slow in FAKE_RESTIC_STATE one that writes nothing hangs.
         if dry and (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "preview-slow").exists():
             time.sleep(60)
-        wanted = lambda inner: not includes or any(pattern_matches(i, inner, False) for i in includes)
+
+
+        def wanted(inner):
+            """As restic: a pattern that begins with "!" takes back what those before it chose."""
+            chosen = not includes
+            for pattern in includes:
+                back = pattern.startswith("!")
+                if pattern_matches(pattern.removeprefix("!"), inner, False):
+                    chosen = not back
+            return chosen
+
         left_out = lambda inner: any(pattern_matches(e, inner, any_case) for e, any_case in excludes)
         tell = lambda action, item, size: dry and out({"message_type": "verbose_status", "action": action, "item": item, "size": size})
         restored = skipped = deleted = written = errors = 0

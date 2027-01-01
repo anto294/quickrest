@@ -4342,6 +4342,55 @@ async fn a_folder_on_the_way_stays_as_it_is() {
     );
 }
 
+/// A folder that is to be as it was then has its own permissions again too, and not only what is in it: one that is rolled back,
+/// and one that is a root of the restores itself, from which restic starts. Nothing changes of the folder above it, and nothing of
+/// it is touched where what is there stays. With the engine that QUICKREST_TEST_ENGINE names, when there is one.
+#[tokio::test]
+async fn real_engine_gives_a_folder_its_own() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    for is_root in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("data/docs");
+        let restic = real_restic(dir.path()).unwrap_or_else(|| fake_restic(dir.path()).0);
+        let plain = store_in(dir.path());
+        let mut roots = plain.roots.clone();
+        drop(plain);
+        if is_root {
+            roots.inplace = vec![docs.to_string_lossy().into_owned()];
+        }
+        let (engine, repo, plan) = setup_by(dir.path(), store_with(dir.path(), roots), restic).await;
+        std::fs::create_dir(docs.join("sub")).unwrap();
+        std::fs::write(docs.join("sub/b.txt"), "then").unwrap();
+        let folders = [docs.parent().unwrap().to_path_buf(), docs.clone(), docs.join("sub")];
+        let give = |mode: u32| {
+            for folder in &folders {
+                std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        let modes = || [0, 1, 2].map(|at| folders[at].metadata().unwrap().mode() & 0o7777);
+        give(0o750);
+        assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+        for (existing, then) in [("rollback", true), ("replace", true), ("keep", false)] {
+            give(0o777);
+            std::fs::write(docs.join("new"), "since").unwrap();
+            let back = json!({"snapshot": "latest", "paths": [docs], "into": "in_place", "existing": existing});
+            let told = run(&engine, RESTORE, &repo, None, back).await.with_log();
+            assert_eq!(
+                (&told["status"], &told["error_code"]),
+                (&json!(SUCCESS), &Value::Null),
+                "{existing}: {told}"
+            );
+            let now = if then { 0o750 } else { 0o777 };
+            assert_eq!(modes(), [0o777, now, now], "{existing}, {is_root}: {told}");
+            assert_eq!(docs.join("new").exists(), existing != "rollback", "{existing}: {told}");
+            assert!(
+                docs.join("a.txt").is_file() && docs.join("sub/b.txt").is_file(),
+                "{existing}: {told}"
+            );
+        }
+    }
+}
+
 /// A folder that is there and stays as it is need not take what it had in the backup: that restic cannot give it that, on a disk
 /// that may only be read for example, is no failure. Of one that has just been made it is, so where all is to be as then, and so
 /// whatever else is wrong with a folder.

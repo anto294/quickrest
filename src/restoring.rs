@@ -18,7 +18,8 @@
 //!   restores, as the snapshot has them. With "/" as the target a restore of one file would
 //!   rewrite those of /srv and /home on the way, from a snapshot that may come from
 //!   anywhere. So "/" is never the target: restic starts from a folder inside the roots
-//!   (`snapshot:folder`), and never touches that folder's own owner or mode;
+//!   (`snapshot:folder`), and never touches that folder's own owner or mode. Of one that is to
+//!   be as it was then, they are asked for by themselves (`themselves`);
 //! - `--delete` removes what is in the target and not in the snapshot. It only ever runs on
 //!   the one folder rolled back, as the target. What the plan's backups leave out is not
 //!   in the snapshot either, and must not be taken for something to delete: the plan's
@@ -1130,6 +1131,32 @@ fn in_place(
 }
 
 // ---------------------------
+//   themselves
+// ---------------------------
+/// The runs that give a folder its own owner, permissions, access lists and times of the backup, for the runs of a restore
+/// that started from it, for restic leaves that one alone: each is of the folder and of nothing in it. None where what is
+/// there stays as it is. They start from the folder above, which may be outside the roots, and change nothing of it.
+#[must_use]
+pub fn themselves(request: &Request, runs: &[Run]) -> Vec<Run> {
+    if !request.in_place() || request.keeps().is_some() {
+        return Vec::new();
+    }
+    let starts_from_it = runs.iter().filter(|run| run.includes.is_empty());
+    let of_it = starts_from_it.filter_map(|run| {
+        let above = Path::new(&run.target).parent()?.to_string_lossy().into_owned();
+        let itself = literal(&below(&run.target, &above)?);
+        Some(Run {
+            subfolder: if above == "/" { String::new() } else { above.clone() },
+            target: above,
+            includes: vec![itself.clone(), format!("!{itself}/*")],
+            overwrite: run.overwrite,
+            ..Run::default()
+        })
+    });
+    of_it.collect()
+}
+
+// ---------------------------
 //   runs
 // ---------------------------
 /// The runs of restic a request needs, each path checked against the roots as it is on the
@@ -1712,6 +1739,43 @@ mod tests {
                 (all, passed),
                 "{folder}"
             );
+        }
+    }
+
+    /// A folder that restic starts from, rolled back or a root itself, is asked for by itself after the rest: with its name as
+    /// it is, from the one above it. Not where what is there stays, nor for what is given its own by the folder above already.
+    #[test]
+    fn a_folder_that_restic_starts_from_is_asked_for_by_itself() {
+        let request = |existing: &str, into: &str| {
+            let data =
+                json!({"snapshot": "latest", "paths": ["/srv/a [1]"], "into": into, "folder": "/srv/x", "existing": existing});
+            Request::parse(&data).unwrap()
+        };
+        let from = |target: &str, includes: &[&str]| Run {
+            target: target.into(),
+            subfolder: target.into(),
+            includes: includes.iter().map(ToString::to_string).collect(),
+            overwrite: Some("always"),
+            ..Run::default()
+        };
+        let runs = [
+            from("/srv/a [1]", &[]),
+            from("/srv", &["/b"]),
+            from("/data", &[]),
+            from("/", &[]),
+        ];
+        let told: Vec<_> = themselves(&request("rollback", "in_place"), &runs)
+            .into_iter()
+            .map(|run| (run.target, run.subfolder, run.includes, run.overwrite, run.delete))
+            .collect();
+        let of = |target: &str, subfolder: &str, name: &str| {
+            let includes = vec![name.to_string(), format!("!{name}/*")];
+            (target.to_string(), subfolder.to_string(), includes, Some("always"), false)
+        };
+        assert_eq!(told, [of("/srv", "/srv", "/a \\[1\\]"), of("/", "", "/data")]);
+        assert_eq!(themselves(&request("replace", "in_place"), &runs).len(), 2);
+        for (existing, into) in [("keep", "in_place"), ("newer", "in_place"), ("replace", "folder")] {
+            assert_eq!(themselves(&request(existing, into), &runs), [], "{existing}, {into}");
         }
     }
 

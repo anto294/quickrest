@@ -197,7 +197,9 @@ file of its own. Up to 0.3.17 what stood in the place of a folder was deleted, a
 the content of the one that stayed.
 
 With **Replace the changed** and **Roll back** every file and folder of the backup has the owner and the
-permissions that it had then, also those whose content did not change.
+permissions that it had then, also those whose content did not change: that puts right a `chown -R` or a
+`chmod -R` made by mistake. Up to 0.3.17 the folder itself that was rolled back kept those that it had, and
+so did one that `RESTORE_INPLACE_ROOTS` names, whatever was chosen.
 
 A **rollback** makes the chosen folders what they were at the time of the backup, like going
 back to a snapshot of a filesystem. It deletes only inside the folders chosen, and never what

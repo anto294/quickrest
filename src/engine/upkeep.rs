@@ -721,7 +721,8 @@ impl Engine {
             let text = format!("Restored by itself, for it is another name of a file that is kept as it is here: {name}");
             self.log(op, &text, SOURCE_QUICKREST);
         }
-        let runs = [keeps.first, runs].concat();
+        let themselves = restoring::themselves(request, &runs);
+        let runs = [keeps.first, runs, themselves].concat();
         let disks = self.disks_written(op, request, &runs).await?;
         let folders = self.folders_there(op, keeps.folders).await?;
         // Set aside last, once nothing is left to wait for: the file is away from its place
