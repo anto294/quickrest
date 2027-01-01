@@ -17,6 +17,7 @@ use crate::checked;
 use crate::history::{Filter, Record};
 use crate::restic::{BARE, DAMAGED, FileError};
 use crate::restoring::{self, Request};
+use crate::steps;
 use crate::storage::PACKS_PREFIX;
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -1497,7 +1498,7 @@ impl Engine {
             .spawn()
             .map_err(|err| OpError::failed("hook_failed", &format!("{name}: {err}")))?;
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-        let mut running = Running::new(child);
+        let mut running = Running::new(child).told(steps::running(SOURCE_HOOK, &format!("the {event} hook {name}")));
         let read = async {
             let output = async { tokio::join!(self.hook_lines(op, name, stdout), self.hook_lines(op, name, stderr)) };
             tokio::pin!(output);

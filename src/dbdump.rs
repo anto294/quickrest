@@ -29,11 +29,15 @@ use tokio::process::ChildStdin;
 use crate::config::Database;
 use crate::containers::Sockets;
 use crate::containers::daemon::{Exec, Output};
+use crate::restic::Redactor;
+use crate::steps::Started;
 
 /// The PATH a dump runs with.
 const DUMP_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// The most of a dump's error output kept.
 const ERROR_LIMIT: usize = 16 * 1024;
+/// The programs that make a dump, as their names end.
+const DUMPS: [&str; 4] = ["pg_dump", "pg_dumpall", "mysqldump", "mariadb-dump"];
 /// The size of one read of the dump.
 const CHUNK: usize = 256 * 1024;
 /// The most kept of what a dump gives, to say why it could not start: Docker says it there.
@@ -320,6 +324,31 @@ pub enum Dump {
 }
 
 // ---------------------------
+//   Dump impl
+// ---------------------------
+impl Dump {
+    /// Its program in a word, and the whole of what is started, as the extended log has them: the password is in neither, for
+    /// it goes by the environment.
+    pub fn told(&self) -> (String, String) {
+        let of = |args: &[String]| {
+            let program = args.iter().find(|arg| DUMPS.iter().any(|dump| arg.ends_with(dump)));
+            let name = program.and_then(|program| program.rsplit('/').next());
+            name.unwrap_or("the dump").to_string()
+        };
+        match self {
+            Self::Program(command) => {
+                let all: Vec<String> = std::iter::once(&command.program).chain(&command.args).cloned().collect();
+                (of(&all), all.join(" "))
+            }
+            Self::Asked(exec) => (
+                of(&exec.args),
+                format!("{} [in the container {}]", exec.args.join(" "), exec.container),
+            ),
+        }
+    }
+}
+
+// ---------------------------
 //   dump
 // ---------------------------
 /// The dump of a database as it runs here: with command, or asked of the daemon of its container
@@ -395,15 +424,23 @@ type Fed = Result<(Given, ChildStdin), (DumpError, ChildStdin)>;
 /// closed (restic then saves the snapshot) only when the dump exited well; on any failure it
 /// is left open and the error returned, for the caller to stop restic first. One that gave
 /// nothing failed, whatever it exited with: of a database without tables there is a header.
-pub async fn feed(dump: &Dump, stdin: ChildStdin) -> Fed {
+pub async fn feed(dump: &Dump, stdin: ChildStdin, told: Option<&Started>) -> Fed {
     let fed = match dump {
-        Dump::Program(command) => feed_program(command, stdin).await,
-        Dump::Asked(exec) => feed_asked(exec, stdin).await,
+        Dump::Program(command) => feed_program(command, stdin, told).await,
+        Dump::Asked(exec) => feed_asked(exec, stdin, told).await,
     };
     match fed {
         Ok((given, stdin)) if given.bytes == 0 => Err((DumpError::new("dump_failed", "the dump is empty"), stdin)),
         fed => fed,
     }
+}
+
+/// Say in the extended log what a dump said itself, also where it went well: what it warns of is nowhere else. Without the
+/// password that it was given (env).
+fn say(told: Option<&Started>, said: &str, env: &[(String, String)]) {
+    let Some(told) = told else { return };
+    let secrets = env.iter().filter(|(name, _)| name != "PATH").map(|(_, value)| value.clone());
+    told.said(&Redactor::new(secrets.collect::<Vec<_>>()).apply(said));
 }
 
 /// The error of a dump that ended with a code, by what it said: the last line that has one of the server's, else of the
@@ -418,7 +455,7 @@ fn ended_badly(code: &str, said: &str) -> DumpError {
 }
 
 /// The same as feed, for a dump asked of the daemon of its container.
-async fn feed_asked(exec: &Exec, mut stdin: ChildStdin) -> Fed {
+async fn feed_asked(exec: &Exec, mut stdin: ChildStdin, told: Option<&Started>) -> Fed {
     let failed = |text: String| DumpError::new("dump_failed", text);
     let mut running = match exec.start().await {
         Ok(running) => running,
@@ -444,6 +481,7 @@ async fn feed_asked(exec: &Exec, mut stdin: ChildStdin) -> Fed {
             Err(text) => return Err((failed(format!("cannot read the dump: {text}")), stdin)),
         }
     }
+    say(told, &String::from_utf8_lossy(&said), &exec.env);
     match running.exit_code().await {
         Ok(0) => {
             let _ = stdin.flush().await;
@@ -462,7 +500,7 @@ async fn feed_asked(exec: &Exec, mut stdin: ChildStdin) -> Fed {
 }
 
 /// The same as feed, for a dump that a program of this machine makes.
-async fn feed_program(dump: &Command, stdin: ChildStdin) -> Fed {
+async fn feed_program(dump: &Command, stdin: ChildStdin, told: Option<&Started>) -> Fed {
     let mut stdin = stdin;
     let spawned = tokio::process::Command::new(&dump.program)
         .args(&dump.args)
@@ -519,6 +557,7 @@ async fn feed_program(dump: &Command, stdin: ChildStdin) -> Fed {
         errors.abort();
         String::new()
     };
+    say(told, &said, &dump.env);
     match status {
         Ok(Ok(status)) if status.success() => {
             let _ = stdin.flush().await;
@@ -759,7 +798,7 @@ pub(crate) mod tests {
         };
         fake.set(|answers| answers.output = vec![(1, b"CREATE ROLE a;\n".to_vec()), (2, b"a warning\n".to_vec())]);
         let (stdin, read, _cat) = pipe();
-        let (given, stdin) = feed(&exec("db-1"), stdin).await.unwrap();
+        let (given, stdin) = feed(&exec("db-1"), stdin, None).await.unwrap();
         drop(stdin);
         assert_eq!((given.bytes, read.await.unwrap()), (15, b"CREATE ROLE a;\n".to_vec()));
         // Its last words when it fails; its code when it says nothing; the daemon's words, that come
@@ -782,12 +821,15 @@ pub(crate) mod tests {
                 answers.code = code;
             });
             let (stdin, _read, _cat) = pipe();
-            assert_eq!(feed(&exec("db-1"), stdin).await.unwrap_err().0.text, error);
+            assert_eq!(feed(&exec("db-1"), stdin, None).await.unwrap_err().0.text, error);
         }
         // One that ended well with nothing given.
         fake.set(|answers| (answers.output, answers.code) = (Vec::new(), 0));
         let (stdin, _read, _cat) = pipe();
-        assert_eq!(feed(&exec("db-1"), stdin).await.unwrap_err().0.text, "the dump is empty");
+        assert_eq!(
+            feed(&exec("db-1"), stdin, None).await.unwrap_err().0.text,
+            "the dump is empty"
+        );
         // One that warns more than is kept: its last words all the same.
         let noise = "WARNING: skipped\n".repeat(4000).into_bytes();
         fake.set(|answers| {
@@ -795,7 +837,7 @@ pub(crate) mod tests {
             answers.code = 1;
         });
         let (stdin, _read, _cat) = pipe();
-        assert_eq!(feed(&exec("db-1"), stdin).await.unwrap_err().0.text, "FATAL: the end");
+        assert_eq!(feed(&exec("db-1"), stdin, None).await.unwrap_err().0.text, "FATAL: the end");
         // Cut before its end, with what it gave until then: no dump.
         fake.set(|answers| {
             answers.output = vec![(1, vec![b'x'; 1000])];
@@ -803,14 +845,14 @@ pub(crate) mod tests {
             answers.cut = Some(500);
         });
         let (stdin, _read, _cat) = pipe();
-        let cut = feed(&exec("db-1"), stdin).await.unwrap_err().0;
+        let cut = feed(&exec("db-1"), stdin, None).await.unwrap_err().0;
         assert_eq!(
             (cut.code, cut.text.as_str()),
             ("dump_failed", "cannot read the dump: the connection was cut")
         );
         // A container that does not run, and restic that stops reading.
         let (stdin, _read, _cat) = pipe();
-        let stopped = feed(&exec("stopped"), stdin).await.unwrap_err().0.text;
+        let stopped = feed(&exec("stopped"), stdin, None).await.unwrap_err().0.text;
         assert_eq!(stopped, "stopped: container stopped is not running");
         fake.set(|answers| {
             answers.output = vec![(1, vec![b'x'; 4_000_000])];
@@ -819,7 +861,7 @@ pub(crate) mod tests {
         let (stdin, read, mut cat) = pipe();
         cat.kill().await.unwrap();
         drop(read);
-        let (err, _stdin) = feed(&exec("db-1"), stdin).await.unwrap_err();
+        let (err, _stdin) = feed(&exec("db-1"), stdin, None).await.unwrap_err();
         assert!(err.text.contains("restic stopped reading"), "{}", err.text);
     }
 
@@ -883,7 +925,7 @@ pub(crate) mod tests {
     async fn feeds_restic() {
         // A dump that ends well: all of it, and the environment it was given only.
         let (stdin, read, _cat) = pipe();
-        let (given, stdin) = feed(&shell("echo \"-- $PGPASSWORD ${RESTIC_PASSWORD:-none}\""), stdin)
+        let (given, stdin) = feed(&shell("echo \"-- $PGPASSWORD ${RESTIC_PASSWORD:-none}\""), stdin, None)
             .await
             .unwrap();
         drop(stdin);
@@ -894,6 +936,7 @@ pub(crate) mod tests {
         let (err, _stdin) = feed(
             &shell("echo part; echo 'FATAL: password authentication failed' >&2; exit 1"),
             stdin,
+            None,
         )
         .await
         .unwrap_err();
@@ -901,32 +944,32 @@ pub(crate) mod tests {
         // A dump that warns more than is kept is not cut: all of it, and its last line.
         let (stdin, read, _cat) = pipe();
         let noisy = "i=0; while [ $i -lt 4000 ]; do echo \"WARNING: object $i has no owner, skipped\" >&2; i=$((i+1)); done";
-        let (given, stdin) = feed(&shell(&format!("{noisy}; echo done")), stdin).await.unwrap();
+        let (given, stdin) = feed(&shell(&format!("{noisy}; echo done")), stdin, None).await.unwrap();
         drop(stdin);
         assert_eq!((given.bytes, read.await.unwrap()), (5, b"done\n".to_vec()));
         let (stdin, _read, _cat) = pipe();
-        let (err, _stdin) = feed(&shell(&format!("{noisy}; echo 'FATAL: the end' >&2; exit 1")), stdin)
+        let (err, _stdin) = feed(&shell(&format!("{noisy}; echo 'FATAL: the end' >&2; exit 1")), stdin, None)
             .await
             .unwrap_err();
         assert_eq!(err.text, "FATAL: the end");
         let (stdin, _read, _cat) = pipe();
-        let (err, _stdin) = feed(&shell("exit 3"), stdin).await.unwrap_err();
+        let (err, _stdin) = feed(&shell("exit 3"), stdin, None).await.unwrap_err();
         assert_eq!(err.text, "the dump exited with code 3");
         // One that says all went well, and gave nothing.
         let (stdin, _read, _cat) = pipe();
-        let (err, _stdin) = feed(&shell("echo 'nothing to do' >&2"), stdin).await.unwrap_err();
+        let (err, _stdin) = feed(&shell("echo 'nothing to do' >&2"), stdin, None).await.unwrap_err();
         assert_eq!((err.code, err.text.as_str()), ("dump_failed", "the dump is empty"));
         // A dump that writes all and never ends is stopped, and failed.
         let (stdin, _read, _cat) = pipe();
         let soon = Duration::from_secs(10);
-        let ended = tokio::time::timeout(soon, feed(&shell("echo all; exec sleep 60 >&-"), stdin)).await;
+        let ended = tokio::time::timeout(soon, feed(&shell("echo all; exec sleep 60 >&-"), stdin, None)).await;
         assert_eq!(ended.expect("not waited for").unwrap_err().0.text, "the dump did not end");
         // One that ended well, with something it started still there, is a dump.
         let (stdin, _read, _cat) = pipe();
-        let ended = tokio::time::timeout(soon, feed(&shell("echo all; sleep 60 >&- & exit 0"), stdin)).await;
+        let ended = tokio::time::timeout(soon, feed(&shell("echo all; sleep 60 >&- & exit 0"), stdin, None)).await;
         assert_eq!(ended.expect("not waited for").unwrap().0.bytes, 4);
         let (stdin, _read, _cat) = pipe();
-        let (err, _stdin) = feed(&shell("kill -9 $$"), stdin).await.unwrap_err();
+        let (err, _stdin) = feed(&shell("kill -9 $$"), stdin, None).await.unwrap_err();
         assert!(err.text.contains("a signal"), "{}", err.text);
         // A program that is not there.
         let (stdin, _read, _cat) = pipe();
@@ -935,12 +978,12 @@ pub(crate) mod tests {
             args: Vec::new(),
             env: Vec::new(),
         });
-        assert!(feed(&missing, stdin).await.unwrap_err().0.text.contains("cannot run"));
+        assert!(feed(&missing, stdin, None).await.unwrap_err().0.text.contains("cannot run"));
         // restic stopped reading: the dump is stopped.
         let (stdin, read, mut cat) = pipe();
         cat.kill().await.unwrap();
         drop(read);
-        let (err, _stdin) = feed(&shell("yes"), stdin).await.unwrap_err();
+        let (err, _stdin) = feed(&shell("yes"), stdin, None).await.unwrap_err();
         assert!(err.text.contains("restic stopped reading"), "{}", err.text);
     }
 }

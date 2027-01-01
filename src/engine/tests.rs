@@ -1955,6 +1955,27 @@ async fn backs_up_database_dumps() {
         "{log}"
     );
     assert!(!log.contains("db-pw-123"), "{log}");
+    // The extended log has its program, how long it took and, where it fails, all that it said; never the password.
+    let of_dump = |op: &Operation| {
+        let told = steps::tests::told(&engine.steps, op.id);
+        assert!(!told.iter().any(|(.., text)| text.contains("db-pw-123")), "{told:?}");
+        let of_it = told
+            .into_iter()
+            .filter(|(source, _, text)| source == SOURCE_QUICKREST && text.contains("dump"));
+        of_it.map(|(_, level, text)| (level, text)).collect::<Vec<_>>()
+    };
+    let told = of_dump(&op);
+    let start = format!(
+        "Start: {} -u postgres -- {} --no-password --dbname=nextcloud",
+        at("runuser"),
+        at("pg_dump")
+    );
+    assert!(told.contains(&("step", start)), "{told:?}");
+    assert!(
+        told.iter()
+            .any(|(level, text)| *level == "step" && text.starts_with("End: pg_dump ended well, after ")),
+        "{told:?}"
+    );
     let stored = |name: &str| {
         std::fs::read_dir(dir.path().join("repos/disk/db/data"))
             .unwrap()
@@ -2002,6 +2023,12 @@ async fn backs_up_database_dumps() {
             .contains("database \"broken\" does not exist")
     );
     assert!(stored("postgresql-broken.sql").is_empty());
+    let told = of_dump(&op);
+    let has = |level: &str, begins: &str| told.iter().any(|one| one.0 == level && one.1.starts_with(begins));
+    assert!(
+        has("error", "[pg_dump] ") && has("warning", "End: pg_dump failed, after "),
+        "{told:?}"
+    );
 
     // MySQL in a Docker container: every database, the password passed by name.
     document["database"] = json!({"kind": "mysql", "runtime": "docker", "container": "db-1", "user": "root"});
@@ -7762,6 +7789,12 @@ while [ -e {} ]; do sleep 0.05; done
     assert_eq!(left.row.status, RUNNING);
     assert!(left.log.unwrap().iter().any(|l| l.contains("Interrupted by a stop")));
     assert_eq!(left.row.summary.unwrap()[STOPPED], true);
+    let has = |engine: &Engine, op: i64, begins: &str| {
+        let told = steps::tests::told(&engine.steps, op);
+        told.iter().filter(|(.., text)| text.starts_with(begins)).count()
+    };
+    let cut = "Cut in the middle";
+    assert_eq!(has(&engine, op.id, "End: the before hook wait.sh was stopped, after "), 1);
     std::fs::remove_file(&flag).unwrap();
     drop(store);
     drop(engine);
@@ -7792,6 +7825,12 @@ while [ -e {} ]; do sleep 0.05; done
     let old = engine.history.get(op.id).unwrap().unwrap();
     assert_eq!(old.row.status, history::INTERRUPTED);
     assert_eq!(old.progress.unwrap()["phase"], "before_hook");
+    assert_eq!(has(&engine, resumed.id, "End: the before hook wait.sh ended well, after "), 1);
+    // It said itself that it was stopped.
+    assert_eq!(
+        (has(&engine, op.id, "Interrupted by a stop"), has(&engine, op.id, cut)),
+        (1, 0)
+    );
     assert!(engine.history.get(resumed.id).unwrap().unwrap().progress.is_none());
     // A second resume() finds nothing.
     engine.resume().await;
@@ -7830,6 +7869,8 @@ while [ -e {} ]; do sleep 0.05; done
         restart(dir.path())
     };
     engine.resume().await;
+    // Nobody told these two to stop: their extended logs end with that.
+    assert_eq!(two.map(|op| has(&engine, op, cut)), [1, 1]);
     let again = engine.status("");
     let told = format!("#{} is not queued again: #{} does the same", two[1], again[0]["id"]);
     assert_eq!((again.len(), &again[0]["trigger"]), (1, &json!(RESUME)));

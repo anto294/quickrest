@@ -127,7 +127,7 @@ Two kinds of default appear below:
 | Files prepared for download | one at a time; refused when less than 512 MiB would be left on their disk; begun again after a restart, up to three times |
 | Signing in to a cloud from the page | one at a time, within 30 minutes; the storage saved within an hour after it |
 | Restic console output kept | the last 400 lines |
-| The [extended log](../guide/monitoring.md#the-extended-log) | 30 days, 300,000 lines in all; of one operation the first 20,000, and after them only its warnings and errors up to 25,000; a line up to 4,000 characters; read 1,000 at a time at most |
+| The [extended log](../guide/monitoring.md#the-extended-log) | 30 days, 300,000 lines in all; of one operation the last 20,000 requests, the last 5,000 steps and the last 5,000 warnings and errors; a line up to 4,000 characters; read 1,000 at a time at most |
 | Lists of files, changes of a comparison | the first 5,000 entries |
 | Snapshots read again from outside | within 6 hours, or at once with Read again |
 | A notification | 10 seconds; one that cannot be sent is tried again for 24 hours, up to 100 at a time; a health check ping's body up to 10,000 characters |

@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::checked::{self, Checked};
 use crate::config::REST_ENV;
-use crate::consts::{SOURCE_RCLONE, SOURCE_RESTIC};
+use crate::consts::{SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC};
 use crate::counts::{self, Counts, Told};
 use crate::paths::free_space;
 use crate::procs::{Line, Lines, Running, new_session, new_session_at};
@@ -1512,8 +1512,14 @@ impl Restic {
         let abort = cancel.child_token();
         let stop = abort.clone();
         let dump = dump.clone();
+        let (program, line) = dump.told();
+        let told = steps::started(SOURCE_QUICKREST, &program, &redact.apply(&line), "");
         let mut feeder = tokio::spawn(async move {
-            match crate::dbdump::feed(&dump, stdin).await {
+            let fed = crate::dbdump::feed(&dump, stdin, told.as_ref()).await;
+            if let Some(told) = told {
+                told.went(fed.is_ok());
+            }
+            match fed {
                 Ok((given, stdin)) => {
                     drop(stdin);
                     Ok(given)

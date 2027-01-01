@@ -1647,6 +1647,12 @@ impl Engine {
             .await
             .unwrap_or_default();
         let config = self.store.config();
+        // One that was told to stop says so itself. Of the others nothing is said but what they were at.
+        let told = |old: &&Record| old.row.summary.as_ref().is_some_and(|summary| summary.get(STOPPED).is_some());
+        for cut in interrupted.iter().filter(|old| !told(old)) {
+            let words = "Cut in the middle: QuickRest, or this machine, stopped all at once. This is the start after that";
+            self.steps.of(cut.id, false).say(SOURCE_QUICKREST, Level::Warning, words);
+        }
         let (mut left, stopped): (Vec<Record>, _) = interrupted.into_iter().partition(|old| old.row.kind == RESTORE);
         for old in &left {
             self.logs.add(

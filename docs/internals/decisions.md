@@ -637,6 +637,8 @@ The log of an operation in `history.db` is at most 400 lines and says how it wen
 
 Nobody waits for it either. What is said goes to a thread that writes it, a batch every 300 ms, through a queue with an end: where the disk is full or slow the lines past the queue are lost, and counted. A log that can hold up a backup, or fail one, would be worse than none.
 
+Of an operation that says very much the last lines are kept, not the first: they say how it ended. The requests of rclone, the steps and what went wrong are counted apart, for a large backup has some hundred thousand requests, and its two dozen steps would go with the oldest of them.
+
 Who starts restic or rclone does not know which operation it is for, and there are some forty places that do. So the operation is kept with the task that works for it (`steps::of`, a task-local of tokio), and the one place that starts each program says it. Outside of an operation, as when a storage is tested, nothing is said.
 
 rclone serves restic with `RCLONE_LOG_LEVEL=DEBUG` in every operation, because that is the level at which it says its new tries: of a cloud that refuses each other request it says nothing otherwise, and a backup is only slow. The same level has two or three lines for each request, thousands for a large backup: those are read and dropped unless the plan asks for them (`log_requests`). None of it is in the log of the operation.
