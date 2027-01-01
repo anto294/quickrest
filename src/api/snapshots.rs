@@ -636,7 +636,17 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
         // A run that deletes is first asked what it would delete, as the restore itself
         // does (Engine::sparing): what the backups leave out is kept, and shown as kept.
         let mut run = run.clone();
-        if let Some(mut spared) = restoring::Spared::of(&run) {
+        let (of, cancel) = ((request.snapshot.as_str(), plan_id.as_str()), CancellationToken::new());
+        let names = match tokio::time::timeout_at(deadline, parts.engine.names_to_keep(&target, of, &run, &cancel)).await {
+            Ok(Ok(names)) => names,
+            Ok(Err(err)) => return restic_error(&err.code, &err.text),
+            Err(_) => {
+                cancel.cancel();
+                partial = true;
+                break;
+            }
+        };
+        if let Some(mut spared) = restoring::Spared::of(&run, names) {
             let told = run.excludes.len();
             for pass in 0.. {
                 if pass == restoring::SPARE_PASSES {
@@ -669,7 +679,7 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
             if kept.len() > restoring::SPARED_MAX {
                 return error(400, "restore_rollback_filters");
             }
-            spared_all.extend(kept);
+            spared_all.extend(kept.into_iter().filter(|path| !spared.is_named(path)));
         }
         let args = run.args(&request.snapshot, &plan_id, true);
         let cancel = CancellationToken::new();

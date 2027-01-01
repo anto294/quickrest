@@ -850,7 +850,8 @@ impl Engine {
 
     /// A run that deletes, told to keep what the plan's backups leave out wherever it is:
     /// restic is asked what it would delete (a dry run, nothing written), and what of that
-    /// the backups never held stays, with the folder restic would have deleted around it.
+    /// the backups never held stays, with the folder restic would have deleted around it. So does,
+    /// on a disk that merges names, what the snapshot has with other capital letters (names_to_keep).
     /// Asked again until nothing of it is left to delete; any other run as it is.
     async fn sparing(
         &self,
@@ -861,7 +862,9 @@ impl Engine {
         run: &restoring::Run,
     ) -> OpResult<restoring::Run> {
         let mut run = run.clone();
-        let Some(mut spared) = restoring::Spared::of(&run) else {
+        let of = (request.snapshot.as_str(), repo.plan.as_str());
+        let names = self.names_to_keep(target, of, &run, &op.cancel).await?;
+        let Some(mut spared) = restoring::Spared::of(&run, names) else {
             return Ok(run);
         };
         let refused = || OpError::failed("restore_rollback_filters", &run.target);
@@ -883,6 +886,11 @@ impl Engine {
         let kept = spared.paths();
         if kept.len() > restoring::SPARED_MAX {
             return Err(refused());
+        }
+        let (same, kept): (Vec<String>, Vec<String>) = kept.into_iter().partition(|path| spared.is_named(path));
+        for path in &same {
+            let text = format!("Not deleted, for the snapshot has it with other capital letters: {path}");
+            self.log(op, &text, SOURCE_QUICKREST);
         }
         for path in &kept {
             self.log(

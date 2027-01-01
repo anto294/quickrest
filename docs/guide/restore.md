@@ -192,6 +192,10 @@ plan leaves out: no backup could bring that back, so the folder is **left whole*
 everything in it. The preview and the operation's details name each folder kept this way;
 delete by hand what you no longer want there.
 
+On a share or a stick that does not tell capital letters from small ones, `Photos` and `photos` are
+one folder: what was backed up by the one name is put back into the other, which keeps the name that it
+has now. Up to 0.3.17 a rollback deleted it after that.
+
 What the plan leaves out is read from the plan as it is today. A file the plan left out when
 the snapshot was taken, and backs up now, is deleted like any other the snapshot does not
 hold: the backup taken first holds it.

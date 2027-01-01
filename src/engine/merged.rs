@@ -6,85 +6,30 @@
 //! So after a restore onto such a disk the files of the snapshot are gone through once more, and those that are not there
 //! are told. On any other disk it costs the look at some names.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::{OsStr, OsString};
-use std::hash::{DefaultHasher, Hash as _, Hasher as _};
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use tokio_util::sync::CancellationToken;
 
 use super::{
     EXIT_OK, Engine, FILE_ERRORS_LOGGED, MISSING_NAMED, OpError, OpResult, Operation, Repo, SOURCE_QUICKREST, Target, Value,
 };
 use crate::config::latest_filter;
+use crate::restic::ResticError;
 use crate::restoring::{Request, Run};
+use crate::samename::{Names, folded, merges, names_in};
 
-/// The folders in which a name with a letter is looked for, at most.
-const LOOKED_IN: usize = 200;
-/// The names that may be one with another, at most: those after them are not looked at.
+/// The files that may be one with another, at most: those after them are not looked at.
 const ALIKE_KEPT: usize = 10_000;
-
-// ---------------------------
-//   folded
-// ---------------------------
-/// A path as a disk that merges names knows it: no capital letters, and no dots or spaces at the end of a name, which
-/// such a disk cuts off.
-fn folded(path: &str) -> String {
-    let parts: Vec<String> = path
-        .split('/')
-        .map(|part| part.trim_end_matches(['.', ' ']).to_lowercase())
-        .collect();
-    parts.join("/")
-}
-
-// ---------------------------
-//   merges
-// ---------------------------
-/// Whether the disk of a folder takes for one two names that differ by their capital letters: the first one there that has
-/// letters is asked for with the other ones. Blocking.
-fn merges(folder: &Path) -> bool {
-    let mut folders = VecDeque::from([folder.to_path_buf()]);
-    for _ in 0..LOOKED_IN {
-        let Some(folder) = folders.pop_front() else { break };
-        let names = names_in(&folder);
-        for name in names.iter().filter_map(|name| name.to_str()) {
-            let other: String = name.chars().map(other_case).collect();
-            if other != name {
-                return !names.iter().any(|one| one.as_os_str() == OsStr::new(&other))
-                    && folder.join(&other).symlink_metadata().is_ok();
-            }
-        }
-        folders.extend(
-            names
-                .iter()
-                .map(|name| folder.join(name))
-                .filter(|one| one.symlink_metadata().is_ok_and(|one| one.is_dir())),
-        );
-    }
-    false
-}
-
-/// A letter as a capital when it is a small one, and the other way round.
-fn other_case(letter: char) -> char {
-    if letter.is_ascii_lowercase() {
-        letter.to_ascii_uppercase()
-    } else {
-        letter.to_ascii_lowercase()
-    }
-}
-
-/// The names in a folder; none when it cannot be read.
-fn names_in(folder: &Path) -> Vec<OsString> {
-    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
-    entries.map(|entry| entry.file_name()).collect()
-}
 
 // ---------------------------
 //   Alike
 // ---------------------------
-/// The files that a restore wrote, by what a disk that merges names knows them as.
+/// The files that a restore wrote onto a disk that merges names.
 #[derive(Debug, Default)]
 struct Alike {
-    /// Those seen: a number for each, for there may be millions.
-    seen: HashSet<u64>,
+    /// Those seen.
+    seen: Names,
     /// Those of which another one was seen before, where they should be on the disk.
     again: Vec<PathBuf>,
 }
@@ -95,9 +40,7 @@ struct Alike {
 impl Alike {
     /// See one that should be at path.
     fn see(&mut self, path: &str) {
-        let mut number = DefaultHasher::new();
-        folded(path).hash(&mut number);
-        if !self.seen.insert(number.finish()) && self.again.len() < ALIKE_KEPT {
+        if !self.seen.add(path) && self.again.len() < ALIKE_KEPT {
             self.again.push(path.into());
         }
     }
@@ -137,6 +80,72 @@ fn place_of(runs: &[Run], path: &str) -> Option<String> {
 }
 
 impl Engine {
+    /// What a snapshot has in the folder that a run rolls back, by the paths that it has on the disk, when that disk takes
+    /// names that differ by their capital letters for one; None on any other disk, and for a run that deletes nothing.
+    ///
+    /// restic writes `Note.txt` into the `note.txt` that is there, for it is the same one, and then deletes `note.txt`, which
+    /// the snapshot has not: with a folder all that is in it.
+    pub async fn names_to_keep(
+        &self,
+        target: &Target,
+        (snapshot, plan): (&str, &str),
+        run: &Run,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Names>, ResticError> {
+        let folder = PathBuf::from(&run.target);
+        if !run.delete || !tokio::task::spawn_blocking(move || merges(&folder)).await.unwrap_or(false) {
+            return Ok(None);
+        }
+        let mut names = Names::default();
+        let mut see = |_: &Value, place: &str| {
+            names.add(place);
+        };
+        self.go_through(
+            target,
+            (snapshot, plan),
+            std::slice::from_ref(&run.subfolder),
+            std::slice::from_ref(run),
+            &mut see,
+            cancel,
+        )
+        .await?;
+        Ok(Some(names))
+    }
+
+    /// Go through what a snapshot has under some paths, with the place on the disk where the runs of a restore write it.
+    async fn go_through(
+        &self,
+        target: &Target,
+        (snapshot, plan): (&str, &str),
+        paths: &[String],
+        runs: &[Run],
+        see: &mut (dyn FnMut(&Value, &str) + Send),
+        cancel: &CancellationToken,
+    ) -> Result<(), ResticError> {
+        let mut args: Vec<String> = ["ls", "--json", "--recursive"].map(String::from).to_vec();
+        args.extend(latest_filter(snapshot, plan));
+        args.extend(["--".to_string(), snapshot.to_string()]);
+        args.extend(paths.iter().cloned());
+        let mut on_json = |node: &Value| {
+            let place = node["path"].as_str().and_then(|path| place_of(runs, path));
+            if let Some(place) = place.filter(|_| node["type"].is_string()) {
+                see(node, &place);
+            }
+        };
+        let listed = self
+            .restic
+            .run(target, &args, Some(&mut on_json), None, None, false, cancel)
+            .await?;
+        if listed.exit_code == EXIT_OK {
+            return Ok(());
+        }
+        Err(ResticError {
+            text: listed.error_text(),
+            exit_code: Some(listed.exit_code),
+            code: listed.code("restic_failed"),
+        })
+    }
+
     /// The files of a restore that are not there, since the disk took each for another one: in words, None when there is
     /// none of them, or when nobody can tell.
     pub(super) async fn merged(
@@ -151,29 +160,18 @@ impl Engine {
         if !tokio::task::spawn_blocking(look).await.unwrap_or(false) {
             return Ok(None);
         }
-        let mut args: Vec<String> = ["ls", "--json", "--recursive"].map(String::from).to_vec();
-        args.extend(latest_filter(&request.snapshot, &repo.plan));
-        args.extend(["--".to_string(), request.snapshot.clone()]);
-        args.extend(request.paths.iter().cloned());
         let mut alike = Alike::default();
-        let mut on_json = |node: &Value| {
-            let is_file = node["type"].as_str().is_some_and(|kind| kind != "dir") && node["path"].is_string();
-            let place = node["path"]
-                .as_str()
-                .filter(|_| is_file)
-                .and_then(|path| place_of(runs, path));
-            if let Some(place) = place {
-                alike.see(&place);
+        let mut see = |node: &Value, place: &str| {
+            if node["type"] != "dir" {
+                alike.see(place);
             }
         };
-        let listed = self
-            .restic
-            .run(target, &args, Some(&mut on_json), None, None, false, &op.cancel)
-            .await;
-        match listed.map_err(OpError::from) {
-            Ok(listed) if listed.exit_code == EXIT_OK => {}
+        let of = (request.snapshot.as_str(), repo.plan.as_str());
+        let gone = self.go_through(target, of, &request.paths, runs, &mut see, &op.cancel).await;
+        match gone.map_err(OpError::from) {
+            Ok(()) => {}
             Err(OpError::Cancelled) => return Err(OpError::Cancelled),
-            _ => {
+            Err(_) => {
                 let text = "This disk does not tell capital letters from small ones, and which files it took for others cannot be looked for";
                 self.log(op, text, SOURCE_QUICKREST);
                 return Ok(None);
@@ -183,11 +181,8 @@ impl Engine {
         let many = lost.len();
         let named = usize::try_from(FILE_ERRORS_LOGGED).unwrap_or(usize::MAX);
         for path in lost.iter().take(named) {
-            self.log(
-                op,
-                &format!("The disk took another file for this one: {}", path.display()),
-                SOURCE_QUICKREST,
-            );
+            let text = format!("The disk took another file for this one: {}", path.display());
+            self.log(op, &text, SOURCE_QUICKREST);
         }
         if many > named {
             self.log(op, &format!("And {} more", many - named), SOURCE_QUICKREST);
@@ -208,9 +203,8 @@ impl Engine {
 mod tests {
     use super::*;
 
-    /// Two files whose names differ by a capital letter, or by a dot at the end, are two here: none of them is lost, and
-    /// this disk does not merge them. Where there is one in their place the other is told, in a folder that is one with
-    /// another too.
+    /// Two files whose names differ by a capital letter, or by a dot at the end, are two here: none of them is lost. Where
+    /// there is one in their place the other is told, in a folder that is one with another too.
     #[test]
     fn what_a_disk_took_for_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -219,7 +213,6 @@ mod tests {
         for folder in ["2026/12", "2026/12/Sub", "one"] {
             std::fs::create_dir_all(at(folder)).unwrap();
         }
-        assert!(!merges(dir.path()) && !merges(&at("2026")) && !merges(&at("not there")));
         for file in [
             "2026/12/Note.txt",
             "2026/12/note.txt",
@@ -229,7 +222,6 @@ mod tests {
         ] {
             std::fs::write(at(file), "x").unwrap();
         }
-        assert!(!merges(dir.path()) && !merges(&at("one")));
         let lost = |paths: &[&str]| {
             let mut alike = Alike::default();
             for path in paths {

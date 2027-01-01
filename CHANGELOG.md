@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- **A rollback on a share or a stick could delete what it had just put back.** A disk with FAT or exFAT, and most shares of Windows, do not tell capital letters from small ones. A file, or a folder, whose name had other capital letters since the backup (`Photos`, now `photos`) was restored into the one that is there, and then deleted, with all that was in it, for the backup has no `photos`: and it was a success. So it was of **Roll back** alone, and the backup still has the files. They stay now, and the log says so. See [Restore](docs/guide/restore.md#files-already-there).
 - **A restore onto a stick or a share could be without some files, and be a success.** A disk with FAT or exFAT, and most shares of Windows, do not tell capital letters from small ones: of `Note.txt` and `note.txt` in one folder the restore wrote the one over the other, and said that both were restored. It is a warning now (exit code 3 in the terminal), which names those that are not there. See [Restore](docs/guide/restore.md#restore).
 
 ## [0.3.17] - 2027-01-01

@@ -42,6 +42,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `counts.rs` | How far a copy, a check and a prune are, from what restic says in words |
 | `console.rs` | The restic console of a plan: the commands and flags that may run, a closed list |
 | `restoring.rs` | Where a restore writes, and what it does with the files already there |
+| `samename.rs` | Names that a disk takes for one, for it does not tell capital letters from small ones |
 | `deletions.rs` | Delayed deletions: the snapshots that wait to be deleted (deletions.json), who asked, when they are due, who kept them |
 | `scheduler.rs`, `cron.rs` | Schedules of the plans, and of the copies of the state |
 | `clock.rs` | Dates and times through one door: the host's time zone, local dates, the formats of the log, the mails and the certificates (jiff) |

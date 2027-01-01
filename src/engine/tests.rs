@@ -3911,6 +3911,64 @@ async fn a_disk_that_keeps_no_owners_has_the_files() {
     );
 }
 
+/// A file, and a folder, that had other capital letters in their names when they were backed up are still the same on a disk with
+/// FAT. Going back to the backup there deletes none of them, and all that is newer.
+#[tokio::test]
+async fn real_fat_has_the_same_by_another_name() {
+    let Ok(fat) = std::env::var("QUICKREST_TEST_FAT") else {
+        println!("QUICKREST_TEST_FAT is not set: no real disk with FAT to test with");
+        return;
+    };
+    let (dir, fat) = (tempfile::tempdir().unwrap(), tempfile::tempdir_in(fat).unwrap());
+    let mut roots = store_in(dir.path()).roots;
+    for root in [&mut roots.backup, &mut roots.inplace] {
+        root.push(fat.path().to_string_lossy().into_owned());
+    }
+    let (engine, _, _) = setup_with(dir.path(), store_with(dir.path(), roots)).await;
+    let (docs, store) = (fat.path().join("docs"), Arc::clone(&engine.store));
+    let write = |files: &[(&str, &str)]| {
+        let _ = std::fs::remove_dir_all(&docs);
+        for (name, text) in files {
+            std::fs::create_dir_all(docs.join(name).parent().unwrap()).unwrap();
+            std::fs::write(docs.join(name), text).unwrap();
+        }
+    };
+    write(&[("Note.txt", "then"), ("Sub/one.txt", "then"), ("same.txt", "then")]);
+    let disk = store.config().storages[0].id.clone();
+    let plan = plan_on(&store, dir.path(), &disk, "stick", json!({"paths": [docs]})).await.id;
+    let target = store.target(store.config().repo(&plan).unwrap(), None).unwrap();
+    let never = CancellationToken::new();
+    let made = engine
+        .restic
+        .run(&target, &["init".into()], None, None, None, false, &never)
+        .await;
+    assert_eq!(made.unwrap().exit_code, 0);
+    let backup = run(&engine, BACKUP, &plan, Some(&plan), Value::Null).await;
+    assert_eq!(backup.status(), SUCCESS, "{:?}", backup.with_log());
+    write(&[
+        ("note.txt", "since"),
+        ("sub/one.txt", "since"),
+        ("sub/new.txt", "since"),
+        ("same.txt", "since"),
+        ("new.txt", "since"),
+    ]);
+    let back = json!({"snapshot": "latest", "paths": [docs], "into": "in_place", "existing": "rollback"});
+    let told = run(&engine, RESTORE, &plan, None, back).await.with_log();
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(SUCCESS), &Value::Null),
+        "{told}"
+    );
+    let held = |name: &str| std::fs::read_to_string(docs.join(name)).ok();
+    for name in ["Note.txt", "Sub/one.txt", "same.txt"] {
+        assert_eq!(held(name).as_deref(), Some("then"), "{name}: {told}");
+    }
+    assert!(held("new.txt").is_none() && held("sub/new.txt").is_none(), "{told}");
+    let lines = told["log"].as_array().unwrap().iter().filter_map(Value::as_str);
+    let kept = lines.filter(|line| line.starts_with("Not deleted, for the snapshot has it with other capital letters: "));
+    assert_eq!(kept.count(), 2, "{told}");
+}
+
 /// Of two files whose names differ by a capital letter alone a disk with FAT keeps one. A restore onto it says which are not
 /// there; onto another disk, where both are, there is nothing to say. QUICKREST_TEST_FAT names a folder on a real one that
 /// who runs the test may write in (CONTRIBUTING.md).

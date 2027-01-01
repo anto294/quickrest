@@ -53,6 +53,7 @@ use crate::config::{Plan, Roots, clean_path, latest_filter, within};
 use crate::ground;
 use crate::paths::{self, PathError};
 use crate::restic::snapshot_id;
+use crate::samename::Names;
 
 /// A restore of more paths than this at once is refused.
 pub const MAX_PATHS: usize = 100;
@@ -662,6 +663,8 @@ impl Guard {
 pub struct Spared {
     /// What the backups leave out.
     guard: Guard,
+    /// What the snapshot has there, when the disk takes names that differ by their capital letters for one.
+    names: Option<Names>,
     /// The folder rolled back.
     folder: String,
     /// What to keep: left out itself, or a folder to delete that holds something left out.
@@ -678,12 +681,17 @@ pub struct Spared {
 //   Spared impl
 // ---------------------------
 impl Spared {
-    /// For a run that deletes and whose plan leaves something out; None for any other.
+    /// For a run that deletes and whose plan leaves something out, or that writes onto a disk that takes names for one:
+    /// names are then those of the snapshot, as they are on that disk. None for any other.
     #[must_use]
-    pub fn of(run: &Run) -> Option<Self> {
-        let guard = run.guard.clone().filter(|guard| run.delete && !guard.idle())?;
+    pub fn of(run: &Run, names: Option<Names>) -> Option<Self> {
+        let guard = run.guard.clone().filter(|guard| run.delete && !guard.idle());
+        if guard.is_none() && !(run.delete && names.is_some()) {
+            return None;
+        }
         Some(Self {
-            guard,
+            guard: guard.unwrap_or_default(),
+            names,
             folder: run.target.clone(),
             held: BTreeSet::new(),
             above: HashSet::new(),
@@ -730,8 +738,15 @@ impl Spared {
                 .is_some_and(|limit| std::fs::symlink_metadata(path).is_ok_and(|found| found.is_file() && found.len() > limit))
     }
 
+    /// Whether the snapshot has what is at path by another name of the same: it was written, and restic would take it away
+    /// by the name that the disk shows.
+    #[must_use]
+    pub fn is_named(&self, path: &str) -> bool {
+        self.names.as_ref().is_some_and(|names| names.has(path))
+    }
+
     /// Take one line of the dry run: what restic says it would delete is kept when the
-    /// backups leave it out, or when it is a folder above something kept.
+    /// backups leave it out, when the snapshot has it by another name of the same, or when it is a folder above something kept.
     pub fn line(&mut self, data: &Value) {
         let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or_default();
         if text("message_type") != "verbose_status" || text("action") != "deleted" {
@@ -746,7 +761,7 @@ impl Spared {
             self.fresh = true;
             return;
         }
-        if !self.above.contains(path) && !self.left_out(path) {
+        if !self.above.contains(path) && !self.is_named(path) && !self.left_out(path) {
             return;
         }
         self.held.insert(path.to_string());
@@ -1316,7 +1331,7 @@ mod tests {
         }
         // Nor is it deleted with a folder that the snapshot does not hold.
         let run = ask(json!({"paths": [srv], "existing": "rollback"})).unwrap().remove(0);
-        let mut spared = Spared::of(&run).unwrap();
+        let mut spared = Spared::of(&run, None).unwrap();
         spared.pass();
         for path in [own.join("config"), own.clone(), srv.join("backups")] {
             spared.line(&json!({"message_type": "verbose_status", "action": "deleted", "item": path}));
@@ -1647,7 +1662,7 @@ mod tests {
             run.deletions_args("abcd1234", "pppp0000")
                 .contains(&"--overwrite=never".to_string())
         );
-        let mut spared = Spared::of(&run).unwrap();
+        let mut spared = Spared::of(&run, None).unwrap();
         let deleted = |spared: &mut Spared, inner: &str| {
             spared.line(&json!({"message_type": "verbose_status", "action": "deleted", "item": shown(&docs.join(inner))}));
         };
@@ -1690,7 +1705,19 @@ mod tests {
         plan.exclude_larger_than = String::new();
         plan.exclude_caches = false;
         let plain = runs(&request(&data), Some(&plan), &roots, &[], true).unwrap().remove(0);
-        assert!(Spared::of(&plain).is_none() && Spared::of(&Run::default()).is_none());
+        assert!(Spared::of(&plain, None).is_none() && Spared::of(&Run::default(), Some(Names::default())).is_none());
+        // On a disk that takes names for one, what the snapshot has with other capital letters is no other file.
+        let mut names = Names::default();
+        for inner in ["a", "a/Sub", "a/Sub/one.txt", "a/Note.txt"] {
+            names.add(&shown(&docs.join(inner)));
+        }
+        let mut spared = Spared::of(&plain, Some(names)).unwrap();
+        spared.pass();
+        for inner in ["a/new.txt", "a/note.txt", "a/sub/one.txt", "a/sub/new.txt", "a/sub", "gone"] {
+            deleted(&mut spared, inner);
+        }
+        assert_eq!(spared.excludes(), ["/a/note.txt", "/a/sub"]);
+        assert!(spared.paths().iter().all(|path| spared.is_named(path)));
     }
 
     #[test]

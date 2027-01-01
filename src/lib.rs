@@ -60,6 +60,7 @@ pub mod restic;
 pub mod restoring;
 pub mod roles;
 pub mod rpo;
+pub mod samename;
 pub mod scheduler;
 pub mod sealing;
 pub mod selfbackup;

@@ -868,15 +868,17 @@ def main():
             """As restic: in a folder the snapshot holds, what it does not hold is deleted unless a pattern
             names it. A folder deleted goes with all it holds, whatever a pattern says of what is inside."""
             count = 0
+            apart = lambda path: not wanted(inner := "/" + str(path.relative_to(target))) or left_out(inner)
             for path in sorted(folder.iterdir()):
-                inner = "/" + str(path.relative_to(target))
                 twin = held / path.name
-                if not wanted(inner) or left_out(inner):
-                    continue
-                if path.is_dir() and not path.is_symlink() and twin.is_dir():
-                    count += unexpected(path, twin)
-                elif not twin.exists() or path.is_dir() != twin.is_dir():
+                if not apart(path) and (not twin.exists() or path.is_dir() != twin.is_dir()):
                     count += remove(path)
+            # It goes by the names of the snapshot: on a disk that does not tell capital letters from small ones the folder
+            # is there by another one too.
+            for twin in sorted(held.iterdir()):
+                path = folder / twin.name
+                if twin.is_dir() and path.is_dir() and not path.is_symlink() and not apart(path):
+                    count += unexpected(path, twin)
             return count
 
         if not dry:
