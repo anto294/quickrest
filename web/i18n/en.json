@@ -787,7 +787,7 @@
   "error.history_unwritable": "QuickRest cannot write its history, and starts nothing without it. Look at the free space of the disk its configuration is on.",
   "error.hook_failed": "The hook failed.",
   "error.hook_timeout": "The hook took too long.",
-  "error.hook_unknown": "Unknown hook.",
+  "error.hook_unknown": "There is no {hook} in the hooks folder of this machine, or others than root may write to it.",
   "error.hook_unsafe": "The hook must be root's and not writable by others.",
   "error.host_invalid": "Not a valid host name.",
   "error.host_key_changed": "The server shows another host key than the one kept. If the server was reinstalled or its keys were changed, open the storage, remove the key and get it from the server again, comparing the fingerprint. If not, someone may be standing in its place.",

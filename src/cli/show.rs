@@ -187,7 +187,7 @@ fn here(code: &str) -> Option<String> {
 }
 
 /// One problem in words, with the field it is about.
-fn problem_text(problem: &Value) -> String {
+pub fn problem_text(problem: &Value) -> String {
     let field = problem["field"]
         .as_str()
         .filter(|f| !f.is_empty())
@@ -2504,6 +2504,7 @@ pub fn recovered(done: &Value, names: &Names, paused: bool) -> String {
         }
     }
     told.push_str(&not_allowed(names));
+    told.push_str(&hooks_missing(names));
     told.push_str(if paused {
         "The schedules are off. When the files are back: quickrest resume PLAN\n"
     } else {
@@ -2543,6 +2544,22 @@ pub fn not_allowed(names: &Names) -> String {
         }
     }
     told
+}
+
+/// The hooks that plans run and that are not on this machine, a line with where they go; "" for none. They are programs of
+/// root's, and no part of a configuration that comes back.
+pub fn hooks_missing(names: &Names) -> String {
+    let problems = list(&names.config["plans"]).iter().flat_map(|plan| list(&plan["problems"]));
+    let missing = problems.filter(|problem| problem["code"] == "hook_unknown");
+    let hooks: BTreeSet<String> = missing.map(|problem| clean(&plain(&problem["params"]["hook"]))).collect();
+    if hooks.is_empty() {
+        return String::new();
+    }
+    format!(
+        "! These hooks are not on this machine, and the plans that run them fail without: {}. Put them in the hooks folder, \
+         /var/lib/quickrest/hooks with a package.\n",
+        hooks.into_iter().collect::<Vec<_>>().join(", ")
+    )
 }
 
 // ---------------------------

@@ -37,7 +37,7 @@ use self::allow::Place;
 use self::fields::Kind;
 use self::person::Person;
 use self::show::Names;
-pub use self::show::{check_text, clean, error_text, key_goes, text};
+pub use self::show::{check_text, clean, error_text, key_goes, problem_text, text};
 use self::table::{
     ALL, Asked, BACKUP_FIRST, COMMANDS, CONFIG_APPLY, CONFIG_RECOVER, COPY, CREATE, Choice, DAYS_AHEAD, DAYS_BACK, EXISTING,
     FOLLOW, IN_PLACE, JSON, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT, SOURCE, TO, WITHOUT_DISK, YES, ZIP, command_help, help,

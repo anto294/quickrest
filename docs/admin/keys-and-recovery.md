@@ -145,7 +145,9 @@ storages nothing is changed.
 **The settings of the machine do not come back**: what is in `/etc/quickrest/env`, or in the environment of the
 container, is of the machine that is lost. So are the folders that QuickRest may use. A plan or a storage whose
 folder is closed on the new machine says so, and gives [the command that lets it in](../reference/cli.md#allow-a-folder).
-Where you have changed that file, keep a copy of it beside the kit. The logins and the certificate of the page are new too.
+Where you have changed that file, keep a copy of it beside the kit. So do with your [hooks](../guide/databases-snapshots-hooks.md#hooks),
+which are programs in `/var/lib/quickrest/hooks`: a plan that runs one fails until it is there again. The logins and the
+certificate of the page are new too.
 
 If a login, a certificate or the host key of a server changed after the kit was saved, add that storage
 first, as it is now: one that is here at the same address is used where the kit's is refused, and the

@@ -5394,10 +5394,17 @@ async fn failures_hooks_and_replicas() {
             .unwrap()
             .ends_with("failure running\n")
     );
-    // A hook that became unsafe makes the plan invalid.
+    // A hook that became unsafe makes the plan invalid, as one that is not there any more: it is said in words.
     std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o777)).unwrap();
-    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
-    assert_eq!(op.error_code().as_deref(), Some("plan_invalid"));
+    let told = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+    assert_eq!(told["error_code"], "plan_invalid");
+    assert!(
+        told["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("hooks.before: There is no fail.sh in the hooks folder"),
+        "{told}"
+    );
     // A plan and a repository that are gone.
     assert_eq!(
         run(&engine, BACKUP, &repo, Some("zzzz9999"), Value::Null)

@@ -52,6 +52,16 @@ fn told_made_up(places: &[MadeUp]) -> Option<String> {
     (!named.is_empty()).then(|| format!("Left out, made up by the system: {}{more}", named.join(", ")))
 }
 
+/// What is wrong with a plan, in words, with the folder that it is about.
+fn wrong(problems: &[config::Problem]) -> String {
+    let told = |problem: &config::Problem| {
+        let words = crate::cli::problem_text(&json!(problem));
+        let folder = problem.params.get("path").and_then(Value::as_str);
+        folder.map_or_else(|| words.clone(), |folder| format!("{words} {folder}"))
+    };
+    problems.iter().map(told).collect::<Vec<_>>().join("; ")
+}
+
 /// Why a backup is not whole, in words: the folders of the plan that were not there, and what could
 /// not be read.
 fn incomplete(missing: &[String], unread: &[&FileErrors]) -> String {
@@ -128,8 +138,7 @@ impl Engine {
             &others,
             Some(&hooks),
         ) {
-            let text: Vec<String> = problems.iter().map(|p| format!("{}: {}", p.field, p.code)).collect();
-            return Err(OpError::failed("plan_invalid", &text.join("; ")));
+            return Err(OpError::failed("plan_invalid", &wrong(&problems)));
         }
         let (repo, mut target) = self.repo_known(&plan.id)?;
         target.low_priority = plan.low_priority;

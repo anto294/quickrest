@@ -373,7 +373,8 @@ pub(super) async fn recover(asked: &Asked, service: &Service, console: &mut Cons
     let whole = ["own_keys_missing", "problems", "unread"]
         .iter()
         .all(|left| done[*left].as_array().is_none_or(Vec::is_empty))
-        && show::not_allowed(&names).is_empty();
+        && show::not_allowed(&names).is_empty()
+        && show::hooks_missing(&names).is_empty();
     if asked.has(&JSON) {
         console.say_json(&done);
     } else {

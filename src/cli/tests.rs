@@ -2842,7 +2842,18 @@ fn folders_that_are_closed_on_a_new_machine() {
         "! On this machine QuickRest may not back up /opt/app, '/srv/my photos'. To let it: sudo quickrest allow --restart /opt/app '/srv/my photos'\n\
          ! On this machine QuickRest may not keep backups in /mnt/backup. To let it: sudo quickrest allow --restart --storage /mnt/backup\n"
     );
-    assert_eq!(show::not_allowed(&config(json!([{"problems": []}]), json!([{}]))), "");
+    let fine = config(json!([{"problems": []}]), json!([{}]));
+    assert_eq!(show::not_allowed(&fine) + &show::hooks_missing(&fine), "");
+    // Nor do the programs that its plans run come back with it.
+    let hook = |hook: &str| json!({"code": "hook_unknown", "field": "hooks.before", "params": {"hook": hook}});
+    let plans = json!([{"problems": [hook("stop-app"), hook("note")]}, {"problems": [hook("stop-app")]}]);
+    let names = config(plans, json!([]));
+    let told = show::hooks_missing(&names);
+    assert!(
+        told.starts_with("! ") && told.contains(": note, stop-app. ") && told.ends_with('\n'),
+        "{told}"
+    );
+    assert!(show::recovered(&json!({}), &names, false).contains(&told));
 }
 
 /// What a plan leaves in a storage opens with a key of its own only as long as somebody has it: the next recovery kit has not.
