@@ -3879,6 +3879,7 @@ async fn a_disk_that_keeps_no_owners_has_the_files() {
     for (at, (said, begins, ends)) in [
         ("lchown {}: operation not permitted", mine, ok),
         ("xattr.LSet {} user.note: no space left on device", mine, ok),
+        ("xattr.LRemove {} system.posix_acl_access: operation not permitted", mine, ok),
         ("failed to restore timestamp of \"{}\": permission denied", mine, ok),
         ("symlink a.txt {}: operation not supported", no_link, ok),
         // What restic says too of a file that it could not open, one made immutable: it is as it was.
@@ -3910,6 +3911,25 @@ async fn a_disk_that_keeps_no_owners_has_the_files() {
         assert_eq!(log.filter(|line| line.starts_with(begins)).count(), 2, "{said}: {told}");
         let made = root.join(&name).join(docs.strip_prefix("/").unwrap());
         assert!(made.join("a.txt").exists() && made.join("b.txt").exists(), "{said}");
+    }
+    // An attribute that NFS, or SELinux, gives to each file: it has all that the backup has, and is there though restic counts
+    // it among none.
+    for (name, said) in [
+        ("nfs", "xattr.LRemove {} system.nfs4_acl: invalid argument"),
+        ("selinux", "xattr.LRemove {} security.selinux: permission denied"),
+    ] {
+        std::fs::write(dir.path().join("bare"), said).unwrap();
+        for (path, many) in [(docs.clone(), 2), (docs.join("a.txt"), 1)] {
+            let back = json!({"snapshot": "latest", "paths": [path], "root": root, "name": format!("{name}-{many}")});
+            let told = run(&engine, RESTORE, &repo, None, back).await.with_log();
+            assert_eq!(
+                (&told["status"], &told["error_code"]),
+                (&json!(SUCCESS), &Value::Null),
+                "{told}"
+            );
+            let left = format!("Left to each of {many} files and folders: ");
+            assert!(told["log"].to_string().contains(&left), "{told}");
+        }
     }
     std::fs::write(dir.path().join("bare"), "symlink b.txt {}: operation not permitted").unwrap();
     let alone = json!({"snapshot": "latest", "paths": [docs.join("a.txt")], "root": root, "name": "alone"});

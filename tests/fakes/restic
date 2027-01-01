@@ -857,10 +857,10 @@ def main():
                     shutil.copyfile(path, dest)
                     # With a file bare in FAKE_RESTIC_STATE each .txt is written, and then this is said of it,
                     # with {} for where it is: what goes with it, that the disk there does not take. A link
-                    # that cannot be made is not counted.
+                    # that cannot be made is not counted, nor is a folder with an attribute of its own.
                     said = words_in(Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "bare")
                     if said and path.name.endswith(".txt"):
-                        restored -= said.startswith("symlink ")
+                        restored -= said.startswith(("symlink ", "xattr.LRemove "))
                         errors += 1
                         lacks = {"message": said.format(dest)}
                         wrong({"message_type": "error", "error": lacks, "during": "restore", "item": inner})

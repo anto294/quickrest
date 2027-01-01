@@ -137,7 +137,8 @@ copy-on-write on btrfs (`+C`, as for the disks of virtual machines), comes back 
 owners, permissions and links. The restore ends with a warning, and its log says what is missing. To read the files
 that is enough; to put them to use on a machine again, restore them onto ext4 or the like. A file that has two names
 (a hard link) is there with one alone: the other is missing, and the restore is said to have failed for it. Up to
-0.3.16 any such restore was said to have failed.
+0.3.16 any such restore was said to have failed. NFS keeps all of it, and each restore onto a share of NFS had that warning
+all the same, up to 0.3.17; so had one onto a machine with SELinux, as Fedora, of what was backed up on one without.
 
 **Nor do such disks tell capital letters from small ones.** Of `Note.txt` and `note.txt` in one folder they keep one: the
 restore writes the one over the other. It ends with a warning that names those that are not there, and its log has more

@@ -781,7 +781,7 @@ impl Engine {
     /// A file that cannot be written keeps nothing else from being restored: not the rest of its folder, as
     /// restic does by itself, nor the folders after it, unless the disk is full. The restore failed all the
     /// same. It is a warning when all the files are there, and only something that goes with them is not
-    /// (`FileError::lacking`).
+    /// (`FileError::lacking`); and nothing when they have more than in the backup (`FileError::has_more`).
     async fn restore_restic(
         &self,
         op: &Operation,
@@ -794,6 +794,8 @@ impl Engine {
         // The files that are not there, or not whole, and those without something that goes with them.
         let (mut unwritten, mut bare) = (FileErrors::default(), FileErrors::default());
         let (mut failed, mut stopped) = (None, Ok(()));
+        // Those with an attribute that the system gives to each where they are now.
+        let mut more = 0_u64;
         for run in runs {
             let run = match self.sparing(op, request, repo, target, run).await {
                 Ok(run) => run,
@@ -804,13 +806,14 @@ impl Engine {
             };
             let args = run.args(&request.snapshot, &repo.plan, false);
             op.fetches(target);
-            let told = (unwritten.count, bare.count);
+            let told = (unwritten.count, bare.count + more);
             // restic went through all of it: it says so by its numbers, whatever it could not write. Of each file that
             // it could not make it tells again, at the end, that there is none to give an owner to.
             let (mut through, mut again) = (false, 0_u64);
             let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
                 Some("status") => op.progress(progress_of(data)),
                 Some(crate::rclone::CARRIED) => op.carried(data),
+                Some("error") if FileError::has_more(data) => more += 1,
                 Some("error") => match (FileError::lacking(data), FileError::of_no_file(data)) {
                     (Some(verb), _) => drop(bare.add(self, op, verb, data)),
                     (None, true) if again > 0 => again -= 1,
@@ -848,7 +851,7 @@ impl Engine {
                     }
                     failed.get_or_insert((code, retry));
                 }
-                Err(OpError::Failed { .. }) if through && bare.count > told.1 => {}
+                Err(OpError::Failed { .. }) if through && bare.count + more > told.1 => {}
                 Err(err) => {
                     stopped = Err(err);
                     break;
@@ -865,13 +868,17 @@ impl Engine {
             return Err(OpError::Failed { code, text, retry });
         }
         let count = |key: &str| totals.get(key).and_then(Value::as_u64).unwrap_or(0);
-        let nothing = count("files_restored") + count("files_skipped") + count("files_deleted") == 0;
+        let nothing = count("files_restored") + count("files_skipped") + count("files_deleted") + more == 0;
         op.summary(|s| s.extend(totals));
         if nothing && bare.count > 0 {
             return Err(OpError::failed(UNWRITTEN, &bare.words()));
         }
         if nothing {
             return Err(OpError::failed("restore_nothing", &request.paths.join(", ")));
+        }
+        if more > 0 {
+            let text = format!("Left to each of {more} files and folders: the attribute that the system gives them there");
+            self.log(op, &text, SOURCE_QUICKREST);
         }
         // What is not there before what goes with that which is.
         if let Some(merged) = self.merged(op, request, (repo, target), runs).await? {

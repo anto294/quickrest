@@ -648,6 +648,9 @@ fn plain_error(line: &str) -> String {
     words.map_or_else(|| line.to_string(), |words| without_calls(&words))
 }
 
+/// The attributes that the system gives to each file by itself: on a share of NFS the list of who may do what, on a machine with
+/// SELinux the label. restic would take away one that the backup has not, and cannot.
+const GIVEN_THERE: [&str; 2] = [" system.nfs4_acl", " security.selinux"];
 /// What restic could not do of a file that it restored without its owner, its permissions, its attributes or its times, in words.
 pub const BARE: &str = "restore all that goes with";
 /// How the message of a file that is not there ends.
@@ -725,6 +728,14 @@ impl FileError {
         } else {
             is(&["symlink ", "mknod "], &NOT_KEPT[..3]).then_some("restore")
         }
+    }
+
+    /// Whether it is no error of a file that is restored: it has all that the backup has, and an attribute more, which the
+    /// system gives to each file where it is now (GIVEN_THERE).
+    pub fn has_more(data: &Value) -> bool {
+        let message = data.pointer("/error/message").and_then(Value::as_str).unwrap_or_default();
+        let taken_away = message.strip_prefix("xattr.LRemove ").and_then(|rest| rest.rsplit_once(": "));
+        taken_away.is_some_and(|(of, _)| GIVEN_THERE.iter().any(|name| of.ends_with(name)))
     }
 
     /// Whether it is of the owner of a restored file, and there is no such file to give it to.
