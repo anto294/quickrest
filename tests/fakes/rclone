@@ -34,10 +34,14 @@ in a line of the file of --exclude-from it does not look at, neither there nor i
 with ".one" is a notebook of OneNote: it is not told of, but for with RCLONE_ONEDRIVE_EXPOSE_ONENOTE_FILES, and cannot be
 read then either. Of one whose name
 begins with "twice" it says that there is another one with that name. With a file "away" in
-FAKE_RCLONE_ROOT lsjson finds the server off. Of a "mega" it compares the size alone, as rclone of those that
+FAKE_RCLONE_ROOT lsjson finds the server off. Of a "mega" and an "ftp" it compares the size alone, as rclone of those that
 keep no time that it could set. "copy ... --files-from-raw=FILE" brings the files named in FILE alone, with
 --ignore-times whatever is here; and "lsjson --recursive" gives each file with its size and its time, a line each,
 and fails at the end when there is a folder whose name begins with "closed". One called "untimed" is of now, each time.
+An "ftp" does not show what is hidden (its name begins with a dot), but for with RCLONE_FTP_FORCE_LIST_HIDDEN or its
+option force_list_hidden: sync says then that it asked for it. One whose host is "exact.lan" shows all of it, and has times
+to the minute alone when it is asked so. Asked so "odd.lan" shows nothing, "half.lan" what is hidden alone, "top.lan"
+nothing in the folders of a folder, and "words.lan" nothing in one with a space in its name.
 """
 
 import base64
@@ -94,6 +98,24 @@ def connect_failure(host, port, args):
     return None
 
 
+def shown(parser, remote):
+    """What an FTP server shows, and how it says the time of it: whether a name is shown (inside: in which folder of the
+    folder, "" for itself), the time of a file, and whether it was asked for what is hidden."""
+    asked = os.environ.get("RCLONE_FTP_FORCE_LIST_HIDDEN", parser.get(remote, "force_list_hidden", fallback="false")) == "true"
+    ftp, host = parser.get(remote, "type", fallback="") == "ftp", parser.get(remote, "host", fallback="")
+
+    def is_shown(name, inside):
+        if not ftp:
+            return True
+        if not asked:
+            return host == "exact.lan" or not name.startswith(".")
+        kinds = {"odd.lan": False, "half.lan": name.startswith("."), "top.lan": not inside, "words.lan": " " not in inside}
+        return kinds.get(host, True)
+
+    minutes = ftp and asked and host == "exact.lan"
+    return is_shown, lambda file: os.path.getmtime(file) // 60 * 60 if minutes else os.path.getmtime(file), ftp and asked
+
+
 def excluded(args):
     """Whether a path is left out by the file of --exclude-from: its lines are patterns from the top, with a \\ before what is
     to be taken as it is."""
@@ -124,12 +146,17 @@ def sync(args):
     named = [arg.partition("=")[2] for arg in args if arg.startswith("--files-from-raw=")]
     named = open(named[0], encoding="utf-8").read().split("\n") if named else None
     left_out = excluded(args)
+    is_shown, _, asked = shown(parser, remote)
+    if asked:
+        log("info", "asked for what is hidden")
     wanted = set()
     moved = seen = 0
     closed, twice = [], []
     total = sum(len(files) for _, _, files in os.walk(folder))
     for here, dirs, files in os.walk(folder):
         relative = os.path.relpath(here, folder)
+        inside = "" if here == folder else relative
+        dirs[:], files[:] = ([name for name in names if is_shown(name, inside)] for names in (dirs, files))
         notebook = lambda name: parser.get(remote, "type") == "onedrive" and name.endswith(".one")
         if os.environ.get("RCLONE_ONEDRIVE_EXPOSE_ONENOTE_FILES") != "true":
             files[:] = [name for name in files if not notebook(name)]
@@ -154,7 +181,7 @@ def sync(args):
                 same = True
             elif "--ignore-times" in args:
                 same = False
-            elif parser.get(remote, "type") == "mega":
+            elif parser.get(remote, "type") in ("mega", "ftp"):
                 same = os.path.isfile(target) and os.path.getsize(target) == os.path.getsize(os.path.join(here, name))
             else:
                 same = os.path.isfile(target) and filecmp.cmp(os.path.join(here, name), target, shallow=False)
@@ -340,15 +367,18 @@ def main():
         if root and os.path.exists(os.path.join(root, "away")):
             print('2026/01/01 00:00:00 CRITICAL: Failed to create file system for "x:": NewFs: couldn\'t connect SSH: dial tcp 192.0.2.1:22: connect: connection refused', file=sys.stderr)
             sys.exit(1)
+        is_shown, time_of, _ = shown(parser, remote)
         if root and "--recursive" in args:
             print("[")
             closed = False
             for here, dirs, files in os.walk(os.path.join(root, path)):
+                inside = os.path.relpath(here, os.path.join(root, path)).removeprefix(".")
+                dirs[:], files[:] = ([name for name in names if is_shown(name, inside)] for names in (dirs, files))
                 seen = [name for name in dirs if not name.startswith("closed")]
                 closed, dirs[:] = closed or seen != dirs, seen
                 for name in files:
                     file = os.path.join(here, name)
-                    when = time.time() if name == "untimed" else os.path.getmtime(file)
+                    when = time.time() if name == "untimed" else time_of(file)
                     when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when))
                     one = {"Path": os.path.relpath(file, os.path.join(root, path)), "Name": name, "Size": os.path.getsize(file), "ModTime": when, "IsDir": False}
                     print(json.dumps(one) + ",")
@@ -360,8 +390,9 @@ def main():
         if root:
             folder = os.path.join(root, path)
             entries = [
-                {"Path": name, "Name": name, "Size": 0, "IsDir": os.path.isdir(os.path.join(folder, name))}
-                for name in sorted(os.listdir(folder))
+                {"Path": name, "Name": name, "Size": 0, "IsDir": os.path.isdir(os.path.join(folder, name)),
+                 "ModTime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time_of(os.path.join(folder, name))))}
+                for name in sorted(os.listdir(folder)) if is_shown(name, path.partition("/")[2])
             ]
         print(json.dumps(entries))
         return

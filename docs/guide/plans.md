@@ -242,6 +242,11 @@ from the terminal), leaves out links, pipes and all that is neither a file nor a
 backed up, not for one with repositories, where a folder may be behind a link. The shortcuts of Google Drive are
 followed too: **skip shortcuts** leaves them out.
 
+**An FTP server may leave its hidden files out of its lists**, those whose name begins with a dot, as `.htaccess` and
+`.env`: vsftpd does, for one. QuickRest looks whether yours does, and asks it for them too; the log says so. A server that
+does not take the question leaves them out without a word: look that they are in the first backup, or reach it by SFTP.
+**force list hidden**, among the advanced options of the storage, has it always asked, or never.
+
 Google's own documents are downloaded as files of Office (`.docx`, `.xlsx`, `.pptx`). Its forms, sites and maps
 cannot be, and are in no backup. Nor can the notebooks of OneNote that are in a OneDrive: each backup names them among
 what it lacks, until a pattern leaves them out. Export them from OneNote to have them.

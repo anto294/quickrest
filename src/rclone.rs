@@ -121,6 +121,10 @@ const OF_PATTERNS: [char; 7] = ['*', '?', '[', ']', '{', '}', '\\'];
 /// What has rclone tell of what it leaves out of its listings without a word: the notebooks of OneNote, which nobody can
 /// download from a OneDrive. They are among what a download did not bring, then.
 const TELLS_ALL: [(&str, &str); 1] = [("RCLONE_ONEDRIVE_EXPOSE_ONENOTE_FILES", "true")];
+/// What has it ask an FTP server for its hidden files too (LIST -a): many leave them out of their lists, and say nothing.
+const HIDDEN_TOO: (&str, &str) = ("RCLONE_FTP_FORCE_LIST_HIDDEN", "true");
+/// The option of a storage that says so for good, or that it is not to be done.
+const LIST_HIDDEN: &str = "force_list_hidden";
 /// How rclone's message of a file that it could not bring begins, and that of a folder that it could not list.
 const NOT_BROUGHT: [&str; 2] = ["Failed to copy: ", "error reading source directory: "];
 /// What it says before the reason of the storage: it is what a file that cannot be read has in any case.
@@ -165,9 +169,24 @@ struct Bringing<'a> {
     redact: &'a Redactor,
     /// What the backup leaves out, and is not missed.
     left_out: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    /// Whether the server is asked for what it hides (HIDDEN_TOO).
+    hidden: bool,
     /// Stops it.
     cancel: &'a CancellationToken,
 }
+
+// ---------------------------
+//   Bringing impl
+// ---------------------------
+impl Bringing<'_> {
+    /// What rclone is told by variables.
+    fn env(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        TELLS_ALL.into_iter().chain(self.hidden.then_some(HIDDEN_TOO))
+    }
+}
+
+/// What there is in a folder of a storage, by its name: whether it is a folder, its size and its time.
+type Entries = BTreeMap<String, (bool, i64, String)>;
 
 // ---------------------------
 //   Listed
@@ -1091,15 +1110,26 @@ impl Rclone {
         cancel: &CancellationToken,
     ) -> Result<Unread, RcloneError> {
         let from = format!("{}:{path}", remote.name);
-        let bringing = Bringing {
+        let mut bringing = Bringing {
             remote,
             from: &from,
             dest,
             bwlimit,
             redact,
             left_out,
+            hidden: false,
             cancel,
         };
+        if remote.kind == "ftp" && !remote.options.contains_key(LIST_HIDDEN) {
+            let (asks, hides) = tokio::select! {
+                found = self.asks_for_hidden(&bringing) => found.unwrap_or_default(),
+                () = cancel.cancelled() => return Err(RcloneError::new("cancelled", "cancelled")),
+            };
+            if hides {
+                on_message("The server hides some files from its lists: it is asked for them too");
+            }
+            bringing.hidden = asks;
+        }
         let mut done = Value::Null;
         let mut args = vec!["sync".to_string(), "--create-empty-src-dirs".into()];
         if other {
@@ -1135,6 +1165,63 @@ impl Rclone {
             }
         }
         Ok(unread)
+    }
+
+    /// Whether an FTP server is to be asked for what it hides too, and whether it hides something; None when it does not say.
+    ///
+    /// vsftpd, for one, leaves out of its lists all that begins with a dot, and a web site would be backed up without its
+    /// .htaccess, night after night. So the folder to bring, and one of those in it, are listed in both ways. It is asked where
+    /// nothing is lost by it: a server that does not take the question as it is meant may show less, and one that knows its
+    /// times to the second (MLSD) tells minutes then, for which each file would be downloaded once more.
+    async fn asks_for_hidden(&self, bringing: &Bringing<'_>) -> Option<(bool, bool)> {
+        let (mut folder, mut hides, mut alike) = (bringing.from.to_string(), false, true);
+        for _ in 0..2 {
+            let (shown, all) = (
+                self.entries(bringing.remote, &folder, false).await?,
+                self.entries(bringing.remote, &folder, true).await?,
+            );
+            if shown.keys().any(|name| !all.contains_key(name)) {
+                return None;
+            }
+            hides |= all.len() > shown.len();
+            alike &= shown.iter().all(|(name, one)| all.get(name) == Some(one));
+            // One with a space in its name first: a server may take the question for half of it.
+            let inner = shown.iter().filter(|(_, (is_folder, ..))| *is_folder);
+            let Some((inner, _)) = inner.max_by_key(|(name, _)| name.contains(' ')) else {
+                break;
+            };
+            folder = if folder.ends_with(':') {
+                format!("{folder}{inner}")
+            } else {
+                format!("{folder}/{inner}")
+            };
+        }
+        Some((hides || alike, hides))
+    }
+
+    /// What there is in a folder of an FTP server (with the remote's name before it), with what it hides or not; None when it
+    /// cannot be listed.
+    async fn entries(&self, remote: &Remote, folder: &str, hidden: bool) -> Option<Entries> {
+        let args = [
+            "lsjson",
+            "--max-depth=1",
+            "--no-mimetype",
+            "--low-level-retries=1",
+            "--retries=1",
+            "--",
+            folder,
+        ];
+        let certs = self.cert_env(remote);
+        let env = certs.iter().map(|(name, value)| (name.as_str(), value.as_str()));
+        let env: Vec<(&str, &str)> = env.chain(hidden.then_some(HIDDEN_TOO)).collect();
+        let (code, out, _) = self.run_with(&args, None, &env).await.ok()?;
+        let listed: Vec<Value> = serde_json::from_str(&out).ok().filter(|_| code == 0)?;
+        let entry = |one: &Value| {
+            let time = one["ModTime"].as_str()?.to_string();
+            let about = (one["IsDir"].as_bool()?, one["Size"].as_i64()?, time);
+            Some((one["Name"].as_str()?.to_string(), about))
+        };
+        Some(listed.iter().filter_map(entry).collect())
     }
 
     /// A file for rclone with some names, one to a line, which is there for as long as it is held.
@@ -1213,7 +1300,7 @@ impl Rclone {
             .args(&args)
             .env_clear()
             .envs(self.env.clone())
-            .envs(TELLS_ALL)
+            .envs(bringing.env())
             .envs(self.cert_env(bringing.remote))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
@@ -1278,7 +1365,8 @@ impl Rclone {
     async fn changed_alike(&self, bringing: &Bringing<'_>, some_unread: bool) -> Result<Vec<String>, RcloneError> {
         let args = ["lsjson", "--recursive", "--files-only", "--no-mimetype", "--", bringing.from];
         let env = self.cert_env(bringing.remote);
-        let pairs: Vec<(&str, &str)> = env.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+        let mut pairs: Vec<(&str, &str)> = bringing.env().collect();
+        pairs.extend(env.iter().map(|(name, value)| (name.as_str(), value.as_str())));
         let began = Timestamp::now();
         let mut running = self.start(&args, None, &pairs)?;
         let mut lines = Lines::new(running.child().stdout.take().expect("piped"), SYNC_LINE_LIMIT);
@@ -2224,6 +2312,102 @@ pub mod tests {
         let told: Vec<String> = brought.items.iter().map(|one| format!("{}: {}", one.item, one.why)).collect();
         assert_eq!(told, ["Documents/Notes.one: can't open a OneNote file"]);
         assert!(copy.join("Documents/letter.docx").exists());
+    }
+
+    /// What an FTP server hides comes too, wherever it is in the folder, and the server is asked for it only where nothing is
+    /// lost so: not one that shows all of it with exact times, nor one that does not take the question as it is meant.
+    #[tokio::test]
+    async fn what_an_ftp_server_hides_comes_too() {
+        const ALL: [&str; 10] = [
+            "index.html",
+            ".htaccess",
+            ".env",
+            ".user.ini",
+            "sub/page.html",
+            "sub/.env",
+            "sub/deeper/.env",
+            ".profile",
+            "two words/page.html",
+            "two words/.env",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("remote");
+        let rclone = fake_rclone_reading(dir.path(), &root);
+        let write = |file: &str, text: &str, seconds: u64| {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, text).unwrap();
+            let file = std::fs::File::open(&file).unwrap();
+            file.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_027 + seconds))
+                .unwrap();
+        };
+        for (folder, files) in [
+            ("top", &ALL[..6]),
+            ("deep", &["index.html", "sub/page.html", "sub/deeper/.env"]),
+            ("bare", &ALL[7..8]),
+            ("words", &[ALL[0], ALL[4], ALL[8], ALL[9]]),
+        ] {
+            for file in files {
+                write(&format!("{folder}/{file}"), "x", 0);
+            }
+        }
+        let bring = async |host: &str, option: &str, folder: &str, copy: &Path| {
+            let mut server = remote("cccc0000", "cccc0000", "ftp");
+            server.options.insert("host".into(), host.into());
+            if !option.is_empty() {
+                server.options.insert("force_list_hidden".into(), option.into());
+            }
+            rclone
+                .write(std::slice::from_ref(&server), &BTreeMap::new(), &BTreeSet::new())
+                .await
+                .unwrap();
+            let (redact, cancel, mut said) = (Redactor::new([""; 0]), CancellationToken::new(), Vec::new());
+            let brought = rclone
+                .sync_into(
+                    &server,
+                    folder,
+                    copy,
+                    "",
+                    &redact,
+                    &|_| false,
+                    false,
+                    &mut |_| {},
+                    &mut |m| said.push(m.to_string()),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            assert_eq!(brought, Unread::default());
+            let held: Vec<&str> = ALL.into_iter().filter(|file| copy.join(file).exists()).collect();
+            let has = |words: &str| said.iter().any(|said| said.contains(words));
+            (held, has("asked for what is hidden"), has("hides some files"))
+        };
+        let shown = [ALL[0], ALL[4]];
+        for (host, option, folder, held, asked, told) in [
+            ("nas.lan", "", "top", &ALL[..6], true, true),
+            ("nas.lan", "", "deep", &[ALL[0], ALL[4], ALL[6]], true, false),
+            ("nas.lan", "", "bare", &ALL[7..8], true, true),
+            ("nas.lan", "", "words", &[ALL[0], ALL[4], ALL[8], ALL[9]], true, true),
+            // By the option of the storage.
+            ("nas.lan", "false", "top", &shown, false, false),
+            ("nas.lan", "true", "top", &ALL[..6], true, false),
+            ("exact.lan", "", "top", &ALL[..6], false, false),
+            ("odd.lan", "", "top", &shown, false, false),
+            ("half.lan", "", "top", &shown, false, false),
+            ("top.lan", "", "top", &shown, false, false),
+            ("words.lan", "", "top", &ALL[..6], true, true),
+            ("words.lan", "", "words", &[ALL[0], ALL[4], ALL[8]], false, false),
+        ] {
+            let copy = tempfile::tempdir().unwrap();
+            let brought = bring(host, option, folder, copy.path()).await;
+            assert_eq!(brought, (held.to_vec(), asked, told), "{host} {option} {folder}");
+        }
+        // One of them that changed and is as large as before is brought again, as any other.
+        let copy = tempfile::tempdir().unwrap();
+        bring("nas.lan", "", "top", copy.path()).await;
+        write("top/.htaccess", "y", 600);
+        bring("nas.lan", "", "top", copy.path()).await;
+        assert_eq!(std::fs::read_to_string(copy.path().join(".htaccess")).unwrap(), "y");
     }
 
     /// A path is a pattern of rclone's for itself alone.
