@@ -37,6 +37,7 @@ pub mod disks;
 pub mod email;
 pub mod engine;
 pub mod environment;
+pub mod errors;
 pub mod fssnap;
 pub mod gateway;
 pub mod ground;

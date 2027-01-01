@@ -12,6 +12,7 @@
   <meta name="apple-mobile-web-app-title" content="QuickRest">
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/i18n.js" defer></script>
+  <script src="/static/errors.js" defer></script>
   <script src="/static/login.js" defer></script>
 </head>
 <body class="login-page">
@@ -40,6 +41,7 @@
       <label class="field" id="setup-confirm-field" hidden><span data-i18n="setup.confirm"></span>
         <input type="password" name="confirm" autocomplete="new-password"></label>
       <p class="error" id="login-error" role="alert"></p>
+      <p class="muted small" id="login-why"></p>
       <button type="submit" id="login-button" data-i18n="action.login"></button>
       <div id="sso" class="login-sso" hidden>
         <p class="login-or muted small" id="sso-or" data-i18n="login.or"></p>

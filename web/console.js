@@ -117,7 +117,7 @@ function resticConsole(plan) {
     if (["success", "warning"].includes(op.status)) {
       finish();
     } else if (["failed", "cancelled", "interrupted"].includes(op.status)) {
-      write(op.error_code ? t(`error.${op.error_code}`) : t(`status.${op.status}`), "bad");
+      write(op.error_code ? sayError(op.error_code) : t(`status.${op.status}`), "bad");
       finish();
     } else {
       timer = setTimeout(follow, CONSOLE_POLL_MS);

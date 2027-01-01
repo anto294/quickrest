@@ -7,6 +7,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Added
 
 - **An extended log of what each operation did, step by step.** The log of an operation says how it went, and not why it took four hours, or what a storage answered before it failed. This one has each program that was started, restic and rclone, with what it was told, how it ended and after how long; each new try, of restic, of rclone and of QuickRest itself; and what was waited for. It is under **Log** on the page of a plan, for all that ran for it, and in the details of each operation; in a terminal `quickrest log PLAN --full`, with `--follow` while it runs. A plan whose storage goes through rclone can have each request to it there too: **Advanced → Extended log → Log every request of rclone**. It is kept for 30 days, in a file of its own that no backup waits for. See [The extended log](docs/guide/monitoring.md#the-extended-log).
+- **Every error has a code, as QR-3003.** It stays the same from one version to the next and in every language: you can search for it, and tell it to who helps you. Press it in the page and it says what the error means and what to do, over whatever is open and without the Internet; so does `quickrest explain QR-3003` in a terminal, and the search (Ctrl+K). The notifications, the logs and the HTTP API (`number`) have it too. See [Error codes](docs/reference/errors.md).
 - `quickrest log PLAN` shows the newest operation of a plan, without looking for its number first.
 
 ### Fixed

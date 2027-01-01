@@ -5628,6 +5628,32 @@ dialog.dialog[open]::backdrop {
   }
 }
 
+/* What an error means (errors.js), over whatever is open: as wide as a text is read well. */
+dialog.explain {
+  width: min(560px, calc(100vw - 2rem));
+}
+
+.explain-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 1.2rem;
+  overflow-y: auto;
+}
+
+.explain-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.3rem 1rem;
+}
+
+/* A code in a text, in the color of it, whatever that stands on; never cut in two. */
+.error-code {
+  color: inherit;
+  white-space: nowrap;
+}
+
 #dialog-body {
   flex: 1 1 auto;
   min-height: 0;

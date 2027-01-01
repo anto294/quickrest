@@ -432,7 +432,7 @@ pub(super) async fn post_use_copy(State(app): State<App>, Path(id): Path<String>
             .as_str()
             .filter(|code| !code.is_empty())
             .unwrap_or("restic_failed");
-        let answer = json!({"error": code, "params": tested["params"], "problems": []});
+        let answer = json!({"error": code, "number": crate::errors::code(code), "params": tested["params"], "problems": []});
         return (StatusCode::CONFLICT, Json(answer)).into_response();
     }
     match has_snapshots(parts, copy, plan).await {

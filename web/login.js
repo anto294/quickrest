@@ -25,6 +25,14 @@ function askedPage() {
 //   Login
 // ---------------------------
 
+// Say an error; where more is known of it than its words, its code after them, and under them what to do. "" says nothing.
+function showError(name, params = {}) {
+  const why = name ? I18N.strings[`explain.${name}`] || "" : "";
+  const words = name ? t(`error.${name}`, params) : "";
+  document.getElementById("login-error").textContent = why ? withCode(words, name) : words;
+  document.getElementById("login-why").textContent = why;
+}
+
 // Whether credentials exist, and the ways to log in; {} when the server does not say.
 async function authStatus() {
   try {
@@ -60,10 +68,10 @@ function showSso(status) {
 
 // The provider's login failed: the server sends the page back with ?sso_error=<code>. Where only
 // the provider logs in, the password is not told as another way.
-function showSsoError(error, status) {
+function showSsoError(status) {
   const code = new URLSearchParams(location.search).get("sso_error");
   const alone = code === "sso_unavailable" && status.local_login === false;
-  if (code && /^[a-z_]{1,40}$/.test(code)) error.textContent = t(alone ? "error.sso_unavailable_only" : `error.${code}`);
+  if (code && /^[a-z_]{1,40}$/.test(code)) showError(alone ? "sso_unavailable_only" : code);
 }
 
 // The first setup instead of the login: the code of the log, and the password twice.
@@ -116,26 +124,25 @@ function warnPlainHttp() {
 
 // What this install asks for, its texts and fields put in the form: whether it is the first
 // setup, and whether a password logs in.
-async function prepare(form, error) {
+async function prepare(form) {
   await loadI18n();
   warnPlainHttp();
   const status = await authStatus();
   const setup = status.enabled === false;
   if (setup) showSetup(form);
   else showSso(status);
-  showSsoError(error, status);
+  showSsoError(status);
   return { setup, password: status.local_login !== false };
 }
 
 document.addEventListener("DOMContentLoaded", () => {
   const form = document.getElementById("login");
-  const error = document.getElementById("login-error");
   // Here and not with autofocus: WebKit puts that into effect a moment after the page is ready,
   // and takes the cursor from the field it is in by then.
   form.username.focus();
   document.getElementById("code-swap").addEventListener("click", () => swapCode(form));
   let known = false;
-  const prepared = prepare(form, error).then((asked) => {
+  const prepared = prepare(form).then((asked) => {
     known = true;
     return asked;
   });
@@ -143,7 +150,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // browser itself, with the password in the page's address.
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    error.textContent = "";
+    showError("");
     const button = document.getElementById("login-button");
     button.disabled = true;
     try {
@@ -152,7 +159,7 @@ document.addEventListener("DOMContentLoaded", () => {
       // Sent before the page knew what to ask for, and it asks for something else.
       if (early && (setup || !password)) return;
       if (setup && form.password.value !== form.confirm.value) {
-        error.textContent = t("error.password_mismatch");
+        showError("password_mismatch");
         return;
       }
       const body = setup
@@ -172,9 +179,9 @@ document.addEventListener("DOMContentLoaded", () => {
         askCode(form);
         return;
       }
-      error.textContent = t(`error.${data.error || "unknown"}`, data.params || {});
+      showError(data.error || "unknown", data.params || {});
     } catch {
-      error.textContent = t("error.network");
+      showError("network");
     } finally {
       button.disabled = false;
     }

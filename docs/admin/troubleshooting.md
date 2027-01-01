@@ -16,6 +16,9 @@ mode, **Activity → Log**. Where the log of an operation does not say enough, i
 `sudo quickrest log ID --full`. **Settings → System** checks the install: programs, roots, disk
 space, time zone.
 
+An error has a code beside it, as QR-3003: press it in the page, or `quickrest explain QR-3003`, and it says what
+the error means and what to do. [Error codes](../reference/errors.md) has all of them.
+
 ## The page does not open
 
 | Symptom | Cause | Fix |

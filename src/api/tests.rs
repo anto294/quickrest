@@ -2270,7 +2270,12 @@ async fn the_extended_log_of_operations() {
     }
     let path = format!("/api/v1/operations/{backup}/steps");
     for wrong in ["?level=odd", "?after=x", "?before=x", "?limit=x"] {
-        assert_eq!(get(&format!("{path}{wrong}"), &[]).await.0, 400, "{wrong}");
+        let (status, told) = get(&format!("{path}{wrong}"), &[]).await;
+        // An error has its name, and its code for people.
+        assert_eq!(
+            (status, &told["error"], &told["number"]),
+            (400, &json!("invalid_query"), &json!("QR-1015"))
+        );
     }
     assert_eq!(get("/api/v1/operations/x/steps", &[]).await.0, 400);
     assert_eq!(get("/api/v1/operations/9999/steps", &[]).await.0, 404);
@@ -3859,10 +3864,16 @@ async fn a_key_of_one_bucket_works_and_is_told_so() {
     };
     assert_eq!(
         folders("").await,
-        (400, json!({"error": "storage_not_shown", "problems": []}))
+        (
+            400,
+            json!({"error": "storage_not_shown", "number": "QR-3009", "problems": []})
+        )
     );
     assert_eq!(folders("backups").await.0, 200);
-    assert_eq!(folders("photos").await.1, json!({"error": "storage_missing", "problems": []}));
+    assert_eq!(
+        folders("photos").await.1,
+        json!({"error": "storage_missing", "number": "QR-3008", "problems": []})
+    );
     // Of the plan the repository answers, so the storage is tested again, in its bucket.
     let makes_none = dir.path().join("makes-no-bucket");
     std::fs::write(&makes_none, "").unwrap();

@@ -148,7 +148,7 @@ function summaryPair(key, value) {
   else if (key === "into" && typeof value === "string") shown = t(`restore.into_${value}`);
   else if (key === "existing" && typeof value === "string") shown = t(`restore.existing_${value}`);
   else if ((key === "kept" || key === "spared") && Array.isArray(value)) shown = value.join("\n");
-  else if (key === "replicas" && Array.isArray(value)) shown = value.map((r) => `${repoName(r.repo)}: ${r.waiting ? t("copy.waits") : r.ok ? t("status.success") : t(`error.${r.code || "unknown"}`)}`).join("\n");
+  else if (key === "replicas" && Array.isArray(value)) shown = value.map((r) => `${repoName(r.repo)}: ${r.waiting ? t("copy.waits") : r.ok ? t("status.success") : sayError(r.code || "unknown")}`).join("\n");
   else if (typeof value === "number") shown = number(value);
   else if (typeof value === "object") shown = JSON.stringify(value);
   else shown = String(value);
@@ -232,7 +232,7 @@ async function showOperation(id) {
     [t("operation.started"), when(op.started)],
     [t("operation.ended"), when(op.ended)],
     op.started && op.ended ? [t("operation.duration"), duration(op.ended - op.started)] : null,
-    op.error_code ? [t("operation.error"), t(`error.${op.error_code}`)] : null,
+    op.error_code ? [t("operation.error"), sayError(op.error_code)] : null,
   ];
   for (const [key, value] of Object.entries(op.summary || {})) {
     if (!SUMMARY_HIDDEN.includes(key) && value !== null && value !== undefined) pairs.push(summaryPair(key, value));

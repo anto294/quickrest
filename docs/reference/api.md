@@ -36,9 +36,11 @@ Use `--cacert` with QuickRest's certificate (or your own) rather than `-k`.
   `X-Requested-With: fetch`, and an `Origin` that matches the `Host`, so other sites cannot
   send them. Requests with an API token do not need it.
 - **Errors** answer with a status of 400 or more and a body
-  `{"error": "<code>", "problems": [...]}`: the code names the error (`not_found`,
-  `storage_in_use`, `repo_locked`…); `problems` lists the fields that did not pass the checks,
-  for a save. `params`, there for some codes, has what the message needs: the limits of a
+  `{"error": "<name>", "number": "<code>", "problems": [...]}`: the error by its name (`not_found`,
+  `storage_in_use`, `repo_locked`…), and by [the code](errors.md) that people see (`QR-1010`), `""` for one that
+  has none. Neither changes from one version to the next. `problems` lists the fields that did not pass the
+  checks, for a save. In it, in `error_code` of an operation and in what was tested, errors go by their names.
+  `params`, there for some codes, has what the message needs: the limits of a
   password (`min`, `max`), the `address` of a server that does not answer, or in `text` what
   the system said.
 - **Operations** (backups, checks, restores…) are queued: the request answers `202 Accepted`

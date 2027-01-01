@@ -68,7 +68,8 @@ Each notification is one message, `QuickRest: <what happened>` (with the install
 brackets when one is set), and whether it is **urgent** (failures, warnings, a plan out of its
 objective, a copy that is behind, deletions waiting, approvals, a week that needs a look). It is
 sent with a POST, within 10 seconds; an answer of 300 or more is a failure, written in the log, and
-the message is sent again later, for a day, with a line that says when it was due. With
+the message is sent again later, for a day, with a line that says when it was due. An error has its
+[code](errors.md) after it. With
 [Say why in full](../guide/monitoring.md#notifications) the reason follows on a line of its own, up to 1,000
 characters.
 
@@ -85,7 +86,7 @@ characters.
 A JSON webhook receives, for example:
 
 ```json
-{"title": "QuickRest", "message": "QuickRest: Backup Documents failed: Restic failed.\nunable to open config file: dial tcp 192.0.2.10:22: i/o timeout", "level": "alert"}
+{"title": "QuickRest", "message": "QuickRest: Backup Documents failed: Restic failed. (QR-4013)\nunable to open config file: dial tcp 192.0.2.10:22: i/o timeout", "level": "alert"}
 ```
 
 Addresses on loopback, link-local, multicast or `0.0.0.0` are refused, whatever name leads

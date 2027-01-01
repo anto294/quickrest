@@ -1264,7 +1264,7 @@ test("an error with the system's words is said once, with them", async ({ page }
   await panel.getByRole("button", { name: "Get it from the server" }).click();
   const refused = "The server refuses the connection at 127.0.0.1:1: nothing listens on that port, or a firewall refuses it.";
   const part = panel.locator('[data-field="options.host_keys"]');
-  await expect(part.getByText(refused)).toHaveText(`${refused} (Connection refused (os error 111))`);
+  await expect(part.getByText(refused)).toHaveText(`${refused} (Connection refused (os error 111)) (QR-3002)`);
   // Below the form too; a problem that says something else keeps its own line.
   const problems = [
     { field: "", code: "host_key_none", params: { text: "words of the server" } },
@@ -1275,7 +1275,7 @@ test("an error with the system's words is said once, with them", async ({ page }
   await panel.getByRole("button", { name: "Save and test" }).click();
   const lengths = texts["error.password_too_short"].replace("{min}", "8").replace("{max}", "256");
   const said = panel.locator("p.error").filter({ hasText: "words of the server" });
-  await expect(said).toHaveText(`${texts["error.host_key_none"]} (words of the server)\nnowhere: ${lengths}`, { useInnerText: true });
+  await expect(said).toHaveText(`${texts["error.host_key_none"]} (words of the server) (QR-3026)\nnowhere: ${lengths}`, { useInnerText: true });
   expect(await overflows(page)).toEqual([]);
 });
 
@@ -2169,6 +2169,89 @@ test("every request of rclone is in the log where the plan asks for it", async (
   expect(sent[0].log_requests).toBe(true);
 });
 
+test("the code of an error says what it means and what to do, over whatever is open", async ({ page }) => {
+  const failed = { state: "failed", at: 1, code: "storage_no_answer", params: { address: "nas.lan:22" } };
+  await page.route("**/api/v1/storages/*/test", (route) => route.fulfill({ json: failed }));
+  await logIn(page);
+  await page.goto("/#/storages");
+  await page.getByRole("button", { name: "Test", exact: true }).first().click();
+  const toast = page.locator("#toasts .toast", { hasText: "The server does not answer at nas.lan:22" });
+  const code = toast.getByRole("link", { name: "QR-3003", exact: true });
+  // Opened in another tab it is the same in the documentation.
+  await expect(code).toHaveAttribute("href", "https://docs.drsprojects.app/quickrest/errors/#qr-3003");
+  expect(await faintWords(page, "#toasts .toast")).toEqual([]);
+  await code.click();
+  const explained = page.getByRole("dialog", { name: "QR-3003" });
+  await expect(explained).toContainText("The server does not answer at …: it may be off");
+  await expect(explained).toContainText("Nothing came back in 20 seconds.");
+  await expect(explained.getByRole("link", { name: "More in the documentation" })).toHaveAttribute("href", "https://docs.drsprojects.app/quickrest/storages/#test-it-the-green-dot");
+  expect(await overflows(page)).toEqual([]);
+  await page.keyboard.press("Escape");
+  await expect(explained).toHaveCount(0);
+  await expect(toast).toBeVisible();
+  await expect(code).toBeFocused();
+  // Over the side panel, with something written in it: that one stays open under it.
+  await page.route("**/api/v1/storages/*", (route) => {
+    if (route.request().method() !== "PUT") return route.fallback();
+    const problems = [{ field: "location", code: "repo_outside_roots", params: { path: "/srv/else" } }, { field: "name", code: "required", params: null }];
+    return route.fulfill({ status: 400, json: { error: "invalid_config", number: "QR-9002", problems } });
+  });
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const panel = page.locator("#panel");
+  await panel.getByLabel("Name", { exact: true }).fill("Another name");
+  await panel.getByRole("button", { name: /^Save/ }).first().click();
+  // Where the words say all there is, no code is beside them.
+  await expect(panel.getByText("Required.", { exact: true })).toBeVisible();
+  await panel.getByRole("link", { name: "QR-3071", exact: true }).click();
+  await expect(page.getByRole("dialog", { name: "QR-3071" })).toContainText("sudo quickrest allow --restart --storage FOLDER");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog", { name: "QR-3071" })).toHaveCount(0);
+  await expect(panel.getByLabel("Name", { exact: true })).toHaveValue("Another name");
+  // One that is in a log too; what only looks like a code stays as it is.
+  await answerWith(page, "/api/v1/operations/*", (op) => Object.assign(op, { status: "failed", error_code: "restic_failed", error: "broken", log: ["Failed (QR-4013): broken", "part QR-3999 of 7"] }));
+  await page.reload();
+  await openPlan(page);
+  await page.getByRole("tab", { name: "Runs" }).click();
+  await page.locator("#view tr.clickable").first().click();
+  const details = page.getByRole("dialog", { name: /^Backup #/ });
+  await expect(details.getByRole("link", { name: "QR-4013", exact: true })).toHaveCount(2);
+  await expect(details.locator("pre.log")).toContainText("Failed (QR-4013): broken");
+  await expect(details.getByRole("link", { name: "QR-3999" })).toHaveCount(0);
+  await details.getByRole("link", { name: "QR-4013", exact: true }).last().click();
+  await expect(page.getByRole("dialog", { name: "QR-4013" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(details).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(details).toBeHidden();
+  // By its number in the search, for who was told it.
+  await page.locator("#search-button").click();
+  await page.keyboard.type("QR-4001");
+  await expect(page.getByRole("option", { name: /^QR-4001 · There is no repository at this address\./ })).toBeVisible();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("dialog", { name: "QR-4001" })).toBeVisible();
+});
+
+test("the login says what to do about an error that needs more than its words", async ({ page }) => {
+  const answers = [{ error: "wrong_credentials" }, { error: "too_many_attempts" }];
+  await page.route("**/api/v1/login", (route) => route.fulfill({ status: 403, json: { ...answers.shift(), problems: [] } }));
+  await page.goto("/login?sso_error=sso_failed");
+  const [error, why] = [page.locator("#login-error"), page.locator("#login-why")];
+  await expect(error).toHaveText("The provider's answer could not be checked: the log says why. (QR-2042)");
+  await expect(why).toContainText("What came back from the provider did not pass the checks.");
+  const logsIn = async () => {
+    await page.getByLabel("Username").fill("e2e");
+    await page.getByLabel("Password", { exact: true }).fill("not this one");
+    await page.getByRole("button", { name: "Log in" }).click();
+  };
+  await logsIn();
+  await expect(error).toHaveText("Wrong username or password.");
+  await expect(why).toHaveText("");
+  await logsIn();
+  await expect(error).toHaveText("Too many attempts: wait a few minutes. (QR-2006)");
+  await expect(why).toContainText("There were 10 wrong passwords from this address within 15 minutes");
+  expect(await overflows(page)).toEqual([]);
+});
+
 test.describe("half past midnight in Rome, still the day before in UTC", () => {
   test.use({ timezoneId: "Europe/Rome" });
 
@@ -2846,7 +2929,7 @@ test("a provider that cannot be reached is told with the other way in, where the
   await page.route("**/api/v1/auth", (route) => route.fulfill({ json: { enabled: true, source: "file", username: "", totp: false, local_login: passwords, sso: { enabled: true, name: "Keycloak" }, four_eyes: false } }));
   const [error, password] = [page.locator("#login-error"), page.getByLabel("Password", { exact: true })];
   await page.goto("/login?sso_error=sso_unavailable");
-  await expect(error).toHaveText("The provider cannot be reached: try again, or log in with the password.");
+  await expect(error).toHaveText("The provider cannot be reached: try again, or log in with the password. (QR-2040)");
   await expect(password).toBeVisible();
   // Only the provider logs in: no password is asked for, nor told of.
   passwords = false;
@@ -3060,7 +3143,7 @@ test("the folders chosen are counted once, and each click on what is left out sa
   // What is wrong with a folder is said under the folders, and which one it is.
   answer = { status: 400, json: { error: "invalid_config", problems: [{ field: "paths", code: "path_outside_roots", params: { path: "/opt/x" } }] } };
   await folders.fill("/srv/a\n/opt/x");
-  await expect(page.locator('[data-field="paths"] .field-error')).toHaveText("Outside the allowed folders. (/opt/x)");
+  await expect(page.locator('[data-field="paths"] .field-error')).toHaveText("Outside the allowed folders. (/opt/x) (QR-5049)");
   await expect(box).toBeHidden();
 });
 
@@ -3530,7 +3613,7 @@ test("what a server said stands beside the words of a test that failed", async (
   await page.route("**/api/v1/storages/*/test", (route) => route.fulfill({ json: { state: "failed", at: 1, code: "rclone_failed", params: { text: "still no such thing" } } }));
   await logIn(page);
   await page.goto("/#/storages");
-  await expect(page.locator(".tested-chip .dot").first()).toHaveAttribute("aria-label", /Rclone failed\. \(no such thing\)$/);
+  await expect(page.locator(".tested-chip .dot").first()).toHaveAttribute("aria-label", /Rclone failed\. \(no such thing\) \(QR-3044\)$/);
   await page.getByRole("button", { name: "Test", exact: true }).first().click();
   await expect(page.locator("#toasts").getByText("Cannot connect: Rclone failed. (still no such thing)")).toBeVisible();
   // A key made for one bucket is no failure.
@@ -4089,7 +4172,7 @@ test("the containers of a plan stand still while their files are read, when it s
   await expect.poll(() => sent.length).toBe(1);
   expect(sent[0]).toMatchObject({ containers: ["docker:shop/*"], containers_meanwhile: "stop", containers_minutes: 15 });
   // What the service says of it is beside it.
-  await expect(field.locator(".field-error")).toHaveText("Root lets no plan stop a container of this machine (STOP_CONTAINERS).");
+  await expect(field.locator(".field-error")).toHaveText("Root lets no plan stop a container of this machine (STOP_CONTAINERS). (QR-5032)");
 
   // Where root forbids it, it is said, and cannot be chosen.
   may = false;
@@ -4118,7 +4201,7 @@ test("what a save says of a field stays when the count of the folders ends after
   await openList(view);
   await view.getByRole("button", { name: "Save", exact: true }).click();
   const error = (field) => view.locator(`[data-field="${field}"] > .field-error`);
-  const said = "Root lets no plan stop a container of this machine (STOP_CONTAINERS).";
+  const said = "Root lets no plan stop a container of this machine (STOP_CONTAINERS). (QR-5032)";
   await expect(error("containers_meanwhile")).toHaveText(said);
   await count.fulfill({ json: { files: 6, dirs: 0, others: 0, bytes: 6144, folders: [{ path: "/srv/shop/config", files: 6, dirs: 0, others: 0, bytes: 6144 }], missing: [], errors: 0, unreadable: [], truncated: false } });
   await expect(view.locator(".folder-count .total")).toBeVisible();
@@ -4132,7 +4215,7 @@ test("what a save says of a field stays when the count of the folders ends after
     await count.fulfill(answer);
   };
   await again("/opt/x", { status: 400, json: { error: "invalid_config", problems: [{ field: "paths", code: "path_outside_roots", params: { path: "/opt/x" } }] } });
-  await expect(error("paths")).toHaveText("Outside the allowed folders. (/opt/x)");
+  await expect(error("paths")).toHaveText("Outside the allowed folders. (/opt/x) (QR-5049)");
   await expect(error("containers_meanwhile")).toHaveText(said);
   await again("/srv/more", { json: { files: 1, dirs: 0, others: 0, bytes: 1, folders: [{ path: "/srv/more", files: 1, dirs: 0, others: 0, bytes: 1 }], missing: [], errors: 0, unreadable: [], truncated: false } });
   await expect(error("paths")).toHaveText("");
@@ -4157,7 +4240,7 @@ test("the page of a plan says why its last backup ended with a warning", async (
   Object.assign(last, { error_code: "backup_incomplete", error: `Missing: ${Array(12).fill(`/srv/${"a-long-name-".repeat(9)}`).join(", ")} (and 9 more)` });
   await page.evaluate(() => refresh());
   const which = said.locator(".plan-error-which");
-  await expect(said.locator("strong")).toHaveText("The backup is not complete: a folder was not there, or some files could not be read.");
+  await expect(said.locator("strong")).toHaveText("The backup is not complete: a folder was not there, or some files could not be read. (QR-5006)");
   await expect(which).toContainText("Missing: /srv/a-long-name-");
   expect(await which.evaluate((node) => Math.round(node.clientHeight / parseFloat(getComputedStyle(node).lineHeight)))).toBe(4);
   expect(await overflows(page)).toEqual([]);
@@ -5079,7 +5162,7 @@ test("the key of a repository that is not here is asked for", async ({ page }) =
   expect(sent).toBeNull();
   await dialog.getByLabel("Its key").fill("another-key-altogether");
   await enter.click();
-  await expect(dialog.getByRole("alert")).toHaveText("Wrong encryption key.");
+  await expect(dialog.getByRole("alert")).toHaveText("Wrong encryption key. (QR-4003)");
   await dialog.getByLabel("Its key").fill("the-key-of-the-kit");
   await enter.click();
   await expect(dialog).toBeHidden();
@@ -5713,9 +5796,9 @@ test("a configuration comes back with the file of the recovery kit, on an instal
   // For a folder that is closed to QuickRest on the new machine, how root opens it.
   const lines = (await alert.innerText()).split("\n").slice(-4);
   expect(lines.slice(0, 3)).toEqual([
-    "Nas: The server refuses the connection at nas.lan:22: nothing listens on that port, or a firewall refuses it.",
-    "Cloud/documents: There is no QuickRest configuration in this repository.",
-    "Disk: Outside REPO_ROOTS.",
+    "Nas: The server refuses the connection at nas.lan:22: nothing listens on that port, or a firewall refuses it. (QR-3002)",
+    "Cloud/documents: There is no QuickRest configuration in this repository. (QR-1036)",
+    "Disk: Outside REPO_ROOTS. (QR-3071)",
   ]);
   expect(lines[3]).toMatch(/^On this machine QuickRest may not use that folder yet\. Root lets it in: REPO_ROOTS=.*:\/mnt\/backup$/);
   expect(await overflows(page)).toEqual([]);
@@ -6481,7 +6564,7 @@ test("a person signs in to Google Drive with an access of their own, on the simp
   const address = part.getByRole("textbox", { name: "The address" });
   await address.fill("https://accounts.example.com/auth?state=one-1");
   await part.getByRole("button", { name: "Finish" }).click();
-  await expect(wrong).toHaveText(/^This is not the address to bring back: it begins with http:\/\/127\.0\.0\.1:53682\/, and has "code=" in it\.[^(]*$/);
+  await expect(wrong).toHaveText(/^This is not the address to bring back: it begins with http:\/\/127\.0\.0\.1:53682\/, and has "code=" in it\.[^(]*\(QR-3055\)$/);
   await address.fill("http://127.0.0.1:53682/?state=one-1&code=4%2Fabc");
   await part.getByRole("button", { name: "Finish" }).click();
   await expect(part.getByText("Signed in. Save the storage to use it.")).toBeVisible();
@@ -6591,7 +6674,7 @@ test("a storage on OneDrive asks for a folder of its own, or for the whole when 
   await part.getByText("Let it see the whole OneDrive").click();
   await part.getByRole("button", { name: "Sign in to Microsoft OneDrive" }).click();
   told.now = { state: "failed", code: "onedrive_no_folder", params: { text: "graph.microsoft.com: HTTP 403 Access denied" } };
-  await expect(wrong).toHaveText("This account gives a program no folder of its own. Let it see the whole OneDrive, and sign in again. (graph.microsoft.com: HTTP 403 Access denied)");
+  await expect(wrong).toHaveText("This account gives a program no folder of its own. Let it see the whole OneDrive, and sign in again. (graph.microsoft.com: HTTP 403 Access denied) (QR-3063)");
   told.now = { state: "waiting" };
   await part.getByRole("button", { name: "Sign in to Microsoft OneDrive" }).click();
   told.now = { state: "done" };

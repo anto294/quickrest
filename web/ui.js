@@ -367,7 +367,7 @@ function errorText(data, problems = data.problems || []) {
   const params = data.params || {};
   const again = (problem) => !problem.field && problem.code === code;
   const lines = problems.map((problem) => problemText(again(problem) ? { ...problem, params: { ...params, ...problem.params } } : problem));
-  if (!problems.some(again)) lines.unshift(t(`error.${code}`, params));
+  if (!problems.some(again)) lines.unshift(sayError(code, params));
   return lines.join("\n");
 }
 
@@ -375,7 +375,7 @@ function errorText(data, problems = data.problems || []) {
 function problemText(problem) {
   const field = problem.field ? `${problem.field}: ` : "";
   const text = problem.params && problem.params.text ? ` (${problem.params.text})` : "";
-  return `${field}${t(`error.${problem.code}`, problem.params || {})}${text}`;
+  return withCode(`${field}${t(`error.${problem.code}`, problem.params || {})}${text}`, problem.code);
 }
 
 // ---------------------------
@@ -914,7 +914,7 @@ function fieldError(problem) {
   const params = problem.params || {};
   const words = t(`error.${problem.code}`, params);
   const about = params.path || params.pattern;
-  return about && !words.includes(about) ? `${words} (${about})` : words;
+  return withCode(about && !words.includes(about) ? `${words} (${about})` : words, problem.code);
 }
 
 // Show the problems of an answer next to the fields named by data-field, the rest in box. of: the fields that the

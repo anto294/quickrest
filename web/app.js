@@ -570,7 +570,7 @@ async function tellEnded(before) {
       continue;
     }
     if (op.kind === "archive" && op.status === "failed" && can("restore")) {
-      toast(t("archive.not_ready", { name: archiveName(op), error: t(`error.${op.error_code || "unknown"}`) }), "error", [t("action.open"), () => showOperation(op.id)]);
+      toast(t("archive.not_ready", { name: archiveName(op), error: sayError(op.error_code || "unknown") }), "error", [t("action.open"), () => showOperation(op.id)]);
       continue;
     }
     const text = `${t(`kind.${op.kind}`)} · ${op.plan ? planName(op.plan) : repoName(op.repo)}: ${t(`status.${op.status}`)}`;
@@ -759,6 +759,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   pageAfterLogin();
   await loadI18n();
   applyIcons(document);
+  watchCodes();
   for (const [id, label] of [["menu", "nav.menu"], ["panel-close", "action.close"], ["dialog-close", "action.close"], ["logout", "action.logout"]]) {
     const node = document.getElementById(id);
     node.title = t(label);
@@ -769,7 +770,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   // Escape closes the side panel when no dialog is over it. The key is taken here: the browser
   // would else take the same press to close at once the question it opens (lose the changes?).
   document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || document.getElementById("dialog").open || document.getElementById("panel").hidden) return;
+    if (event.key !== "Escape" || document.querySelector("dialog[open]") || document.getElementById("panel").hidden) return;
     event.preventDefault();
     leavePanel();
   });

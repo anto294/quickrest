@@ -435,6 +435,16 @@ pub const COMMANDS: &[Command] = &[
                does not, which is said. It says nothing of the backups: quickrest status does.",
     },
     Command {
+        name: "explain",
+        group: "",
+        takes: "CODE",
+        words: (1, 1),
+        choices: &[&JSON],
+        does: "what an error means and what to do about it, by its code: QR-3003",
+        more: "The code is beside the words of the error, here, in the page and in the notifications. The name that the\n\
+               HTTP API gives it is taken too, as storage_no_answer. Nothing is asked of the service.",
+    },
+    Command {
         name: "backup",
         group: "Back up",
         takes: "PLAN",

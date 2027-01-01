@@ -615,7 +615,7 @@ fn server_failed(code: &str, text: &str, params: Option<Value>) -> Response {
     let mut params = params.filter(Value::is_object).unwrap_or_else(|| json!({}));
     params["text"] = json!(text);
     let problems = json!([{"field": "", "code": code, "params": params}]);
-    let answer = json!({"error": code, "params": params, "problems": problems});
+    let answer = json!({"error": code, "number": crate::errors::code(code), "params": params, "problems": problems});
     (StatusCode::BAD_GATEWAY, Json(answer)).into_response()
 }
 

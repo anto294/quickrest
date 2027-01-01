@@ -268,7 +268,8 @@ async fn first_setup_login_and_forward() {
     // A password too short: the answer says how long one may be, for the page's text.
     let short = json!({"code": code, "username": "ann", "password": "short"}).to_string();
     let (status, _, body) = send(&router, "POST", "/api/v1/setup", &[FETCH], &short, LAN).await;
-    let lengths = json!({"error": "password_too_short", "params": {"min": 8, "max": 256}, "problems": []});
+    let lengths =
+        json!({"error": "password_too_short", "number": "QR-2061", "params": {"min": 8, "max": 256}, "problems": []});
     assert_eq!(
         (status, serde_json::from_str::<Value>(&body).unwrap()),
         (400, lengths.clone())
@@ -745,7 +746,7 @@ async fn https_only_and_bad_settings() {
     assert!(logged.contains("METRICS_TOKEN is shorter"));
     assert_eq!(
         send(&router, "GET", "/api/v1/status", &[], "", LAN).await.2,
-        "{\"error\":\"https_required\",\"problems\":[]}"
+        "{\"error\":\"https_required\",\"number\":\"QR-1008\",\"problems\":[]}"
     );
     let (status, headers, _) = send(&router, "GET", "/login", &[], "", LAN).await;
     assert_eq!((status, headers[header::CACHE_CONTROL].to_str().unwrap()), (200, "no-store"));

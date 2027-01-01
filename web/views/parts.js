@@ -164,7 +164,7 @@ function databaseSourcePart(draft, again) {
   };
   // Where this install cannot run a dump inside a Podman container (the service's sandbox),
   // choosing it says why: the plan would not save.
-  const podmanProblem = el("p", { class: "error small", text: STATE.config.podman_problem ? t(`error.${STATE.config.podman_problem}`) : "" });
+  const podmanProblem = el("p", { class: "error small", text: STATE.config.podman_problem ? sayError(STATE.config.podman_problem) : "" });
   const drawWhere = () => {
     containerField.hidden = !db.runtime;
     drawKnown();
@@ -369,7 +369,7 @@ function whatPart(draft, ctx) {
   // Where this install cannot take or use one (the service's sandbox, a container), the
   // switch says what is missing and cannot be turned on: only off, if it was on. Basic mode
   // leaves out a switch that could not be turned on.
-  const snapshotProblem = STATE.config.snapshots_problem ? t(`error.${STATE.config.snapshots_problem}`) : "";
+  const snapshotProblem = STATE.config.snapshots_problem ? sayError(STATE.config.snapshots_problem) : "";
   const snapshotToggle = (STATE.config.snapshots_possible && (advancedMode() || !snapshotProblem)) || draft.fs_snapshot
     ? named("fs_snapshot", toggle(t("plan.fs_snapshot"), draft.fs_snapshot, snapshotProblem || t("plan.fs_snapshot_help"), (e) => (draft.fs_snapshot = e.target.checked)))
     : null;

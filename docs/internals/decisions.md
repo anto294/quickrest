@@ -641,6 +641,16 @@ Who starts restic or rclone does not know which operation it is for, and there a
 
 rclone serves restic with `RCLONE_LOG_LEVEL=DEBUG` in every operation, because that is the level at which it says its new tries: of a cloud that refuses each other request it says nothing otherwise, and a backup is only slow. The same level has two or three lines for each request, thousands for a large backup: those are read and dropped unless the plan asks for them (`log_requests`). None of it is in the log of the operation.
 
+## An error has a code, and the code an explanation that is there without the Internet
+
+An error always had a name (`storage_no_answer`), for the API and the history, and words for people. Words are good to read, and bad to look up: they change as they get better, with the language, and with the address in them. So each error has a code too, QR-3003, that is its own for good. Its first digit is the part of QuickRest that it is about, for who has never seen the list. The names stay as they are: programs use them.
+
+A code that only leads to a page on the Internet is of little use on the machine whose network is down. What the error means and what to do are texts of the page itself (`explain.*`), shown where the code is pressed, and in the terminal; the documentation has the same ones, written from them by a test (`src/errors.rs`), so the three cannot say different things.
+
+The page finds the codes in the texts as they are drawn, and makes them links (`watchCodes()`). An error is put into words in some ninety places, as a text; each of them would have had to make a piece of page of it, and the next one would have been forgotten.
+
+Where the words say all there is to say (*Required*), the code is not shown beside them: a code beside every field would teach people not to look at them.
+
 ## Database dumps
 
 A database's files copied while it runs may not open again, and a snapshot of the filesystem gives the files of a database that crashed: recoverable, but not always, and not across versions. A plan can back up a database instead of folders, from the dump its own tools make (`pg_dump`, `pg_dumpall`, `mysqldump`, `mariadb-dump`), on this machine or inside its container (`docker exec`, `podman exec`, with the container's own tools, so their version is the server's). `podman exec` enters the container's namespaces itself, where docker asks its daemon to; the packaged service's sandbox forbids it, and lifting that would take most of the sandbox away. So whether the service may enter a namespace is tried once, as root, by entering again those it is already in (which changes nothing): where it may not, the editor says so when Podman is chosen and the plan is not saved, and the documentation names the other way (the database's port, with the dump program on the machine). A plan backs up either folders or one database: its snapshots, its retention and its checks are then those of the database alone.

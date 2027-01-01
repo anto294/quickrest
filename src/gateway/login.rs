@@ -177,7 +177,7 @@ pub(super) fn refused(code: &str) -> Response {
     if code != "password_too_short" {
         return error(400, code);
     }
-    let body = json!({"error": code, "params": password_lengths(), "problems": []});
+    let body = json!({"error": code, "number": crate::errors::code(code), "params": password_lengths(), "problems": []});
     (StatusCode::BAD_REQUEST, axum::Json(body)).into_response()
 }
 

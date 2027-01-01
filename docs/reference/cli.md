@@ -35,6 +35,7 @@ The commands ask the service that runs on the machine, so they need it running, 
 | `quickrest log` | the service's log: its last lines (`--lines N`, 50 unless set), those of one part of it (`--source restic`), and with `--follow` those that come |
 | `quickrest calendar [PLAN]` | what is scheduled in the next days (`--days N`, 7 unless set, at most 62) |
 | `quickrest report` | the [report](../guide/monitoring.md#compliance-report): how each plan kept its objective, with its backups, restore tests, checks and copies (`--days N`, 30 unless set, at most 365) |
+| `quickrest explain QR-3003` | what an error means and what to do about it, by [its code](errors.md). It asks nothing of the service, and needs no root |
 | `quickrest system` | versions, time zone, the room left on the disks, and what is missing |
 | `quickrest health` | whether QuickRest answers, both of its parts: the exit code is 0, or 1 when one does not. It says nothing of the backups |
 

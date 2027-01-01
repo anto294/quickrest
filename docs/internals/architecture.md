@@ -49,6 +49,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `clock.rs` | Dates and times through one door: the host's time zone, local dates, the formats of the log, the mails and the certificates (jiff) |
 | `dashboard.rs` | The dashboard (backups per day, success rate, storage use, plan states, each plan's worst backup of each day) and the calendar of scheduled runs |
 | `history.rs` | History of the operations (SQLite), with the progress of the running ones |
+| `errors.rs` | The code of each error, as QR-3003, for the terminal, the notifications, the logs and the API; `docs/reference/errors.md` is held against it |
 | `steps.rs` | The extended log: what each operation did step by step, in a database of its own (`steps.db`) with one writer; which operation a program that starts belongs to |
 | `alerts.rs`, `notify.rs` | Notifications and health check pings |
 | `syslog.rs` | The audit sent to a syslog server (`AUDIT_SYSLOG`) |
@@ -107,6 +108,7 @@ Plain JavaScript files loaded in order, no build step, no `innerHTML` for server
 | `restore.js`, `find.js` | Restoring files of a snapshot; finding a lost file by its name in every backup |
 | `console.js` | The restic console of a plan |
 | `steps.js` | The extended log: of an operation in its details, of all those of a plan in its page |
+| `errors.js` | The code of each error (read by `errors.rs` too), and what an error means, shown over whatever is open when its code is pressed in a text |
 | `palette.js` | The search (Ctrl+K): every page, plan and storage, and the common actions |
 | `updates.js` | New releases: the alert when one is out, how to update each kind of install, the update from the page |
 | `views/*.js` | One file per page: dashboard, plans, plan, editor (with `parts.js`, the parts of a plan in it), storages, activity, report, settings; and the lists of what waits: approvals, deletions |

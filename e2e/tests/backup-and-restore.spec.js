@@ -50,7 +50,7 @@ test("a backup made in the page is restored from it", async ({ page }) => {
   const plan = page.getByRole("region", { name: "The plan" });
   await expect(plan.getByRole("button", { name: /^Where.*The encryption key is not set yet/s })).toBeVisible();
   await page.getByRole("button", { name: "Next: When" }).click();
-  await expect(page.locator('[data-field="own_key"] .field-error')).toHaveText("No global encryption key is set.");
+  await expect(page.locator('[data-field="own_key"] .field-error')).toHaveText("No global encryption key is set. (QR-4044)");
   await page.getByRole("button", { name: "Set the key" }).click();
   const keyDialog = page.getByRole("dialog");
   await keyDialog.getByLabel("Current password").fill("e2e-password-123");

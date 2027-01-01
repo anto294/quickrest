@@ -99,6 +99,7 @@ pub const PUBLIC_PATHS: &[&str] = &[
     "/static/style.css",
     "/static/login.js",
     "/static/i18n.js",
+    "/static/errors.js",
     "/static/icons.js",
     "/static/https.js",
     "/static/logo.svg",

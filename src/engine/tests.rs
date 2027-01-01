@@ -4689,8 +4689,12 @@ async fn the_extended_log_has_each_step() {
             let (first, last) = (&told[0].2, told.last().unwrap());
             let kind = if op.kind == BACKUP { "Backup" } else { "Check" };
             assert!(first.starts_with(&format!("{kind} #{} of ", op.id)) && first.contains(", on disk. Started by: "));
-            assert!(last.1 == "error" && last.2.starts_with("Failed, after "), "{last:?}");
+            assert!(
+                last.1 == "error" && last.2.starts_with("Failed (QR-4013), after "),
+                "{last:?}"
+            );
             let log = op.with_log()["log"].to_string();
+            assert!(log.contains("\"Failed (QR-4013): "), "{log}");
             let nothing = ["low level retry", "size = 5", "Start: ", "Attempt"];
             assert!(nothing.iter().all(|words| !log.contains(words)), "{log}");
         }

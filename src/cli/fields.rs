@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 
 use serde_json::{Map, Value, json};
 
-use super::show::{Names, clean, text};
+use super::show::{Names, clean, error_words};
 use crate::config::{self, REST_ENV};
 use crate::{hostkeys, providers};
 
@@ -326,7 +326,7 @@ fn host_keys(field: &str, written: &str) -> Result<String, String> {
         Ok(keys) => Ok(hostkeys::to_option(&keys)),
         Err(code) => Err(code),
     }
-    .map_err(|code| format!("{field}: {}", text(&format!("error.{code}"), &[])))
+    .map_err(|code| format!("{field}: {}", error_words(code, &Value::Null)))
 }
 
 /// Whether there is such a kind of storage (in kind), or of rclone's (in rclone_type, empty for

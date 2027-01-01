@@ -98,6 +98,7 @@ use crate::consts::{
     SOURCE_RESTIC, STEPS_DB, WEB_DIR,
 };
 use crate::deletions::{Deletions, MAX_DELAY_HOURS, local_time, now as now_seconds, same_snapshot};
+use crate::errors;
 use crate::ground::MadeUp;
 use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, Record, SUCCESS, WARNING};
 use crate::keys;
@@ -792,7 +793,9 @@ impl Operation {
             _ => Level::Warning,
         };
         self.steps.end(SOURCE_QUICKREST);
-        let words = format!("{}{after}{why}", page_words(&format!("status.{}", row.status)));
+        let code = row.error_code.as_deref().filter(|_| row.status != CANCELLED);
+        let code = code.map_or_else(String::new, errors::mark);
+        let words = format!("{}{code}{after}{why}", page_words(&format!("status.{}", row.status)));
         self.steps.say(SOURCE_QUICKREST, level, &words);
     }
 
@@ -1833,7 +1836,11 @@ impl Engine {
         }
         match &result {
             Err(OpError::Cancelled) => self.log(&op, "Cancelled", SOURCE_QUICKREST),
-            Err(err) => self.log(&op, &format!("Failed: {}", err.text()), SOURCE_QUICKREST),
+            Err(err) => self.log(
+                &op,
+                &format!("Failed{}: {}", errors::mark(err.code()), err.text()),
+                SOURCE_QUICKREST,
+            ),
             Ok(()) => {}
         }
         op.tell_end();

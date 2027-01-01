@@ -66,7 +66,8 @@ or in [docs/](docs/README.md). Each release keeps its own copy:
   full or read-only; automatic restore tests, pinned snapshots.
   → [Snapshots and restore](docs/guide/restore.md)
 - **Know it works**: a dashboard, what runs now with how far it is and how long it takes still,
-  the history of every operation, a compliance report of recovery point objectives,
+  the history of every operation with a log of each of its steps, errors with a code that leads to
+  what to do, a compliance report of recovery point objectives,
   notifications that say why (ntfy, Gotify, Discord, Slack, Telegram, email, webhooks), health
   check pings, Prometheus metrics, an audit log that can go to a SIEM.
   → [Monitoring](docs/guide/monitoring.md)

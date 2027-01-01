@@ -29,6 +29,11 @@ function paletteEntries() {
   for (const [part, key] of settingsIndex()) {
     entries.push({ label: t(key), hint: `${t("nav.settings")} · ${t(`settings.tab_${part}`)}`, icon: "settings", deep: true, run: () => go(`settings/${part}/${key}`) });
   }
+  // So is what each error means, by its code.
+  for (const name of Object.keys(ERRORS).filter(hasMore)) {
+    const { number } = ERRORS[name];
+    entries.push({ label: `${CODE_HEAD}${number} · ${t(`error.${name}`)}`, hint: t("palette.error"), icon: "info", deep: true, run: () => explainError(number) });
+  }
   const action = (label, iconName, run) => entries.push({ label, hint: t("palette.action"), icon: iconName, run });
   // On a plan's page the search starts on that plan (never on "new" or a plan gone).
   if (can("restore")) action(t("action.find_file"), "search", () => findFile(STATE.route.name === "plans" && planOf(STATE.route.id) ? STATE.route.id : null));
@@ -188,7 +193,7 @@ function shortcutsDialog() {
 function watchShortcuts() {
   let goSince = 0;
   document.addEventListener("keydown", (event) => {
-    if (typing(event) || document.getElementById("dialog").open || !document.getElementById("panel").hidden || !STATE.config) return;
+    if (typing(event) || document.querySelector("dialog[open]") || !document.getElementById("panel").hidden || !STATE.config) return;
     const key = event.key;
     if (goSince && Date.now() - goSince < GO_WAIT_MS) {
       goSince = 0;
@@ -222,7 +227,7 @@ function watchShortcuts() {
 function watchPaletteKey() {
   document.addEventListener("keydown", (event) => {
     if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "k") {
-      if (document.getElementById("dialog").open) return;
+      if (document.querySelector("dialog[open]")) return;
       event.preventDefault();
       openPalette();
     }

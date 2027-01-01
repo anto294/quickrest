@@ -44,6 +44,7 @@ and why, read [Concepts](getting-started/concepts.md), then
 |---|---|
 | [Environment variables](reference/environment.md) | every variable, its default for each way of installing |
 | [Command line](reference/cli.md) | `quickrest` commands, exit codes, signing in to a cloud, allowing a folder, systemd, the engine |
+| [Error codes](reference/errors.md) | every error by its code (QR-3003): what it means and what to do |
 | [HTTP API](reference/api.md) | authentication, conventions, every route and the role it needs, examples |
 | [Metrics, webhooks, hooks](reference/integrations.md) | Prometheus metrics, notification payloads, health check pings, hook environment, syslog |
 | [Files and paths](reference/files.md) | every file QuickRest installs and writes, owners and modes; marks in the repositories |

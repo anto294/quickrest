@@ -50,6 +50,7 @@ use crate::consts::{
 };
 use crate::containers::Here;
 use crate::engine::ahead::is_ahead;
+use crate::errors;
 use crate::gateway;
 use crate::history::{DONE, SUCCESS, WARNING};
 use crate::steps;
@@ -662,6 +663,16 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
             } else {
                 let names = names(service).await?;
                 console.say(&show::status(&status, &names));
+            }
+        }
+        "explain" => {
+            let asked = asked.word(0);
+            let error = errors::find(asked).ok_or_else(|| Halt::Failed(format!("there is no error {asked:?}")))?;
+            if json {
+                console.say_json(&json!({"number": error.code(), "error": error.name, "text": error.words(),
+                    "explained": error.explained(), "see": error.address()}));
+            } else {
+                console.say(&show::explained(error));
             }
         }
         "plans" | "storages" => {

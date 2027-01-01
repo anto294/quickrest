@@ -400,10 +400,11 @@ pub fn error(status: u16, code: &str) -> Response {
 // ---------------------------
 //   error_with
 // ---------------------------
-/// An error answer with its problems.
+/// An error answer with its problems: its name, and the code that people know it by.
 pub fn error_with(status: u16, code: &str, problems: &Value) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (status, Json(json!({"error": code, "problems": problems}))).into_response()
+    let number = crate::errors::code(code);
+    (status, Json(json!({"error": code, "number": number, "problems": problems}))).into_response()
 }
 
 // ---------------------------
@@ -1388,7 +1389,7 @@ async fn submit(parts: &Parts, kind: &str, repo: &str, plan: Option<&str>, param
         Ok(op) => (StatusCode::ACCEPTED, Json(op.public())).into_response(),
         Err(SubmitError::Duplicate(op)) => (
             StatusCode::CONFLICT,
-            Json(json!({"error": "already_queued", "problems": [], "operation": op})),
+            Json(json!({"error": "already_queued", "number": crate::errors::code("already_queued"), "problems": [], "operation": op})),
         )
             .into_response(),
         Err(SubmitError::ShuttingDown) => error(409, "shutting_down"),
