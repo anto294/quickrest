@@ -18,7 +18,7 @@ are set in the environment, where the page cannot undo them.
 ## Delayed deletions
 
 No snapshot is deleted at once: a deletion chosen in the page, and what a plan's retention
-would remove, waits the delay set, and a notification says which snapshots will go and when.
+would remove, waits the delay set, and a notification says how many snapshots will go and when.
 Until then **anyone who may run operations can keep them** (**Keep**), and the retention will
 not delete them, neither in that repository nor in the plan's other ones; deleting them by hand
 later starts a new wait.
@@ -30,6 +30,12 @@ later starts a new wait.
 - With `DELETE_DELAY_HOURS` (0 to 720) the delay is fixed and the page cannot change it. A value
   that is not a number makes deletions wait 24 hours.
 - While it is on, the restic console cannot delete snapshots.
+- A retention at work removes about one snapshot after each backup, and a notification comes
+  each time, for each repository of the plan. Where these are too many, turn off **Settings →
+  Notifications → Snapshots about to be deleted**, or
+  `quickrest change-settings notify_deletions=false`. One still comes when a person deletes
+  snapshots, and when a retention would delete more than it leaves: after a change of it, by
+  mistake or by an intruder, or once the snapshots of other jobs are made the plan's.
 - **Waiting to be deleted** (in Safeguards, and a banner on the dashboard) lists the waiting
   deletions: plan, snapshots, who asked (a person, or the retention), when they go, who kept
   them.

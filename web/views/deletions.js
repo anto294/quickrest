@@ -30,6 +30,11 @@ function delayChoices(current) {
   return hours.map((h) => [h, delayText(h)]);
 }
 
+// Whether deletions wait here: the delay in force, which DELETE_DELAY_HOURS may have set.
+function deletionsWait() {
+  return ((STATE.status && STATE.status.delete_delay) || 0) > 0;
+}
+
 // Where a deletion is: the plan and the repository when they differ.
 function deletionWhere(d) {
   const repo = repoName(d.repo) || d.repo;
@@ -95,6 +100,7 @@ async function deletionsGroup(root, error) {
   picker.disabled = forced || !can("admin");
   if (forced) group.append(banner("info", t("deletions.forced", { delay: delayText(delay) })));
   group.append(settingRow(t("deletions.delay"), t("deletions.delay_help"), picker, "delete_delay"));
+  if (delay && !drawn.notify_deletions) group.append(el("p", { class: "muted small", text: t("deletions.told_less") }));
   if (deletions.length) {
     const redraw = async () => {
       const fresh = await deletionsGroup(root, error);

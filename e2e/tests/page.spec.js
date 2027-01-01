@@ -5999,6 +5999,55 @@ test("whether a notification says why in full is a choice, and is saved with the
   expect(await page.evaluate(() => settingsBody({}).notify_details)).toBe(false);
 });
 
+test("what each retention is about to delete may go without a message, where deletions wait", async ({ page }) => {
+  let now = true;
+  let delay = 24;
+  const sent = [];
+  await answerWith(page, "/api/v1/config", (config) => (config.settings.notify_deletions = now));
+  await answerWith(page, "/api/v1/status", (status) => (status.delete_delay = delay));
+  await answerWith(page, "/api/v1/deletions", (answer) => Object.assign(answer, { delay, forced: false, deletions: [] }));
+  await page.route("**/api/v1/settings", (route) => {
+    if (route.request().method() !== "PUT") return route.continue();
+    sent.push(route.request().postDataJSON());
+    now = sent.at(-1).notify_deletions;
+    return route.fulfill({ json: {} });
+  });
+  await logIn(page);
+  const shown = page.locator(".settings-body");
+  const less = "You are told only when a person deletes snapshots";
+  await page.goto("/#/settings/safeguards");
+  await expect(page.locator('[data-field="delete_delay"] option:checked')).toHaveText("1 day");
+  await expect(shown).not.toContainText(less);
+  await page.goto("/#/settings/notifications");
+  const row = page.locator('[data-field="notify_deletions"]');
+  const choice = row.getByRole("switch", { name: "Snapshots about to be deleted", exact: true });
+  await expect(choice).toBeChecked();
+  await expect(row).toContainText("Off, one still comes when a person deletes some");
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".settings-body")).toEqual([]);
+  await row.locator(".toggle").click();
+  await expect(choice).not.toBeChecked();
+  await shown.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]).toMatchObject({ notify_deletions: false, notify_details: true, notify_on: "failure" });
+  // Read again, it is as it was saved; the settings of another part leave it so, and the safeguards say it.
+  await page.reload();
+  await expect(choice).not.toBeChecked();
+  expect(await page.evaluate(() => settingsBody({}).notify_deletions)).toBe(false);
+  await page.goto("/#/settings/safeguards");
+  await expect(shown).toContainText(less);
+  expect(await overflows(page)).toEqual([]);
+  // The search leads to it, and with no delay, where nobody is told of anything, neither it nor the search has it.
+  const found = () => page.evaluate(() => settingsIndex().some(([, key]) => key === "settings.notify_deletions"));
+  expect(await found()).toBe(true);
+  delay = 0;
+  await page.goto("/#/settings/notifications");
+  await page.reload();
+  await expect(page.locator('[data-field="notify_details"]')).toBeVisible();
+  await expect(row).toHaveCount(0);
+  expect(await found()).toBe(false);
+});
+
 test("the name proposed for a folder of what is restored has no dash too many", async ({ page }) => {
   await logIn(page);
   // The plan's name is cut where a space was.

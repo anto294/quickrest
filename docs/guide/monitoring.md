@@ -117,6 +117,10 @@ and JSON exports carry the same figures (`GET /api/v1/report?days=N` too).
 the server answered. Without it a message has its words alone ("Restic failed."), and one opens the page to know. The
 names of your folders, files and servers go to the service then, and to whoever reads there: leave it off where that is
 not for them. It is on in a new install, and off in one made up to 0.3.14 until you turn it on.
+**Snapshots about to be deleted**, shown where [deletions wait](../admin/safeguards.md#delayed-deletions): a message
+after each backup whose retention is about to delete some, for each repository of the plan. With some plans that is many
+a night: turn it off, and one still comes when a person deletes snapshots, or when a retention would delete more than it
+leaves, as after a change of it by mistake. What waits is in the page all the same.
 **Send a test** checks the address, and says why when nothing could be sent. The address is kept
 with the secrets, never shown again. From a terminal: `quickrest change-settings` and
 [`quickrest test-notification`](../reference/cli.md#settings-notifications-copies).
@@ -133,7 +137,7 @@ What is notified:
 | A restart stopped a restore; the machine went down so many times during a backup, or QuickRest was stopped so many times while it prepared a download, that it is not tried again | yes |
 | A plan went out of its recovery point objective, and when it is back | yes / no |
 | The copies on a storage are [behind](plans.md#copies-3-2-1), and when they are all up to date again: one for all of them | yes / no |
-| Snapshots will be deleted after a delay (delayed deletions) | yes |
+| Snapshots will be deleted after a delay (delayed deletions): by a retention after a backup, unless you turn that off; by a person, or by a retention that would delete more than it leaves, always | yes |
 | A request waits for an admin's approval (four eyes) | yes |
 | A USB disk's backups are done: it can be unplugged | no, yes if some failed |
 | No operation can start, because the history cannot be written (the disk of the configuration is full) | yes, once |

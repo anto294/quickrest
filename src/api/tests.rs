@@ -1437,9 +1437,14 @@ async fn repositories_plans_and_operations() {
     )
     .await;
     assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
-    // With a delay, a deletion waits: written down, listed, kept by an operator.
+    // With a delay, a deletion waits: written down, listed, told as one that a person asked for, kept by an operator.
     let delay = |hours: i64| json!({"delete_delay": hours}).to_string();
     assert_eq!(call(socket, "PUT", "/api/v1/settings", &[], &delay(2)).await.0, 200);
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&told);
+    core.parts
+        .engine
+        .set_on_delayed(Box::new(move |_, many, _, usual| seen.lock().unwrap().push((many, usual))));
     let (status, _, body) = call(
         socket,
         "POST",
@@ -1449,6 +1454,7 @@ async fn repositories_plans_and_operations() {
     )
     .await;
     assert_eq!((status, parsed(&body)["delayed"].clone()), (200, json!(1)));
+    assert_eq!(*told.lock().unwrap(), [(1, false)]);
     let viewer = [(HEADER_ROLES, "viewer")];
     let (status, _, body) = call(socket, "GET", "/api/v1/deletions", &viewer, "").await;
     let list = parsed(&body);

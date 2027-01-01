@@ -855,7 +855,7 @@ pub(super) async fn post_forget_snapshots(
                         crate::deletions::local_time(due)
                     ),
                 );
-                parts.engine.delayed(&repo, added, due);
+                parts.engine.delayed(&repo, added, due, false);
             }
             Json(json!({"delayed": added, "due": due})).into_response()
         }

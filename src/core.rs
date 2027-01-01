@@ -321,7 +321,9 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
     let done = Arc::clone(&notifier);
     engine.set_on_done(Box::new(move |op| done.done(op)));
     let waiting = Arc::clone(&notifier);
-    engine.set_on_delayed(Box::new(move |repo, count, due| waiting.deletions(repo, count, due)));
+    engine.set_on_delayed(Box::new(move |repo, count, due, usual| {
+        waiting.deletions(repo, count, due, usual);
+    }));
     if let Some(hours) = forced_delay(env, logs) {
         engine.force_delete_delay(hours);
     }

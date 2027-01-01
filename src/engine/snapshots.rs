@@ -191,6 +191,7 @@ impl Engine {
             let id: String = one.chars().take(8).collect();
             self.log(op, &format!("Left for a week, to undo a restore: {id}"), SOURCE_QUICKREST);
         }
+        let stay = snapshots_in(&outcome.stdout, "keep").len();
         let made = |one: &Value| Some((one["id"].as_str()?.to_string(), made_at(one).and_then(exactly)));
         let remove: Vec<Removed> = remove.iter().filter_map(made).collect();
         let now = now_seconds();
@@ -218,7 +219,8 @@ impl Engine {
         };
         self.log(op, &text, SOURCE_RESTIC);
         if marked.added > 0 && delay > 0 {
-            self.delayed(repo, marked.added, now + delay * 3600);
+            // One at work removes no more than it keeps: each that goes has left its place to a newer one.
+            self.delayed(repo, marked.added, now + delay * 3600, marked.added <= stay);
         }
         op.summary(|s| {
             s.insert("delayed".into(), json!(marked.waiting));

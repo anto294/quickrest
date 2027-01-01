@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- **The notifications of snapshots about to be deleted can be turned off.** With [delayed deletions](docs/admin/safeguards.md#delayed-deletions) one comes after each backup whose retention is about to delete some, for each repository of the plan: many a night, where there are some plans. Turn off **Settings → Notifications → Snapshots about to be deleted**, or `quickrest change-settings notify_deletions=false`. One still comes when a person deletes snapshots, and when a retention would delete more than it leaves, as after a change of it by mistake. They stay on until you turn them off. See [Notifications](docs/guide/monitoring.md#notifications).
+
 ### Fixed
 
 - **The dump of a MySQL database could have a `?` in the place of each emoji.** So it was with the dump program of MySQL 5.7 and before, also inside its container, and with any where a `my.cnf` says `utf8`: it reads letters with three bytes at most unless it is told otherwise, and says nothing. Emoji have four, as some Chinese characters have. The database itself was never touched, and the next backup has all of it; the dumps made until now lack those letters. MySQL 8 and the MariaDB of the last years, as they come, were not concerned. See [Database dumps](docs/guide/databases-snapshots-hooks.md#database-dumps).

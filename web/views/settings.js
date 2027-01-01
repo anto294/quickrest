@@ -371,7 +371,7 @@ function showRecoveryKit() {
 function settingsBody(changes) {
   const s = STATE.config.settings;
   return {
-    instance_name: s.instance_name || "", max_concurrent: s.max_concurrent, notify_format: s.notify_format, notify_on: s.notify_on, notify_language: s.notify_language, notify_details: s.notify_details,
+    instance_name: s.instance_name || "", max_concurrent: s.max_concurrent, notify_format: s.notify_format, notify_on: s.notify_on, notify_language: s.notify_language, notify_details: s.notify_details, notify_deletions: s.notify_deletions,
     email_host: s.email_host || "", email_port: s.email_port || 465, email_security: s.email_security || "tls",
     email_user: s.email_user || "", email_from: s.email_from || "", email_to: s.email_to || [],
     state_copy_schedule: s.state_copy_schedule ?? "15 0 * * *", state_copies: s.state_copies ?? 14, ui_mode: s.ui_mode || "",
@@ -437,6 +437,7 @@ function notificationsPane(pane) {
   let format = s.notify_format;
   const on = select(["failure", "always", "never"].map((x) => [x, t(`settings.notify_on_${x}`)]), s.notify_on);
   const details = rowSwitch(t("settings.notify_details"), s.notify_details);
+  const deletions = rowSwitch(t("settings.notify_deletions"), s.notify_deletions);
   const summary = select(summaryChoices(s.summary_schedule ?? SUMMARY_DEFAULT), s.summary_schedule ?? SUMMARY_DEFAULT);
   let url = null;
   // Telegram: the bot's token and the chat, put together into the address at save.
@@ -487,7 +488,7 @@ function notificationsPane(pane) {
   };
   draw();
   const save = async () => {
-    const changes = { notify_format: format, notify_on: on.value, notify_details: details.input.checked, summary_schedule: summary.value };
+    const changes = { notify_format: format, notify_on: on.value, notify_details: details.input.checked, notify_deletions: deletions.input.checked, summary_schedule: summary.value };
     if (format === "email") {
       Object.assign(changes, { email_host: host.value.trim(), email_port: Number(port.value) || 465, email_security: security, email_user: user.value.trim(), email_from: from.value.trim(), email_to: to.values() });
       changes.email_password = password.value_();
@@ -511,6 +512,8 @@ function notificationsPane(pane) {
     settingGroup("calendar", t("settings.notify_when"),
       settingRow(t("settings.notify_on"), "", on, "notify_on"),
       settingRow(t("settings.notify_details"), t("settings.notify_details_help"), details, "notify_details"),
+      // With deletions at once there is nothing to tell.
+      deletionsWait() ? settingRow(t("settings.notify_deletions"), t("settings.notify_deletions_help"), deletions, "notify_deletions") : null,
       settingRow(t("settings.summary_schedule"), t("settings.summary_schedule_help"), summary, "summary_schedule")),
     error,
     el("div", { class: "actions" },
@@ -1709,7 +1712,7 @@ function settingsTabs() {
 // to its part and lights it up (settingsPage).
 const SETTINGS_INDEX = [
   ["general", ["settings.instance_name", "mode.title", "settings.max_concurrent", "archive.setting", "settings.updates", "settings.environment"]],
-  ["notifications", ["settings.notify_format", "settings.notify_url", "settings.email_host", "settings.notify_on", "settings.notify_details", "settings.summary_schedule"]],
+  ["notifications", ["settings.notify_format", "settings.notify_url", "settings.email_host", "settings.notify_on", "settings.notify_details", "settings.notify_deletions", "settings.summary_schedule"]],
   ["backup", ["selfbackup.copies_title", "selfbackup.export_title", "selfbackup.import_title", "bring_back.title", "declared.title"]],
   ["system", ["system.programs", "system.server", "system.space"]],
   ["security", ["security.credentials", "security.totp", "density.title"]],
@@ -1722,7 +1725,8 @@ const SETTINGS_INDEX = [
 // The settings this person may open, for the search: [part, key].
 function settingsIndex() {
   const parts = new Set(settingsTabs().map(([key]) => key));
-  return SETTINGS_INDEX.filter(([part]) => parts.has(part)).flatMap(([part, keys]) => keys.map((key) => [part, key]));
+  const shown = (key) => key !== "settings.notify_deletions" || deletionsWait();
+  return SETTINGS_INDEX.filter(([part]) => parts.has(part)).flatMap(([part, keys]) => keys.filter(shown).map((key) => [part, key]));
 }
 
 // Light up the setting named words in a part drawn: its row, group or field, scrolled into

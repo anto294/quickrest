@@ -1197,6 +1197,9 @@ pub struct Settings {
     pub notify_language: String,
     /// Whether a notification says why in full: which folder or file, what the server answered.
     pub notify_details: bool,
+    /// Whether each backup whose retention is about to delete snapshots is told (delayed deletions); what is out of
+    /// the ordinary always is (alerts.rs).
+    pub notify_deletions: bool,
     /// Heavy operations at once on the whole node.
     pub max_concurrent: i64,
     /// The email server (format "email"); its password is in the vault.
@@ -1251,6 +1254,7 @@ impl Default for Settings {
             notify_on: "failure".into(),
             notify_language: "en".into(),
             notify_details: true,
+            notify_deletions: true,
             max_concurrent: CONCURRENT,
             email_host: String::new(),
             email_port: 465,
@@ -2631,6 +2635,7 @@ pub fn settings_from_json(data: &Value) -> Result<Settings, Vec<Problem>> {
         notify_language: check.choice("notify_language", "en", LANGUAGES),
         // The settings of before there was a choice go on as they were: an update has nothing more go out by itself.
         notify_details: check.flag("notify_details", false),
+        notify_deletions: check.flag("notify_deletions", true),
         max_concurrent: check.number("max_concurrent", CONCURRENT, 1, MAX_CONCURRENT),
         email_host: check.text("email_host", "", email, 253),
         email_port: check.number("email_port", 465, 1, 65535),
@@ -3967,6 +3972,9 @@ mod tests {
             }
         );
         assert!(settings_from_json(&json!({"notify_details": true})).unwrap().notify_details);
+        // What is about to be deleted is told until somebody turns that off.
+        let less = settings_from_json(&json!({"notify_deletions": false})).unwrap();
+        assert!(bare.notify_deletions && !less.notify_deletions);
         assert_eq!(settings.notify_language, "en");
         assert_eq!(settings.instance_name, "");
         assert_eq!(

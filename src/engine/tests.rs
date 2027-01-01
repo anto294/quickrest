@@ -2753,7 +2753,7 @@ async fn deletions_wait() {
     let (engine, repo, plan) = setup(dir.path()).await;
     let seen = Arc::new(Mutex::new(Vec::new()));
     let told = Arc::clone(&seen);
-    engine.set_on_delayed(Box::new(move |repo, count, _| {
+    engine.set_on_delayed(Box::new(move |repo, count, _, _| {
         told.lock().unwrap().push((repo.to_string(), count));
     }));
     assert_eq!((engine.delete_delay(), engine.delete_delay_forced()), (0, None));
@@ -2832,6 +2832,53 @@ async fn deletions_wait() {
     let console = json!({"args": ["forget", before[0]]});
     let op = run(&engine, COMMAND, &repo, Some(&plan), console).await;
     assert_eq!(op.error_code().as_deref(), Some("deletions_delayed"));
+}
+
+/// A retention at work removes no more than it keeps, in the repository and in its copies, a copy made after a while too.
+/// One that was changed to keep less, by mistake or by somebody who should not, removes more: that is out of the ordinary.
+#[tokio::test]
+async fn a_retention_at_work_and_one_that_was_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repos, _) = plan_with_a_copy(dir.path()).await;
+    let store = Arc::clone(&engine.store);
+    let names = repos.each_ref().map(|id| store.config().repo(id).unwrap().name.clone());
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&told);
+    engine.set_on_delayed(Box::new(move |repo, many, _, usual| {
+        seen.lock().unwrap().push((repo.to_string(), many, usual));
+    }));
+    engine.force_delete_delay(1);
+    let keep = async |last: i64| {
+        let mut document = serde_json::to_value(store.config().plan(&repos[0]).unwrap()).unwrap();
+        document["retention"] = json!({"keep_last": last, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0});
+        store.save_plan(Some(&repos[0]), &document).await.unwrap();
+    };
+    let backup = async || {
+        let op = run(&engine, BACKUP, &repos[0], Some(&repos[0]), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        let mut all = std::mem::take(&mut *told.lock().unwrap());
+        all.sort();
+        all
+    };
+    let each = |many: usize, usual: bool| {
+        let mut all: Vec<_> = names.iter().map(|name| (name.clone(), many, usual)).collect();
+        all.sort();
+        all
+    };
+    // One of them is there already. At work: as many go as come, be it one place alone.
+    keep(4).await;
+    for _ in 0..3 {
+        assert!(backup().await.is_empty());
+    }
+    assert_eq!(backup().await, each(1, true));
+    // Changed: three more go and two stay. Then it is at work again, with fewer places.
+    keep(2).await;
+    assert_eq!(backup().await, each(3, false));
+    assert_eq!(backup().await, each(1, true));
+    // Changed again: two go and one stays. With one place as many go as stay.
+    keep(1).await;
+    assert_eq!(backup().await, each(2, false));
+    assert_eq!(backup().await, each(1, true));
 }
 
 /// A deletion that waited its time waits a little more while a restore of the plan waits or runs, which may
@@ -6179,7 +6226,7 @@ async fn what_is_kept_is_kept_in_the_copy() {
     let (engine, repos, _) = plan_with_a_copy(dir.path()).await;
     let told = Arc::new(Mutex::new(0));
     let count = Arc::clone(&told);
-    engine.set_on_delayed(Box::new(move |_, many, _| *count.lock().unwrap() += many));
+    engine.set_on_delayed(Box::new(move |_, many, _, _| *count.lock().unwrap() += many));
     engine.force_delete_delay(1);
     let store = Arc::clone(&engine.store);
     let mut document = serde_json::to_value(store.config().plan(&repos[0]).unwrap()).unwrap();
