@@ -59,6 +59,15 @@ engine/build.sh
 QUICKREST_TEST_ENGINE=$PWD/target/engine/quickrest-engine cargo test real_engine
 ```
 
+Four of those hold the ways of restoring over files against what [the guide](docs/guide/restore.md#files-already-there)
+promises of each, with folders made up at random (`src/engine/tests/roundtrip.rs`). After a change of a restore ask for
+many of them, and for other ones than the last time. Run by root they have owners too:
+
+```bash
+QUICKREST_TEST_ROUNDS=50 QUICKREST_TEST_SEED=1000 \
+  QUICKREST_TEST_ENGINE=$PWD/target/engine/quickrest-engine cargo test real_engine_keeps_its_word
+```
+
 What stops and starts containers is tried on a real Docker or Podman too, by its socket, with an
 image made of the shell of your machine:
 

@@ -200,6 +200,8 @@ With **Replace the changed** and **Roll back** every file and folder of the back
 permissions that it had then, also those whose content did not change: that puts right a `chown -R` or a
 `chmod -R` made by mistake. Up to 0.3.17 the folder itself that was rolled back kept those that it had, and
 so did one that `RESTORE_INPLACE_ROOTS` names, whatever was chosen.
+A folder with something in it is never taken away to make a file of the backup that had its name: the
+restore ends as failed, names it, and all the rest is in its place. Move that folder away and ask again.
 
 A **rollback** makes the chosen folders what they were at the time of the backup, like going
 back to a snapshot of a filesystem. It deletes only inside the folders chosen, and never what

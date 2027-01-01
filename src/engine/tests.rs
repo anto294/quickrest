@@ -10,6 +10,8 @@ use crate::restoring;
 use crate::store::tests::{has_recovery_key, local_storage, plan_on, store_in, store_with};
 use std::os::unix::fs::PermissionsExt;
 
+mod roundtrip;
+
 /// An engine on a store in dir, with a global key, one local repository and one plan of data/.
 pub(super) async fn setup(dir: &std::path::Path) -> (Arc<Engine>, String, String) {
     setup_with(dir, store_in(dir)).await
