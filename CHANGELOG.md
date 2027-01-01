@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.17] - 2027-01-01
+
 ### Added
 
 - **The notifications of snapshots about to be deleted can be turned off.** With [delayed deletions](docs/admin/safeguards.md#delayed-deletions) one comes after each backup whose retention is about to delete some, for each repository of the plan: many a night, where there are some plans. Turn off **Settings → Notifications → Snapshots about to be deleted**, or `quickrest change-settings notify_deletions=false`. One still comes when a person deletes snapshots, and when a retention would delete more than it leaves, as after a change of it by mistake. They stay on until you turn them off. See [Notifications](docs/guide/monitoring.md#notifications).
@@ -844,7 +846,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.16...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.17...HEAD
+[0.3.17]: https://github.com/anto294/quickrest/compare/v0.3.16...v0.3.17
 [0.3.16]: https://github.com/anto294/quickrest/compare/v0.3.15...v0.3.16
 [0.3.15]: https://github.com/anto294/quickrest/compare/v0.3.14...v0.3.15
 [0.3.14]: https://github.com/anto294/quickrest/compare/v0.3.13...v0.3.14
