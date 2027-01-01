@@ -89,7 +89,7 @@ pub const LIMIT: Choice = Choice {
 pub const LINES: Choice = Choice {
     name: "lines",
     value: "N",
-    does: "how many of the last lines (default 50, at most 2000)",
+    does: "how many of the last lines, at most 2000 (default: 50 of the service's log, all of an operation's)",
 };
 /// --source.
 pub const SOURCE: Choice = Choice {
@@ -97,11 +97,23 @@ pub const SOURCE: Choice = Choice {
     value: "NAME",
     does: "one source alone: quickrest, scheduler, restic, rclone, hook, alerts, gateway or audit",
 };
+/// --full.
+pub const FULL: Choice = Choice {
+    name: "full",
+    value: "",
+    does: "the extended log: each program that was started and how it ended, each new try, what was waited for",
+};
+/// --level.
+pub const LEVEL: Choice = Choice {
+    name: "level",
+    value: "LEVEL",
+    does: "with --full, no less than this: detail, step, warning or error (default: detail, which is all)",
+};
 /// --follow.
 pub const FOLLOW: Choice = Choice {
     name: "follow",
     value: "",
-    does: "go on with the lines as they come, until Ctrl+C",
+    does: "go on with the lines as they come, until Ctrl+C or the end of the operation",
 };
 /// --days of what is to come.
 pub const DAYS_AHEAD: Choice = Choice {
@@ -377,12 +389,13 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "log",
         group: "",
-        takes: "[ID]",
+        takes: "[ID|PLAN]",
         words: (0, 1),
-        choices: &[&LINES, &SOURCE, &FOLLOW, &JSON],
-        does: "one operation: how it went, and its log; without ID, the service's log",
-        more: "ID is the number quickrest operations shows. The options but --json are for the service's log: its\n\
-               last lines since it started. The older ones are where the system keeps them: journalctl -u quickrest.",
+        choices: &[&FULL, &LEVEL, &LINES, &SOURCE, &FOLLOW, &JSON],
+        does: "one operation, or the newest of a plan: how it went, and its log; with neither, the service's log",
+        more: "ID is the number quickrest operations shows. With --full it is the extended log, kept for 30 days.\n\
+               --lines, --source and --follow are for that one and for the service's: its last lines since it started.\n\
+               The older ones are where the system keeps them: journalctl -u quickrest.",
     },
     Command {
         name: "calendar",
@@ -420,6 +433,16 @@ pub const COMMANDS: &[Command] = &[
         does: "whether QuickRest answers, for a script or a container",
         more: "The exit code is 0 when both of its parts do, the service and the one that has the page, and 1 when one of them\n\
                does not, which is said. It says nothing of the backups: quickrest status does.",
+    },
+    Command {
+        name: "explain",
+        group: "",
+        takes: "CODE",
+        words: (1, 1),
+        choices: &[&JSON],
+        does: "what an error means and what to do about it, by its code: QR-3003",
+        more: "The code is beside the words of the error, here, in the page and in the notifications. The name that the\n\
+               HTTP API gives it is taken too, as storage_no_answer. Nothing is asked of the service.",
     },
     Command {
         name: "backup",

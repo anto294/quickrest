@@ -67,6 +67,8 @@ pub const CONFIG_FILE: &str = "config.json";
 pub const SECRETS_FILE: &str = "secrets.json";
 /// The history of the operations.
 pub const HISTORY_DB: &str = "history.db";
+/// The extended log of the operations.
+pub const STEPS_DB: &str = "steps.db";
 /// restic's cache, unless CACHE_DIR says otherwise.
 pub const CACHE_DIR: &str = "cache";
 /// The home of restic, rclone and ssh (known_hosts, keys), unless RESTIC_HOME says otherwise.

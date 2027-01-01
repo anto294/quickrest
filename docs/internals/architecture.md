@@ -33,20 +33,24 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `recovery.rs` | The recovery kit, and the sealed configuration bundle saved in the repositories |
 | `selfbackup.rs` | QuickRest's own state: copies in `backups/`, and a file sealed with a passphrase to export or import |
 | `store.rs`, `storage.rs` | Atomic, private files |
-| `engine/` | Operations: locks per repository, concurrency limits (global and per storage), cancellation, progress saved and interrupted backups resumed (`mod.rs`); how fast one goes (`pace.rs`); backups (`backup.rs`), what their folders stand on from one to the next (`stands.rs`), snapshots dated later than now (`ahead.rs`), those that another QuickRest made (`elsewhere.rs`), who uses a repository before whom (`turns.rs`), removing and pinning snapshots (`snapshots.rs`), those that a restore can be undone from (`undo.rs`), those that a copy keeps as it has them (`apart.rs`), the other operations (`upkeep.rs`) |
+| `engine/` | Operations: locks per repository, concurrency limits (global and per storage), cancellation, progress saved and interrupted backups resumed (`mod.rs`); how fast one goes (`pace.rs`); backups (`backup.rs`), what their folders stand on from one to the next (`stands.rs`), snapshots dated later than now (`ahead.rs`), those that another QuickRest made (`elsewhere.rs`), who uses a repository before whom (`turns.rs`), its folders that are there twice (`twins.rs`), removing and pinning snapshots (`snapshots.rs`), the prune (`pruning.rs`), those that a restore can be undone from (`undo.rs`), those that a copy keeps as it has them (`apart.rs`), the files of a restore that a disk took for one (`merged.rs`), what a restore does first to keep what is there (`kept.rs`), and how the folders that are there stay as they are (`folders.rs`), whether the disks have what it wrote (`settled.rs`), the other operations (`upkeep.rs`) |
 | `archives.rs` | The files prepared for download: their folder, how long each is kept, what a stop left halfway |
 | `single.rs` | One QuickRest for each configuration folder: the lock that the core holds while it runs |
 | `signin.rs` | Signing in to a cloud from the page: rclone's `authorize`, the address that the browser comes back to, the token until its storage is saved |
 | `onedrive.rs` | Which drive, and which folder of it, a storage on OneDrive is, asked of Microsoft once somebody signed in |
 | `restic.rs`, `rclone.rs`, `procs.rs` | Programs started without a shell, their output and their stop |
 | `counts.rs` | How far a copy, a check and a prune are, from what restic says in words |
+| `checked.rs` | Whether what failed found damage, or a storage that did not give what it was asked for, from what restic says in words |
 | `console.rs` | The restic console of a plan: the commands and flags that may run, a closed list |
 | `restoring.rs` | Where a restore writes, and what it does with the files already there |
+| `samename.rs` | Names that a disk takes for one, for it does not tell capital letters from small ones |
 | `deletions.rs` | Delayed deletions: the snapshots that wait to be deleted (deletions.json), who asked, when they are due, who kept them |
 | `scheduler.rs`, `cron.rs` | Schedules of the plans, and of the copies of the state |
 | `clock.rs` | Dates and times through one door: the host's time zone, local dates, the formats of the log, the mails and the certificates (jiff) |
 | `dashboard.rs` | The dashboard (backups per day, success rate, storage use, plan states, each plan's worst backup of each day) and the calendar of scheduled runs |
 | `history.rs` | History of the operations (SQLite), with the progress of the running ones |
+| `errors.rs` | The code of each error, as QR-3003, for the terminal, the notifications, the logs and the API; `docs/reference/errors.md` is held against it |
+| `steps.rs` | The extended log: what each operation did step by step, in a database of its own (`steps.db`) with one writer; which operation a program that starts belongs to |
 | `alerts.rs`, `notify.rs` | Notifications and health check pings |
 | `syslog.rs` | The audit sent to a syslog server (`AUDIT_SYSLOG`) |
 | `wake.rs` | Wake-on-LAN of a storage's machine before an operation |
@@ -103,6 +107,8 @@ Plain JavaScript files loaded in order, no build step, no `innerHTML` for server
 | `signin.js` | Signing in to the service of a storage: the access of Google Drive, the page to open, the address to bring back |
 | `restore.js`, `find.js` | Restoring files of a snapshot; finding a lost file by its name in every backup |
 | `console.js` | The restic console of a plan |
+| `steps.js` | The extended log: of an operation in its details, of all those of a plan in its page |
+| `errors.js` | The code of each error (read by `errors.rs` too), and what an error means, shown over whatever is open when its code is pressed in a text |
 | `palette.js` | The search (Ctrl+K): every page, plan and storage, and the common actions |
 | `updates.js` | New releases: the alert when one is out, how to update each kind of install, the update from the page |
 | `views/*.js` | One file per page: dashboard, plans, plan, editor (with `parts.js`, the parts of a plan in it), storages, activity, report, settings; and the lists of what waits: approvals, deletions |

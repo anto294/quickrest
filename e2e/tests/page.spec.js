@@ -1264,7 +1264,7 @@ test("an error with the system's words is said once, with them", async ({ page }
   await panel.getByRole("button", { name: "Get it from the server" }).click();
   const refused = "The server refuses the connection at 127.0.0.1:1: nothing listens on that port, or a firewall refuses it.";
   const part = panel.locator('[data-field="options.host_keys"]');
-  await expect(part.getByText(refused)).toHaveText(`${refused} (Connection refused (os error 111))`);
+  await expect(part.getByText(refused)).toHaveText(`${refused} (Connection refused (os error 111)) (QR-3002)`);
   // Below the form too; a problem that says something else keeps its own line.
   const problems = [
     { field: "", code: "host_key_none", params: { text: "words of the server" } },
@@ -1275,7 +1275,7 @@ test("an error with the system's words is said once, with them", async ({ page }
   await panel.getByRole("button", { name: "Save and test" }).click();
   const lengths = texts["error.password_too_short"].replace("{min}", "8").replace("{max}", "256");
   const said = panel.locator("p.error").filter({ hasText: "words of the server" });
-  await expect(said).toHaveText(`${texts["error.host_key_none"]} (words of the server)\nnowhere: ${lengths}`, { useInnerText: true });
+  await expect(said).toHaveText(`${texts["error.host_key_none"]} (words of the server) (QR-3026)\nnowhere: ${lengths}`, { useInnerText: true });
   expect(await overflows(page)).toEqual([]);
 });
 
@@ -1963,6 +1963,295 @@ for (const [how, copies] of [["a page open over plain HTTP", true], ["a browser 
   });
 }
 
+test("the log of a plan has each step of what ran for it", async ({ page }) => {
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("tab", { name: "Log", exact: true }).click();
+  const view = page.locator("#view");
+  const open = view.locator(".step-op[open]");
+  // The newest is open, and no other one is read.
+  await expect(open).toHaveCount(1);
+  const steps = open.locator(".step");
+  await expect(steps.last()).toBeVisible();
+  const backup = view.locator(".step-op", { hasText: "Backup #" }).last();
+  if (!(await backup.evaluate((node) => /** @type {HTMLDetailsElement} */ (node).open))) await backup.locator("summary").click();
+  const lines = backup.locator(".step");
+  const words = async () => (await lines.locator(".step-text").allInnerTexts()).join("\n");
+  await expect.poll(words).toMatch(/^Backup #\d+ of Documents, on .+\. Started by: Manual\n/);
+  expect(await words()).toMatch(/\nStart: restic backup --json [^]+\nEnd: restic backup ended well, after [^]+\nSuccess, after [\d.]+ s$/);
+  expect(await words()).not.toContain("Told as always");
+  expect(await overflows(page)).toEqual([]);
+  // All of it, or only what went wrong; of one source; with some words.
+  const level = view.getByRole("radiogroup", { name: "How much of it" });
+  await level.getByRole("radio", { name: "Everything" }).click();
+  await expect.poll(words).toContain("Told as always: ");
+  await level.getByRole("radio", { name: "Problems" }).click();
+  await expect(backup.getByText("No line of it is what you chose.")).toBeVisible();
+  await expect(backup.locator(".steps")).toBeHidden();
+  await level.getByRole("radio", { name: "Steps" }).click();
+  await view.getByLabel("Source").selectOption({ label: "QuickRest" });
+  await expect.poll(words).not.toContain("restic");
+  await expect.poll(words).toContain("Backing up");
+  await view.getByLabel("Filter", { exact: true }).fill("success, AFTER");
+  await expect(lines).toHaveCount(1);
+  // A file has all of it, whatever is shown.
+  const [file] = await Promise.all([page.waitForEvent("download"), backup.getByRole("button", { name: "Download" }).click()]);
+  expect(file.suggestedFilename()).toMatch(/^quickrest-backup-\d+\.txt$/);
+  const text = fs.readFileSync(/** @type {string} */ (await file.path()), "utf8");
+  expect(text).toMatch(/^\d{4}-\d\d-\d\dT[\d:.]+Z quickrest step {4}Backup #\d+ of Documents/);
+  expect(text).toMatch(/ restic {4}detail {2}Told as always: /);
+  // The same one in the details of the operation, read once it is opened there.
+  await backup.getByRole("button", { name: "Details of the operation" }).click();
+  const details = page.getByRole("dialog");
+  await expect(details.locator(".step")).toHaveCount(0);
+  await details.getByText("Extended log", { exact: true }).click();
+  await expect(details.locator(".step-text").first()).toHaveText(/^Backup #\d+ of Documents/);
+  expect(await overflows(page)).toEqual([]);
+});
+
+test("the log of an operation that runs goes on by itself, and older lines come when they are asked for", async ({ page }) => {
+  const state = { runs: new Set([999999]), last: 450, asked: [], more: [], ends: 0 };
+  const runs = (id) => state.runs.has(id);
+  const op = (id) => ({ id, kind: "backup", trigger: "schedule", status: runs(id) ? "running" : "success", queued: 1_800_000_000, started: 1_800_000_000, ended: runs(id) ? null : 1_800_000_060, attempt: 1, summary: null, error: null, error_code: null });
+  let plan = "";
+  await answerWith(page, "/api/v1/config", (config) => (plan = config.plans[0].id));
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.operations = [...state.more, 999999].filter(runs).map((id) => ({ ...op(id), plan, repo: plan }));
+    // The last lines are there from when it is said that it ended.
+    state.last = Math.max(state.last, state.runs.size ? 0 : state.ends);
+  });
+  await page.route("**/api/v1/operations?*", (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    if (query.get("all") !== "1") return route.continue();
+    const before = Number(query.get("before")) || Infinity;
+    const all = [...state.more, 999999, ...Array.from({ length: 20 }, (_, n) => 90 - n)].filter((id) => id < before);
+    return route.fulfill({ json: all.slice(0, Number(query.get("limit"))).map((id) => ({ ...op(id), plan, repo: plan })) });
+  });
+  await page.route("**/api/v1/operations/*/steps?*", (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    state.asked.push(query);
+    const all = Array.from({ length: state.last }, (_, n) => ({ id: n + 1, at: 1_800_000_000 + n / 10, source: "rclone", level: ["step", "detail", "warning", "error"][n % 4], text: `line ${n + 1}` }));
+    const [after, before, limit] = ["after", "before", "limit"].map((name) => Number(query.get(name)));
+    const some = after || query.has("after") ? all.filter((step) => step.id > after).slice(0, limit) : all.filter((step) => step.id < (before || Infinity)).slice(-limit);
+    const more = query.has("after") ? some.length > 0 && some[some.length - 1].id < state.last : some.length > 0 && some[0].id > 1;
+    return route.fulfill({ json: { steps: some, more, levels: { detail: 0, step: state.last, warning: 0, error: 0 } } });
+  });
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("tab", { name: "Log", exact: true }).click();
+  const view = page.locator("#view");
+  const box = view.locator(".step-op").first();
+  const texts = async () => (await box.locator(".step-text").allInnerTexts()).map((text) => Number(text.slice(5)));
+  const upTo = (first, last) => Array.from({ length: last - first + 1 }, (_, n) => first + n);
+  await expect.poll(texts).toEqual(upTo(251, 450));
+  const list = box.locator(".steps");
+  expect(await faintWords(page, ".step-op")).toEqual([]);
+  const atEnd = () => list.evaluate((node) => node.scrollHeight - node.scrollTop - node.clientHeight < 5);
+  await expect.poll(atEnd).toBe(true);
+  // New ones are added, and who is at the end stays there.
+  state.last = 460;
+  await expect.poll(texts).toEqual(upTo(251, 460));
+  await expect.poll(atEnd).toBe(true);
+  // Older ones go before those one reads, which do not move.
+  await list.evaluate((node) => (node.scrollTop = 15));
+  const first = list.locator(".step", { hasText: /line 251$/ });
+  const place = async () => Math.round((await first.boundingBox()).y - (await list.boundingBox()).y);
+  const at = await place();
+  await box.getByRole("button", { name: "Older lines" }).click();
+  await expect.poll(texts).toEqual(upTo(51, 460));
+  expect(Math.abs((await place()) - at)).toBeLessThan(3);
+  await box.getByRole("button", { name: "Older lines" }).click();
+  await expect.poll(texts).toEqual(upTo(1, 460));
+  await expect(box.getByRole("button", { name: "Older lines" })).toBeHidden();
+  // It ends: the whole page is drawn again, and who reads stays where they are. The last lines come, and nothing is asked
+  // for any more.
+  await list.evaluate((node) => (node.scrollTop = 1234));
+  Object.assign(state, { runs: new Set(), last: 470 });
+  await expect(box.getByText("Success")).toBeVisible();
+  await expect.poll(texts).toEqual(upTo(1, 470));
+  expect(await list.evaluate((node) => node.scrollTop)).toBe(1234);
+  await expect(async () => {
+    const before = state.asked.length;
+    await page.waitForTimeout(2500);
+    expect(state.asked.length).toBe(before);
+  }).toPass();
+  // Fifteen operations at a time.
+  await expect(view.locator(".step-op")).toHaveCount(15);
+  await view.getByRole("button", { name: "Older operations" }).click();
+  await expect(view.locator(".step-op")).toHaveCount(21);
+  await expect(view.getByRole("button", { name: "Older operations" })).toBeHidden();
+  // An answer that comes after another choice was made is of nobody.
+  let late = null;
+  await page.route("**/steps?*level=warning*", (route) => (late = route));
+  const level = view.getByRole("radiogroup", { name: "How much of it" });
+  await level.getByRole("radio", { name: "Problems" }).click();
+  await expect.poll(() => late !== null).toBe(true);
+  await level.getByRole("radio", { name: "Steps" }).click();
+  await expect.poll(texts).toEqual(upTo(271, 470));
+  await late.fulfill({ json: { steps: [], more: false, levels: { detail: 0, step: 470, warning: 0, error: 0 } } });
+  await page.waitForTimeout(300);
+  expect(await texts()).toEqual(upTo(271, 470));
+  await expect(list).toBeVisible();
+  await list.evaluate((node) => (node.scrollTop = 1234));
+  // So it is after another of the plan's tabs.
+  await page.getByRole("tab", { name: "Runs" }).click();
+  await expect(list).toHaveCount(0);
+  await page.getByRole("tab", { name: "Log", exact: true }).click();
+  await expect(view.locator(".step-op")).toHaveCount(21);
+  await expect.poll(texts).toEqual(upTo(271, 470));
+  expect(await list.evaluate((node) => node.scrollTop)).toBe(1234);
+  // One that begins meanwhile is there by itself, open.
+  await expect(view.locator(".step-op[open]")).toHaveCount(1);
+  Object.assign(state, { runs: new Set([1_000_001]), more: [1_000_001] });
+  await expect(view.locator(".step-op")).toHaveCount(22);
+  await expect(view.locator(".step-op[open] summary").first()).toContainText("Backup #1000001");
+  // In the details of an operation nothing is drawn again as it ends: its last lines come there too.
+  await page.route("**/api/v1/operations/1000001", (route) => route.fulfill({ json: { ...op(1_000_001), plan, repo: plan, log: [], progress: {} } }));
+  await view.locator(".step-op").first().getByRole("button", { name: "Details of the operation" }).click();
+  const details = page.getByRole("dialog");
+  await details.getByText("Extended log", { exact: true }).click();
+  await expect(details.locator(".step-text").last()).toHaveText("line 470");
+  Object.assign(state, { runs: new Set(), ends: 475 });
+  await expect(details.locator(".step-text").last()).toHaveText("line 475");
+});
+
+test("every request of rclone is in the log where the plan asks for it", async ({ page }) => {
+  let cloud = false;
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+    if (cloud) Object.assign(config.storages.find((storage) => storage.id === config.plans[0].storage), { kind: "rclone", rclone_type: "drive" });
+  });
+  const sent = [];
+  await page.route("**/api/v1/plans/*", (route) => {
+    if (route.request().method() !== "PUT") return route.fallback();
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({ status: 400, json: { error: "invalid_config", problems: [] } });
+  });
+  await logIn(page);
+  const hint = page.locator("#view .hint", { hasText: "The requests of rclone to the storage are not in the log of this plan." });
+  const everything = async () => {
+    await openPlan(page);
+    await page.getByRole("tab", { name: "Log", exact: true }).click();
+    await expect(page.locator("#view .step").first()).toBeVisible();
+    await expect(hint).toHaveCount(0);
+    await page.locator("#view").getByRole("radio", { name: "Everything" }).click();
+    await expect(page.locator("#view .step-text", { hasText: "Told as always" }).first()).toBeVisible();
+  };
+  // A storage that rclone does not carry has none.
+  await everything();
+  await expect(hint).toHaveCount(0);
+  cloud = true;
+  await page.reload();
+  await everything();
+  await expect(hint).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  await hint.getByRole("button", { name: "Edit the plan" }).click();
+  const panel = page.locator("#panel");
+  await expect(panel.getByRole("heading", { name: "Advanced", level: 2, exact: true })).toBeVisible();
+  const part = panel.locator("details.more", { hasText: "Extended log" });
+  await expect(part.locator("summary")).toContainText("Each step of what runs for this plan is under Log, on its page.");
+  await part.locator("summary").click();
+  await part.locator(".toggle", { hasText: "Log every request of rclone" }).click();
+  await expect(part.getByRole("switch")).toBeChecked();
+  await expect(part.locator("summary")).toContainText("Log every request of rclone");
+  // It is one of the changes that are shown before they are saved.
+  await openList(panel);
+  const change = panel.getByRole("button", { name: "One change to save" });
+  await change.click();
+  const review = page.getByRole("dialog", { name: "One change to Documents" });
+  await expect(review).toContainText("Log every request of rclone");
+  await page.keyboard.press("Escape");
+  await expect(review).toBeHidden();
+  expect(await overflows(page)).toEqual([]);
+  await openList(panel);
+  await panel.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0].log_requests).toBe(true);
+});
+
+test("the code of an error says what it means and what to do, over whatever is open", async ({ page }) => {
+  const failed = { state: "failed", at: 1, code: "storage_no_answer", params: { address: "nas.lan:22" } };
+  await page.route("**/api/v1/storages/*/test", (route) => route.fulfill({ json: failed }));
+  await logIn(page);
+  await page.goto("/#/storages");
+  await page.getByRole("button", { name: "Test", exact: true }).first().click();
+  const toast = page.locator("#toasts .toast", { hasText: "The server does not answer at nas.lan:22" });
+  const code = toast.getByRole("link", { name: "QR-3003", exact: true });
+  // Opened in another tab it is the same in the documentation.
+  await expect(code).toHaveAttribute("href", "https://docs.drsprojects.app/quickrest/errors/#qr-3003");
+  expect(await faintWords(page, "#toasts .toast")).toEqual([]);
+  await code.click();
+  const explained = page.getByRole("dialog", { name: "QR-3003" });
+  await expect(explained).toContainText("The server does not answer at …: it may be off");
+  await expect(explained).toContainText("Nothing came back in 20 seconds.");
+  await expect(explained.getByRole("link", { name: "More in the documentation" })).toHaveAttribute("href", "https://docs.drsprojects.app/quickrest/storages/#test-it-the-green-dot");
+  expect(await overflows(page)).toEqual([]);
+  await page.keyboard.press("Escape");
+  await expect(explained).toHaveCount(0);
+  await expect(toast).toBeVisible();
+  await expect(code).toBeFocused();
+  // Over the side panel, with something written in it: that one stays open under it.
+  await page.route("**/api/v1/storages/*", (route) => {
+    if (route.request().method() !== "PUT") return route.fallback();
+    const problems = [{ field: "location", code: "repo_outside_roots", params: { path: "/srv/else" } }, { field: "name", code: "required", params: null }];
+    return route.fulfill({ status: 400, json: { error: "invalid_config", number: "QR-9002", problems } });
+  });
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const panel = page.locator("#panel");
+  await panel.getByLabel("Name", { exact: true }).fill("Another name");
+  await panel.getByRole("button", { name: /^Save/ }).first().click();
+  // Where the words say all there is, no code is beside them.
+  await expect(panel.getByText("Required.", { exact: true })).toBeVisible();
+  await panel.getByRole("link", { name: "QR-3071", exact: true }).click();
+  await expect(page.getByRole("dialog", { name: "QR-3071" })).toContainText("sudo quickrest allow --restart --storage FOLDER");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog", { name: "QR-3071" })).toHaveCount(0);
+  await expect(panel.getByLabel("Name", { exact: true })).toHaveValue("Another name");
+  // One that is in a log too; what only looks like a code stays as it is.
+  await answerWith(page, "/api/v1/operations/*", (op) => Object.assign(op, { status: "failed", error_code: "restic_failed", error: "broken", log: ["Failed (QR-4013): broken", "part QR-3999 of 7"] }));
+  await page.reload();
+  await openPlan(page);
+  await page.getByRole("tab", { name: "Runs" }).click();
+  await page.locator("#view tr.clickable").first().click();
+  const details = page.getByRole("dialog", { name: /^Backup #/ });
+  await expect(details.getByRole("link", { name: "QR-4013", exact: true })).toHaveCount(2);
+  await expect(details.locator("pre.log")).toContainText("Failed (QR-4013): broken");
+  await expect(details.getByRole("link", { name: "QR-3999" })).toHaveCount(0);
+  await details.getByRole("link", { name: "QR-4013", exact: true }).last().click();
+  await expect(page.getByRole("dialog", { name: "QR-4013" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(details).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(details).toBeHidden();
+  // By its number in the search, for who was told it.
+  await page.locator("#search-button").click();
+  await page.keyboard.type("QR-4001");
+  await expect(page.getByRole("option", { name: /^QR-4001 · There is no repository at this address\./ })).toBeVisible();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("dialog", { name: "QR-4001" })).toBeVisible();
+});
+
+test("the login says what to do about an error that needs more than its words", async ({ page }) => {
+  const answers = [{ error: "wrong_credentials" }, { error: "too_many_attempts" }];
+  await page.route("**/api/v1/login", (route) => route.fulfill({ status: 403, json: { ...answers.shift(), problems: [] } }));
+  await page.goto("/login?sso_error=sso_failed");
+  const [error, why] = [page.locator("#login-error"), page.locator("#login-why")];
+  await expect(error).toHaveText("The provider's answer could not be checked: the log says why. (QR-2042)");
+  await expect(why).toContainText("What came back from the provider did not pass the checks.");
+  const logsIn = async () => {
+    await page.getByLabel("Username").fill("e2e");
+    await page.getByLabel("Password", { exact: true }).fill("not this one");
+    await page.getByRole("button", { name: "Log in" }).click();
+  };
+  await logsIn();
+  await expect(error).toHaveText("Wrong username or password.");
+  await expect(why).toHaveText("");
+  await logsIn();
+  await expect(error).toHaveText("Too many attempts: wait a few minutes. (QR-2006)");
+  await expect(why).toContainText("There were 10 wrong passwords from this address within 15 minutes");
+  expect(await overflows(page)).toEqual([]);
+});
+
 test.describe("half past midnight in Rome, still the day before in UTC", () => {
   test.use({ timezoneId: "Europe/Rome" });
 
@@ -2640,7 +2929,7 @@ test("a provider that cannot be reached is told with the other way in, where the
   await page.route("**/api/v1/auth", (route) => route.fulfill({ json: { enabled: true, source: "file", username: "", totp: false, local_login: passwords, sso: { enabled: true, name: "Keycloak" }, four_eyes: false } }));
   const [error, password] = [page.locator("#login-error"), page.getByLabel("Password", { exact: true })];
   await page.goto("/login?sso_error=sso_unavailable");
-  await expect(error).toHaveText("The provider cannot be reached: try again, or log in with the password.");
+  await expect(error).toHaveText("The provider cannot be reached: try again, or log in with the password. (QR-2040)");
   await expect(password).toBeVisible();
   // Only the provider logs in: no password is asked for, nor told of.
   passwords = false;
@@ -2854,8 +3143,33 @@ test("the folders chosen are counted once, and each click on what is left out sa
   // What is wrong with a folder is said under the folders, and which one it is.
   answer = { status: 400, json: { error: "invalid_config", problems: [{ field: "paths", code: "path_outside_roots", params: { path: "/opt/x" } }] } };
   await folders.fill("/srv/a\n/opt/x");
-  await expect(page.locator('[data-field="paths"] .field-error')).toHaveText("Outside the allowed folders. (/opt/x)");
+  await expect(page.locator('[data-field="paths"] .field-error')).toHaveText("Outside the allowed folders. (/opt/x) (QR-5049)");
   await expect(box).toBeHidden();
+});
+
+test("a pattern that cannot be read is told by its field, as the files are counted and as the plan is saved", async ({ page }) => {
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  await page.getByLabel("What to back up").fill(path.join(root, "data", "docs"));
+  await page.locator("summary", { hasText: "Filters" }).click();
+  const patterns = page.getByLabel("Leave out, by pattern", { exact: true });
+  const said = page.locator('[data-field="excludes"] .field-error');
+  const words = /^"photos\[2024" cannot be used\. A \[ needs its \], .* write \\\[ or \\\\\. /;
+  await patterns.fill("*.iso\nphotos[2024");
+  await expect(said).toHaveText(words);
+  // Said again, and not saved, with another part open.
+  await page.getByRole("button", { name: "Next: Where" }).click();
+  await expect(page.getByLabel("Folder in the storage")).toHaveValue("Docs");
+  await openList(view);
+  const refused = page.waitForResponse((response) => response.url().endsWith("/api/v1/plans") && response.request().method() === "POST");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  expect((await refused).status()).toBe(400);
+  await expect(patterns).toBeVisible();
+  await expect(said).toHaveText(words);
+  expect(await overflows(page)).toEqual([]);
+  await patterns.fill("*.iso\nphotos\\[2024");
+  await expect(said).toBeEmpty();
 });
 
 test("a folder that is a link is told while one chooses, and what it leads to can take its place", async ({ page }) => {
@@ -2940,7 +3254,7 @@ test("a plan is duplicated with its choices, and without what is its own", async
     config.plans.push({ ...config.plans[0], id: "otherpla", name: "documents 2", path: "other" });
     original = Object.assign(config.plans[0], {
       path: "family/Documents", own_key: true, compression: "max", pack_size: 64, excludes: ["*.iso"], iexcludes: ["*.bak"], exclude_caches: false, one_file_system: true, exclude_larger_than: "2G", tags: ["family"],
-      schedule: "15 4 * * 1", run_missed: false, resume: false, low_priority: true, start_delay: 15, rpo_hours: 48, retention: { ...config.plans[0].retention, keep_daily: 9, keep_yearly: 4 },
+      schedule: "15 4 * * 1", run_missed: false, resume: false, low_priority: true, log_requests: true, start_delay: 15, rpo_hours: 48, retention: { ...config.plans[0].retention, keep_daily: 9, keep_yearly: 4 },
       prune_schedule: "", prune_budget: 7, check_schedule: "0 6 2 * *", check_subset: "10%", verify_schedule: "", hooks: { before: "dump.sh", after: "", failure: "dump.sh", restore_before: "", restore_after: "" },
       retries: 5, retry_delay: 30, enabled: false, healthcheck_set: true, problems: [{ field: "paths", code: "required" }],
       replicas: [{ id: "copyone1", storage: "nasnasna", path: "copies/of/Documents", own_key: true }, { id: "copytwo2", storage: "nasnasna", path: "elsewhere", own_key: false }],
@@ -3299,7 +3613,7 @@ test("what a server said stands beside the words of a test that failed", async (
   await page.route("**/api/v1/storages/*/test", (route) => route.fulfill({ json: { state: "failed", at: 1, code: "rclone_failed", params: { text: "still no such thing" } } }));
   await logIn(page);
   await page.goto("/#/storages");
-  await expect(page.locator(".tested-chip .dot").first()).toHaveAttribute("aria-label", /Rclone failed\. \(no such thing\)$/);
+  await expect(page.locator(".tested-chip .dot").first()).toHaveAttribute("aria-label", /Rclone failed\. \(no such thing\) \(QR-3044\)$/);
   await page.getByRole("button", { name: "Test", exact: true }).first().click();
   await expect(page.locator("#toasts").getByText("Cannot connect: Rclone failed. (still no such thing)")).toBeVisible();
   // A key made for one bucket is no failure.
@@ -3858,7 +4172,7 @@ test("the containers of a plan stand still while their files are read, when it s
   await expect.poll(() => sent.length).toBe(1);
   expect(sent[0]).toMatchObject({ containers: ["docker:shop/*"], containers_meanwhile: "stop", containers_minutes: 15 });
   // What the service says of it is beside it.
-  await expect(field.locator(".field-error")).toHaveText("Root lets no plan stop a container of this machine (STOP_CONTAINERS).");
+  await expect(field.locator(".field-error")).toHaveText("Root lets no plan stop a container of this machine (STOP_CONTAINERS). (QR-5032)");
 
   // Where root forbids it, it is said, and cannot be chosen.
   may = false;
@@ -3887,7 +4201,7 @@ test("what a save says of a field stays when the count of the folders ends after
   await openList(view);
   await view.getByRole("button", { name: "Save", exact: true }).click();
   const error = (field) => view.locator(`[data-field="${field}"] > .field-error`);
-  const said = "Root lets no plan stop a container of this machine (STOP_CONTAINERS).";
+  const said = "Root lets no plan stop a container of this machine (STOP_CONTAINERS). (QR-5032)";
   await expect(error("containers_meanwhile")).toHaveText(said);
   await count.fulfill({ json: { files: 6, dirs: 0, others: 0, bytes: 6144, folders: [{ path: "/srv/shop/config", files: 6, dirs: 0, others: 0, bytes: 6144 }], missing: [], errors: 0, unreadable: [], truncated: false } });
   await expect(view.locator(".folder-count .total")).toBeVisible();
@@ -3901,7 +4215,7 @@ test("what a save says of a field stays when the count of the folders ends after
     await count.fulfill(answer);
   };
   await again("/opt/x", { status: 400, json: { error: "invalid_config", problems: [{ field: "paths", code: "path_outside_roots", params: { path: "/opt/x" } }] } });
-  await expect(error("paths")).toHaveText("Outside the allowed folders. (/opt/x)");
+  await expect(error("paths")).toHaveText("Outside the allowed folders. (/opt/x) (QR-5049)");
   await expect(error("containers_meanwhile")).toHaveText(said);
   await again("/srv/more", { json: { files: 1, dirs: 0, others: 0, bytes: 1, folders: [{ path: "/srv/more", files: 1, dirs: 0, others: 0, bytes: 1 }], missing: [], errors: 0, unreadable: [], truncated: false } });
   await expect(error("paths")).toHaveText("");
@@ -3926,7 +4240,7 @@ test("the page of a plan says why its last backup ended with a warning", async (
   Object.assign(last, { error_code: "backup_incomplete", error: `Missing: ${Array(12).fill(`/srv/${"a-long-name-".repeat(9)}`).join(", ")} (and 9 more)` });
   await page.evaluate(() => refresh());
   const which = said.locator(".plan-error-which");
-  await expect(said.locator("strong")).toHaveText("The backup is not complete: a folder was not there, or some files could not be read.");
+  await expect(said.locator("strong")).toHaveText("The backup is not complete: a folder was not there, or some files could not be read. (QR-5006)");
   await expect(which).toContainText("Missing: /srv/a-long-name-");
   expect(await which.evaluate((node) => Math.round(node.clientHeight / parseFloat(getComputedStyle(node).lineHeight)))).toBe(4);
   expect(await overflows(page)).toEqual([]);
@@ -4848,7 +5162,7 @@ test("the key of a repository that is not here is asked for", async ({ page }) =
   expect(sent).toBeNull();
   await dialog.getByLabel("Its key").fill("another-key-altogether");
   await enter.click();
-  await expect(dialog.getByRole("alert")).toHaveText("Wrong encryption key.");
+  await expect(dialog.getByRole("alert")).toHaveText("Wrong encryption key. (QR-4003)");
   await dialog.getByLabel("Its key").fill("the-key-of-the-kit");
   await enter.click();
   await expect(dialog).toBeHidden();
@@ -5482,9 +5796,9 @@ test("a configuration comes back with the file of the recovery kit, on an instal
   // For a folder that is closed to QuickRest on the new machine, how root opens it.
   const lines = (await alert.innerText()).split("\n").slice(-4);
   expect(lines.slice(0, 3)).toEqual([
-    "Nas: The server refuses the connection at nas.lan:22: nothing listens on that port, or a firewall refuses it.",
-    "Cloud/documents: There is no QuickRest configuration in this repository.",
-    "Disk: Outside REPO_ROOTS.",
+    "Nas: The server refuses the connection at nas.lan:22: nothing listens on that port, or a firewall refuses it. (QR-3002)",
+    "Cloud/documents: There is no QuickRest configuration in this repository. (QR-1036)",
+    "Disk: Outside REPO_ROOTS. (QR-3071)",
   ]);
   expect(lines[3]).toMatch(/^On this machine QuickRest may not use that folder yet\. Root lets it in: REPO_ROOTS=.*:\/mnt\/backup$/);
   expect(await overflows(page)).toEqual([]);
@@ -6250,7 +6564,7 @@ test("a person signs in to Google Drive with an access of their own, on the simp
   const address = part.getByRole("textbox", { name: "The address" });
   await address.fill("https://accounts.example.com/auth?state=one-1");
   await part.getByRole("button", { name: "Finish" }).click();
-  await expect(wrong).toHaveText(/^This is not the address to bring back: it begins with http:\/\/127\.0\.0\.1:53682\/, and has "code=" in it\.[^(]*$/);
+  await expect(wrong).toHaveText(/^This is not the address to bring back: it begins with http:\/\/127\.0\.0\.1:53682\/, and has "code=" in it\.[^(]*\(QR-3055\)$/);
   await address.fill("http://127.0.0.1:53682/?state=one-1&code=4%2Fabc");
   await part.getByRole("button", { name: "Finish" }).click();
   await expect(part.getByText("Signed in. Save the storage to use it.")).toBeVisible();
@@ -6360,7 +6674,7 @@ test("a storage on OneDrive asks for a folder of its own, or for the whole when 
   await part.getByText("Let it see the whole OneDrive").click();
   await part.getByRole("button", { name: "Sign in to Microsoft OneDrive" }).click();
   told.now = { state: "failed", code: "onedrive_no_folder", params: { text: "graph.microsoft.com: HTTP 403 Access denied" } };
-  await expect(wrong).toHaveText("This account gives a program no folder of its own. Let it see the whole OneDrive, and sign in again. (graph.microsoft.com: HTTP 403 Access denied)");
+  await expect(wrong).toHaveText("This account gives a program no folder of its own. Let it see the whole OneDrive, and sign in again. (graph.microsoft.com: HTTP 403 Access denied) (QR-3063)");
   told.now = { state: "waiting" };
   await part.getByRole("button", { name: "Sign in to Microsoft OneDrive" }).click();
   told.now = { state: "done" };

@@ -14,6 +14,7 @@
 //! aside (BROKEN) and a new one is begun, which is told (scheduler.rs): what is lost is what was,
 //! never a backup. So it is at the start, when an operation is added, and once an hour (purge).
 
+use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -172,6 +173,8 @@ pub struct Record {
 pub struct Filter {
     /// The operations of a plan.
     pub plan: Option<String>,
+    /// With a plan, those on these repositories too, whose checks and restores are of no plan.
+    pub with: Vec<String>,
     /// The operations on a repository.
     pub repo: Option<String>,
     /// backup, forget, prune...
@@ -188,8 +191,12 @@ impl Filter {
     fn clause(&self) -> (String, Vec<rusqlite::types::Value>) {
         let mut sql = String::from(" WHERE 1 = 1");
         let mut values = Vec::new();
+        if let Some(plan) = &self.plan {
+            let marks = vec!["?"; self.with.len()].join(", ");
+            let _ = write!(sql, " AND (plan = ? OR repo IN ({marks}))");
+            values.extend(std::iter::once(plan).chain(&self.with).map(|id| id.clone().into()));
+        }
         for (condition, value) in [
-            (" AND plan = ?", &self.plan),
             (" AND repo = ?", &self.repo),
             (" AND kind = ?", &self.kind),
             (" AND status = ?", &self.status),
@@ -227,7 +234,7 @@ pub struct Ran {
 //   is_damaged
 // ---------------------------
 /// Whether an error says that the database is damaged, not that its disk is full, read-only or away.
-fn is_damaged(err: &rusqlite::Error) -> bool {
+pub fn is_damaged(err: &rusqlite::Error) -> bool {
     let code = err.sqlite_error_code();
     matches!(code, Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase))
 }

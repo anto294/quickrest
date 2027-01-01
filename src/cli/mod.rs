@@ -40,8 +40,8 @@ use self::show::Names;
 pub use self::show::{check_text, clean, error_text, key_goes, problem_text, text};
 use self::table::{
     ALL, Asked, BACKUP_FIRST, COMMANDS, CONFIG_APPLY, CONFIG_RECOVER, COPY, CREATE, Choice, DAYS_AHEAD, DAYS_BACK, EXISTING,
-    FOLLOW, IN_PLACE, JSON, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT, SOURCE, TO, WITHOUT_DISK, YES, ZIP, command_help, help,
-    setup_help, usage,
+    FOLLOW, FULL, IN_PLACE, JSON, LEVEL, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT, SOURCE, TO, WITHOUT_DISK, YES, ZIP,
+    command_help, help, setup_help, usage,
 };
 use crate::api::{DECLARED_APPLY_PATH, DECLARED_CHECK_PATH};
 use crate::consts::{
@@ -50,8 +50,10 @@ use crate::consts::{
 };
 use crate::containers::Here;
 use crate::engine::ahead::is_ahead;
+use crate::errors;
 use crate::gateway;
 use crate::history::{DONE, SUCCESS, WARNING};
+use crate::steps;
 
 /// The folder of the configuration with the packages and the install script (CONFIG_DIR of the unit).
 const INSTALLED_CONFIG_DIR: &str = "/var/lib/quickrest";
@@ -96,6 +98,10 @@ const CALENDAR_DAYS_MAX: u32 = 62;
 const REPORT_DAYS: u32 = 30;
 /// The most days of a report (rpo::MAX_DAYS).
 const REPORT_DAYS_MAX: u32 = 365;
+/// The lines of an extended log read at once (steps::PAGE_MAX).
+const STEPS_PAGE: usize = 1000;
+/// The sources of the extended log of an operation.
+const STEP_SOURCES: [&str; 4] = [SOURCE_QUICKREST, SOURCE_RESTIC, SOURCE_RCLONE, SOURCE_HOOK];
 /// The sources of the service's log.
 const LOG_SOURCES: [&str; 8] = [
     SOURCE_QUICKREST,
@@ -659,6 +665,16 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
                 console.say(&show::status(&status, &names));
             }
         }
+        "explain" => {
+            let asked = asked.word(0);
+            let error = errors::find(asked).ok_or_else(|| Halt::Failed(format!("there is no error {asked:?}")))?;
+            if json {
+                console.say_json(&json!({"number": error.code(), "error": error.name, "text": error.words(),
+                    "explained": error.explained(), "see": error.address()}));
+            } else {
+                console.say(&show::explained(error));
+            }
+        }
         "plans" | "storages" => {
             let names = names(service).await?;
             match (json, asked.command.name) {
@@ -693,17 +709,18 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
             }
         }
         "log" if asked.words.is_empty() => return service_log(asked, service, console).await,
+        "log" if asked.has(&FULL) => return steps_log(asked, service, console).await,
         "log" => {
-            if let Some(choice) = [LINES, SOURCE, FOLLOW].iter().find(|c| asked.has(c)) {
+            if let Some(choice) = [LEVEL, LINES, SOURCE, FOLLOW].iter().find(|c| asked.has(c)) {
                 return Err(Halt::Usage(format!(
-                    "--{} is for the service's log: quickrest log without an ID",
+                    "--{} is for the extended log of an operation: add --full",
                     choice.name
                 )));
             }
-            let id = operation_id(asked.word(0))?;
+            let id = logged(asked.word(0), service).await?;
             let op = match service.send("GET", &format!("/api/v1/operations/{id}"), None).await? {
                 (200, op) => op,
-                (404, _) => return Err(Halt::Failed(format!("there is no operation #{id}"))),
+                (404, _) => return Err(no_operation(id)),
                 (_, data) => return Err(Halt::Failed(show::error_text(&data))),
             };
             if json {
@@ -992,14 +1009,13 @@ async fn config_apply(asked: &Asked, service: &Service, console: &mut Console<'_
 // ---------------------------
 /// Print the service's log: its last lines, and with --follow those that come after them.
 async fn service_log(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
+    if let Some(choice) = [FULL, LEVEL].iter().find(|c| asked.has(c)) {
+        let words = "is for an operation, or the newest of a plan: quickrest log ID --full";
+        return Err(Halt::Usage(format!("--{} {words}", choice.name)));
+    }
     let most = number(asked, &LINES, LINES_SHOWN, LINES_MAX)? as usize;
-    let source = asked.choice(&SOURCE);
-    if source.is_some_and(|source| !LOG_SOURCES.contains(&source)) {
-        return Err(Halt::Usage(format!("--source is one of: {}", LOG_SOURCES.join(", "))));
-    }
-    if asked.has(&FOLLOW) && asked.has(&JSON) {
-        return Err(Halt::Usage("--follow goes without --json".into()));
-    }
+    let source = one_of(asked, &SOURCE, &LOG_SOURCES)?;
+    follows_words(asked)?;
     // The lines of the source, and the number of the last of any.
     let read = async |since: u64| -> Step<(Vec<Value>, u64)> {
         let mut lines = match service.ask("GET", &format!("/api/v1/logs?since={since}"), None).await? {
@@ -1033,6 +1049,81 @@ async fn service_log(asked: &Asked, service: &Service, console: &mut Console<'_>
             }
             Err(halt) => patience.wait(halt, console)?,
         }
+    }
+    Ok(EXIT_OK)
+}
+
+// ---------------------------
+//   steps_log
+// ---------------------------
+/// Print the extended log of an operation: all of it or its last lines, and with --follow those that come until it ends.
+async fn steps_log(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
+    let most = match asked.choice(&LINES) {
+        Some(_) => number(asked, &LINES, LINES_SHOWN, LINES_MAX)? as usize,
+        None => usize::MAX,
+    };
+    let mut chosen = String::new();
+    for (choice, all) in [(SOURCE, &STEP_SOURCES), (LEVEL, &steps::Level::NAMES)] {
+        if let Some(value) = one_of(asked, &choice, all)? {
+            let _ = write!(chosen, "&{}={value}", choice.name);
+        }
+    }
+    follows_words(asked)?;
+    let id = logged(asked.word(0), service).await?;
+    let about = format!("/api/v1/operations/{id}");
+    let read = async |side: &str, limit: usize| -> Step<(Vec<Value>, bool)> {
+        let path = format!("{about}/steps?limit={limit}{chosen}{side}");
+        let mut page = match service.send("GET", &path, None).await? {
+            (200, page) => page,
+            (404, _) => return Err(no_operation(id)),
+            (_, data) => return Err(Halt::Failed(show::error_text(&data))),
+        };
+        let more = page["more"] == true;
+        let Value::Array(lines) = page["steps"].take() else {
+            return Ok((Vec::new(), false));
+        };
+        Ok((lines, more))
+    };
+    // The last ones first, then those before them.
+    let (mut lines, mut more) = read("", most.min(STEPS_PAGE)).await?;
+    while more && lines.len() < most {
+        let side = format!("&before={}", lines[0]["id"]);
+        let (older, others) = read(&side, (most - lines.len()).min(STEPS_PAGE)).await?;
+        more = others && !older.is_empty();
+        lines.splice(..0, older);
+    }
+    if asked.has(&JSON) {
+        console.say_json(&Value::Array(lines));
+        return Ok(EXIT_OK);
+    }
+    if lines.is_empty() && !asked.has(&FOLLOW) {
+        let chosen = !chosen.is_empty();
+        console.note(&show::text(if chosen { "steps.none_shown" } else { "steps.none" }, &[]));
+    }
+    console.say(&show::steps(&lines));
+    let mut last = lines.last().map_or(0, |line| line["id"].as_i64().unwrap_or_default());
+    let mut patience = Patience::default();
+    while asked.has(&FOLLOW) && matches!(console.reader, Reader::There) {
+        // First whether it has ended, then its lines: none comes after those.
+        let next = async {
+            let op = service.ask("GET", &about, None).await?;
+            let (lines, more) = read(&format!("&after={last}"), STEPS_PAGE).await?;
+            Ok((DONE.contains(&op["status"].as_str().unwrap_or_default()), lines, more))
+        };
+        match next.await {
+            Ok((ended, lines, more)) => {
+                patience.answered();
+                last = lines.last().map_or(last, |line| line["id"].as_i64().unwrap_or(last));
+                console.say(&show::steps(&lines));
+                match (more, ended) {
+                    (true, _) => continue,
+                    (false, true) => break,
+                    (false, false) => {}
+                }
+            }
+            Err(halt) => patience.wait(halt, console)?,
+        }
+        tokio::time::sleep(POLL).await;
     }
     Ok(EXIT_OK)
 }
@@ -1544,6 +1635,41 @@ fn number(asked: &Asked, choice: &Choice, unless: u32, most: u32) -> Step<u32> {
         Some(Ok(number)) if (1..=most).contains(&number) => Ok(number),
         Some(_) => Err(Halt::Usage(format!("--{} is a number from 1 to {most}", choice.name))),
     }
+}
+
+/// The value of an option that is one of some words, None unless it is written.
+fn one_of<'a>(asked: &'a Asked, choice: &Choice, all: &[&str]) -> Step<Option<&'a str>> {
+    let value = asked.choice(choice);
+    if value.is_some_and(|value| !all.contains(&value)) {
+        return Err(Halt::Usage(format!("--{} is one of: {}", choice.name, all.join(", "))));
+    }
+    Ok(value)
+}
+
+/// Refuse lines that go on coming as the one document that JSON is.
+fn follows_words(asked: &Asked) -> Step<()> {
+    if asked.has(&FOLLOW) && asked.has(&JSON) {
+        return Err(Halt::Usage("--follow goes without --json".into()));
+    }
+    Ok(())
+}
+
+/// The operation whose log a word asks for: the one of that number, or the newest of a plan and of its repositories.
+async fn logged(word: &str, service: &Service) -> Step<i64> {
+    if let Ok(id) = operation_id(word) {
+        return Ok(id);
+    }
+    let plan = plan(&names(service).await?, word)?;
+    let path = format!("/api/v1/operations?plan={plan}&all=1&limit=1");
+    let newest = service.ask("GET", &path, None).await?;
+    newest[0]["id"]
+        .as_i64()
+        .ok_or_else(|| Halt::Failed("nothing ran for this plan so far.".into()))
+}
+
+/// That there is no operation of a number.
+fn no_operation(id: i64) -> Halt {
+    Halt::Failed(format!("there is no operation #{id}"))
 }
 
 /// The number of an operation, with or without its #.

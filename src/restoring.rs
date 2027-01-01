@@ -18,7 +18,8 @@
 //!   restores, as the snapshot has them. With "/" as the target a restore of one file would
 //!   rewrite those of /srv and /home on the way, from a snapshot that may come from
 //!   anywhere. So "/" is never the target: restic starts from a folder inside the roots
-//!   (`snapshot:folder`), and never touches that folder's own owner or mode;
+//!   (`snapshot:folder`), and never touches that folder's own owner or mode. Of one that is to
+//!   be as it was then, they are asked for by themselves (`themselves`);
 //! - `--delete` removes what is in the target and not in the snapshot. It only ever runs on
 //!   the one folder rolled back, as the target. What the plan's backups leave out is not
 //!   in the snapshot either, and must not be taken for something to delete: the plan's
@@ -53,6 +54,7 @@ use crate::config::{Plan, Roots, clean_path, latest_filter, within};
 use crate::ground;
 use crate::paths::{self, PathError};
 use crate::restic::snapshot_id;
+use crate::samename::Names;
 
 /// A restore of more paths than this at once is refused.
 pub const MAX_PATHS: usize = 100;
@@ -279,6 +281,17 @@ impl Request {
         !matches!(self.destination, Destination::New { .. })
     }
 
+    /// Whether what is there stays, and then whether only what is newer does; None for a restore that writes over it, or
+    /// into a folder of its own.
+    #[must_use]
+    pub fn keeps(&self) -> Option<bool> {
+        match self.existing {
+            Existing::Keep if self.writes_over() => Some(false),
+            Existing::Newer if self.writes_over() => Some(true),
+            _ => None,
+        }
+    }
+
     /// Whether it puts the files back where they were.
     #[must_use]
     pub fn in_place(&self) -> bool {
@@ -368,6 +381,44 @@ impl Run {
         args
     }
 
+    /// Those of some paths of the snapshot that this run restores: the folder that it starts from, or what it takes of it.
+    #[must_use]
+    pub fn asked(&self, paths: &[String]) -> Vec<String> {
+        let top = if self.subfolder.is_empty() { "/" } else { &self.subfolder };
+        if self.includes.is_empty() {
+            return vec![top.to_string()];
+        }
+        let takes = |path: &&String| below(path, top).is_some_and(|inner| self.includes.contains(&literal(&inner)));
+        paths.iter().filter(takes).cloned().collect()
+    }
+
+    /// Whether it goes through a folder, by where that is: to all that the snapshot has in it, or to some of it.
+    #[must_use]
+    pub fn goes_through(&self, folder: &str) -> bool {
+        let Some(inner) = below(folder, &self.target) else {
+            return false;
+        };
+        let inner = literal(&inner);
+        self.includes.is_empty()
+            || self
+                .includes
+                .iter()
+                .any(|one| within(&inner, &[one]) || within(one, &[&inner]))
+    }
+
+    /// A run of some files of this one and of nothing else, by where they go.
+    #[must_use]
+    pub fn alone(&self, places: &[String]) -> Self {
+        let inner = places.iter().filter_map(|place| below(place, &self.target));
+        Self {
+            target: self.target.clone(),
+            subfolder: self.subfolder.clone(),
+            includes: inner.map(|inner| literal(&inner)).collect(),
+            overwrite: self.overwrite,
+            ..Self::default()
+        }
+    }
+
     /// restic's arguments to list what this run would delete, with nothing written and no
     /// file read: a dry run that replaces nothing.
     #[must_use]
@@ -399,6 +450,16 @@ fn well_formed(part: &[char]) -> bool {
         };
     }
     true
+}
+
+// ---------------------------
+//   readable
+// ---------------------------
+/// Whether restic can read a pattern of what a plan leaves out, also one that takes back what others do ("!" is a sign as
+/// any other here). It refuses the whole backup for one that it cannot.
+#[must_use]
+pub fn readable(pattern: &str) -> bool {
+    pattern.split('/').all(|part| well_formed(&folded(part, false)))
 }
 
 // ---------------------------
@@ -662,6 +723,8 @@ impl Guard {
 pub struct Spared {
     /// What the backups leave out.
     guard: Guard,
+    /// What the snapshot has there, when the disk takes names that differ by their capital letters for one.
+    names: Option<Names>,
     /// The folder rolled back.
     folder: String,
     /// What to keep: left out itself, or a folder to delete that holds something left out.
@@ -678,12 +741,17 @@ pub struct Spared {
 //   Spared impl
 // ---------------------------
 impl Spared {
-    /// For a run that deletes and whose plan leaves something out; None for any other.
+    /// For a run that deletes and whose plan leaves something out, or that writes onto a disk that takes names for one:
+    /// names are then those of the snapshot, as they are on that disk. None for any other.
     #[must_use]
-    pub fn of(run: &Run) -> Option<Self> {
-        let guard = run.guard.clone().filter(|guard| run.delete && !guard.idle())?;
+    pub fn of(run: &Run, names: Option<Names>) -> Option<Self> {
+        let guard = run.guard.clone().filter(|guard| run.delete && !guard.idle());
+        if guard.is_none() && !(run.delete && names.is_some()) {
+            return None;
+        }
         Some(Self {
-            guard,
+            guard: guard.unwrap_or_default(),
+            names,
             folder: run.target.clone(),
             held: BTreeSet::new(),
             above: HashSet::new(),
@@ -730,8 +798,15 @@ impl Spared {
                 .is_some_and(|limit| std::fs::symlink_metadata(path).is_ok_and(|found| found.is_file() && found.len() > limit))
     }
 
+    /// Whether the snapshot has what is at path by another name of the same: it was written, and restic would take it away
+    /// by the name that the disk shows.
+    #[must_use]
+    pub fn is_named(&self, path: &str) -> bool {
+        self.names.as_ref().is_some_and(|names| names.has(path))
+    }
+
     /// Take one line of the dry run: what restic says it would delete is kept when the
-    /// backups leave it out, or when it is a folder above something kept.
+    /// backups leave it out, when the snapshot has it by another name of the same, or when it is a folder above something kept.
     pub fn line(&mut self, data: &Value) {
         let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or_default();
         if text("message_type") != "verbose_status" || text("action") != "deleted" {
@@ -746,7 +821,7 @@ impl Spared {
             self.fresh = true;
             return;
         }
-        if !self.above.contains(path) && !self.left_out(path) {
+        if !self.above.contains(path) && !self.is_named(path) && !self.left_out(path) {
             return;
         }
         self.held.insert(path.to_string());
@@ -1055,6 +1130,59 @@ fn in_place(
     Ok(runs)
 }
 
+/// The page's code of a rollback to a folder that had nothing in it.
+pub const ROLLBACK_EMPTY: &str = "restore_rollback_empty";
+
+// ---------------------------
+//   was_empty
+// ---------------------------
+/// Whether a run that deletes did not do so, though there is something in its folder: of one in which the snapshot has nothing
+/// restic does not look at what is there now. passed is how many files and folders it went through, as it says. Blocking.
+#[must_use]
+pub fn was_empty(run: &Run, passed: u64) -> bool {
+    let holds_some = || std::fs::read_dir(&run.target).is_ok_and(|mut inside| inside.next().is_some());
+    run.delete && passed == 0 && holds_some()
+}
+
+// ---------------------------
+//   passed
+// ---------------------------
+/// How many files and folders restic went through, by the summary of a restore or of its dry run.
+#[must_use]
+pub fn passed(summary: &Value) -> u64 {
+    let count = |key: &str| summary[key].as_u64().unwrap_or(0);
+    ["files_restored", "files_skipped", "files_deleted"]
+        .into_iter()
+        .map(count)
+        .sum()
+}
+
+// ---------------------------
+//   themselves
+// ---------------------------
+/// The runs that give a folder its own owner, permissions, access lists and times of the backup, for the runs of a restore
+/// that started from it, for restic leaves that one alone: each is of the folder and of nothing in it. None where what is
+/// there stays as it is. They start from the folder above, which may be outside the roots, and change nothing of it.
+#[must_use]
+pub fn themselves(request: &Request, runs: &[Run]) -> Vec<Run> {
+    if !request.in_place() || request.keeps().is_some() {
+        return Vec::new();
+    }
+    let starts_from_it = runs.iter().filter(|run| run.includes.is_empty());
+    let of_it = starts_from_it.filter_map(|run| {
+        let above = Path::new(&run.target).parent()?.to_string_lossy().into_owned();
+        let itself = literal(&below(&run.target, &above)?);
+        Some(Run {
+            subfolder: if above == "/" { String::new() } else { above.clone() },
+            target: above,
+            includes: vec![itself.clone(), format!("!{itself}/*")],
+            overwrite: run.overwrite,
+            ..Run::default()
+        })
+    });
+    of_it.collect()
+}
+
 // ---------------------------
 //   runs
 // ---------------------------
@@ -1229,6 +1357,33 @@ mod tests {
         );
     }
 
+    /// What a run restores of the paths that are asked for, and a run of some files of it alone: a name with characters that
+    /// restic reads as a pattern is told as it is.
+    #[test]
+    fn some_files_of_a_run() {
+        let paths = ["/srv/docs", "/srv/a [1]", "/srv", "/etc/x"].map(String::from);
+        let of = |target: &str, subfolder: &str, includes: &[&str]| Run {
+            target: target.into(),
+            subfolder: subfolder.into(),
+            includes: includes.iter().map(ToString::to_string).collect(),
+            overwrite: Some("never"),
+            excludes: vec!["/repo".into()],
+            ..Run::default()
+        };
+        let some = of("/mnt/back", "/srv", &["/docs", "/a \\[1\\]"]);
+        assert_eq!(some.asked(&paths), ["/srv/docs", "/srv/a [1]"]);
+        assert_eq!(of("/", "", &["/etc/x", "/srv"]).asked(&paths), ["/srv", "/etc/x"]);
+        assert_eq!(of("/srv", "/srv", &[]).asked(&paths), ["/srv"]);
+        assert_eq!(of("/", "", &[]).asked(&paths), ["/"]);
+        let places = ["/mnt/back/docs/b", "/mnt/back/a [1]/c*"].map(String::from);
+        let alone = Run {
+            includes: vec!["/docs/b".into(), "/a \\[1\\]/c\\*".into()],
+            excludes: Vec::new(),
+            ..some.clone()
+        };
+        assert_eq!(some.alone(&places), alone);
+    }
+
     #[test]
     fn restic_is_told_each_choice() {
         let run = Run {
@@ -1316,7 +1471,7 @@ mod tests {
         }
         // Nor is it deleted with a folder that the snapshot does not hold.
         let run = ask(json!({"paths": [srv], "existing": "rollback"})).unwrap().remove(0);
-        let mut spared = Spared::of(&run).unwrap();
+        let mut spared = Spared::of(&run, None).unwrap();
         spared.pass();
         for path in [own.join("config"), own.clone(), srv.join("backups")] {
             spared.line(&json!({"message_type": "verbose_status", "action": "deleted", "item": path}));
@@ -1585,6 +1740,106 @@ mod tests {
         assert!(thumbs.matches("/a/Thumbs.DB") && !pattern("*/THUMBS.db").matches("/a/Thumbs.DB"));
     }
 
+    /// A run goes through the folders on the way to what it takes, and those in it; of one that takes all, through each in the
+    /// folder that it starts from, and not through that one.
+    #[test]
+    fn the_folders_that_a_run_goes_through() {
+        let run = |includes: &[&str]| Run {
+            target: "/mnt/back".into(),
+            includes: includes.iter().map(|path| literal(path)).collect(),
+            ..Run::default()
+        };
+        let some = run(&["/srv/[a]", "/home/b"]);
+        for (folder, all, passed) in [
+            ("/mnt/back", false, false),
+            ("/mnt/back/srv", true, true),
+            ("/mnt/back/srv/[a]", true, true),
+            ("/mnt/back/srv/[a]/in it", true, true),
+            ("/mnt/back/srv/[a]b", true, false),
+            ("/mnt/back/srv/a", true, false),
+            ("/mnt/back/home/c", true, false),
+            ("/mnt/backup/home", false, false),
+            ("/home", false, false),
+        ] {
+            assert_eq!(
+                (run(&[]).goes_through(folder), some.goes_through(folder)),
+                (all, passed),
+                "{folder}"
+            );
+        }
+    }
+
+    /// A folder that restic starts from, rolled back or a root itself, is asked for by itself after the rest: with its name as
+    /// it is, from the one above it. Not where what is there stays, nor for what is given its own by the folder above already.
+    #[test]
+    fn a_folder_that_restic_starts_from_is_asked_for_by_itself() {
+        let request = |existing: &str, into: &str| {
+            let data =
+                json!({"snapshot": "latest", "paths": ["/srv/a [1]"], "into": into, "folder": "/srv/x", "existing": existing});
+            Request::parse(&data).unwrap()
+        };
+        let from = |target: &str, includes: &[&str]| Run {
+            target: target.into(),
+            subfolder: target.into(),
+            includes: includes.iter().map(ToString::to_string).collect(),
+            overwrite: Some("always"),
+            ..Run::default()
+        };
+        let runs = [
+            from("/srv/a [1]", &[]),
+            from("/srv", &["/b"]),
+            from("/data", &[]),
+            from("/", &[]),
+        ];
+        let told: Vec<_> = themselves(&request("rollback", "in_place"), &runs)
+            .into_iter()
+            .map(|run| (run.target, run.subfolder, run.includes, run.overwrite, run.delete))
+            .collect();
+        let of = |target: &str, subfolder: &str, name: &str| {
+            let includes = vec![name.to_string(), format!("!{name}/*")];
+            (target.to_string(), subfolder.to_string(), includes, Some("always"), false)
+        };
+        assert_eq!(told, [of("/srv", "/srv", "/a \\[1\\]"), of("/", "", "/data")]);
+        assert_eq!(themselves(&request("replace", "in_place"), &runs).len(), 2);
+        for (existing, into) in [("keep", "in_place"), ("newer", "in_place"), ("replace", "folder")] {
+            assert_eq!(themselves(&request(existing, into), &runs), [], "{existing}, {into}");
+        }
+    }
+
+    /// What restic refuses a whole backup for, and what looks like it and is none: a class with all that it needs, a
+    /// character that is said as it is, a pattern that takes back what another left out.
+    #[test]
+    fn what_restic_cannot_read_is_known() {
+        for good in [
+            "*.tmp",
+            "**/node_modules",
+            "/srv/[2024] Photos",
+            "[^a-c]*",
+            "a]",
+            "[\\]]",
+            "\\[x",
+            "!*.log",
+            "!",
+        ] {
+            assert!(readable(good), "{good}");
+        }
+        for bad in [
+            "photos[2024",
+            "/srv/[/x",
+            "a/[]",
+            "[a-]",
+            "[^]",
+            "*.txt[",
+            "x[a]*[",
+            "a\\",
+            "a\\/b",
+            "!b[",
+            "[a/b]",
+        ] {
+            assert!(!readable(bad), "{bad}");
+        }
+    }
+
     #[test]
     fn a_pattern_is_told_again_from_the_folder_rolled_back() {
         let inside = |text: &str, folder: &str| pattern(text).inside(folder);
@@ -1647,7 +1902,7 @@ mod tests {
             run.deletions_args("abcd1234", "pppp0000")
                 .contains(&"--overwrite=never".to_string())
         );
-        let mut spared = Spared::of(&run).unwrap();
+        let mut spared = Spared::of(&run, None).unwrap();
         let deleted = |spared: &mut Spared, inner: &str| {
             spared.line(&json!({"message_type": "verbose_status", "action": "deleted", "item": shown(&docs.join(inner))}));
         };
@@ -1690,7 +1945,19 @@ mod tests {
         plan.exclude_larger_than = String::new();
         plan.exclude_caches = false;
         let plain = runs(&request(&data), Some(&plan), &roots, &[], true).unwrap().remove(0);
-        assert!(Spared::of(&plain).is_none() && Spared::of(&Run::default()).is_none());
+        assert!(Spared::of(&plain, None).is_none() && Spared::of(&Run::default(), Some(Names::default())).is_none());
+        // On a disk that takes names for one, what the snapshot has with other capital letters is no other file.
+        let mut names = Names::default();
+        for inner in ["a", "a/Sub", "a/Sub/one.txt", "a/Note.txt"] {
+            names.add(&shown(&docs.join(inner)));
+        }
+        let mut spared = Spared::of(&plain, Some(names)).unwrap();
+        spared.pass();
+        for inner in ["a/new.txt", "a/note.txt", "a/sub/one.txt", "a/sub/new.txt", "a/sub", "gone"] {
+            deleted(&mut spared, inner);
+        }
+        assert_eq!(spared.excludes(), ["/a/note.txt", "/a/sub"]);
+        assert!(spared.paths().iter().all(|path| spared.is_named(path)));
     }
 
     #[test]

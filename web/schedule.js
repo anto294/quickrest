@@ -427,7 +427,7 @@ async function nextRuns(cron, list) {
   if (list.dataset.cron !== cron) return null;
   clear(list);
   if (!answer.ok) {
-    list.append(el("li", { class: "error", text: t(`error.${answer.data.error}`, answer.data.params || {}) }));
+    list.append(el("li", { class: "error", text: sayError(answer.data.error, answer.data.params) }));
     return [];
   }
   for (const run of answer.data.runs) list.append(el("li", { text: when(run) }));

@@ -337,6 +337,8 @@ pub struct Running {
     child: Option<Child>,
     /// The ends its output is read from, held here too.
     pipes: Vec<OwnedFd>,
+    /// What says how it ended, in the extended log of the operation that it runs for.
+    told: Option<crate::steps::Started>,
 }
 
 // ---------------------------
@@ -352,7 +354,15 @@ impl Running {
         Self {
             child: Some(child),
             pipes,
+            told: None,
         }
+    }
+
+    /// The same, whose end is said in the extended log of an operation.
+    #[must_use]
+    pub fn told(mut self, started: Option<crate::steps::Started>) -> Self {
+        self.told = started;
+        self
     }
 
     /// The child.
@@ -364,13 +374,18 @@ impl Running {
     pub async fn wait(&mut self) -> std::io::Result<ExitStatus> {
         let status = self.child().wait().await?;
         self.child = None;
+        if let Some(told) = self.told.take() {
+            told.ended(status);
+        }
         Ok(status)
     }
 
     /// Stop the child (signal to its group, SIGKILL after the timeout) and wait for it.
     pub async fn stop(&mut self, signal: Signal) -> Option<ExitStatus> {
         let mut child = self.child.take()?;
-        stop_reading(&mut child, signal, std::mem::take(&mut self.pipes)).await
+        let status = stop_reading(&mut child, signal, std::mem::take(&mut self.pipes)).await;
+        self.told = None;
+        status
     }
 }
 
@@ -381,7 +396,10 @@ impl Drop for Running {
     /// A child still running is asked to stop, and killed later by a reaper task.
     fn drop(&mut self) {
         let Some(mut child) = self.child.take() else { return };
-        if matches!(child.try_wait(), Ok(Some(_))) {
+        if let Ok(Some(status)) = child.try_wait() {
+            if let Some(told) = self.told.take() {
+                told.ended(status);
+            }
             return;
         }
         let pipes = std::mem::take(&mut self.pipes);

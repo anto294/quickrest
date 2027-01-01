@@ -24,6 +24,7 @@ use crate::email::{self, Email};
 use crate::engine::{
     ARCHIVE, BACKUP, CHECK, CONTAINERS_DOWN, CUTS, FORGET, MAINTAIN, NOTIFY, Operation, PRUNE, RESTORE, VERIFY,
 };
+use crate::errors;
 use crate::history::{FAILED, History, OpRow, Record, SUCCESS, WARNING};
 use crate::notify::{self, NOTIFY_UNANSWERED, NotifyError};
 use crate::procs::{LogBuffer, lock};
@@ -118,8 +119,7 @@ pub fn message(kind: &str, status: &str, error_code: Option<&str>, error: Option
     let error = error_code.map_or(String::new(), |code| {
         table
             .get(&format!("error.{code}"))
-            .cloned()
-            .unwrap_or_else(|| error.unwrap_or(code).to_string())
+            .map_or_else(|| error.unwrap_or(code).to_string(), |words| errors::with_code(words, code))
     });
     template
         .replace("{kind}", kind)
@@ -147,7 +147,8 @@ fn more_of(row: &OpRow, said: &str, details: bool, language: &str) -> Vec<String
     let mut lines: Vec<String> = error.and_then(why).into_iter().collect();
     let down = row.summary.as_ref().and_then(|summary| summary[CONTAINERS_DOWN].as_str());
     if let Some(down) = down.filter(|_| code != Some(CONTAINERS_DOWN)) {
-        lines.extend(texts(language).get(&format!("error.{CONTAINERS_DOWN}")).cloned());
+        let words = texts(language).get(&format!("error.{CONTAINERS_DOWN}")).cloned();
+        lines.extend(words.map(|words| errors::with_code(&words, CONTAINERS_DOWN)));
         lines.extend(why(down));
     }
     lines
@@ -862,7 +863,7 @@ mod tests {
         assert_eq!((long.len(), long[0].chars().count()), (1, WHY_MAX + 1));
 
         let down = "data: port is already allocated";
-        let words = texts("en")["error.containers_down"].clone();
+        let words = format!("{} (QR-5031)", texts("en")["error.containers_down"]);
         assert_eq!(
             more("backup_incomplete", missing, Some(down), true),
             [missing, words.as_str(), down]

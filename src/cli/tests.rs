@@ -253,7 +253,7 @@ async fn a_copy_takes_the_place_of_the_repository() {
     assert_eq!((code, err.as_str()), (EXIT_WARNING, ""));
     assert!(
         out.starts_with("From now on Data backs up on disk, in main, with")
-            && out.ends_with("\n! Data → far: There is no repository at this address.\n"),
+            && out.ends_with("\n! Data → far: There is no repository at this address. (QR-4001)\n"),
         "{out}"
     );
     std::fs::rename(&away, &there).unwrap();
@@ -287,7 +287,7 @@ async fn a_lost_machine_comes_back_from_the_terminal() {
     };
     refused(
         &[&file],
-        "This install already has plans.\nTo have the state of another install",
+        "This install already has plans. (QR-1039)\nTo have the state of another install",
     )
     .await;
     let lose = async || {
@@ -302,7 +302,11 @@ async fn a_lost_machine_comes_back_from_the_terminal() {
     refused(&[], "usage: quickrest config recover [").await;
     // Where another admin has to approve, there has to be one first.
     gateway.approvals.set_enabled(true).unwrap();
-    refused(&[&file], "The setup is not done.\nOpen the page and enter the setup code").await;
+    refused(
+        &[&file],
+        "The setup is not done. (QR-2010)\nOpen the page and enter the setup code",
+    )
+    .await;
     gateway.approvals.set_enabled(false).unwrap();
     refused(&["/nonexistent/kit"], "/nonexistent/kit: No such file").await;
     refused(&[&bench.path("data/docs/a.txt")], "This is not the file of a recovery kit").await;
@@ -417,8 +421,8 @@ fn what_came_back_is_told() {
         [
             "! plans.3: Required.",
             "! These could not be looked into, and a newer configuration may be there:",
-            "  Nas: The server refuses the connection at nas.lan:22: nothing listens on that port, or a firewall refuses it.",
-            "  The cloud/docs: Restic failed. (it broke)",
+            "  Nas: The server refuses the connection at nas.lan:22: nothing listens on that port, or a firewall refuses it. (QR-3002)",
+            "  The cloud/docs: Restic failed. (it broke) (QR-4013)",
         ],
         "{told}"
     );
@@ -427,6 +431,50 @@ fn what_came_back_is_told() {
         running.starts_with("It takes long, and goes on: quickrest plans"),
         "{running}"
     );
+}
+
+/// What an error means is said by its code or by its name, also where no service runs; the address, the name or the number that
+/// its words have elsewhere is left out.
+#[tokio::test]
+async fn an_error_explained() {
+    let service = Service {
+        socket: "/nonexistent/cli.sock".into(),
+        gateway: "/nonexistent/web/cli.sock".into(),
+        who: "root".into(),
+        place: Place::here(),
+    };
+    let run = async |arguments: &[&str]| {
+        let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut console = Console::new(&mut out, &mut err, false);
+        let code = super::run(&arguments, &service, &mut console, &CancellationToken::new()).await;
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    };
+    let (code, told, err) = run(&["explain", "qr-3003"]).await;
+    assert_eq!((code, err.as_str()), (EXIT_OK, ""));
+    let lines: Vec<&str> = told.lines().collect();
+    assert_eq!(lines[0], "QR-3003  storage_no_answer");
+    assert!(lines[1].starts_with("The server does not answer at …: "), "{told}");
+    assert!(lines[3].starts_with("Nothing came back in 20 seconds."), "{told}");
+    assert_eq!(
+        lines[5],
+        "More: https://docs.drsprojects.app/quickrest/storages/#test-it-the-green-dot"
+    );
+    for same in ["3003", "storage_no_answer"] {
+        assert_eq!(run(&["explain", same]).await.1, told);
+    }
+    // One whose words say all there is.
+    assert_eq!(run(&["explain", "QR-9001"]).await.1, "QR-9001  required\nRequired.\n");
+    let told: Value = serde_json::from_str(&run(&["explain", "QR-4004", "--json"]).await.1).unwrap();
+    assert_eq!((&told["number"], &told["error"]), (&json!("QR-4004"), &json!("repo_damaged")));
+    assert!(
+        ["text", "explained", "see"]
+            .iter()
+            .all(|key| !told[key].as_str().unwrap().is_empty())
+    );
+    let (code, out, err) = run(&["explain", "QR-3999"]).await;
+    assert_eq!((code, out.as_str()), (EXIT_FAILED, ""));
+    assert_eq!(err, "quickrest: there is no error \"QR-3999\"\n");
 }
 
 /// Every command is in the help, and has its own, whatever is written with it.
@@ -648,7 +696,7 @@ async fn exit_codes() {
     for (wrong, says) in [
         (&["operations", "--limit", "0"][..], "from 1 to 500"),
         (&["operations", "--limit", "many"], "from 1 to 500"),
-        (&["log", "one"], "is not the number of an operation"),
+        (&["cancel", "one"], "is not the number of an operation"),
         (&["cancel", "-1"], "has no option -1"),
     ] {
         let (code, _, err) = bench.run(wrong).await;
@@ -657,6 +705,7 @@ async fn exit_codes() {
     }
     for (wrong, says) in [
         (["log", "99"], "there is no operation #99"),
+        (["log", "one"], "there is no plan \"one\""),
         (["cancel", "99"], "does not run"),
     ] {
         let (code, _, err) = bench.run(&wrong).await;
@@ -696,7 +745,7 @@ async fn a_check_that_finds_errors() {
     let look: Vec<&str> = status.lines().filter(|line| line.contains("quickrest log")).collect();
     assert_eq!(look.len(), 2, "{status}");
     assert!(
-        look[0].contains("Restore test #4 of Data: Failed (The restore test failed.)"),
+        look[0].contains("Restore test #4 of Data: Failed (The restore test failed. (QR-4020))"),
         "{status}"
     );
     assert!(
@@ -816,7 +865,7 @@ async fn a_key_that_is_not_here_is_entered() {
     assert_eq!(code, EXIT_WARNING);
     assert_eq!(
         out,
-        "! Data: Wrong encryption key.
+        "! Data: Wrong encryption key. (QR-4003)
 "
     );
     assert!(store.vault().repo_password(&bench.plan).is_empty());
@@ -1176,6 +1225,7 @@ async fn a_configuration_whose_storage_does_not_answer() {
         bench.path("data")
     );
     let refused = text("error.storage_refused", &[("address", address.to_string())]);
+    let refused = format!("{refused} (QR-3002)");
 
     let file = bench.configuration("conf.yaml", &format!("{}{plan}", storage("Off")), true);
     let (code, out, err) = bench.run(&["config", "apply", &file]).await;
@@ -1457,7 +1507,7 @@ fn answers_in_words() {
         let told = show::error_text(&json!({"error": code}));
         assert!(told.starts_with("The storage is ") && told.contains(first), "{told}");
     }
-    assert_eq!(show::error_text(&Value::Null), "Something went wrong.");
+    assert_eq!(show::error_text(&Value::Null), "Something went wrong. (QR-1001)");
     let names = Names {
         config: json!({"plans": [{"id": "p", "name": "Photos of a very long summer by the sea, with friends"}]}),
     };
@@ -1638,8 +1688,14 @@ async fn the_log_of_the_service() {
     for (wrong, says) in [
         (&["log", "--source", "sudo"][..], "--source is one of: quickrest, scheduler"),
         (&["log", "--lines", "2001"], "--lines is a number from 1 to 2000"),
-        (&["log", "1", "--follow"], "--follow is for the service's log"),
-        (&["log", "1", "--source", "audit"], "--source is for the service's log"),
+        (
+            &["log", "1", "--follow"],
+            "--follow is for the extended log of an operation: add --full",
+        ),
+        (&["log", "1", "--source", "audit"], "--source is for the extended log"),
+        (&["log", "1", "--level", "step"], "--level is for the extended log"),
+        (&["log", "--full"], "--full is for an operation, or the newest of a plan"),
+        (&["log", "--level", "step"], "--level is for an operation"),
         (&["log", "--follow", "--json"], "--follow goes without --json"),
     ] {
         let (code, out, err) = bench.run(wrong).await;
@@ -1685,6 +1741,120 @@ async fn the_log_of_the_service() {
     let stop = CancellationToken::new();
     let left = run(&arguments, &bench.service, &mut console, &stop);
     assert_eq!(tokio::time::timeout(LOST_FOR * 5, left).await, Ok(EXIT_OK));
+}
+
+/// The extended log of an operation, by its number or as the newest of a plan: all of it whatever it is long, its last lines,
+/// those of one source or that matter, and those that come until it ends.
+#[tokio::test]
+async fn the_extended_log_of_an_operation() {
+    let bench = Bench::new().await;
+    let (code, _, err) = bench.run(&["log", "Data", "--full"]).await;
+    assert!(
+        code == EXIT_FAILED && err.contains("nothing ran for this plan so far"),
+        "{err}"
+    );
+    bench.ok(&["backup", "Data"]).await;
+    let all = bench.ok(&["log", "1", "--full"]).await;
+    let lines: Vec<&str> = all.lines().collect();
+    assert!(
+        lines[0].ends_with(" quickrest step    Backup #1 of Data, on disk. Started by: Manual"),
+        "{all}"
+    );
+    assert!(all.contains(" restic    step    Start: restic backup "), "{all}");
+    assert!(
+        all.contains(" restic    step    End: restic backup ended well, after "),
+        "{all}"
+    );
+    assert!(lines.last().unwrap().contains(" quickrest step    Success, after "), "{all}");
+    // A check is no backup of the plan, but it is of its repository.
+    assert_eq!(bench.ok(&["log", "Data", "--full"]).await, all);
+    bench.ok(&["check", "Data"]).await;
+    let newest = bench.ok(&["log", "data", "--full"]).await;
+    assert!(newest.contains("Check #2 of Data"), "{newest}");
+    assert!(bench.ok(&["log", "Data"]).await.starts_with("Check #2 of Data"));
+    let out = bench.ok(&["log", "1", "--full", "--lines", "2"]).await;
+    assert_eq!(out.lines().collect::<Vec<_>>(), lines[lines.len() - 2..]);
+    let out = bench
+        .ok(&["log", "1", "--full", "--source", "quickrest", "--level", "step"])
+        .await;
+    let of_it: Vec<&&str> = lines.iter().filter(|line| line.contains(" quickrest step ")).collect();
+    assert_eq!(out.lines().collect::<Vec<_>>().iter().collect::<Vec<_>>(), of_it);
+    let (code, out, err) = bench.run(&["log", "1", "--full", "--level", "error"]).await;
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (EXIT_OK, "", "No line of it is what you chose.\n")
+    );
+    let told = bench.json(&["log", "1", "--full", "--json"]).await;
+    assert_eq!(
+        (told.as_array().unwrap().len(), &told[0]["source"]),
+        (lines.len(), &json!("quickrest"))
+    );
+    for (wrong, says) in [
+        (
+            &["log", "1", "--full", "--source", "audit"][..],
+            "--source is one of: quickrest, restic",
+        ),
+        (&["log", "1", "--full", "--level", "odd"], "--level is one of: detail, step"),
+        (&["log", "1", "--full", "--lines", "0"], "--lines is a number from 1 to 2000"),
+        (&["log", "1", "--full", "--follow", "--json"], "--follow goes without --json"),
+    ] {
+        let (code, _, err) = bench.run(wrong).await;
+        assert!(code == EXIT_USAGE && err.contains(says), "{err}");
+    }
+    let (code, _, err) = bench.run(&["log", "99", "--full"]).await;
+    assert!(code == EXIT_FAILED && err.contains("there is no operation #99"), "{err}");
+
+    // More than two pages of them, each line once and in its place.
+    let engine = &bench.core.parts.engine;
+    let many = 2 * STEPS_PAGE + 300;
+    for n in 0..many {
+        engine
+            .steps
+            .of(1, false)
+            .say(SOURCE_RESTIC, steps::Level::Step, &format!("one of many {n}"));
+    }
+    let of_many = |out: &str| -> Vec<usize> {
+        let numbers = out.lines().filter_map(|line| line.split_once("one of many "));
+        numbers.map(|(_, n)| n.parse().unwrap()).collect()
+    };
+    let out = bench.ok(&["log", "1", "--full"]).await;
+    assert_eq!(
+        (of_many(&out), out.lines().count()),
+        ((0..many).collect(), lines.len() + many)
+    );
+    let out = bench.ok(&["log", "1", "--full", "--lines", "1500"]).await;
+    assert_eq!(of_many(&out), (many - 1500..many).collect::<Vec<_>>());
+    // Nothing is left of one whose lines are gone.
+    engine.steps.forget(vec![1]);
+    let (code, out, err) = bench.run(&["log", "1", "--full"]).await;
+    assert!(
+        code == EXIT_OK && out.is_empty() && err.contains("older than 30 days"),
+        "{err}"
+    );
+
+    // One that runs is followed to its end.
+    let hold = bench.path("hold");
+    std::fs::write(&hold, "").unwrap();
+    bench.hook("wait.sh", &format!("while [ -e '{hold}' ]; do sleep 0.05; done"));
+    bench.change(json!({"hooks": {"before": "wait.sh"}})).await;
+    bench.ok(&["backup", "Data", "--no-wait"]).await;
+    let arguments = ["log", "Data", "--full", "--follow"].map(String::from);
+    let (shown, stop) = (Shared::default(), CancellationToken::new());
+    let (mut out, mut err) = (shown.clone(), Vec::new());
+    let mut console = Console::new(&mut out, &mut err, true);
+    let goes_on = async {
+        while !shown.text().contains(" Before hook") {
+            tokio::time::sleep(POLL).await;
+        }
+        assert!(!shown.text().contains("Start: restic backup"), "{}", shown.text());
+        std::fs::remove_file(&hold).unwrap();
+    };
+    let (code, ()) = tokio::join!(run(&arguments, &bench.service, &mut console, &stop), goes_on);
+    let shown = shown.text();
+    assert_eq!(code, EXIT_OK);
+    // The other one that it starts saves the configuration.
+    assert_eq!(shown.matches("Start: restic backup --json").count(), 1, "{shown}");
+    assert!(shown.lines().last().unwrap().contains(" Success, after "), "{shown}");
 }
 
 /// What is scheduled, how the objectives are kept, and the health of the install.
@@ -2082,9 +2252,12 @@ async fn a_newest_snapshot_that_lacks_something_is_not_taken_unseen() {
             .join("a.txt")
     };
     assert!(back("first").is_file() && back("second").is_file());
-    let latest = ["restore", "Data", &docs, "--to", "third", "--snapshot", "latest"];
-    let (_, _, err) = bench.run(&latest).await;
-    assert!(err.contains("what was chosen is not in this snapshot"), "{err}");
+    // Asked for, it gives what it has: the folder.
+    bench
+        .ok(&["restore", "Data", &docs, "--to", "third", "--snapshot", "latest"])
+        .await;
+    let third = back("third");
+    assert!(!third.exists() && third.parent().unwrap().is_dir());
     // Whole again, it is the one again.
     std::fs::write(bench.dir.path().join("data/docs/a.txt"), "hello").unwrap();
     bench.ok(&["backup", "Data"]).await;
@@ -2140,12 +2313,12 @@ async fn a_restore_seen_before() {
         out.contains("/docs/a.txt\n") && out.contains("/docs/b\\u{7}.txt\n"),
         "{out:?}"
     );
-    assert!(
-        out.contains("Files and folders: 2. 10 B to write, ") && out.ends_with(" free there.\n"),
-        "{out}"
-    );
+    // The two files, and the folders that they are in, from the top: all new in a folder of its own.
+    let new = 2 + docs.matches('/').count();
+    let words = format!("Files and folders: {new}. 10 B to write, ");
+    assert!(out.contains(&words) && out.ends_with(" free there.\n"), "{out}");
     let seen = bench.json(&["restore", "Data", &docs, "--preview", "--json"]).await;
-    assert_eq!((&seen["add"], &seen["bytes"]), (&json!(2), &json!(10)));
+    assert_eq!((&seen["add"], &seen["bytes"]), (&json!(new), &json!(10)));
     // One that could not be written says nothing: a failure, unlike a restore that was made.
     let (mut full, mut err) = (Full(std::io::ErrorKind::StorageFull), Vec::new());
     let mut console = Console::new(&mut full, &mut err, false);
@@ -2460,7 +2633,7 @@ async fn secrets_of_a_storage_from_the_terminal() {
     let made = ["add-storage", "NAS", &location, "secrets.RESTIC_REST_USERNAME=me", &password];
     let (code, out, err) = bench.run(&made).await;
     let refused = format!(
-        "! NAS: {}\n",
+        "! NAS: {} (QR-3002)\n",
         text("error.storage_refused", &[("address", address.to_string())])
     );
     assert_eq!(
@@ -3046,14 +3219,14 @@ fn who_uses_a_storage_and_what_failed() {
         ("restic_failed", "quickrest log --source restic"),
     ] {
         let told = show::test_failure(&json!({"state": "failed", "code": code})).unwrap();
-        let words = text(&format!("error.{code}"), &[]);
+        let words = show::error_words(code, &Value::Null);
         let more = told.strip_prefix(&words).unwrap_or_else(|| panic!("{told}"));
         assert_eq!(more.is_empty(), here.is_empty(), "{told}");
         assert!(more.ends_with(here), "{told}");
     }
     // With what it said, the log is not to be opened.
     let said = json!({"state": "failed", "code": "rclone_failed", "params": {"text": "no such thing"}});
-    let words = format!("{} (no such thing)", text("error.rclone_failed", &[]));
+    let words = format!("{} (no such thing) (QR-3044)", text("error.rclone_failed", &[]));
     assert_eq!(show::test_failure(&said).unwrap(), words);
 }
 
@@ -3671,7 +3844,7 @@ async fn a_notification_and_a_copy_from_the_terminal() {
     let (code, out, err) = bench.run(&["test-notification"]).await;
     assert_eq!(
         (code, out.as_str(), err.as_str()),
-        (EXIT_FAILED, "", "quickrest: No notification address is set.\n")
+        (EXIT_FAILED, "", "quickrest: No notification address is set. (QR-1044)\n")
     );
     let settings = json!({"notify_format": "json", "notify_url": "https://name.invalid/hunter2"});
     bench.core.parts.store.save_settings(&settings).await.unwrap();
@@ -4060,7 +4233,9 @@ async fn what_needs_a_password() {
     let asked = gateway.approvals.list(&gateway.auth.identity("anna").unwrap());
     let id = asked[0]["id"].as_str().unwrap();
     assert!(
-        err.contains(&format!("Waiting for another admin's approval. It is request {id}.")),
+        err.contains(&format!(
+            "Waiting for another admin's approval. (QR-2030) It is request {id}."
+        )),
         "{err}"
     );
     gateway
@@ -4608,7 +4783,7 @@ async fn the_small_ones_from_the_terminal() {
     let (code, _, err) = bench.run(&["check-update"]).await;
     assert_eq!(
         (code, err.as_str()),
-        (EXIT_FAILED, "quickrest: Cannot reach the release server.\n")
+        (EXIT_FAILED, "quickrest: Cannot reach the release server. (QR-1050)\n")
     );
     let found = json!({"current": "0.3.12", "newer": true, "can_install": true, "latest": {"version": "0.3.13"}});
     assert_eq!(
@@ -4949,7 +5124,7 @@ async fn somebody_signs_in_to_onedrive_from_the_terminal() {
     // An account without such a folder: nothing is saved, and it is said what to do.
     let ((code, out, err), _) = sign_in(&new, vec![no(403)]).await;
     assert_eq!((code, out.as_str(), options("Mine")), (EXIT_FAILED, "", None), "{err}");
-    let says = "Let it see the whole OneDrive, and sign in again. (127.0.0.1: HTTP 403 Item not found)\n";
+    let says = "Let it see the whole OneDrive, and sign in again. (127.0.0.1: HTTP 403 Item not found) (QR-3063)\n";
     assert!(err.ends_with(says), "{err}");
 
     let ((_, out, err), asked) = sign_in(&new, vec![there()]).await;
@@ -5067,7 +5242,7 @@ async fn somebody_signs_in_from_the_terminal() {
     let (code, _, err) = run(&add, |_| Ok(comes_back_with("error=access_denied")), &never).await;
     assert_eq!((code, storage()), (EXIT_FAILED, None));
     assert!(
-        err.ends_with("quickrest: The access was not approved on the page of the service. (No code returned by remote server: access_denied)\n"),
+        err.ends_with("quickrest: The access was not approved on the page of the service. (No code returned by remote server: access_denied) (QR-3054)\n"),
         "{err}"
     );
 

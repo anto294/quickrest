@@ -369,6 +369,11 @@ def main():
         if root and os.path.exists(os.path.join(root, "away")):
             print('2026/01/01 00:00:00 CRITICAL: Failed to create file system for "x:": NewFs: couldn\'t connect SSH: dial tcp 192.0.2.1:22: connect: connection refused', file=sys.stderr)
             sys.exit(1)
+        # The folders named in the file FAKE_RCLONE_ROOT.twins are there twice, until dedupe puts them together.
+        if "--max-depth=2" in args:
+            twins = open(f"{root}.twins", encoding="utf-8").read().split() if os.path.exists(f"{root}.twins") else []
+            print(json.dumps([{"Path": name, "Name": name.rpartition("/")[2], "Size": -1, "IsDir": True} for name in ["data", "data/00", *twins, *twins]]))
+            return
         is_shown, time_of, _ = shown(parser, remote)
         if root and "--recursive" in args:
             with open(f"{root}.times", "w", encoding="utf-8") as asked:
@@ -399,6 +404,16 @@ def main():
                 for name in sorted(os.listdir(folder)) if is_shown(name, path.partition("/")[2])
             ]
         print(json.dumps(entries))
+        return
+    if args and args[0] == "dedupe":
+        # With a file FAKE_RCLONE_ROOT.apart it cannot, with its words. What it is asked for is kept in FAKE_RCLONE_ROOT.joined.
+        root = os.environ["FAKE_RCLONE_ROOT"]
+        with open(f"{root}.joined", "a", encoding="utf-8") as joined:
+            joined.write(" ".join([*args, os.environ.get("RCLONE_DISABLE", "")]) + "\n")
+        if os.path.exists(f"{root}.apart"):
+            print(open(f"{root}.apart", encoding="utf-8").read(), file=sys.stderr)
+            sys.exit(1)
+        os.remove(f"{root}.twins")
         return
     print("unknown command", file=sys.stderr)
     sys.exit(1)

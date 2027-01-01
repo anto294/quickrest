@@ -192,14 +192,13 @@ fn ended(told: &Value) -> Step<bool> {
     if told["state"] != "failed" {
         return Ok(told["state"] == "done");
     }
-    let words = show::error_text(&json!({"error": told["code"], "params": told["params"]}));
-    let said = told["params"]["text"].as_str().unwrap_or_default();
-    let more = if said.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", clean(said))
-    };
-    Err(Halt::Failed(format!("{words}{more}")))
+    let mut params = told["params"].clone();
+    if let Some(said) = told["params"]["text"].as_str() {
+        params["text"] = json!(clean(said));
+    }
+    Err(Halt::Failed(show::problem_text(
+        &json!({"code": told["code"], "params": params}),
+    )))
 }
 
 // ---------------------------

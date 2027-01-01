@@ -95,9 +95,10 @@ use crate::alive;
 use crate::config::{self, CONFIG_TAG, PIN_TAG, Plan, Repo};
 use crate::consts::{
     CACHE_DIR, CONFIG_FILE, DOWNLOADS_DIR, HISTORY_DB, SECRETS_FILE, SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE,
-    SOURCE_RESTIC, WEB_DIR,
+    SOURCE_RESTIC, STEPS_DB, WEB_DIR,
 };
 use crate::deletions::{Deletions, MAX_DELAY_HOURS, local_time, now as now_seconds, same_snapshot};
+use crate::errors;
 use crate::ground::MadeUp;
 use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, Record, SUCCESS, WARNING};
 use crate::keys;
@@ -111,6 +112,7 @@ use crate::restic::{
     DUMP, EXIT_INCOMPLETE, EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, FileError, Outcome, Redactor, Restic, ResticError,
     Target, snapshot_id,
 };
+use crate::steps::{self, Level, Steps};
 use crate::store::{KeyMissing, Store};
 
 use self::turns::{Exclusive, Shared, Turns};
@@ -120,13 +122,19 @@ mod apart;
 mod archive;
 mod backup;
 pub mod elsewhere;
+mod folders;
+mod kept;
+mod merged;
 mod pace;
+mod pruning;
+mod settled;
 mod snapshots;
 mod stands;
 mod still;
 #[cfg(test)]
 mod tests;
 pub mod turns;
+mod twins;
 pub mod undo;
 mod upkeep;
 
@@ -140,6 +148,9 @@ const OWN: &[&str] = &[
     HISTORY_DB,
     "history.db-wal",
     "history.db-shm",
+    STEPS_DB,
+    "steps.db-wal",
+    "steps.db-shm",
     "rclone.conf",
     crate::selfbackup::COPIES_DIR,
     CACHE_DIR,
@@ -534,6 +545,8 @@ pub struct Operation {
     /// True once it ended and was recorded. Set with send_replace: send drops the value
     /// when nobody listens yet, and a wait that starts after the end would never end.
     done: watch::Sender<bool>,
+    /// Its extended log.
+    steps: Steps,
 }
 
 // ---------------------------
@@ -756,7 +769,34 @@ impl Operation {
             phase.clone_into(&mut state.phase);
             state.progress = Map::new();
             state.pace = pace::Pace::default();
+            if !phase.is_empty() {
+                let words = page_words(&format!("phase.{phase}"));
+                self.steps.say(SOURCE_QUICKREST, Level::Step, &words);
+            }
         }
+    }
+
+    /// Say in the extended log how it ended, and how long it took.
+    fn tell_end(&self) {
+        let row = self.row();
+        let after = row
+            .started
+            .map(|started| Duration::try_from_secs_f64(history::now() - started).unwrap_or_default());
+        let after = after.map_or_else(String::new, |after| format!(", after {}", steps::lasted(after)));
+        let why = row
+            .error
+            .filter(|_| row.status != CANCELLED)
+            .map_or_else(String::new, |why| format!(": {why}"));
+        let level = match row.status.as_str() {
+            SUCCESS => Level::Step,
+            FAILED => Level::Error,
+            _ => Level::Warning,
+        };
+        self.steps.end(SOURCE_QUICKREST);
+        let code = row.error_code.as_deref().filter(|_| row.status != CANCELLED);
+        let code = code.map_or_else(String::new, errors::mark);
+        let words = format!("{}{code}{after}{why}", page_words(&format!("status.{}", row.status)));
+        self.steps.say(SOURCE_QUICKREST, level, &words);
     }
 
     /// End with a warning (the first reason is kept). Until then it runs: a backup still has its
@@ -792,6 +832,8 @@ pub struct Engine {
     pub history: Arc<History>,
     /// The log of the core.
     pub logs: Arc<LogBuffer>,
+    /// The extended logs of the operations.
+    pub steps: Arc<steps::Book>,
     /// The host name recorded in every snapshot (stable, so restic finds the parent snapshot).
     pub host: String,
     /// Where a new key waits for restic.
@@ -899,6 +941,11 @@ impl Engine {
                 &format!("ERROR: the list of deletions that wait cannot be read, it was set aside: {problem}"),
             );
         }
+        let (steps, problem) = steps::Book::open(&store.dir().join(STEPS_DB));
+        if let Some(problem) = problem {
+            let words = format!("WARNING: the extended log of the operations cannot be kept: {problem}");
+            logs.add(SOURCE_QUICKREST, &words);
+        }
         let here = elsewhere::Here::of(&store.history);
         let still = still::Still::of(&store.history);
         Arc::new(Self {
@@ -906,6 +953,7 @@ impl Engine {
             store,
             restic,
             logs,
+            steps,
             host: host.to_string(),
             tmp_dir,
             protect_snapshots,
@@ -1343,6 +1391,8 @@ impl Engine {
             .await
             .map_err(|err| SubmitError::Storage(err.to_string()))?
             .map_err(|err| SubmitError::Storage(err.to_string()))?;
+        let steps = self.steps.begin(id, self.is_detailed(repo, plan));
+        steps.say(SOURCE_QUICKREST, Level::Step, &self.asked_words(id, kind, repo, trigger));
         let op = Arc::new(Operation {
             id,
             kind: kind.to_string(),
@@ -1369,6 +1419,7 @@ impl Engine {
             }),
             cancel: CancellationToken::new(),
             done: watch::channel(false).0,
+            steps,
         });
         lock(&self.active).insert(id, Arc::clone(&op));
         let engine = Arc::clone(self);
@@ -1532,6 +1583,18 @@ impl Engine {
         true
     }
 
+    /// What an operation is, in words: the first line of its extended log.
+    fn asked_words(&self, id: i64, kind: &str, repo: &str, trigger: &str) -> String {
+        let config = self.store.config();
+        let of = config.repo(repo).map_or_else(String::new, |one| {
+            let storage = config.storage(&one.storage);
+            let on = storage.map_or_else(String::new, |storage| format!(", on {}", storage.name));
+            format!(" of {}{on}", one.name)
+        });
+        let words = |key: &str, of: &str| page_words(&format!("{key}.{of}"));
+        format!("{} #{id}{of}. Started by: {}", words("kind", kind), words("trigger", trigger))
+    }
+
     /// Cancel every operation and wait for them (restic is stopped and unlocks).
     pub async fn stop(&self) {
         self.closing.store(true, Ordering::SeqCst);
@@ -1543,6 +1606,8 @@ impl Engine {
             op.finished().await;
         }
         self.ran_here().await;
+        let steps = Arc::clone(&self.steps);
+        let _ = tokio::task::spawn_blocking(move || steps.settle()).await;
     }
 
     /// The queued and running operations, for the page of who: of each, whether it is a restore of their own.
@@ -1556,10 +1621,19 @@ impl Engine {
         told.collect()
     }
 
-    /// Add a line to an operation's log, and to the log buffer with its ID.
+    /// Add a line to an operation's log, to its extended one, and to the log buffer with its ID.
     fn log(&self, op: &Operation, text: &str, source: &str) {
         lock(&op.state).push_log(text, op.kind == COMMAND);
+        op.steps.say(source, Level::of(text), text);
         self.logs.add(source, &format!("#{} {text}", op.id));
+    }
+
+    /// Whether each request of rclone is to be in the extended log of an operation: that is asked for in the plan that it is
+    /// of, or whose repository it works on.
+    fn is_detailed(&self, repo: &str, plan: Option<&str>) -> bool {
+        let config = self.store.config();
+        let of = plan.or_else(|| config.repo(repo).map(|repo| repo.plan.as_str()));
+        of.and_then(|plan| config.plan(plan)).is_some_and(|plan| plan.log_requests)
     }
 
     /// Queue again each backup a stop interrupted, for plans with resume on, and each file that was being prepared
@@ -1576,7 +1650,7 @@ impl Engine {
         let (mut left, stopped): (Vec<Record>, _) = interrupted.into_iter().partition(|old| old.row.kind == RESTORE);
         for old in &left {
             self.logs.add(
-                SOURCE_RESTIC,
+                SOURCE_QUICKREST,
                 &format!("#{} was a restore, stopped by a restart: it does not go on", old.id),
             );
         }
@@ -1596,7 +1670,7 @@ impl Engine {
             let cuts = if told(STOPPED).is_some() { 0 } else { number(CUTS) + 1 };
             if cuts > MAX_RESUMES {
                 self.logs.add(
-                    SOURCE_RESTIC,
+                    SOURCE_QUICKREST,
                     &format!("#{} interrupted {cuts} times in a row: not queued again", old.id),
                 );
                 left.push(old);
@@ -1609,15 +1683,15 @@ impl Engine {
             match self.submit(BACKUP, &plan.id, Some(&plan.id), RESUME, params).await {
                 Ok(op) => self
                     .logs
-                    .add(SOURCE_RESTIC, &format!("#{} queued again as #{}", old.id, op.id)),
+                    .add(SOURCE_QUICKREST, &format!("#{} queued again as #{}", old.id, op.id)),
                 // Two of a plan, one beside the copies of the other.
                 Err(SubmitError::Duplicate(one)) => self.logs.add(
-                    SOURCE_RESTIC,
+                    SOURCE_QUICKREST,
                     &format!("#{} is not queued again: #{} does the same", old.id, one["id"]),
                 ),
                 Err(err) => self
                     .logs
-                    .add(SOURCE_RESTIC, &format!("#{} cannot be queued again: {err:?}", old.id)),
+                    .add(SOURCE_QUICKREST, &format!("#{} cannot be queued again: {err:?}", old.id)),
             }
         }
         for old in files {
@@ -1639,6 +1713,7 @@ impl Engine {
                 return Err(OpError::failed("disk_not_mounted", &name));
             }
             self.wake_repo(&op, &op.repo).await;
+            self.join_twins(&op).await?;
             match op.kind.as_str() {
                 BACKUP => self.backup(&op).await,
                 FORGET => self.forget_op(&op).await,
@@ -1646,7 +1721,7 @@ impl Engine {
                 CHECK => self.check(&op).await,
                 RESTORE => self.restore(&op).await,
                 ARCHIVE => self.archive(&op).await,
-                UNLOCK => self.simple(&op, UNLOCK, &["unlock"], false).await,
+                UNLOCK => self.unlock(&op).await,
                 STATS => self.stats(&op).await,
                 KEY => self.key(&op).await,
                 RECOVERY => self.recovery(&op).await,
@@ -1660,6 +1735,8 @@ impl Engine {
                 other => Err(OpError::failed("internal_error", &format!("unknown kind {other}"))),
             }
         };
+        // Each program that it starts is said in its extended log.
+        let work = steps::of(op.steps.clone(), work);
         // A fault of QuickRest's own ends this operation as a failure, recorded and told. Left to
         // end the task alone, the operation would stay among those that run, and every later
         // backup of the plan would be skipped as already running, without a word.
@@ -1701,7 +1778,7 @@ impl Engine {
         if stopped {
             // Stopped with the core: left queued or running in history.db, with its progress,
             // so the next start sees it interrupted (and resume() may queue it again).
-            self.log(&op, "Interrupted by a stop of quickrest", SOURCE_RESTIC);
+            self.log(&op, "Interrupted by a stop of quickrest", SOURCE_QUICKREST);
             op.summary(|s| {
                 s.insert(STOPPED.into(), json!(true));
             });
@@ -1711,6 +1788,7 @@ impl Engine {
                 self.drop_snapshot_lists(changed).await;
             }
             *lock(&op.params) = Value::Null;
+            op.steps.end(SOURCE_QUICKREST);
             self.record_interrupted(&op).await;
             lock(&self.active).remove(&op.id);
             op.done.send_replace(true);
@@ -1757,10 +1835,15 @@ impl Engine {
             state.extra = Map::new();
         }
         match &result {
-            Err(OpError::Cancelled) => self.log(&op, "Cancelled", SOURCE_RESTIC),
-            Err(err) => self.log(&op, &format!("Failed: {}", err.text()), SOURCE_RESTIC),
+            Err(OpError::Cancelled) => self.log(&op, "Cancelled", SOURCE_QUICKREST),
+            Err(err) => self.log(
+                &op,
+                &format!("Failed{}: {}", errors::mark(err.code()), err.text()),
+                SOURCE_QUICKREST,
+            ),
             Ok(()) => {}
         }
+        op.tell_end();
         let changed = self.changed_repos(&op);
         *lock(&op.params) = Value::Null;
         if !changed.is_empty() {
@@ -1790,7 +1873,7 @@ impl Engine {
         #[allow(clippy::cast_precision_loss)]
         let starts = history::now() + delay as f64;
         lock(&op.state).extra.insert("starts_at".into(), json!(starts));
-        self.log(op, &format!("Starts in {delay} s (random delay)"), SOURCE_RESTIC);
+        self.log(op, &format!("Starts in {delay} s (random delay)"), SOURCE_QUICKREST);
         tokio::select! {
             () = tokio::time::sleep(Duration::from_secs(delay)) => {}
             () = op.cancel.cancelled() => return Err(OpError::Cancelled),
@@ -1809,7 +1892,7 @@ impl Engine {
         let id = op.id;
         let saved = tokio::task::spawn_blocking(move || history.update(id, &row, Some(&log))).await;
         if !matches!(saved, Ok(Ok(()))) {
-            self.logs.add(SOURCE_RESTIC, &format!("#{id} cannot record the operation"));
+            self.logs.add(SOURCE_QUICKREST, &format!("#{id} cannot record the operation"));
         }
     }
 
@@ -1831,7 +1914,7 @@ impl Engine {
         })
         .await;
         if !matches!(saved, Ok(Ok(()))) {
-            self.logs.add(SOURCE_RESTIC, &format!("#{id} cannot record the operation"));
+            self.logs.add(SOURCE_QUICKREST, &format!("#{id} cannot record the operation"));
         }
     }
 
@@ -1848,7 +1931,7 @@ impl Engine {
         let id = op.id;
         let saved = tokio::task::spawn_blocking(move || history.save_progress(id, &row, &progress)).await;
         if !matches!(saved, Ok(Ok(()))) {
-            self.logs.add(SOURCE_RESTIC, &format!("#{id} cannot save the progress"));
+            self.logs.add(SOURCE_QUICKREST, &format!("#{id} cannot save the progress"));
         }
     }
 
@@ -1868,7 +1951,7 @@ impl Engine {
         } else {
             String::new()
         };
-        self.log(op, &format!("Started {}{suffix}", op.kind), SOURCE_RESTIC);
+        self.log(op, &format!("Started {}{suffix}", op.kind), SOURCE_QUICKREST);
     }
 
     /// The places of a heavy operation on these storages: one of each storage's, then one of the node's; none for the others.
@@ -1883,6 +1966,12 @@ impl Engine {
         semaphores.push(Arc::clone(&lock(&self.slots).1));
         let mut permits = Vec::new();
         for semaphore in semaphores {
+            if let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() {
+                permits.push(permit);
+                continue;
+            }
+            let words = "Waiting for its turn: as many are at work, on the storage or in all, as the settings let";
+            steps::say(SOURCE_QUICKREST, Level::Step, words);
             tokio::select! {
                 permit = semaphore.acquire_owned() => permits.extend(permit.ok()),
                 () = cancel.cancelled() => return Err(OpError::Cancelled),
@@ -2365,6 +2454,17 @@ impl Engine {
 }
 
 // ---------------------------
+//   look
+// ---------------------------
+/// Look at the disk, away from the threads that others wait for. A cancel is not held up by it.
+async fn look<T: Send + 'static>(cancel: &CancellationToken, work: impl FnOnce() -> T + Send + 'static) -> OpResult<T> {
+    tokio::select! {
+        seen = tokio::task::spawn_blocking(work) => seen.map_err(|err| OpError::failed("internal_error", &err.to_string())),
+        () = cancel.cancelled() => Err(OpError::Cancelled),
+    }
+}
+
+// ---------------------------
 //   ended
 // ---------------------------
 /// The exit code of a run of restic that did its work (0, or 3 when not of everything), or its failure.
@@ -2417,6 +2517,8 @@ impl FileErrors {
         self.count += 1;
         if self.count <= FILE_ERRORS_LOGGED {
             engine.log(op, &words, SOURCE_RESTIC);
+        } else {
+            op.steps.say(SOURCE_RESTIC, Level::Error, &words);
         }
         if self.count == 1 {
             self.first = words;
@@ -2441,6 +2543,15 @@ impl FileErrors {
             count => format!("{first} (and {} more)", count - 1),
         }
     }
+}
+
+// ---------------------------
+//   page_words
+// ---------------------------
+/// A text of the page, in English as the logs are.
+fn page_words(key: &str) -> String {
+    let texts = crate::alerts::texts("en");
+    texts.get(key).cloned().unwrap_or_else(|| key.to_string())
 }
 
 // ---------------------------
@@ -2785,16 +2896,4 @@ fn maintenance_target(
         _ => return Err(invalid("append_only_not_here")),
     }
     Ok(())
-}
-
-// ---------------------------
-//   prune_args
-// ---------------------------
-/// restic's words for a prune that rewrites at most budget GiB (0: no limit).
-fn prune_args(budget: i64) -> Vec<String> {
-    let mut args = vec!["prune".to_string()];
-    if budget > 0 {
-        args.push(format!("--max-repack-size={budget}G"));
-    }
-    args
 }

@@ -1789,6 +1789,108 @@ async fn a_name_that_starts_with_a_dash_is_found() {
     assert_eq!((status, found["found"].as_array().map(Vec::len)), (200, Some(1)), "{found}");
 }
 
+/// A configuration that is not found in a repository on a Google Drive, or cannot be read there, is looked for again once the
+/// folders that are there twice are put together; on another cloud there is nothing more to look for.
+#[tokio::test]
+async fn a_configuration_is_looked_for_where_folders_are_there_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let cloud = dir.path().join("cloud");
+    std::fs::create_dir(&cloud).unwrap();
+    let mut store = store_in(dir.path());
+    store.rclone = Arc::new(crate::rclone::tests::fake_rclone_reading(dir.path(), &cloud));
+    let core = start_on(store, dir.path(), None, false, None).await;
+    let twins = dir.path().join("cloud.twins");
+    for (kind, looks) in [("drive", true), ("b2", false)] {
+        let document = json!({"name": kind, "kind": "rclone", "rclone_type": kind});
+        let storage = core.parts.store.save_storage(None, &document).await.unwrap().id;
+        std::fs::write(&twins, "data/4f snapshots").unwrap();
+        let asked = json!({"storage": storage, "path": "box/docs", "key": "global-key-123"}).to_string();
+        let reauth = [(HEADER_REAUTH, "1")];
+        let (status, _, body) = call(&core.socket, "POST", "/api/v1/recovery/restore", &reauth, &asked).await;
+        assert!(status >= 400, "{}", parsed(&body));
+        assert_eq!(twins.exists(), !looks, "{kind}");
+        let said = core
+            .parts
+            .logs
+            .since(0)
+            .into_iter()
+            .filter(|line| line.text.contains("data/4f, snapshots"));
+        assert_eq!(said.count(), 1);
+    }
+}
+
+/// A link to a folder where the backup has the folder itself: a restore that keeps what is there would take it away. Its
+/// preview says so, and not that of one that writes over what is there.
+#[tokio::test]
+async fn a_link_where_a_folder_goes_is_told_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let store = &core.parts.store;
+    let at = |name: &str| dir.path().join("data").join(name);
+    std::fs::create_dir_all(at("docs/notes")).unwrap();
+    std::fs::write(at("docs/notes/n.txt"), "then").unwrap();
+    let disk = crate::store::tests::local_storage(store, dir.path(), "disk").await;
+    let folders = json!({"paths": [at("docs")]});
+    let plan = crate::store::tests::plan_on(store, dir.path(), &disk, "main", folders)
+        .await
+        .id;
+    assert_eq!(test_and_record(&core.parts, &plan, true).await["state"], "ok");
+    let run = format!("/api/v1/plans/{plan}/run");
+    assert_eq!(call(&core.socket, "POST", &run, &[], "").await.0, 202);
+    idle(&core).await;
+    std::fs::rename(at("docs/notes"), at("moved")).unwrap();
+    std::os::unix::fs::symlink(at("moved"), at("docs/notes")).unwrap();
+    for (existing, refused) in [("keep", true), ("newer", true), ("replace", false)] {
+        let asked = json!({"snapshot": "latest", "paths": [at("docs")], "into": "in_place", "existing": existing});
+        let path = format!("/api/v1/repos/{plan}/restore/preview");
+        let (status, _, body) = call(&core.socket, "POST", &path, &[], &asked.to_string()).await;
+        let told = parsed(&body);
+        if refused {
+            assert_eq!((status, &told["error"]), (502, &json!("in_the_way")), "{existing}: {told}");
+            assert_eq!(
+                told["problems"][0]["params"]["text"],
+                json!(at("docs/notes")),
+                "{existing}: {told}"
+            );
+        } else {
+            assert_eq!((status, &told["error"]), (200, &Value::Null), "{existing}: {told}");
+        }
+    }
+}
+
+/// The preview of a rollback to a folder that had nothing in it says that nothing would be deleted, where there is something now.
+#[tokio::test]
+async fn a_rollback_to_nothing_is_told_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let store = &core.parts.store;
+    let at = |name: &str| dir.path().join("data").join(name);
+    std::fs::create_dir_all(at("docs/empty")).unwrap();
+    std::fs::write(at("docs/n.txt"), "then").unwrap();
+    let disk = crate::store::tests::local_storage(store, dir.path(), "disk").await;
+    let folders = json!({"paths": [at("docs")]});
+    let plan = crate::store::tests::plan_on(store, dir.path(), &disk, "main", folders)
+        .await
+        .id;
+    assert_eq!(test_and_record(&core.parts, &plan, true).await["state"], "ok");
+    let run = format!("/api/v1/plans/{plan}/run");
+    assert_eq!(call(&core.socket, "POST", &run, &[], "").await.0, 202);
+    idle(&core).await;
+    let preview = async |folder: &str| {
+        let asked = json!({"snapshot": "latest", "paths": [at(folder)], "into": "in_place", "existing": "rollback"});
+        let path = format!("/api/v1/repos/{plan}/restore/preview");
+        let (status, _, body) = call(&core.socket, "POST", &path, &[], &asked.to_string()).await;
+        (status, parsed(&body))
+    };
+    assert_eq!(preview("docs/empty").await.0, 200);
+    std::fs::write(at("docs/empty/since"), "x").unwrap();
+    let (status, told) = preview("docs/empty").await;
+    assert_eq!((status, &told["error"]), (502, &json!("restore_rollback_empty")), "{told}");
+    assert_eq!(told["problems"][0]["params"]["text"], json!(at("docs/empty")), "{told}");
+    let (status, told) = preview("docs").await;
+    assert_eq!((status, &told["delete"]), (200, &json!(1)), "{told}");
+}
+
 /// The own key of a repository that was brought back without it is asked for: one made at random would open
 /// nothing.
 #[tokio::test]
@@ -2099,6 +2201,111 @@ async fn restic_console() {
     core.stop.cancel();
 }
 
+/// The extended log of an operation: a page of it, by where it begins, by who says the lines, by how much they matter and by
+/// words in them; of the operations of a plan, or of its repositories, and for nobody who may not see them. It goes with its
+/// operation.
+#[tokio::test]
+async fn the_extended_log_of_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let (socket, store) = (&core.socket, &core.parts.store);
+    std::fs::write(dir.path().join("data/a.txt"), "a").unwrap();
+    let disk = local_storage(store, dir.path(), "disk").await;
+    let one = plan_on(store, dir.path(), &disk, "one", json!({})).await.id;
+    let two = plan_on(store, dir.path(), &disk, "two", json!({"name": "Two"})).await.id;
+    let get = async |path: &str, headers: &[(&str, &str)]| {
+        let (status, _, body) = call(socket, "GET", path, headers, "").await;
+        (status, parsed(&body))
+    };
+    let run = async |path: String| {
+        let (status, _, body) = call(socket, "POST", &path, &[], "").await;
+        assert_eq!(status, 202, "{path}");
+        idle(&core).await;
+        parsed(&body)["id"].as_i64().unwrap()
+    };
+    for plan in [&one, &two] {
+        let create = json!({"create": true}).to_string();
+        let (status, ..) = call(socket, "POST", &format!("/api/v1/repos/{plan}/test"), &[], &create).await;
+        assert_eq!(status, 200);
+    }
+    idle(&core).await;
+    let backup = run(format!("/api/v1/plans/{one}/run")).await;
+    let check = run(format!("/api/v1/repos/{one}/check")).await;
+    let other = run(format!("/api/v1/plans/{two}/run")).await;
+
+    let steps = async |query: &str| get(&format!("/api/v1/operations/{backup}/steps{query}"), &[]).await.1;
+    let (texts, all) = (|page: &Value| page["steps"].clone(), steps("").await);
+    let lines = all["steps"].as_array().unwrap();
+    assert!(
+        lines[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("Backup #{backup} of ")),
+        "{all}"
+    );
+    let has = |source: &str, begins: &str| {
+        lines
+            .iter()
+            .any(|line| line["source"] == source && line["text"].as_str().unwrap().starts_with(begins))
+    };
+    assert!(has("restic", "Start: restic backup --json") && has("restic", "End: restic backup ended well"));
+    assert!(all["more"] == false && all["levels"]["step"].as_u64() > Some(4), "{all}");
+    let id = |at: usize| lines[at]["id"].as_i64().unwrap();
+    let last = lines.len() - 1;
+    for (query, wanted, more) in [
+        ("?limit=2".to_string(), &lines[last - 1..], true),
+        (format!("?limit=2&before={}", id(3)), &lines[1..3], true),
+        (format!("?limit=2&before={}", id(2)), &lines[..2], false),
+        (format!("?limit=2&after={}", id(0)), &lines[1..3], true),
+        (format!("?after={}", id(last - 1)), &lines[last..], false),
+        (format!("?after={}", id(last)), &[], false),
+        ("?level=error".to_string(), &[], false),
+        ("?words=STARTED%20BY".to_string(), &lines[..1], false),
+        ("?words=STARTED%20BY&source=restic".to_string(), &[], false),
+    ] {
+        let page = steps(&query).await;
+        assert_eq!((texts(&page), &page["more"]), (json!(wanted), &json!(more)), "{query}");
+        // How many there are in all says whether another choice would show some.
+        assert_eq!(page["levels"], all["levels"], "{query}");
+    }
+    let path = format!("/api/v1/operations/{backup}/steps");
+    for wrong in ["?level=odd", "?after=x", "?before=x", "?limit=x"] {
+        let (status, told) = get(&format!("{path}{wrong}"), &[]).await;
+        // An error has its name, and its code for people.
+        assert_eq!(
+            (status, &told["error"], &told["number"]),
+            (400, &json!("invalid_query"), &json!("QR-1015"))
+        );
+    }
+    assert_eq!(get("/api/v1/operations/x/steps", &[]).await.0, 400);
+    assert_eq!(get("/api/v1/operations/9999/steps", &[]).await.0, 404);
+    // Who sees the operation sees them; a token kept to a plan only that one's.
+    let token = [(HEADER_ROLES, "viewer"), (HEADER_PLANS, one.as_str())];
+    assert_eq!(get(&path, &[(HEADER_ROLES, "viewer")]).await, (200, all.clone()));
+    assert_eq!(get(&path, &token).await, (200, all.clone()));
+    assert_eq!(get(&format!("/api/v1/operations/{other}/steps"), &token).await.0, 404);
+    assert_eq!(get(&path, &[(HEADER_ROLES, "nobody")]).await.0, 403);
+
+    // Those of a plan are its backups, or with all=1 whatever ran on its repositories.
+    let ids = async |query: &str| {
+        let list = get(&format!("/api/v1/operations?plan={one}{query}"), &[]).await.1;
+        let ids = list.as_array().unwrap().iter().map(|op| op["id"].as_i64().unwrap());
+        ids.collect::<Vec<_>>()
+    };
+    assert_eq!(ids("").await, [backup]);
+    let of_it = ids("&all=1").await;
+    assert!(of_it.starts_with(&[check, backup]) && !of_it.contains(&other), "{of_it:?}");
+    assert_eq!(ids("&all=1&kind=check").await, [check]);
+
+    let body = json!({"ids": [backup]}).to_string();
+    let removed = call(socket, "POST", "/api/v1/operations/remove", &[], &body).await;
+    assert_eq!(removed.0, 200);
+    assert_eq!(get(&path, &[]).await.0, 404);
+    let asked = crate::steps::tests::all_of(backup);
+    assert_eq!(core.parts.engine.steps.page(&asked).unwrap()["steps"], json!([]));
+    core.stop.cancel();
+}
+
 #[tokio::test]
 async fn operations_removed_from_the_history() {
     let dir = tempfile::tempdir().unwrap();
@@ -2391,10 +2598,14 @@ async fn dry_run_of_a_plan() {
     for (draft, code) in [
         (json!({}), "required"),
         (json!({"paths": ["/etc"]}), "path_outside_roots"),
-        (json!({"paths": [at("docs")], "excludes": [""]}), "pattern_invalid"),
+        (json!({"paths": [at("docs")], "excludes": [""]}), "exclude_invalid"),
+        (
+            json!({"paths": [at("docs")], "iexcludes": ["photos[2024"]}),
+            "exclude_invalid",
+        ),
         (
             json!({"paths": [at("docs")], "apart": {"caches": ["!cache"]}}),
-            "pattern_invalid",
+            "exclude_invalid",
         ),
         (json!({"database": {"kind": "postgres"}}), "dry_run_folders_only"),
     ] {
@@ -3653,10 +3864,16 @@ async fn a_key_of_one_bucket_works_and_is_told_so() {
     };
     assert_eq!(
         folders("").await,
-        (400, json!({"error": "storage_not_shown", "problems": []}))
+        (
+            400,
+            json!({"error": "storage_not_shown", "number": "QR-3009", "problems": []})
+        )
     );
     assert_eq!(folders("backups").await.0, 200);
-    assert_eq!(folders("photos").await.1, json!({"error": "storage_missing", "problems": []}));
+    assert_eq!(
+        folders("photos").await.1,
+        json!({"error": "storage_missing", "number": "QR-3008", "problems": []})
+    );
     // Of the plan the repository answers, so the storage is tested again, in its bucket.
     let makes_none = dir.path().join("makes-no-bucket");
     std::fs::write(&makes_none, "").unwrap();

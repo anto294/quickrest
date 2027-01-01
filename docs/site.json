@@ -44,6 +44,7 @@
       "title": "Reference",
       "pages": [
         {"file": "docs/reference/environment.md", "page": "environment", "title": "Environment variables"},
+        {"file": "docs/reference/errors.md", "page": "errors", "title": "Error codes"},
         {"file": "docs/reference/cli.md", "page": "cli", "title": "Command line"},
         {"file": "docs/reference/api.md", "page": "api", "title": "HTTP API"},
         {"file": "docs/reference/integrations.md", "page": "integrations", "title": "Metrics, webhooks, hooks"},

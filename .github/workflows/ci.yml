@@ -45,6 +45,25 @@ jobs:
         run: |
           tests/shell-image.sh docker quickrest-test
           QUICKREST_TEST_DOCKER=/var/run/docker.sock QUICKREST_TEST_IMAGE=quickrest-test cargo test --locked real_daemon
+      - name: Restore onto a real disk with FAT
+        # A small one in a file: of two files whose names differ by a capital letter alone it keeps one.
+        run: |
+          command -v mkfs.vfat >/dev/null || sudo apt-get install -y --no-install-recommends dosfstools
+          truncate -s 40M "$RUNNER_TEMP/fat.img"
+          mkfs.vfat "$RUNNER_TEMP/fat.img"
+          mkdir "$RUNNER_TEMP/fat"
+          sudo mount -o "loop,uid=$(id -u),gid=$(id -g)" "$RUNNER_TEMP/fat.img" "$RUNNER_TEMP/fat"
+          QUICKREST_TEST_FAT="$RUNNER_TEMP/fat" cargo test --locked real_fat
+      - name: Restore onto a disk that loses what it is given
+        # As a share that is full: it says that it took a file, and has nothing of it. A disk of 200 MB in a file with room for 20.
+        run: |
+          mkdir "$RUNNER_TEMP/small" "$RUNNER_TEMP/loses"
+          sudo mount -t tmpfs -o size=20M tmpfs "$RUNNER_TEMP/small"
+          sudo truncate -s 200M "$RUNNER_TEMP/small/disk.img"
+          sudo mkfs.ext4 -q -O ^has_journal "$RUNNER_TEMP/small/disk.img"
+          sudo mount -o loop "$RUNNER_TEMP/small/disk.img" "$RUNNER_TEMP/loses"
+          sudo chown "$(id -u)" "$RUNNER_TEMP/loses"
+          QUICKREST_TEST_LOSES="$RUNNER_TEMP/loses" cargo test --locked real_loser
 
   msrv:
     name: Oldest supported Rust
@@ -378,6 +397,12 @@ jobs:
           first="$(sha256sum < target/engine/quickrest-engine)"
           engine/build.sh
           test "$first" = "$(sha256sum < target/engine/quickrest-engine)"
+      - name: The corrections of restic that are built in hold
+        # Those of engine/patches, each with its test.
+        run: |
+          set -o pipefail
+          engine/build.sh test | tee "$RUNNER_TEMP/corrections"
+          test "$(grep -c '^--- PASS: ' "$RUNNER_TEMP/corrections")" -ge "$(ls engine/patches/*.patch | wc -l)"
       - name: Check that web/providers.json matches the engine
         run: |
           engine/providers.py target/engine/quickrest-engine > target/providers.json

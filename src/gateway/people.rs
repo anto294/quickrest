@@ -88,7 +88,7 @@ pub(super) fn approval_gate(
             }
             Err((
                 StatusCode::FORBIDDEN,
-                axum::Json(json!({"error": "approval_pending", "problems": [], "approval": approval})),
+                axum::Json(json!({"error": "approval_pending", "number": crate::errors::code("approval_pending"), "problems": [], "approval": approval})),
             )
                 .into_response())
         }

@@ -1,8 +1,6 @@
 //! The keys: the global key, a repository's own, revealing one, and the recovery kit and
 //! what it brings back.
 
-use std::collections::BTreeMap;
-
 use futures_util::StreamExt as _;
 use tokio::time::Instant;
 
@@ -337,6 +335,8 @@ fn not_read(place: &str, code: &str, params: Value) -> Value {
 struct Saved {
     /// The name of its storage.
     storage: String,
+    /// The ID of that.
+    storage_id: String,
     /// The folder of the repository.
     path: String,
     /// The repository.
@@ -345,10 +345,8 @@ struct Saved {
     snapshot: Value,
 }
 
-/// Find the configuration saved last in a repository.
-///
-/// Read without a lock: the machine that is no more may have left its own there, and no plan is
-/// here yet to unlock the repository from.
+/// Find the configuration saved last in a repository: once more when it was not found, and folders of it were there twice
+/// (engine/twins.rs).
 async fn last_saved(
     parts: &Parts,
     storage: &Storage,
@@ -356,22 +354,25 @@ async fn last_saved(
     key: &str,
     cancel: &CancellationToken,
 ) -> Result<Saved, Unread> {
-    let target = Target {
-        url: storage.repo_url(&path),
-        password: key.to_string(),
-        env: parts.store.vault().storage_secrets(&storage.id, &storage.env_names()),
-        plain: BTreeMap::new(),
-        options: Vec::new(),
-        limit_upload: storage.limit_upload,
-        limit_download: storage.limit_download,
-        pack_size: 0,
-        bwlimit: String::new(),
-        ca_cert: parts.store.ca_file(storage),
-        low_priority: false,
-        asked: true,
-        unlocked: false,
-        hides: storage.hides(),
-    };
+    let found = last_shown(parts, storage, &path, key, cancel).await;
+    if found.is_err() && parts.engine.join_twins_in(&storage.id, &path, cancel).await {
+        return last_shown(parts, storage, &path, key, cancel).await;
+    }
+    found
+}
+
+/// The configuration saved last in a repository, as it is shown now.
+///
+/// Read without a lock: the machine that is no more may have left its own there, and no plan is
+/// here yet to unlock the repository from.
+async fn last_shown(
+    parts: &Parts,
+    storage: &Storage,
+    path: &str,
+    key: &str,
+    cancel: &CancellationToken,
+) -> Result<Saved, Unread> {
+    let target = parts.store.target_in(storage, storage.repo_url(path), key);
     let (url, roots) = (target.url.clone(), parts.store.roots.repo.clone());
     heard(&url, &roots).await.map_err(|silent| Unread {
         text: url.clone(),
@@ -390,14 +391,26 @@ async fn last_saved(
         .ok_or_else(|| Unread::coded(404, NOT_SAVED))?;
     Ok(Saved {
         storage: storage.name.clone(),
-        path,
+        storage_id: storage.id.clone(),
+        path: path.to_string(),
         target,
         snapshot,
     })
 }
 
-/// Read a configuration that was found, and open it with the global key.
+/// Read a configuration that was found, and open it with the global key: once more when it could not be read, and folders of
+/// the repository were there twice.
 async fn read_saved(parts: &Parts, saved: &Saved, key: &str) -> Result<Value, Unread> {
+    let read = read_shown(parts, saved, key).await;
+    let cancel = CancellationToken::new();
+    if read.is_err() && parts.engine.join_twins_in(&saved.storage_id, &saved.path, &cancel).await {
+        return read_shown(parts, saved, key).await;
+    }
+    read
+}
+
+/// Read it, and open it, as the repository is now.
+async fn read_shown(parts: &Parts, saved: &Saved, key: &str) -> Result<Value, Unread> {
     let id = saved.snapshot["id"].as_str().unwrap_or_default().to_string();
     let mut args = DUMP.map(String::from).to_vec();
     args.extend(["--no-lock".into(), id, format!("/{}", recovery::BUNDLE_FILE)]);

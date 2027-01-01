@@ -6,8 +6,8 @@ use super::elsewhere::exactly;
 use super::undo::is_one;
 use super::{
     ADOPT_CHUNK, ARCHIVE, CONFIG_TAG, EXIT_OK, Engine, OpError, OpResult, Operation, PIN_TAG, Plan, RESTORE, RETENTION_WAITS,
-    Repo, SOURCE_QUICKREST, SOURCE_RESTIC, Target, Value, config, first_id, has_tag, is_pinned, json, local_time, lock,
-    now_seconds, same_snapshot, snapshot_id,
+    Repo, SOURCE_QUICKREST, Target, UNLOCK, Value, config, first_id, has_tag, is_pinned, json, local_time, lock, now_seconds,
+    same_snapshot, snapshot_id,
 };
 use crate::deletions::Removed;
 use std::collections::HashSet;
@@ -123,7 +123,7 @@ impl Engine {
                 .map(|g| g.get("remove").and_then(Value::as_array).map_or(0, |r| r.len() as u64))
                 .sum()
         });
-        self.log(op, &format!("Retention: {removed} snapshots removed"), SOURCE_RESTIC);
+        self.log(op, &format!("Retention: {removed} snapshots removed"), SOURCE_QUICKREST);
         Ok(removed)
     }
 
@@ -205,7 +205,7 @@ impl Engine {
             args.extend(marked.now.iter().cloned());
             self.restic(op, target, &args, None, None).await?;
             if let Err(err) = self.deletions.done(&repo.id, &marked.now).await {
-                self.log(op, &format!("The list of deletions was not saved: {err}"), SOURCE_RESTIC);
+                self.log(op, &format!("The list of deletions was not saved: {err}"), SOURCE_QUICKREST);
             }
         }
         let removed = marked.now.len() as u64;
@@ -217,7 +217,7 @@ impl Engine {
             ),
             None => format!("Retention: {removed} snapshots removed"),
         };
-        self.log(op, &text, SOURCE_RESTIC);
+        self.log(op, &text, SOURCE_QUICKREST);
         if marked.added > 0 && delay > 0 {
             // One at work removes no more than it keeps: each that goes has left its place to a newer one.
             self.delayed(repo, marked.added, now + delay * 3600, marked.added <= stay);
@@ -262,10 +262,10 @@ impl Engine {
             self.log(
                 op,
                 &format!("{} snapshots to delete are no longer there, or are pinned", gone.len()),
-                SOURCE_RESTIC,
+                SOURCE_QUICKREST,
             );
             if let Err(err) = self.deletions.done(&repo.id, &gone).await {
-                self.log(op, &format!("The list of deletions was not saved: {err}"), SOURCE_RESTIC);
+                self.log(op, &format!("The list of deletions was not saved: {err}"), SOURCE_QUICKREST);
             }
         }
         Ok(present)
@@ -325,7 +325,7 @@ impl Engine {
                 args.extend(ids.iter().cloned());
                 self.restic(op, &target, &args, None, None).await?;
                 if let Err(err) = self.deletions.done(&repo.id, &ids).await {
-                    self.log(op, &format!("The list of deletions was not saved: {err}"), SOURCE_RESTIC);
+                    self.log(op, &format!("The list of deletions was not saved: {err}"), SOURCE_QUICKREST);
                 }
             }
             op.summary(|s| {
@@ -458,7 +458,7 @@ impl Engine {
                     self.log(
                         op,
                         &format!("Not done in {}: {} {}", other.name, err.code(), err.text()),
-                        SOURCE_RESTIC,
+                        SOURCE_QUICKREST,
                     );
                     op.warn("pin_replica_failed", &other.name);
                 }
@@ -499,7 +499,11 @@ impl Engine {
         };
         // Also those made since the plan has backups here, as by a script that went on until today.
         self.take_as_they_are(&repo.plan, false).await;
-        self.log(op, &format!("{} snapshots are now the plan's", others.len()), SOURCE_RESTIC);
+        self.log(
+            op,
+            &format!("{} snapshots are now the plan's", others.len()),
+            SOURCE_QUICKREST,
+        );
         op.summary(|s| {
             s.insert("adopted".into(), json!(others.len()));
         });
@@ -513,11 +517,11 @@ impl Engine {
         for copy in copies {
             match self.adopt_in_copy(op, &copy, &others).await {
                 Ok(0) => {}
-                Ok(count) => self.log(op, &format!("{count} of them in {} too", copy.name), SOURCE_RESTIC),
+                Ok(count) => self.log(op, &format!("{count} of them in {} too", copy.name), SOURCE_QUICKREST),
                 Err(OpError::Cancelled) => return Err(OpError::Cancelled),
                 Err(err) => {
                     let why = format!("Not looked for in {}: {} {}", copy.name, err.code(), err.text());
-                    self.log(op, &why, SOURCE_RESTIC);
+                    self.log(op, &why, SOURCE_QUICKREST);
                 }
             }
         }
@@ -602,19 +606,13 @@ impl Engine {
         Ok(())
     }
 
-    /// prune or unlock: one restic command on the repository, held alone.
-    pub(super) async fn simple(&self, op: &Operation, kind: &str, args: &[&str], record: bool) -> OpResult<()> {
+    /// restic unlock, with the repository held alone.
+    pub(super) async fn unlock(&self, op: &Operation) -> OpResult<()> {
         let (repo, target) = self.repo(op, &op.repo).await?;
-        {
-            let (_slot, _alone) = self.slot_and_exclusive(op, kind, &[&repo.storage], &repo.id).await?;
-            let target = self.with_key_now(&target, &repo.id);
-            self.start(op);
-            let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
-            self.restic(op, &target, &args, None, None).await?;
-        }
-        if record {
-            self.tested(&repo, true, "").await;
-        }
+        let (_slot, _alone) = self.slot_and_exclusive(op, UNLOCK, &[&repo.storage], &repo.id).await?;
+        let target = self.with_key_now(&target, &repo.id);
+        self.start(op);
+        self.restic(op, &target, &["unlock".to_string()], None, None).await?;
         Ok(())
     }
 }

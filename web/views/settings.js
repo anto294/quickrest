@@ -187,7 +187,7 @@ function missingKeyDialog(repo) {
       return "";
     }
     const result = answer.data.repos[0];
-    if (!result.ok) return t(`error.${result.code}`);
+    if (!result.ok) return sayError(result.code);
     closeDialog();
     toast(t("key.entered", { name: repo.name }), "ok");
     await refresh();
@@ -225,7 +225,7 @@ function repoKeyDialog(repo) {
     }
     const result = answer.data.repos[0];
     if (!result.ok) {
-      error.textContent = t("key.repo_failed", { error: t(`error.${result.code}`) });
+      error.textContent = t("key.repo_failed", { error: sayError(result.code) });
       return;
     }
     // The key shows first: it is given once, and reading the page again takes a while.
@@ -946,7 +946,7 @@ function copiesTable(copies, redraw) {
     el("thead", {}, el("tr", {}, [t("selfbackup.copy_when"), t("selfbackup.copy_why"), t("selfbackup.copy_what"), t("selfbackup.copy_size"), ""].map((h) => headCell(h)))),
     el("tbody", {}, copies.map((copy) => el("tr", {},
       el("td", { title: when(copy.created), text: copy.error ? copy.name : relative(copy.created) }),
-      el("td", { text: copy.error ? t(`error.${copy.error}`) : t(`selfbackup.reason_${copy.reason}`) }),
+      el("td", { text: copy.error ? sayError(copy.error) : t(`selfbackup.reason_${copy.reason}`) }),
       el("td", { class: "small", text: copy.error ? "—" : t("selfbackup.copy_counts", stateCounts(copy.plans, copy.storages)) + (copy.history ? ` · ${t("selfbackup.copy_history")}` : "") }),
       el("td", { text: bytes(copy.size) }),
       el("td", { class: "row-actions" },

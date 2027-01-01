@@ -1,16 +1,30 @@
 use super::pace::Pace;
+use super::pruning::prune_args;
 use super::*;
 use crate::deletions::Deletion;
 use crate::history::Filter;
 use crate::procs::tests::program;
 use crate::rclone::tests::fake_rclone_reading;
 use crate::restic::tests::{fake_restic, leave_lock, leave_lock_until};
-use crate::store::tests::{has_recovery_key, local_storage, plan_on, store_in};
+use crate::restoring;
+use crate::store::tests::{has_recovery_key, local_storage, plan_on, store_in, store_with};
 use std::os::unix::fs::PermissionsExt;
+
+mod roundtrip;
 
 /// An engine on a store in dir, with a global key, one local repository and one plan of data/.
 pub(super) async fn setup(dir: &std::path::Path) -> (Arc<Engine>, String, String) {
-    let store = Arc::new(store_in(dir));
+    setup_with(dir, store_in(dir)).await
+}
+
+/// The same, with a store of its own.
+async fn setup_with(dir: &std::path::Path, store: Store) -> (Arc<Engine>, String, String) {
+    setup_by(dir, store, fake_restic(dir).0).await
+}
+
+/// The same, with a restic of its own.
+async fn setup_by(dir: &std::path::Path, store: Store, restic: Restic) -> (Arc<Engine>, String, String) {
+    let store = Arc::new(store);
     store.set_global_key("global-key-123").await.unwrap();
     let disk = local_storage(&store, dir, "disk").await;
     std::fs::create_dir_all(dir.join("data/docs")).unwrap();
@@ -24,7 +38,6 @@ pub(super) async fn setup(dir: &std::path::Path) -> (Arc<Engine>, String, String
     )
     .await;
     let repo = store.config().repo(&plan.id).unwrap().clone();
-    let (restic, _) = fake_restic(dir);
     let logs = LogBuffer::new(1000, false);
     let engine = Engine::new(store, Arc::new(restic), logs, "testhost", dir.join("tmp"), false);
     let init = engine
@@ -3120,6 +3133,14 @@ async fn a_storage_is_asked_why_where_restic_does_not_know() {
             error.lines().next().unwrap().contains(says) && error.ends_with(relayed),
             "{error}"
         );
+        // A check that was refused the list of the packs.
+        fails(
+            "check",
+            &format!("List(data) failed: {relayed}\nFatal: repository contains errors"),
+        );
+        let check = run(&engine, CHECK, &on_share.id, None, Value::Null).await;
+        let why = if code == "restic_failed" { "check_incomplete" } else { code };
+        assert_eq!(check.error_code().as_deref(), Some(why), "{:?}", check.with_log());
         // The words of any other failure are its own.
         fails("backup", "Fatal: something else");
         let other = backup().await;
@@ -3860,6 +3881,7 @@ async fn a_disk_that_keeps_no_owners_has_the_files() {
     for (at, (said, begins, ends)) in [
         ("lchown {}: operation not permitted", mine, ok),
         ("xattr.LSet {} user.note: no space left on device", mine, ok),
+        ("xattr.LRemove {} system.posix_acl_access: operation not permitted", mine, ok),
         ("failed to restore timestamp of \"{}\": permission denied", mine, ok),
         ("symlink a.txt {}: operation not supported", no_link, ok),
         // What restic says too of a file that it could not open, one made immutable: it is as it was.
@@ -3890,7 +3912,30 @@ async fn a_disk_that_keeps_no_owners_has_the_files() {
         let log = told["log"].as_array().unwrap().iter().filter_map(Value::as_str);
         assert_eq!(log.filter(|line| line.starts_with(begins)).count(), 2, "{said}: {told}");
         let made = root.join(&name).join(docs.strip_prefix("/").unwrap());
-        assert!(made.join("a.txt").exists() && made.join("b.txt").exists(), "{said}");
+        let is_link = said.contains("link a.txt ");
+        assert!(
+            ["a.txt", "b.txt"].iter().all(|name| made.join(name).exists() != is_link),
+            "{said}"
+        );
+    }
+    // An attribute that NFS, or SELinux, gives to each file: it has all that the backup has, and is there though restic counts
+    // it among none.
+    for (name, said) in [
+        ("nfs", "xattr.LRemove {} system.nfs4_acl: invalid argument"),
+        ("selinux", "xattr.LRemove {} security.selinux: permission denied"),
+    ] {
+        std::fs::write(dir.path().join("bare"), said).unwrap();
+        for (path, many) in [(docs.clone(), 2), (docs.join("a.txt"), 1)] {
+            let back = json!({"snapshot": "latest", "paths": [path], "root": root, "name": format!("{name}-{many}")});
+            let told = run(&engine, RESTORE, &repo, None, back).await.with_log();
+            assert_eq!(
+                (&told["status"], &told["error_code"]),
+                (&json!(SUCCESS), &Value::Null),
+                "{told}"
+            );
+            let left = format!("Left to each of {many} files and folders: ");
+            assert!(told["log"].to_string().contains(&left), "{told}");
+        }
     }
     std::fs::write(dir.path().join("bare"), "symlink b.txt {}: operation not permitted").unwrap();
     let alone = json!({"snapshot": "latest", "paths": [docs.join("a.txt")], "root": root, "name": "alone"});
@@ -3904,6 +3949,987 @@ async fn a_disk_that_keeps_no_owners_has_the_files() {
         told["error"].as_str().unwrap().ends_with("a.txt: operation not permitted"),
         "{told}"
     );
+}
+
+/// A file, and a folder, that had other capital letters in their names when they were backed up are still the same on a disk with
+/// FAT. Going back to the backup there deletes none of them, and all that is newer.
+#[tokio::test]
+async fn real_fat_has_the_same_by_another_name() {
+    let Ok(fat) = std::env::var("QUICKREST_TEST_FAT") else {
+        println!("QUICKREST_TEST_FAT is not set: no real disk with FAT to test with");
+        return;
+    };
+    let (dir, fat) = (tempfile::tempdir().unwrap(), tempfile::tempdir_in(fat).unwrap());
+    let mut roots = store_in(dir.path()).roots;
+    for root in [&mut roots.backup, &mut roots.inplace] {
+        root.push(fat.path().to_string_lossy().into_owned());
+    }
+    let (engine, _, _) = setup_with(dir.path(), store_with(dir.path(), roots)).await;
+    let (docs, store) = (fat.path().join("docs"), Arc::clone(&engine.store));
+    let write = |files: &[(&str, &str)]| {
+        let _ = std::fs::remove_dir_all(&docs);
+        for (name, text) in files {
+            std::fs::create_dir_all(docs.join(name).parent().unwrap()).unwrap();
+            std::fs::write(docs.join(name), text).unwrap();
+        }
+    };
+    write(&[("Note.txt", "then"), ("Sub/one.txt", "then"), ("same.txt", "then")]);
+    let disk = store.config().storages[0].id.clone();
+    let plan = plan_on(&store, dir.path(), &disk, "stick", json!({"paths": [docs]})).await.id;
+    let target = store.target(store.config().repo(&plan).unwrap(), None).unwrap();
+    let never = CancellationToken::new();
+    let made = engine
+        .restic
+        .run(&target, &["init".into()], None, None, None, false, &never)
+        .await;
+    assert_eq!(made.unwrap().exit_code, 0);
+    let backup = run(&engine, BACKUP, &plan, Some(&plan), Value::Null).await;
+    assert_eq!(backup.status(), SUCCESS, "{:?}", backup.with_log());
+    write(&[
+        ("note.txt", "since"),
+        ("sub/one.txt", "since"),
+        ("sub/new.txt", "since"),
+        ("same.txt", "since"),
+        ("new.txt", "since"),
+    ]);
+    let back = json!({"snapshot": "latest", "paths": [docs], "into": "in_place", "existing": "rollback"});
+    let told = run(&engine, RESTORE, &plan, None, back).await.with_log();
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(SUCCESS), &Value::Null),
+        "{told}"
+    );
+    let held = |name: &str| std::fs::read_to_string(docs.join(name)).ok();
+    for name in ["Note.txt", "Sub/one.txt", "same.txt"] {
+        assert_eq!(held(name).as_deref(), Some("then"), "{name}: {told}");
+    }
+    assert!(held("new.txt").is_none() && held("sub/new.txt").is_none(), "{told}");
+    let lines = told["log"].as_array().unwrap().iter().filter_map(Value::as_str);
+    let kept = lines.filter(|line| line.starts_with("Not deleted, for the snapshot has it with other capital letters: "));
+    assert_eq!(kept.count(), 2, "{told}");
+}
+
+/// A restore onto a disk that takes what it is given and loses it, as a share that is full: it fails, though restic says that all
+/// went well. QUICKREST_TEST_LOSES names a folder on such a disk (CONTRIBUTING.md).
+#[tokio::test]
+async fn real_loser_fails_a_restore() {
+    let Ok(loses) = std::env::var("QUICKREST_TEST_LOSES") else {
+        println!("QUICKREST_TEST_LOSES is not set: no disk that loses what it is given to test with");
+        return;
+    };
+    let (dir, loses) = (tempfile::tempdir().unwrap(), tempfile::tempdir_in(loses).unwrap());
+    let mut roots = store_in(dir.path()).roots;
+    roots.restore.push(loses.path().to_string_lossy().into_owned());
+    let (engine, repo, plan) = setup_with(dir.path(), store_with(dir.path(), roots)).await;
+    let docs = dir.path().join("data/docs");
+    for name in ["one", "two"] {
+        std::fs::write(docs.join(name), crate::random::bytes(20 << 20)).unwrap();
+    }
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    for (root, ended) in [(dir.path().join("restore"), SUCCESS), (loses.path().to_path_buf(), FAILED)] {
+        let params = json!({"snapshot": "latest", "paths": [docs], "root": root, "name": "back"});
+        let told = run(&engine, RESTORE, &repo, None, params).await.with_log();
+        assert_eq!(told["status"], json!(ended), "{told}");
+        if ended == FAILED {
+            let code = told["error_code"].as_str().unwrap();
+            assert!(["restore_full", "restore_lost"].contains(&code), "{told}");
+            assert!(told["error"].as_str().unwrap().contains(": "), "{told}");
+        }
+    }
+}
+
+/// Of two files whose names differ by a capital letter alone a disk with FAT keeps one. A restore onto it says which are not
+/// there; onto another disk, where both are, there is nothing to say. QUICKREST_TEST_FAT names a folder on a real one that
+/// who runs the test may write in (CONTRIBUTING.md).
+#[tokio::test]
+async fn real_fat_has_one_file_of_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let fat = std::env::var("QUICKREST_TEST_FAT")
+        .ok()
+        .map(|fat| tempfile::tempdir_in(fat).unwrap());
+    let plain = store_in(dir.path());
+    let mut roots = plain.roots.clone();
+    drop(plain);
+    roots
+        .restore
+        .extend(fat.as_ref().map(|fat| fat.path().to_string_lossy().into_owned()));
+    let (engine, repo, plan) = setup_with(dir.path(), store_with(dir.path(), roots)).await;
+    let docs = dir.path().join("data/docs");
+    std::fs::create_dir_all(docs.join("Sub")).unwrap();
+    std::fs::create_dir_all(docs.join("sub")).unwrap();
+    for name in ["Note.txt", "note.txt", "Sub/same", "sub/same", "sub/other"] {
+        std::fs::write(docs.join(name), name).unwrap();
+    }
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let back = async |root: &std::path::Path| {
+        let params = json!({"snapshot": "latest", "paths": [docs], "root": root, "name": "back"});
+        run(&engine, RESTORE, &repo, None, params).await.with_log()
+    };
+    let told = back(&dir.path().join("restore")).await;
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(SUCCESS), &Value::Null),
+        "{told}"
+    );
+    let Some(fat) = fat else {
+        println!("QUICKREST_TEST_FAT is not set: no real disk with FAT to test with");
+        return;
+    };
+    // It is known by the first name that has a letter, however deep that is.
+    let deep = fat.path().join("2026/12/31");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("a"), "").unwrap();
+    assert!(crate::samename::merges(&fat.path().join("2026")));
+    let told = back(fat.path()).await;
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(WARNING), &json!("restore_merged")),
+        "{told}"
+    );
+    let reason = told["error"].as_str().unwrap();
+    assert!(
+        reason.to_lowercase().contains("/note.txt, ") && reason.to_lowercase().ends_with("/sub/same"),
+        "{told}"
+    );
+    let lines = told["log"].as_array().unwrap().iter().filter_map(Value::as_str);
+    assert_eq!(
+        lines
+            .filter(|line| line.starts_with("The disk took another file for this one: "))
+            .count(),
+        2,
+        "{told}"
+    );
+}
+
+/// The restic of the engine that QUICKREST_TEST_ENGINE names, when it names one (CONTRIBUTING.md), with its cache in dir.
+fn real_restic(dir: &std::path::Path) -> Option<Restic> {
+    let binary = std::env::var("QUICKREST_TEST_ENGINE").ok()?;
+    let folder = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let env = [("HOME", folder("home")), ("RESTIC_CACHE_DIR", folder("cache"))];
+    let env = env.map(|(name, value)| (name.to_string(), value));
+    Some(Restic::new(&binary, env.into_iter().collect(), Arc::new(|_: &str| {})).engine())
+}
+
+/// A restore that keeps what is there changes none of it, and what comes back is as in the backup: a file by its other names
+/// too, when one of them is kept. What stands where the backup has a folder is named, and nothing is restored. With the
+/// engine that QUICKREST_TEST_ENGINE names, when there is one (CONTRIBUTING.md).
+#[tokio::test]
+async fn real_engine_keeps_what_is_there() {
+    use std::os::unix::fs::MetadataExt as _;
+    const THEN: u64 = 1_600_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let restic = real_restic(dir.path()).unwrap_or_else(|| fake_restic(dir.path()).0);
+    let (engine, repo, plan) = setup_by(dir.path(), store_in(dir.path()), restic).await;
+    let docs = dir.path().join("data/docs");
+    let write = |name: &str, text: &str, time: u64| {
+        let path = docs.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(time)).unwrap();
+    };
+    let link = |from: &str, to: &str| std::fs::hard_link(docs.join(from), docs.join(to)).unwrap();
+    let held = |name: &str| std::fs::read_to_string(docs.join(name)).ok();
+    let found = |name: &str| std::fs::symlink_metadata(docs.join(name)).unwrap();
+    std::fs::remove_dir_all(&docs).unwrap();
+    write("notes/n.txt", "then", THEN);
+    for (name, others) in [
+        ("one", &["one [2]", "zz/one 3"][..]),
+        ("same", &["same 1", "same 2"]),
+        ("two", &["two 2"]),
+        ("gone", &["gone 2"]),
+    ] {
+        write(name, "then", THEN);
+        std::fs::create_dir_all(docs.join("zz")).unwrap();
+        for other in others {
+            link(name, other);
+        }
+    }
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let back = async |path: &std::path::Path, existing: &str| {
+        let params = json!({"snapshot": "latest", "paths": [path], "into": "in_place", "existing": existing});
+        run(&engine, RESTORE, &repo, None, params).await.with_log()
+    };
+    let said = |told: &Value, words: &str| {
+        let lines = told["log"].as_array().unwrap().iter().filter_map(Value::as_str);
+        lines
+            .filter(|line| line.starts_with(words))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    for existing in ["keep", "newer"] {
+        std::fs::remove_dir_all(&docs).unwrap();
+        write("one", "since", THEN + 1000);
+        write("same", "then", THEN);
+        write("same 1", "since", THEN + 1000);
+        write("two", "since", THEN + 1000);
+        write("two 2", "before", THEN - 1000);
+        let told = back(&docs, existing).await;
+        let ended = (&told["status"], &told["error_code"]);
+        assert_eq!(ended, (&json!(SUCCESS), &Value::Null), "{existing}: {told}");
+        // What is there is as it was, and is no other name of what came back.
+        for name in ["one", "two"] {
+            let found = found(name);
+            assert_eq!(
+                (held(name).as_deref(), found.nlink()),
+                (Some("since"), 1),
+                "{existing}: {told}"
+            );
+            assert_eq!(found.mtime(), (THEN + 1000).cast_signed(), "{existing}: {told}");
+        }
+        for name in ["one [2]", "zz/one 3", "same 2", "notes/n.txt"] {
+            assert_eq!(held(name).as_deref(), Some("then"), "{existing}, {name}: {told}");
+        }
+        assert_eq!(found("one [2]").ino(), found("zz/one 3").ino(), "{existing}: {told}");
+        assert_eq!(found("same").ino(), found("same 2").ino(), "{existing}: {told}");
+        assert_eq!(found("gone").ino(), found("gone 2").ino(), "{existing}: {told}");
+        let (second, by_themselves) = if existing == "keep" { ("before", 2) } else { ("then", 3) };
+        assert_eq!(held("two 2").as_deref(), Some(second), "{existing}: {told}");
+        let words = "Restored by itself, for it is another name of a file that is kept as it is here: /";
+        assert_eq!(said(&told, words).len(), by_themselves, "{existing}: {told}");
+    }
+    // A file where the backup has a folder, and a link there: for the folder, and for a file in it.
+    for (existing, linked) in [("keep", false), ("newer", true)] {
+        std::fs::remove_dir_all(&docs).unwrap();
+        write("notes", "mine", THEN);
+        if linked {
+            std::fs::rename(docs.join("notes"), docs.join("mine")).unwrap();
+            std::os::unix::fs::symlink("mine", docs.join("notes")).unwrap();
+        }
+        for asked in [docs.clone(), docs.join("notes/n.txt")] {
+            let told = back(&asked, existing).await;
+            let ended = (&told["status"], &told["error_code"]);
+            assert_eq!(ended, (&json!(FAILED), &json!("in_the_way")), "{told}");
+            assert!(told["error"].as_str().unwrap().ends_with("/docs/notes"), "{told}");
+            assert_eq!(
+                (held("notes").as_deref(), found("notes").is_symlink()),
+                (Some("mine"), linked),
+                "{told}"
+            );
+            assert_eq!(held("one"), None, "{told}");
+        }
+    }
+    // Not where the restore leaves all as it is, as a repository there.
+    let asked = json!({"snapshot": "latest", "paths": [docs], "into": "in_place", "existing": "keep"});
+    let asked = restoring::Request::parse(&asked).unwrap();
+    let folder = docs.to_string_lossy().into_owned();
+    let of = engine.store.config().repo(&repo).unwrap().clone();
+    let (target, never) = (engine.store.target(&of, None).unwrap(), CancellationToken::new());
+    for (apart, ended) in [(vec![format!("{folder}/notes")], "ok"), (Vec::new(), "in_the_way")] {
+        let run = restoring::Run {
+            target: folder.clone(),
+            subfolder: folder.clone(),
+            apart,
+            ..restoring::Run::default()
+        };
+        let looked = engine.keeps_what_is_there(&target, &plan, &asked, &[run], &never).await;
+        assert_eq!(looked.map_or_else(|err| err.code().to_string(), |_| "ok".into()), ended);
+    }
+}
+
+/// A restore that keeps what is there changes nothing of the folders that are there either: who may do what in them, and their
+/// time where nothing came back into them. One that makes all as it was in the backup gives them what they had then. What it
+/// says that it wrote is what came back. With the engine that QUICKREST_TEST_ENGINE names, when there is one.
+#[tokio::test]
+async fn real_engine_leaves_the_folders_as_they_are() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    const THEN: u64 = 1_600_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let restic = real_restic(dir.path()).unwrap_or_else(|| fake_restic(dir.path()).0);
+    let (engine, repo, plan) = setup_by(dir.path(), store_in(dir.path()), restic).await;
+    let docs = dir.path().join("data/docs");
+    std::fs::remove_dir_all(&docs).unwrap();
+    for name in ["shared/inner", "other", "gone/inner"] {
+        std::fs::create_dir_all(docs.join(name)).unwrap();
+        std::fs::write(docs.join(name).join("file"), "then").unwrap();
+    }
+    std::fs::write(docs.join("shared/file"), "then").unwrap();
+    let have = |names: &[&str], mode: u32, time: u64| {
+        // Those in another first: its time is that of the last thing made in it.
+        for name in names {
+            let folder = std::fs::File::open(docs.join(name)).unwrap();
+            folder.set_permissions(std::fs::Permissions::from_mode(mode)).unwrap();
+            folder
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(time))
+                .unwrap();
+        }
+    };
+    let found = |name: &str| {
+        let found = std::fs::metadata(docs.join(name)).unwrap();
+        (found.mode() & 0o7777, found.mtime().cast_unsigned())
+    };
+    have(&["gone/inner", "gone", "shared/inner", "shared", "other", "."], 0o755, THEN);
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    for (existing, stay) in [("keep", true), ("newer", true), ("replace", false)] {
+        std::fs::remove_dir_all(docs.join("gone")).unwrap();
+        std::fs::remove_file(docs.join("shared/inner/file")).unwrap();
+        have(&["shared/inner", "shared", "other", "."], 0o700, THEN + 1000);
+        let params = json!({"snapshot": "latest", "paths": [docs], "into": "in_place", "existing": existing});
+        let told = run(&engine, RESTORE, &repo, None, params).await.with_log();
+        assert_eq!(
+            (&told["status"], &told["error_code"]),
+            (&json!(SUCCESS), &Value::Null),
+            "{existing}: {told}"
+        );
+        assert!(docs.join("shared/inner/file").is_file(), "{existing}: {told}");
+        // What was not there is as in the backup, whatever was asked.
+        assert_eq!(
+            (found("gone"), found("gone/inner")),
+            ((0o755, THEN), (0o755, THEN)),
+            "{existing}"
+        );
+        let as_it_was = if stay { (0o700, THEN + 1000) } else { (0o755, THEN) };
+        assert_eq!((found("shared"), found("other")), (as_it_was, as_it_was), "{existing}");
+        // Two things came back: a file into the one, a folder into the other.
+        for name in ["shared/inner", "."] {
+            let (mode, time) = found(name);
+            assert_eq!(mode, as_it_was.0, "{existing}, {name}");
+            assert_eq!(time > THEN + 2000, stay, "{existing}, {name}: {time}");
+        }
+        // Two files and two folders; and the four that were there, when they were written to.
+        let wrote = if stay { 4 } else { 8 };
+        assert_eq!(told["summary"]["files_restored"], json!(wrote), "{existing}: {told}");
+    }
+}
+
+/// So it is with a folder on the way to what comes back, in one that was chosen for the restore, also where nothing else of it is
+/// there. One that cannot be given back what it had is named, with a warning: the files are in their place all the same.
+#[tokio::test]
+async fn a_folder_on_the_way_stays_as_it_is() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let docs = dir.path().join("data/docs");
+    let mode =
+        |path: &std::path::Path, mode: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    mode(docs.parent().unwrap(), 0o755);
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let chosen = dir.path().join("data/chosen");
+    let above = chosen.join(docs.parent().unwrap().strip_prefix("/").unwrap());
+    std::fs::create_dir_all(&above).unwrap();
+    mode(&above, 0o700);
+    let back = json!({"snapshot": "latest", "paths": [docs], "into": "folder", "folder": chosen, "full_paths": true, "existing": "keep"});
+    let told = run(&engine, RESTORE, &repo, None, back.clone()).await.with_log();
+    assert_eq!(told["status"], json!(SUCCESS), "{told}");
+    assert!(above.join("docs/a.txt").is_file(), "{told}");
+    assert_eq!(above.metadata().unwrap().mode() & 0o7777, 0o700, "{told}");
+    // The file and its folder; not those above it, which were there.
+    assert_eq!(told["summary"]["files_restored"], json!(2), "{told}");
+    if nix::unistd::geteuid().is_root() {
+        println!("Nothing is closed to root: no folder that cannot be given back what it had");
+        return;
+    }
+    // Closed in the backup to its own owner, whom this test is.
+    let place = std::path::PathBuf::from(engine.store.config().repo(&repo).unwrap().url.clone()).join("repo.json");
+    let mut data: Value = serde_json::from_slice(&std::fs::read(&place).unwrap()).unwrap();
+    for snapshot in data["snapshots"].as_array_mut().unwrap() {
+        if snapshot["folders"].get(docs.to_str().unwrap()).is_some() {
+            snapshot["folders"][docs.to_str().unwrap()] = json!([0o300, 0]);
+        }
+    }
+    std::fs::write(&place, data.to_string()).unwrap();
+    std::fs::remove_file(above.join("docs/a.txt")).unwrap();
+    let told = run(&engine, RESTORE, &repo, None, back).await.with_log();
+    mode(&above.join("docs"), 0o755);
+    let ended = (&told["status"], &told["error_code"]);
+    assert_eq!(ended, (&json!(WARNING), &json!("restore_folders")), "{told}");
+    assert!(above.join("docs/a.txt").is_file(), "{told}");
+    let named = format!("{}: Permission denied", above.join("docs").display());
+    assert!(told["error"].as_str().unwrap().starts_with(&named), "{told}");
+    assert!(
+        told["log"]
+            .to_string()
+            .contains(&format!("the permissions that it had: {named}")),
+        "{told}"
+    );
+}
+
+/// A folder that is to be as it was then has its own permissions again too, and not only what is in it: one that is rolled back,
+/// and one that is a root of the restores itself, from which restic starts. Nothing changes of the folder above it, and nothing of
+/// it is touched where what is there stays. With the engine that QUICKREST_TEST_ENGINE names, when there is one.
+#[tokio::test]
+async fn real_engine_gives_a_folder_its_own() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    for is_root in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("data/docs");
+        let restic = real_restic(dir.path()).unwrap_or_else(|| fake_restic(dir.path()).0);
+        let plain = store_in(dir.path());
+        let mut roots = plain.roots.clone();
+        drop(plain);
+        if is_root {
+            roots.inplace = vec![docs.to_string_lossy().into_owned()];
+        }
+        let (engine, repo, plan) = setup_by(dir.path(), store_with(dir.path(), roots), restic).await;
+        std::fs::create_dir(docs.join("sub")).unwrap();
+        std::fs::write(docs.join("sub/b.txt"), "then").unwrap();
+        let folders = [docs.parent().unwrap().to_path_buf(), docs.clone(), docs.join("sub")];
+        let give = |mode: u32| {
+            for folder in &folders {
+                std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        let modes = || [0, 1, 2].map(|at| folders[at].metadata().unwrap().mode() & 0o7777);
+        give(0o750);
+        assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+        for (existing, then) in [("rollback", true), ("replace", true), ("keep", false)] {
+            give(0o777);
+            std::fs::write(docs.join("new"), "since").unwrap();
+            let back = json!({"snapshot": "latest", "paths": [docs], "into": "in_place", "existing": existing});
+            let told = run(&engine, RESTORE, &repo, None, back).await.with_log();
+            assert_eq!(
+                (&told["status"], &told["error_code"]),
+                (&json!(SUCCESS), &Value::Null),
+                "{existing}: {told}"
+            );
+            let now = if then { 0o750 } else { 0o777 };
+            assert_eq!(modes(), [0o777, now, now], "{existing}, {is_root}: {told}");
+            assert_eq!(docs.join("new").exists(), existing != "rollback", "{existing}: {told}");
+            assert!(
+                docs.join("a.txt").is_file() && docs.join("sub/b.txt").is_file(),
+                "{existing}: {told}"
+            );
+        }
+    }
+}
+
+/// A rollback to a folder that had nothing in it deletes nothing, for restic does not look there then: it is told, in the preview
+/// too, and is no success. With nothing there now it is as it was. With the engine that QUICKREST_TEST_ENGINE names, when there
+/// is one.
+#[tokio::test]
+async fn real_engine_goes_back_to_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let restic = real_restic(dir.path()).unwrap_or_else(|| fake_restic(dir.path()).0);
+    let (engine, repo, plan) = setup_by(dir.path(), store_in(dir.path()), restic).await;
+    let docs = dir.path().join("data/docs");
+    let empty = docs.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let back = async |paths: &[&std::path::Path]| {
+        let back = json!({"snapshot": "latest", "paths": paths, "into": "in_place", "existing": "rollback"});
+        run(&engine, RESTORE, &repo, None, back).await.with_log()
+    };
+    let told = back(&[&empty]).await;
+    assert_eq!(told["status"], json!(SUCCESS), "{told}");
+    std::fs::write(empty.join("since"), "x").unwrap();
+    let ended = (json!(FAILED), json!("restore_rollback_empty"));
+    std::fs::create_dir(docs.join("sub")).unwrap();
+    let told = back(&[&empty]).await;
+    assert_eq!((&told["status"], &told["error_code"]), (&ended.0, &ended.1), "{told}");
+    assert!(
+        told["error"].as_str().unwrap().ends_with("/docs/empty") && empty.join("since").exists(),
+        "{told}"
+    );
+    // In another folder that is rolled back restic looks at it.
+    let told = back(&[&docs]).await;
+    assert_eq!(told["status"], json!(SUCCESS), "{told}");
+    assert!(
+        empty.is_dir() && !empty.join("since").exists() && !docs.join("sub").exists(),
+        "{told}"
+    );
+}
+
+/// A folder that is there and stays as it is need not take what it had in the backup: that restic cannot give it that, on a disk
+/// that may only be read for example, is no failure. Of one that has just been made it is, so where all is to be as then, and so
+/// whatever else is wrong with a folder.
+#[tokio::test]
+async fn a_folder_that_stays_need_not_take_what_it_had() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let docs = dir.path().join("data/docs");
+    std::fs::create_dir(docs.join("sub")).unwrap();
+    std::fs::write(docs.join("sub/b.txt"), "then").unwrap();
+    std::fs::create_dir(docs.join("empty")).unwrap();
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    for (said, failures) in [
+        ("lchown {}: read-only file system", &["sub", "replace"][..]),
+        // What NFS gives to each folder is no failure of any restore.
+        ("xattr.LRemove {} system.nfs4_acl: invalid argument", &[]),
+        (
+            "{}: the folder is not in the repository",
+            &["a.txt", "sub/b.txt", "sub", "replace"],
+        ),
+    ] {
+        std::fs::write(dir.path().join("bare-folders"), said).unwrap();
+        for (existing, gone, count) in [
+            ("keep", "a.txt", 3),
+            ("newer", "sub/b.txt", 3),
+            ("keep", "sub", 2),
+            ("replace", "a.txt", 0),
+        ] {
+            let path = docs.join(gone);
+            let _ = if path.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            let back = json!({"snapshot": "latest", "paths": [docs], "into": "in_place", "existing": existing});
+            let told = run(&engine, RESTORE, &repo, None, back).await.with_log();
+            let what = format!("{said}, {existing}, {gone}: {told}");
+            let fails = failures.contains(&if count > 0 { gone } else { existing });
+            let (failed, went_well) = ((json!(FAILED), json!("restore_unwritten")), (json!(SUCCESS), Value::Null));
+            let wanted = if fails { &failed } else { &went_well };
+            assert_eq!((&told["status"], &told["error_code"]), (&wanted.0, &wanted.1), "{what}");
+            assert!(docs.join("a.txt").is_file() && docs.join("sub/b.txt").is_file(), "{what}");
+            let words = format!("Left as they were: {count} folders");
+            assert_eq!(told["log"].to_string().contains(&words), count > 0 && !fails, "{what}");
+            if count == 3 && !fails {
+                assert_eq!(told["summary"]["files_restored"], json!(1), "{what}");
+            }
+        }
+        // One alone, with nothing in it to write or to leave: it is there, and that is all that was asked.
+        for (existing, failure) in [("keep", "a.txt"), ("replace", "replace")] {
+            let back = json!({"snapshot": "latest", "paths": [docs.join("empty")], "into": "in_place", "existing": existing});
+            let told = run(&engine, RESTORE, &repo, None, back).await.with_log();
+            let wanted = if failures.contains(&failure) { FAILED } else { SUCCESS };
+            assert_eq!(told["status"], json!(wanted), "{said}, {existing}: {told}");
+        }
+    }
+}
+
+/// A folder whose name is not UTF-8, as on an old share, stays as it is too: restic does not say which bytes it has. A file that
+/// stands in the place of one is told. With the engine that QUICKREST_TEST_ENGINE names, when there is one.
+#[tokio::test]
+async fn real_engine_leaves_a_folder_of_any_name() {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let dir = tempfile::tempdir().unwrap();
+    let restic = real_restic(dir.path()).unwrap_or_else(|| fake_restic(dir.path()).0);
+    let (engine, repo, plan) = setup_by(dir.path(), store_in(dir.path()), restic).await;
+    let docs = dir.path().join("data/docs");
+    let odd = docs.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    std::fs::create_dir(&odd).unwrap();
+    std::fs::write(odd.join("file"), "then").unwrap();
+    let mode = |mode: u32| std::fs::set_permissions(&odd, std::fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o755);
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    mode(0o700);
+    std::fs::remove_file(odd.join("file")).unwrap();
+    let back = json!({"snapshot": "latest", "paths": [docs], "into": "in_place", "existing": "keep"});
+    let told = run(&engine, RESTORE, &repo, None, back.clone()).await.with_log();
+    assert_eq!(told["status"], json!(SUCCESS), "{told}");
+    assert!(odd.join("file").is_file(), "{told}");
+    assert_eq!(odd.metadata().unwrap().mode() & 0o777, 0o700, "{told}");
+    std::fs::remove_dir_all(&odd).unwrap();
+    std::fs::write(&odd, "mine").unwrap();
+    let told = run(&engine, RESTORE, &repo, None, back).await.with_log();
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(FAILED), &json!("in_the_way")),
+        "{told}"
+    );
+    assert_eq!(std::fs::read_to_string(&odd).unwrap(), "mine");
+}
+
+/// So many names of files that are kept as they are would each be a pattern for restic: such a restore is refused, and one of
+/// fewer is not.
+#[tokio::test]
+async fn names_of_kept_files_beyond_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let docs = dir.path().join("data/docs");
+    for n in 0..501 {
+        std::fs::hard_link(docs.join("a.txt"), docs.join(format!("b{n:03}"))).unwrap();
+    }
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    std::fs::remove_dir_all(&docs).unwrap();
+    std::fs::create_dir(&docs).unwrap();
+    std::fs::write(docs.join("a.txt"), "since").unwrap();
+    let back = json!({"snapshot": "latest", "paths": [docs], "into": "in_place", "existing": "keep"});
+    let told = run(&engine, RESTORE, &repo, None, back.clone()).await.with_log();
+    let ended = (&told["status"], &told["error_code"]);
+    assert_eq!(ended, (&json!(FAILED), &json!("restore_linked")), "{told}");
+    assert!(told["error"].as_str().unwrap().ends_with("/docs/b000"), "{told}");
+    assert_eq!(std::fs::read_dir(&docs).unwrap().count(), 1);
+    // One of them is there.
+    std::fs::write(docs.join("b007"), "since").unwrap();
+    let told = run(&engine, RESTORE, &repo, None, back).await.with_log();
+    assert_eq!(told["status"], json!(SUCCESS), "{told}");
+    let held = ["a.txt", "b000", "b007", "b500"].map(|name| std::fs::read_to_string(docs.join(name)).unwrap());
+    assert_eq!(held, ["since", "hello", "since", "hello"]);
+}
+
+/// A prune that sees fewer snapshots than there are would delete what the others have: it is stopped before that, and says
+/// so. One that sees them all goes on, and so it is with one more, that somebody has just made there.
+#[tokio::test]
+async fn a_prune_that_does_not_see_every_snapshot_is_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    for _ in 0..2 {
+        assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    }
+    // That of the configuration is one of them.
+    for sees in ["0", "2"] {
+        std::fs::write(dir.path().join("prune-sees"), sees).unwrap();
+        let told = run(&engine, PRUNE, &repo, None, Value::Null).await.with_log();
+        let ended = (&told["status"], &told["error_code"]);
+        assert_eq!(ended, (&json!(FAILED), &json!("prune_unseen")), "{told}");
+        assert_eq!(
+            told["error"],
+            format!("It saw {sees} of the 3 snapshots that were there a moment before")
+        );
+        assert!(!told["log"].to_string().contains("removing"), "{told}");
+        // One typed in the console too.
+        let typed = json!({"args": ["prune", "--max-unused=0"]});
+        let told = run(&engine, COMMAND, &repo, Some(&plan), typed).await.with_log();
+        assert_eq!((&told["status"], &told["error_code"]), ended, "{told}");
+        assert!(!told["log"].to_string().contains("removing"), "{told}");
+    }
+    std::fs::write(dir.path().join("prune-sees"), "4").unwrap();
+    assert_eq!(run(&engine, PRUNE, &repo, None, Value::Null).await.status(), SUCCESS);
+    std::fs::remove_file(dir.path().join("prune-sees")).unwrap();
+    let told = run(&engine, PRUNE, &repo, None, Value::Null).await.with_log();
+    assert_eq!(told["status"], json!(SUCCESS), "{told}");
+    assert!(told["log"].to_string().contains("still in use for 3 snapshots"), "{told}");
+}
+
+/// Where the storage shows no snapshot a prune would delete all there is: it does not begin, and fails. At its time on a
+/// repository that no backup was written to yet there is only nothing to do.
+#[tokio::test]
+async fn a_prune_without_any_snapshot_does_not_begin() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let prune = async |trigger: &str| {
+        let op = engine.submit(PRUNE, &repo, None, trigger, Value::Null).await.unwrap();
+        op.finished().await;
+        let told = op.with_log();
+        assert!(!told["log"].to_string().contains("still in use for"), "{told}");
+        (op.status(), op.error_code().unwrap_or_default())
+    };
+    let refused = (FAILED.to_string(), "prune_no_snapshot".to_string());
+    assert_eq!(prune("schedule").await.0, CANCELLED);
+    assert_eq!(prune("manual").await, refused);
+    assert_eq!(run(&engine, CHECK, &repo, None, Value::Null).await.status(), SUCCESS);
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    // Its folder of the snapshots cannot be read any more: that is an empty list, without an error.
+    let place = std::path::PathBuf::from(engine.store.config().repo(&repo).unwrap().url.clone()).join("repo.json");
+    let mut data: Value = serde_json::from_slice(&std::fs::read(&place).unwrap()).unwrap();
+    data["snapshots"] = json!([]);
+    std::fs::write(&place, data.to_string()).unwrap();
+    assert_eq!(prune("schedule").await, refused);
+    // restic's check finds no error there, and nothing can be restored.
+    let check = run(&engine, CHECK, &repo, None, Value::Null).await;
+    let ended = (check.status(), check.error_code().unwrap_or_default());
+    assert_eq!(ended, (FAILED.into(), "check_no_snapshot".into()), "{:?}", check.with_log());
+    let doubts = crate::dashboard::doubts_told(&engine.store.config(), &engine.history, &plan).unwrap();
+    assert_eq!(doubts[0]["damaged"], json!(true), "{doubts}");
+    let typed = run(&engine, COMMAND, &repo, Some(&plan), json!({"args": ["prune"]})).await;
+    assert_eq!((typed.status(), typed.error_code().unwrap_or_default()), refused);
+}
+
+/// The true engine says how many snapshots its prune goes by, in the words that are listened for.
+#[tokio::test]
+async fn real_engine_says_what_its_prune_goes_by() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(restic) = real_restic(dir.path()) else { return };
+    let (engine, repo, plan) = setup_by(dir.path(), store_in(dir.path()), restic).await;
+    for _ in 0..2 {
+        assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    }
+    let told = run(&engine, PRUNE, &repo, None, Value::Null).await.with_log();
+    assert_eq!(told["status"], json!(SUCCESS), "{told}");
+    let lines = told["log"].as_array().unwrap().iter().filter_map(Value::as_str);
+    let place = std::path::PathBuf::from(engine.store.config().repo(&repo).unwrap().url.clone());
+    let there = std::fs::read_dir(place.join("snapshots")).unwrap().count();
+    assert_eq!(lines.filter_map(pruning::goes_by).collect::<Vec<_>>(), [there], "{told}");
+}
+
+/// The extended log of an operation has what each of its steps did, and the log of it has none of that: the programs that were
+/// started, each new try of the plan, each new try of rclone and, where the plan asks for them, its requests. So has a check of
+/// the repository of that plan, which is no operation of a plan.
+#[tokio::test]
+async fn the_extended_log_has_each_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let says = |command: &str, words: &str| std::fs::write(dir.path().join(format!("says-{command}")), words).unwrap();
+    let of_rclone = |words: &str| format!("rclone: 2027/01/01 18:33:47 DEBUG : {words}");
+    let (tried, request) = ("pacer: low level retry 1/10 (error 429)", "data/1a/1ab2: size = 5 OK");
+    let given = "Setting --log-level \"DEBUG\" from environment variable RCLONE_LOG_LEVEL=\"DEBUG\"";
+    let all = [tried, request, given].map(of_rclone).join("\n");
+    says("backup", &format!("{all}\nFatal: it is far away"));
+    says("check", &all);
+    for detailed in [false, true] {
+        let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+        document["retries"] = json!(1);
+        document["retry_delay"] = json!(1);
+        document["log_requests"] = json!(detailed);
+        engine.store.save_plan(Some(&plan), &document).await.unwrap();
+        let backup = engine
+            .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
+            .await
+            .unwrap();
+        while !lock(&backup.state).progress.contains_key("retry_at") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The minute until its next try is over at once.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::resume();
+        backup.finished().await;
+        let check = run(&engine, CHECK, &repo, None, Value::Null).await;
+        assert_eq!((backup.status(), check.status()), (FAILED.into(), FAILED.into()));
+        for (op, tries) in [(&backup, 2), (&check, 1)] {
+            let told = steps::tests::told(&engine.steps, op.id);
+            let count = |source: &str, level: &str, words: &str| {
+                let is_it = |one: &&(String, &str, String)| one.0 == source && one.1 == level && one.2.starts_with(words);
+                told.iter().filter(is_it).count()
+            };
+            let command = format!("restic {}", op.kind);
+            assert_eq!(count(SOURCE_RESTIC, "step", &format!("Start: {command} ")), tries, "{told:?}");
+            let ended = format!("End: {command} ended with code 1, after ");
+            assert_eq!(count(SOURCE_RESTIC, "warning", &ended), tries, "{told:?}");
+            assert_eq!(count(SOURCE_RCLONE, "warning", tried), tries, "{told:?}");
+            assert_eq!(
+                count(SOURCE_RCLONE, "detail", request),
+                if detailed { tries } else { 0 },
+                "{told:?}"
+            );
+            assert_eq!(count(SOURCE_RCLONE, "detail", "Setting"), 0, "{told:?}");
+            assert_eq!(count(SOURCE_QUICKREST, "warning", "Attempt 2 of 2"), tries - 1, "{told:?}");
+            let (first, last) = (&told[0].2, told.last().unwrap());
+            let kind = if op.kind == BACKUP { "Backup" } else { "Check" };
+            assert!(first.starts_with(&format!("{kind} #{} of ", op.id)) && first.contains(", on disk. Started by: "));
+            assert!(
+                last.1 == "error" && last.2.starts_with("Failed (QR-4013), after "),
+                "{last:?}"
+            );
+            let log = op.with_log()["log"].to_string();
+            assert!(log.contains("\"Failed (QR-4013): "), "{log}");
+            let nothing = ["low level retry", "size = 5", "Start: ", "Attempt"];
+            assert!(nothing.iter().all(|words| !log.contains(words)), "{log}");
+        }
+    }
+    // What waits for its turn says so, once.
+    for command in ["backup", "check"] {
+        std::fs::remove_file(dir.path().join(format!("says-{command}"))).unwrap();
+    }
+    let (size, places) = lock(&engine.slots).clone();
+    let all = places.acquire_many_owned(u32::try_from(size).unwrap()).await.unwrap();
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
+        .await
+        .unwrap();
+    let waits = || {
+        let told = steps::tests::told(&engine.steps, op.id);
+        told.iter().filter(|one| one.2.starts_with("Waiting for its turn")).count()
+    };
+    let began = std::time::Instant::now();
+    while waits() == 0 {
+        assert!(began.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(all);
+    op.finished().await;
+    assert_eq!((op.status().as_str(), waits()), (SUCCESS, 1));
+}
+
+/// Two folders of a repository with one name, as a Google Drive allows, are put together before what uses it: rclone finds by
+/// its path what is in one of them alone. What goes wrong with it is in the log, and stops nothing. On another cloud, and
+/// before what does not need all of it, nobody looks.
+#[tokio::test]
+async fn folders_that_are_there_twice_are_put_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _, _) = setup(dir.path()).await;
+    let cloud = dir.path().join("cloud");
+    std::fs::create_dir(&cloud).unwrap();
+    let rclone = Arc::new(fake_rclone_reading(dir.path(), &cloud));
+    engine.set_sources(rclone, dir.path().join("staging"));
+    let beside = |end: &str| dir.path().join(format!("cloud.{end}"));
+    let joined = || std::fs::read_to_string(beside("joined")).unwrap_or_default();
+    std::fs::write(dir.path().join("says-check"), "Fatal: it is far away").unwrap();
+    for (of, twins, log) in [
+        ("drive", "data/4f data/a0", "for each of these: data/4f, data/a0"),
+        ("drive", "", ""),
+        ("mega", "data/4f", "for each of these: data/4f"),
+        ("b2", "data/4f", ""),
+    ] {
+        let storage = json!({"name": format!("{of} {}", twins.len()), "kind": "rclone", "rclone_type": of});
+        let storage = engine.store.save_storage(None, &storage).await.unwrap().id;
+        let plan = plan_on(&engine.store, dir.path(), &storage, &format!("box/{of}"), json!({}))
+            .await
+            .id;
+        // A prune may do without where each look is one more sign-in.
+        for kind in [UNLOCK, PRUNE, CHECK] {
+            let _ = std::fs::write(beside("twins"), twins);
+            let _ = std::fs::remove_file(beside("joined"));
+            let told = run(&engine, kind, &plan, None, Value::Null).await.with_log();
+            let looked = kind == CHECK || (kind == PRUNE && of == "drive");
+            let wanted = if looked { log } else { "" };
+            let said = told["log"].to_string();
+            assert_eq!(said.contains("two folders with the same name"), !wanted.is_empty(), "{told}");
+            assert!(said.contains(wanted), "{told}");
+            let by_folder = if of == "drive" { "ListR" } else { "" };
+            let asked = format!("dedupe --dedupe-mode=skip -- {storage}:box/{of} {by_folder}\n");
+            assert_eq!(joined(), if wanted.is_empty() { String::new() } else { asked }, "{told}");
+        }
+    }
+    // So they are where no plan has the repository yet.
+    let drive = engine
+        .store
+        .config()
+        .storages
+        .iter()
+        .find(|one| one.rclone_type == "drive")
+        .unwrap()
+        .id
+        .clone();
+    let never = CancellationToken::new();
+    for twins in ["data/4f", ""] {
+        std::fs::write(beside("twins"), twins).unwrap();
+        let _ = std::fs::remove_file(beside("joined"));
+        assert_eq!(engine.join_twins_in(&drive, "box/other", &never).await, !twins.is_empty());
+        assert_eq!(joined().contains(&format!("{drive}:box/other")), !twins.is_empty());
+    }
+    // Where nothing is deleted from here nothing is moved.
+    let storage = json!({"name": "kept", "kind": "rclone", "rclone_type": "drive", "append_only": true});
+    let storage = engine.store.save_storage(None, &storage).await.unwrap().id;
+    let kept = plan_on(&engine.store, dir.path(), &storage, "box/kept", json!({})).await.id;
+    std::fs::write(beside("twins"), "data/4f").unwrap();
+    let _ = std::fs::remove_file(beside("joined"));
+    let told = run(&engine, CHECK, &kept, None, Value::Null).await.with_log();
+    assert!(
+        !told["log"].to_string().contains("two folders") && joined().is_empty(),
+        "{told}"
+    );
+    // They could not be: the check is made all the same.
+    let drive = engine
+        .store
+        .config()
+        .plans
+        .iter()
+        .find(|plan| plan.path == "box/drive")
+        .unwrap()
+        .id
+        .clone();
+    std::fs::write(beside("twins"), "data/4f").unwrap();
+    std::fs::write(beside("apart"), "ERROR : merge duplicate dirs: rate limit").unwrap();
+    let told = run(&engine, CHECK, &drive, None, Value::Null).await.with_log();
+    assert!(told["log"].to_string().contains("They could not be put together: "), "{told}");
+    assert!(told["error"].as_str().unwrap().contains("it is far away"), "{told}");
+}
+
+/// A check that the storage did not let look at all there is says so, and what it was refused, and that nothing is to be
+/// repaired: no plan has errors for it. So of a restore test. One that finds damage says that; of a repository that is not
+/// there any more at its end, that it is gone.
+#[tokio::test]
+async fn a_storage_that_does_not_answer_is_no_damage() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let says = |file: &str, words: &str| std::fs::write(dir.path().join(file), words).unwrap();
+    let damaged = || {
+        let told = crate::dashboard::doubts_told(&engine.store.config(), &engine.history, &plan).unwrap();
+        let told = told.as_array().unwrap().iter();
+        told.map(|look| look["damaged"] == true).collect::<Vec<_>>()
+    };
+    let pack = format!("pack {}: does not exist", "8ee92878".repeat(8));
+    let refused = "List(data) failed: unexpected HTTP response (502): 502 Bad Gateway";
+    let end = "\nrestic repair packs 8ee92878\n\nFatal: repository contains errors";
+    says("says-check", &format!("{refused}\n{pack}\n{end}"));
+    let told = run(&engine, CHECK, &repo, None, Value::Null).await.with_log();
+    let ended = (&told["status"], &told["error_code"], &told["error"]);
+    assert_eq!(ended, (&json!(FAILED), &json!("check_incomplete"), &json!(refused)), "{told}");
+    assert!(told["log"].to_string().contains("did not give: do not repair it"), "{told}");
+    assert_eq!(damaged(), [false]);
+    says("says-check", &format!("{pack}\n{end}"));
+    let told = run(&engine, CHECK, &repo, None, Value::Null).await.with_log();
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(FAILED), &json!("repo_damaged")),
+        "{told}"
+    );
+    assert!(!told["log"].to_string().contains("do not repair it"), "{told}");
+    assert_eq!(damaged(), [true]);
+    // A restore test, that lists the files and then reads the one that there is.
+    let asked = "Load(<data/8ee9287842>, 99, 0) failed: unexpected HTTP response (502): 502 Bad Gateway";
+    for command in ["ls", "dump"] {
+        for (words, code, damage) in [
+            (asked, "restic_failed", [true, false]),
+            ("Fatal: ciphertext verification failed", "restore_test_failed", [true, true]),
+        ] {
+            says(&format!("says-{command}"), words);
+            let test = run(&engine, VERIFY, &repo, None, Value::Null).await;
+            let ended = (test.status(), test.error_code());
+            assert_eq!(ended, (FAILED.into(), Some(code.into())), "{command}: {:?}", test.with_log());
+            assert_eq!(damaged(), damage, "{command}: {words}");
+        }
+        std::fs::remove_file(dir.path().join(format!("says-{command}"))).unwrap();
+    }
+    // All of it is gone, as a check would say too.
+    let place = std::path::PathBuf::from(engine.store.config().repo(&repo).unwrap().url.clone());
+    std::fs::remove_file(place.join("repo.json")).unwrap();
+    let told = run(&engine, CHECK, &repo, None, Value::Null).await.with_log();
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(FAILED), &json!("repo_missing")),
+        "{told}"
+    );
+}
+
+/// The same with the engine that QUICKREST_TEST_ENGINE names, and a repository whose files are refused, or damaged for good.
+/// Who may read every file is refused none: not for root.
+#[tokio::test]
+async fn real_engine_tells_damage_from_what_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(restic) = real_restic(dir.path()).filter(|_| !nix::unistd::geteuid().is_root()) else {
+        return;
+    };
+    let (engine, repo, plan) = setup_by(dir.path(), store_in(dir.path()), restic).await;
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["check_subset"] = json!("100%");
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let data = std::path::PathBuf::from(engine.store.config().repo(&repo).unwrap().url.clone()).join("data");
+    let mode = |path: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let packs = || {
+        let folders = std::fs::read_dir(&data).unwrap().map(|folder| folder.unwrap().path());
+        let files = folders.flat_map(|folder| std::fs::read_dir(folder).unwrap().map(|file| file.unwrap().path()));
+        files.collect::<Vec<_>>()
+    };
+    let packs = packs();
+    let ends = async |kind: &str| {
+        let op = run(&engine, kind, &repo, None, Value::Null).await;
+        (op.error_code().unwrap_or_default(), op.with_log())
+    };
+    assert_eq!(ends(CHECK).await.0, "");
+    // The list of the packs, and then each of them.
+    mode(&data, 0o300);
+    let (code, told) = ends(CHECK).await;
+    assert_eq!(code, "check_incomplete", "{told}");
+    assert!(told["error"].as_str().unwrap().starts_with("List(data) failed: "), "{told}");
+    mode(&data, 0o700);
+    for pack in &packs {
+        mode(pack, 0o000);
+    }
+    let (code, told) = ends(CHECK).await;
+    assert_eq!(code, "check_incomplete", "{told}");
+    let (code, told) = ends(VERIFY).await;
+    assert_eq!(code, "restic_failed", "{told}");
+    for pack in &packs {
+        mode(pack, 0o600);
+    }
+    assert_eq!(ends(CHECK).await.0, "");
+    // One that is gone, also when nobody lists them, and one with other bytes.
+    let (pack, away) = (&packs[0], dir.path().join("away"));
+    std::fs::rename(pack, &away).unwrap();
+    for refused in [false, true] {
+        mode(&data, if refused { 0o300 } else { 0o700 });
+        let (code, told) = ends(CHECK).await;
+        assert_eq!(code, "repo_damaged", "{told}");
+    }
+    mode(&data, 0o700);
+    std::fs::rename(&away, pack).unwrap();
+    for pack in &packs {
+        let mut bytes = std::fs::read(pack).unwrap();
+        bytes[0] ^= 255;
+        std::fs::write(pack, bytes).unwrap();
+    }
+    let (code, told) = ends(CHECK).await;
+    assert_eq!(code, "repo_damaged", "{told}");
+    let (code, told) = ends(VERIFY).await;
+    assert_eq!(code, "restore_test_failed", "{told}");
 }
 
 /// The backup made before a restore in place does not take away the snapshot that is restored, the oldest
@@ -4686,7 +5712,8 @@ async fn a_restore_goes_before_a_check_that_waits() {
         check.id
     );
     for (op, phase) in waiting.iter().zip(["", "restore"]) {
-        while lock(&op.state).phase == "waits_repository" {
+        // The disks have a moment of their own before it begins.
+        while ["waits_repository", "settles"].contains(&lock(&op.state).phase.as_str()) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!((op.status().as_str(), lock(&op.state).phase.as_str()), (RUNNING, phase));
@@ -7484,6 +8511,38 @@ async fn a_share_goes_off_in_the_middle() {
     assert!(told(&op).is_none() && lock(&op.state).progress.contains_key("retry_at"));
     engine.cancel(op.id).await;
     drop(silence);
+}
+
+/// So it does when it goes off while a restore that keeps what is there looks at that, before it writes anything.
+#[tokio::test]
+async fn a_share_goes_off_before_a_restore_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let top = std::fs::canonicalize(dir.path()).unwrap();
+    let (out, docs) = (top.join("inplace/nas"), top.join("data/docs"));
+    // Something of it is there.
+    let there = out.join(docs.strip_prefix("/").unwrap());
+    std::fs::create_dir_all(&there).unwrap();
+    let share = (out.to_str().unwrap(), "nfs4", "nas.lan:/x");
+    std::fs::write(&paths.mountinfo, mounted_now(&[share])).unwrap();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["paths"] = json!([docs]);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let waits = dir.path().join("ls-waits");
+    std::fs::write(&waits, "").unwrap();
+    let back = json!({"snapshot": "latest", "paths": [docs], "into": "folder", "folder": out, "existing": "keep"});
+    let op = engine.submit(RESTORE, &repo, None, "manual", back).await.unwrap();
+    until(|| !lock(&op.state).folders.is_empty()).await;
+    assert!(!there.join("a.txt").exists());
+    let silence = crate::alive::tests::Silence::of(&out);
+    until(|| lock(&op.state).extra.contains_key(SHARE_OUT)).await;
+    drop(silence);
+    std::fs::remove_file(&waits).unwrap();
+    let (status, told) = soon(&op).await;
+    assert_eq!((status.as_str(), there.join("a.txt").exists()), (SUCCESS, true), "{told}");
 }
 
 /// One that goes forward all the same is left alone, for as long as it does: restic has read already what is on that

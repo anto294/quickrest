@@ -1,27 +1,35 @@
-//! The other operations: waking a storage's machine, prune, maintenance with a login typed
+//! The other operations: waking a storage's machine, maintenance with a login typed
 //! for it, the console, check, stats, restore, keys, the restore test, the recovery copy,
 //! hooks and health check pings.
 
 use super::ahead::newest_first;
+use super::folders::Folder;
 use super::{
     Arc, BACKUP, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, DUMP, Duration, EXIT_OK,
     EXIT_WRONG_PASSWORD, Engine, FileErrors, FilesAlone, HOOK_LAST_WORDS, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError,
     OpResult, Operation, PRUNE, Plan, RESTORE, RETENTION_WAITS, Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK,
     SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Shared, Signal, SubmitError, Target, VERIFY,
     VERIFY_FILES, VERIFY_MAX_SIZE, VERIFY_PART, Value, WAKE_FRESH, WARNING, config, config_mark, history, json, keys, lock,
-    maintenance_target, new_session, notify, paths, pick, progress_of, prune_args, random, recovery, unchanged_source_hash,
+    look, maintenance_target, new_session, notify, paths, pick, progress_of, random, recovery, unchanged_source_hash,
 };
 use crate::alive;
+use crate::checked;
 use crate::history::{Filter, Record};
-use crate::restic::{BARE, FileError};
+use crate::restic::{BARE, DAMAGED, FileError};
 use crate::restoring::{self, Request};
 use crate::storage::PACKS_PREFIX;
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io::Write as _;
 use tokio::io::AsyncRead;
 
 /// What restic says when the service behind rclone refuses something, whatever it was, and when rclone waits
 /// for one that does not answer until restic waits for it no more.
 const RELAYED: [&str; 2] = ["500 Internal Server Error", "error talking HTTP to rclone"];
+/// How long a repository that a check found damaged is asked whether it is still there, at most.
+const OPENS_WITHIN: Duration = Duration::from_secs(60);
+/// The page's code of a check of a repository that shows none of the snapshots that were made there.
+pub const NO_SNAPSHOT_LEFT: &str = "check_no_snapshot";
 /// The page's code of a restore with files that could not be written, all the others in their place.
 const UNWRITTEN: &str = "restore_unwritten";
 /// How often a restore in place looks at the backups of its plan that it waits for.
@@ -59,32 +67,25 @@ impl Engine {
         }
         let broadcast = storage.wake_broadcast.parse().unwrap_or(std::net::Ipv4Addr::BROADCAST);
         if let Err(err) = crate::wake::send(mac, broadcast) {
-            self.log(op, &format!("Cannot wake {}: {err}", storage.name), SOURCE_RESTIC);
+            self.log(op, &format!("Cannot wake {}: {err}", storage.name), SOURCE_QUICKREST);
             return;
         }
-        self.log(op, &format!("Waking {} ({})", storage.name, storage.wake_mac), SOURCE_RESTIC);
+        self.log(
+            op,
+            &format!("Waking {} ({})", storage.name, storage.wake_mac),
+            SOURCE_QUICKREST,
+        );
         let wait = Duration::from_secs(u64::try_from(storage.wake_wait).unwrap_or(0));
         if crate::wake::wait_for(storage.wake_address(), wait, &op.cancel).await {
             lock(&self.woken).insert(storage.id.clone(), std::time::Instant::now());
-            self.log(op, &format!("{} is awake", storage.name), SOURCE_RESTIC);
+            self.log(op, &format!("{} is awake", storage.name), SOURCE_QUICKREST);
         } else {
             self.log(
                 op,
                 &format!("{} did not answer within {}s", storage.name, storage.wake_wait),
-                SOURCE_RESTIC,
+                SOURCE_QUICKREST,
             );
         }
-    }
-
-    /// A prune, rewriting at most the plan's budget (the rest waits for the next prune).
-    pub(super) async fn prune(&self, op: &Operation) -> OpResult<()> {
-        if let Some(code) = self.store.config().repo(&op.repo).and_then(|r| self.keeps_all(r)) {
-            return Err(OpError::failed(code, ""));
-        }
-        let budget = self.store.config().repo(&op.repo).map_or(0, |r| r.prune_budget);
-        let args = prune_args(budget);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.simple(op, PRUNE, &args, true).await
     }
 
     /// The maintenance of a repository on an append-only storage: the plan's retention and a
@@ -133,7 +134,7 @@ impl Engine {
         self.log(
             op,
             &format!("Maintenance of {} with a login typed now", repo.name),
-            SOURCE_RESTIC,
+            SOURCE_QUICKREST,
         );
         if retention && self.retention_waits(&plan.id).await {
             self.log(op, RETENTION_WAITS, SOURCE_QUICKREST);
@@ -147,7 +148,7 @@ impl Engine {
         }
         if prune {
             op.phase("prune");
-            self.restic(op, &target, &prune_args(repo.prune_budget), None, None).await?;
+            self.prune_held(op, &repo, &target).await?;
         }
         Ok(())
     }
@@ -210,7 +211,20 @@ impl Engine {
         let target = self.with_key_now(&target, &repo.id);
         self.start(op);
         self.log(op, &format!("$ restic {}", args.join(" ")), SOURCE_RESTIC);
-        let mut on_text = |text: &str| lock(&op.state).push_log(text, true);
+        // One that is typed here is listened to as the plan's own.
+        let prunes = args.first().is_some_and(|name| name == "prune");
+        let mut watched = if prunes {
+            Some(self.watched(op, &repo, &target).await?)
+        } else {
+            None
+        };
+        let stop = watched.as_ref().map_or_else(|| op.cancel.clone(), |one| one.stop.clone());
+        let mut on_text = |text: &str| {
+            lock(&op.state).push_log(text, true);
+            if let Some(watched) = &mut watched {
+                watched.hears(text);
+            }
+        };
         let mut on_count = |count: &Value| op.counts(count, false);
         let outcome = if crate::console::writes_packs(&args) {
             let failed = |err: std::io::Error| OpError::failed("save_failed", &err.to_string());
@@ -228,20 +242,16 @@ impl Engine {
                     Some(&mut on_text),
                     &op.cancel,
                 )
-                .await?
+                .await
         } else {
             self.restic
-                .run(
-                    &target,
-                    &args,
-                    Some(&mut on_count),
-                    Some(&mut on_text),
-                    None,
-                    false,
-                    &op.cancel,
-                )
-                .await?
+                .run(&target, &args, Some(&mut on_count), Some(&mut on_text), None, false, &stop)
+                .await
         };
+        if let Some(watched) = &watched {
+            watched.went()?;
+        }
+        let outcome = outcome?;
         if outcome.exit_code != EXIT_OK {
             return Err(OpError::Failed {
                 code: outcome.code("restic_failed"),
@@ -283,7 +293,13 @@ impl Engine {
             alone.lets_read();
             let target = self.with_key_now(&target, &repo.id);
             self.start(op);
-            self.restic(op, &target, &args, None, None).await?;
+            if let Err(err) = self.restic(op, &target, &args, None, None).await {
+                return Err(self.found_wrong(op, &target, err).await);
+            }
+            // restic finds no error where it sees no snapshot, as in a folder that nobody may read any more.
+            if self.snapshots_shown(op, &target).await? == 0 && !self.never_written(&repo).await {
+                return Err(OpError::failed(NO_SNAPSHOT_LEFT, ""));
+            }
         }
         if let Some(next) = slice {
             let history = Arc::clone(&self.history);
@@ -291,11 +307,31 @@ impl Engine {
             let saved = tokio::task::spawn_blocking(move || history.set_meta(&key, &next.to_string())).await;
             if !matches!(saved, Ok(Ok(()))) {
                 self.logs
-                    .add(SOURCE_RESTIC, &format!("#{} cannot save the slice checked", op.id));
+                    .add(SOURCE_QUICKREST, &format!("#{} cannot save the slice checked", op.id));
             }
         }
         self.tested(&repo, true, "").await;
         Ok(())
+    }
+
+    /// Why a check failed, as it is told. What the storage did not give is not damage, whatever restic says of it and of how to
+    /// repair it: the log says that after its words. Nor is a repository damaged that is not there any more at the end, as on a
+    /// server whose proxy has no such place while it starts again: all its files are missing then.
+    async fn found_wrong(&self, op: &Operation, target: &Target, err: OpError) -> OpError {
+        if err.code() == checked::INCOMPLETE {
+            let text =
+                "What is said above to be damaged, or not to be there, is what the storage did not give: do not repair it";
+            self.log(op, text, SOURCE_QUICKREST);
+        }
+        if err.code() != DAMAGED {
+            return err;
+        }
+        // Of one that does not answer in that time nobody can tell.
+        let opens = tokio::time::timeout(OPENS_WITHIN, self.answers(target, &op.cancel)).await;
+        match opens {
+            Ok(Err(gone)) if gone.code() == "repo_missing" => gone,
+            _ => err,
+        }
     }
 
     /// restic stats in raw-data mode: the size the repository takes.
@@ -333,7 +369,8 @@ impl Engine {
     pub(super) async fn explained(&self, op: &Operation, repo: &str, err: OpError) -> OpError {
         let (text, retry) = match &err {
             OpError::Failed { code, text, retry }
-                if code == "restic_failed" && RELAYED.iter().any(|said| text.contains(said)) =>
+                if ["restic_failed", checked::INCOMPLETE].contains(&code.as_str())
+                    && RELAYED.iter().any(|said| text.contains(said)) =>
             {
                 (text.clone(), *retry)
             }
@@ -619,7 +656,7 @@ impl Engine {
         self.log(
             op,
             &format!("Waiting for a backup of the plan first (operation {})", backup.id),
-            SOURCE_RESTIC,
+            SOURCE_QUICKREST,
         );
         tokio::select! {
             () = backup.finished() => {}
@@ -681,6 +718,17 @@ impl Engine {
         };
         let target = &self.with_key_now(&target, &repo.id);
         self.start(op);
+        let _works = op.works_in(self.written_by(request, plan).await);
+        let keeps = self.keeps_what_is_there(target, &repo.plan, request, &runs, &op.cancel);
+        let keeps = keeps.await?;
+        for name in keeps.first.iter().flat_map(|run| &run.includes) {
+            let text = format!("Restored by itself, for it is another name of a file that is kept as it is here: {name}");
+            self.log(op, &text, SOURCE_QUICKREST);
+        }
+        let themselves = restoring::themselves(request, &runs);
+        let runs = [keeps.first, runs, themselves].concat();
+        let disks = self.disks_written(op, request, &runs).await?;
+        let folders = self.folders_there(op, keeps.folders).await?;
         // Set aside last, once nothing is left to wait for: the file is away from its place
         // only while restic writes the one of the backup.
         let mut kept: Vec<(String, String)> = Vec::new();
@@ -703,14 +751,23 @@ impl Engine {
             .await
             .map_err(|err| OpError::failed("internal_error", &err.to_string()))?;
             for (_, aside) in &kept {
-                self.log(op, &format!("The file in place is kept as {aside}"), SOURCE_RESTIC);
+                self.log(op, &format!("The file in place is kept as {aside}"), SOURCE_QUICKREST);
             }
         }
         let result = if let Some(err) = refused {
             Err(err.into())
         } else {
-            let _works = op.works_in(self.written_by(request, plan).await);
-            self.restore_restic(op, request, repo, target, &runs).await
+            let restored = self.restore_restic(op, request, (repo, target), &runs, &folders).await;
+            let lacking = self.folders_back(op, request, folders).await;
+            match restored {
+                Ok(()) => {
+                    if let Some(folder) = lacking {
+                        op.warn("restore_folders", &folder);
+                    }
+                    self.settled(op, disks).await
+                }
+                err => err,
+            }
         };
         // A restore that failed and left nothing where a file was set aside: the file goes
         // back to its place (never over what restic wrote), unless nobody answers there any more.
@@ -726,7 +783,7 @@ impl Engine {
                 self.log(
                     op,
                     &format!("Nothing was restored: {path} is back in its place"),
-                    SOURCE_RESTIC,
+                    SOURCE_QUICKREST,
                 );
             }
             kept = beside;
@@ -746,19 +803,28 @@ impl Engine {
     /// A file that cannot be written keeps nothing else from being restored: not the rest of its folder, as
     /// restic does by itself, nor the folders after it, unless the disk is full. The restore failed all the
     /// same. It is a warning when all the files are there, and only something that goes with them is not
-    /// (`FileError::lacking`).
+    /// (`FileError::lacking`); and nothing when they have more than in the backup (`FileError::has_more`).
+    ///
+    /// Of the folders given, which are there and stay as they are, it does not matter what restic could not change, and it
+    /// counts them as restored: they are not.
     async fn restore_restic(
         &self,
         op: &Operation,
         request: &Request,
-        repo: &Repo,
-        target: &Target,
+        (repo, target): (&Repo, &Target),
         runs: &[restoring::Run],
+        folders: &[Folder],
     ) -> OpResult<()> {
         let mut totals: Map<String, Value> = Map::new();
         // The files that are not there, or not whole, and those without something that goes with them.
         let (mut unwritten, mut bare) = (FileErrors::default(), FileErrors::default());
         let (mut failed, mut stopped) = (None, Ok(()));
+        // Those with an attribute that the system gives to each where they are now; the folders that stay, counted by each run
+        // that goes through them, and those of them that restic could not change.
+        let (mut more, mut stayed, mut unchanged) = (0_u64, 0_u64, 0_u64);
+        // A folder to go back to that had nothing in it.
+        let mut not_gone_back = None;
+        let stay: HashSet<Cow<'_, str>> = folders.iter().map(Folder::told).collect();
         for run in runs {
             let run = match self.sparing(op, request, repo, target, run).await {
                 Ok(run) => run,
@@ -769,13 +835,26 @@ impl Engine {
             };
             let args = run.args(&request.snapshot, &repo.plan, false);
             op.fetches(target);
-            let told = (unwritten.count, bare.count);
+            let told = (unwritten.count, bare.count + more + unchanged);
+            stayed += stay.iter().filter(|folder| run.goes_through(folder)).count() as u64;
+            let stays = |data: &Value| {
+                let place = || {
+                    format!(
+                        "{}{}",
+                        run.target.trim_end_matches('/'),
+                        data["item"].as_str().unwrap_or_default()
+                    )
+                };
+                !stay.is_empty() && FileError::of_what_goes_with(data) && stay.contains(place().as_str())
+            };
             // restic went through all of it: it says so by its numbers, whatever it could not write. Of each file that
             // it could not make it tells again, at the end, that there is none to give an owner to.
-            let (mut through, mut again) = (false, 0_u64);
+            let (mut through, mut again, mut passed) = (false, 0_u64, 0_u64);
             let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
                 Some("status") => op.progress(progress_of(data)),
                 Some(crate::rclone::CARRIED) => op.carried(data),
+                Some("error") if stays(data) => unchanged += 1,
+                Some("error") if FileError::has_more(data) => more += 1,
                 Some("error") => match (FileError::lacking(data), FileError::of_no_file(data)) {
                     (Some(verb), _) => drop(bare.add(self, op, verb, data)),
                     (None, true) if again > 0 => again -= 1,
@@ -785,7 +864,7 @@ impl Engine {
                     }
                 },
                 Some("summary") => {
-                    through = true;
+                    (through, passed) = (true, restoring::passed(data));
                     for (key, value) in data.as_object().into_iter().flatten() {
                         if let Some(count) = value.as_u64() {
                             let sum = totals.get(key).and_then(Value::as_u64).unwrap_or(0).saturating_add(count);
@@ -813,11 +892,15 @@ impl Engine {
                     }
                     failed.get_or_insert((code, retry));
                 }
-                Err(OpError::Failed { .. }) if through && bare.count > told.1 => {}
+                Err(OpError::Failed { .. }) if through && bare.count + more + unchanged > told.1 => {}
                 Err(err) => {
                     stopped = Err(err);
                     break;
                 }
+            }
+            let one = run.clone();
+            if through && look(&op.cancel, move || restoring::was_empty(&one, passed)).await? {
+                not_gone_back.get_or_insert(run.target);
             }
         }
         unwritten.end(self, op, "restore");
@@ -829,14 +912,36 @@ impl Engine {
             let text = unwritten.words();
             return Err(OpError::Failed { code, text, retry });
         }
+        if let Some(folder) = not_gone_back {
+            return Err(OpError::failed(restoring::ROLLBACK_EMPTY, &folder));
+        }
         let count = |key: &str| totals.get(key).and_then(Value::as_u64).unwrap_or(0);
-        let nothing = count("files_restored") + count("files_skipped") + count("files_deleted") == 0;
+        let counted = ["files_restored", "files_skipped", "files_deleted"].map(count);
+        let nothing = counted.iter().sum::<u64>() + more + unchanged == 0;
+        // Not among them those that it could not change.
+        let written = counted[0].saturating_sub(stayed.saturating_sub(unchanged));
+        totals.insert("files_restored".into(), json!(written));
         op.summary(|s| s.extend(totals));
-        if nothing && bare.count > 0 {
+        // A link that the disk does not take, asked for alone: what was made are the folders on the way to it.
+        if bare.count > 0 && (nothing || !self.is_any_there(op, request, runs).await?) {
             return Err(OpError::failed(UNWRITTEN, &bare.words()));
         }
         if nothing {
             return Err(OpError::failed("restore_nothing", &request.paths.join(", ")));
+        }
+        if more > 0 {
+            let text = format!("Left to each of {more} files and folders: the attribute that the system gives them there");
+            self.log(op, &text, SOURCE_QUICKREST);
+        }
+        if unchanged > 0 {
+            let text = format!(
+                "Left as they were: {unchanged} folders, of which restic could not change the owner or the permissions"
+            );
+            self.log(op, &text, SOURCE_QUICKREST);
+        }
+        // What is not there before what goes with that which is.
+        if let Some(merged) = self.merged(op, request, (repo, target), runs).await? {
+            op.warn("restore_merged", &merged);
         }
         if bare.count > 0 {
             op.warn("restore_bare", &bare.words());
@@ -846,7 +951,8 @@ impl Engine {
 
     /// A run that deletes, told to keep what the plan's backups leave out wherever it is:
     /// restic is asked what it would delete (a dry run, nothing written), and what of that
-    /// the backups never held stays, with the folder restic would have deleted around it.
+    /// the backups never held stays, with the folder restic would have deleted around it. So does,
+    /// on a disk that merges names, what the snapshot has with other capital letters (names_to_keep).
     /// Asked again until nothing of it is left to delete; any other run as it is.
     async fn sparing(
         &self,
@@ -857,7 +963,9 @@ impl Engine {
         run: &restoring::Run,
     ) -> OpResult<restoring::Run> {
         let mut run = run.clone();
-        let Some(mut spared) = restoring::Spared::of(&run) else {
+        let of = (request.snapshot.as_str(), repo.plan.as_str());
+        let names = self.names_to_keep(target, of, &run, &op.cancel).await?;
+        let Some(mut spared) = restoring::Spared::of(&run, names) else {
             return Ok(run);
         };
         let refused = || OpError::failed("restore_rollback_filters", &run.target);
@@ -880,11 +988,16 @@ impl Engine {
         if kept.len() > restoring::SPARED_MAX {
             return Err(refused());
         }
+        let (same, kept): (Vec<String>, Vec<String>) = kept.into_iter().partition(|path| spared.is_named(path));
+        for path in &same {
+            let text = format!("Not deleted, for the snapshot has it with other capital letters: {path}");
+            self.log(op, &text, SOURCE_QUICKREST);
+        }
         for path in &kept {
             self.log(
                 op,
                 &format!("Kept though the snapshot does not hold it, with what the plan's backups leave out: {path}"),
-                SOURCE_RESTIC,
+                SOURCE_QUICKREST,
             );
         }
         if !kept.is_empty() {
@@ -948,7 +1061,7 @@ impl Engine {
                 self.log(
                     op,
                     "The key saved here no longer opened it: opened with the recovery key",
-                    SOURCE_RESTIC,
+                    SOURCE_QUICKREST,
                 );
                 (target, added)
             }
@@ -968,13 +1081,13 @@ impl Engine {
             }
             return Err(err);
         }
-        self.log(op, "The new key opens the repository, and is saved", SOURCE_RESTIC);
+        self.log(op, "The new key opens the repository, and is saved", SOURCE_QUICKREST);
         // From here on the change is made: nothing below may say that it failed.
         if !same && let Err(err) = self.retire_key(op, &repo, &old, &now).await {
             self.log(
                 op,
                 &format!("The old key still opens the repository, it was not removed: {}", err.text()),
-                SOURCE_RESTIC,
+                SOURCE_QUICKREST,
             );
             op.warn("key_old_kept", err.text());
         }
@@ -1125,7 +1238,10 @@ impl Engine {
             .run(&target, &args, Some(&mut on_json), None, None, false, &op.cancel)
             .await?;
         if listed.exit_code != EXIT_OK {
-            return Err(OpError::failed(&listed.code("restore_test_failed"), &listed.error_text()));
+            // What the storage did not give is no proof that it cannot be restored.
+            let given = listed.not_given.is_none();
+            let code = listed.code(if given { "restore_test_failed" } else { "restic_failed" });
+            return Err(OpError::failed(&code, &listed.error_text()));
         }
         // Nothing is proved by reading nothing: said, though nothing is known to be wrong with them.
         if chosen.is_empty() && untold > 0 {
@@ -1212,14 +1328,14 @@ impl Engine {
         self.log(
             op,
             &format!("Restore test: {read} read back{large}, {compared} compared with the source"),
-            SOURCE_RESTIC,
+            SOURCE_QUICKREST,
         );
         let history = Arc::clone(&self.history);
         let key = format!("verified:{}", repo.id);
         let stored = tokio::task::spawn_blocking(move || history.set_meta(&key, &outcome.to_string())).await;
         if !matches!(stored, Ok(Ok(()))) {
             self.logs
-                .add(SOURCE_RESTIC, &format!("#{} cannot record the restore test", op.id));
+                .add(SOURCE_QUICKREST, &format!("#{} cannot record the restore test", op.id));
         }
         Ok(())
     }
@@ -1249,7 +1365,7 @@ impl Engine {
                 .set_recovery_key(&repo.id, &key)
                 .await
                 .map_err(|err| OpError::failed("save_failed", &format!("{err:?}")))?;
-            self.log(op, "Recovery key added", SOURCE_RESTIC);
+            self.log(op, "Recovery key added", SOURCE_QUICKREST);
         }
         let (history, mark) = (Arc::clone(&self.history), format!("{}{}", recovery::OPENS, repo.id));
         let opens = recovery::opens(&repo.url, &key);
@@ -1276,7 +1392,7 @@ impl Engine {
 
     /// Whether no backup was put in a repository yet, as far as the history knows: the first of its plan, or the
     /// first copy to it, has not ended.
-    async fn never_written(&self, repo: &Repo) -> bool {
+    pub(super) async fn never_written(&self, repo: &Repo) -> bool {
         let (history, repo) = (Arc::clone(&self.history), repo.clone());
         let look = move || {
             let filter = Filter {
@@ -1465,7 +1581,7 @@ impl Engine {
             log.push(reason.to_string());
         }
         if let Err(err) = notify::ping(&url, event, reason, &log.join("\n")).await {
-            self.log(op, &format!("Health check ping failed ({event}): {err}"), SOURCE_RESTIC);
+            self.log(op, &format!("Health check ping failed ({event}): {err}"), SOURCE_QUICKREST);
         }
     }
 }

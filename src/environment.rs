@@ -417,21 +417,19 @@ mod tests {
             "UPDATE_URL",
         ];
         let mut found = BTreeSet::new();
-        for source in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))
-            .unwrap()
-            .flatten()
-        {
-            let folder = source.path();
-            let files = if folder.is_dir() {
-                std::fs::read_dir(folder).unwrap().flatten().map(|file| file.path()).collect()
-            } else {
-                vec![folder]
-            };
-            for file in files.iter().filter(|file| !file.ends_with("tests.rs")) {
-                let text = std::fs::read_to_string(file).unwrap();
-                let code = text.split("#[cfg(test)]").next().unwrap_or_default();
-                found.extend(reads.captures_iter(code).map(|read| read[1].to_string()));
+        let mut left = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
+        while let Some(path) = left.pop() {
+            // The tests are in files, and in folders, of that name.
+            if path.ends_with("tests.rs") || path.ends_with("tests") {
+                continue;
             }
+            if path.is_dir() {
+                left.extend(std::fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().path()));
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+            found.extend(reads.captures_iter(code).map(|read| read[1].to_string()));
         }
         let unknown: Vec<&String> = found
             .iter()

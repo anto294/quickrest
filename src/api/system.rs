@@ -148,7 +148,7 @@ pub(super) async fn get_cron(Query(query): Query<HashMap<String, String>>) -> Re
         Err(err) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": err.code, "params": err.params})),
+                Json(json!({"error": err.code, "number": crate::errors::code(err.code), "params": err.params})),
             )
                 .into_response();
         }

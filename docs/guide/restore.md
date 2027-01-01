@@ -67,6 +67,8 @@ A file goes at once. For a folder, or a file larger than 1 GiB, QuickRest asks h
 
 A **ZIP** opens everywhere. A **TAR** keeps owners and permissions, and is made sooner: 2.3 GB of small files
 took 18 seconds as a tar and 41 as a zip on a test machine, and the zip was less than half as large.
+Neither has the pipes and the devices of a folder, and a file with two names (a hard link) is in it twice, as two
+files.
 
 What is ready is on the dashboard and on the plan's page, under **Ready to download**, for anyone who may
 restore from that plan: its size, who asked for it, when it is deleted, **Download** and **Delete now**. It can
@@ -137,10 +139,21 @@ copy-on-write on btrfs (`+C`, as for the disks of virtual machines), comes back 
 owners, permissions and links. The restore ends with a warning, and its log says what is missing. To read the files
 that is enough; to put them to use on a machine again, restore them onto ext4 or the like. A file that has two names
 (a hard link) is there with one alone: the other is missing, and the restore is said to have failed for it. Up to
-0.3.16 any such restore was said to have failed.
+0.3.16 any such restore was said to have failed. NFS keeps all of it, and each restore onto a share of NFS had that warning
+all the same, up to 0.3.17; so had one onto a machine with SELinux, as Fedora, of what was backed up on one without.
+
+**Nor do such disks tell capital letters from small ones.** Of `Note.txt` and `note.txt` in one folder they keep one: the
+restore writes the one over the other. It ends with a warning that names those that are not there, and its log has more
+of them: restore them into a folder on another disk. Up to 0.3.17 it was said to be a success.
 
 A file that cannot be written, one made immutable with `chattr +i` for example, stops none of the others, in no
 folder of those chosen: the restore ends as failed, says which one it is, and all the rest is in its place.
+
+**A restore ends once the disk has all of it.** A share says that it took a file before its server has written it, and
+a stick before it is written at all: that there was no room, or that the disk is broken, comes later. The restore waits
+for that, and has failed when a disk lost any of what it was given: some of the files there are then not whole. Free some
+room, or look at the disk, and restore them again. Up to 0.3.17 it did not ask, and a restore onto a share that was full
+was said to be a success, with files that had nothing in them.
 
 **The environment decides, not the page.** A restore over existing files is closed until root
 allows it, folder by folder:
@@ -176,6 +189,22 @@ For a folder you choose and for **Where they were**:
 | **Replace the changed** | replaced when they differ from the backup (the content is compared, not only the date) | stay |
 | **Roll back** (only where they were) | replaced when they differ | **deleted** |
 
+With **Keep them** and **Replace the older** what stays is not touched in any way, and so it is with the
+folders that are there: they keep their owner, their permissions and their access lists. Up to 0.3.17
+they got those that they had in the backup, and one that was closed since was open again. Where a file
+or a link stands in the place of a folder of the backup, the restore does not begin, nor does its preview,
+and it says where: move that away, or restore into a new folder. A file with more than one name (hard
+links), one of which stays as it is here, comes back by its other names as it is in the backup, as a
+file of its own. Up to 0.3.17 what stood in the place of a folder was deleted, and the other names got
+the content of the one that stayed.
+
+With **Replace the changed** and **Roll back** every file and folder of the backup has the owner and the
+permissions that it had then, also those whose content did not change: that puts right a `chown -R` or a
+`chmod -R` made by mistake. Up to 0.3.17 the folder itself that was rolled back kept those that it had, and
+so did one that `RESTORE_INPLACE_ROOTS` names, whatever was chosen.
+A folder with something in it is never taken away to make a file of the backup that had its name: the
+restore ends as failed, names it, and all the rest is in its place. Move that folder away and ask again.
+
 A **rollback** makes the chosen folders what they were at the time of the backup, like going
 back to a snapshot of a filesystem. It deletes only inside the folders chosen, and never what
 the plan leaves out of its backups: files matching its exclusions, cache folders, files over
@@ -183,10 +212,18 @@ its size limit, other filesystems when the plan stays on one. That holds whereve
 rollback starts: with the exclusion `**/.local/share/Trash`, a rollback of `.local/share`
 leaves its `Trash` alone.
 
+A folder that had nothing in it when the backup was made, or only what the plan leaves out now, cannot be rolled
+back by itself: the rollback says so, and deletes nothing. Delete by hand what is in it now, or roll back the
+folder above it.
+
 A folder made since the backup is deleted with all it holds, unless it holds something the
 plan leaves out: no backup could bring that back, so the folder is **left whole**, with
 everything in it. The preview and the operation's details name each folder kept this way;
 delete by hand what you no longer want there.
+
+On a share or a stick that does not tell capital letters from small ones, `Photos` and `photos` are
+one folder: what was backed up by the one name is put back into the other, which keeps the name that it
+has now. Up to 0.3.17 a rollback deleted it after that.
 
 What the plan leaves out is read from the plan as it is today. A file the plan left out when
 the snapshot was taken, and backs up now, is deleted like any other the snapshot does not

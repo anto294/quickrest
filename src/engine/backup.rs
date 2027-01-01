@@ -13,13 +13,14 @@ use super::{
     Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CUTS, CancellationToken, Duration, EXIT_INCOMPLETE,
     EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, FileErrors, HOOK_TIMEOUT, MISSING_NAMED, OpError,
     OpResult, Operation, OwnedSemaphorePermit, PathBuf, Plan, QUEUED, RETENTION_WAITS, Redactor, Repo, SOURCE_QUICKREST,
-    SOURCE_RCLONE, SOURCE_RESTIC, SUCCESS, Shared, Stage, Target, Value, WARNING, config, config_mark, download_progress,
+    SOURCE_RCLONE, SUCCESS, Shared, Stage, Target, Value, WARNING, config, config_mark, download_progress,
     estimate_of_summary, history, json, lock, paths, pick, progress_of, recovery,
 };
 use crate::alive;
 use crate::ground::{MadeUp, Stand};
 use crate::history::LACKS;
 use crate::restic::{FileError, is_full};
+use crate::steps::Level;
 
 /// The meta key, before the ID of a plan, of what its backups were made of (Before).
 const BACKED_UP: &str = "backed_up:";
@@ -348,7 +349,7 @@ impl Engine {
             self.log(
                 op,
                 &format!("Resuming the backup #{from}, interrupted by a stop"),
-                SOURCE_RESTIC,
+                SOURCE_QUICKREST,
             );
             // Written down now, not in some seconds: it may be this one that brings the host down at once.
             self.record(op).await;
@@ -427,7 +428,7 @@ impl Engine {
                     self.log(
                         op,
                         &format!("Failed ({text}); trying again in {} min", plan.retry_delay),
-                        SOURCE_RESTIC,
+                        SOURCE_QUICKREST,
                     );
                     {
                         let mut state = lock(&op.state);
@@ -446,6 +447,9 @@ impl Engine {
                     let mut state = lock(&op.state);
                     state.progress.clear();
                     state.row.attempt += 1;
+                    let words = format!("Attempt {} of {}", state.row.attempt, plan.retries + 1);
+                    drop(state);
+                    op.steps.say(SOURCE_QUICKREST, Level::Warning, &words);
                 }
                 Err(OpError::Cancelled) => return Err(OpError::Cancelled),
             }
@@ -665,7 +669,7 @@ impl Engine {
             gone.cloned().collect()
         };
         for path in &missing {
-            self.log(op, &format!("Missing, left out: {path}"), SOURCE_RESTIC);
+            self.log(op, &format!("Missing, left out: {path}"), SOURCE_QUICKREST);
         }
         // An empty folder in the place of a disk is not what the plan is for.
         if let Some(looked) = &looked {
@@ -746,7 +750,7 @@ impl Engine {
                 .await
                 .map_err(|err| OpError::failed(err.code, &err.text))?;
             for line in &taken.described {
-                self.log(op, line, SOURCE_RESTIC);
+                self.log(op, line, SOURCE_QUICKREST);
             }
             self.go_on(op, still, false).await;
             op.phase("backup");
@@ -781,10 +785,10 @@ impl Engine {
             // Removed whatever restic did, even after a cancel.
             let failed = taken.release().await;
             if failed.is_empty() {
-                self.log(op, "Snapshots removed", SOURCE_RESTIC);
+                self.log(op, "Snapshots removed", SOURCE_QUICKREST);
             }
             for text in failed {
-                self.log(op, &format!("Cannot remove a snapshot: {text}"), SOURCE_RESTIC);
+                self.log(op, &format!("Cannot remove a snapshot: {text}"), SOURCE_QUICKREST);
             }
             ran?
         } else {
@@ -933,7 +937,7 @@ impl Engine {
         self.log(
             op,
             &format!("Dumping {what} ({}{place}) into {}", db.kind, db.file_name()),
-            SOURCE_RESTIC,
+            SOURCE_QUICKREST,
         );
         let mut args = vec![
             "backup".to_string(),
@@ -1001,7 +1005,7 @@ impl Engine {
             self.log(
                 op,
                 &format!("Retention not applied in {}: its storage is append-only", repo.name),
-                SOURCE_RESTIC,
+                SOURCE_QUICKREST,
             );
         } else if forget && !self.retention_left(op, &plan.id) {
             let _alone = self.exclusive(op, &repo.id).await?;
@@ -1013,7 +1017,7 @@ impl Engine {
                 }),
                 Err(OpError::Cancelled) => return Err(OpError::Cancelled),
                 Err(err) => {
-                    self.log(op, &format!("Retention failed: {}", err.text()), SOURCE_RESTIC);
+                    self.log(op, &format!("Retention failed: {}", err.text()), SOURCE_QUICKREST);
                     end = Err(err);
                 }
             }
@@ -1031,7 +1035,7 @@ impl Engine {
                 self.log(
                     op,
                     &format!("Not copied to {name}: its disk is not plugged in"),
-                    SOURCE_RESTIC,
+                    SOURCE_QUICKREST,
                 );
                 replicas.push(json!({"repo": replica_id, "ok": true, "waiting": "disk_absent"}));
                 continue;
@@ -1073,7 +1077,7 @@ impl Engine {
                         return Err(OpError::failed("replica_env_conflict", &names.join(", ")));
                     }
                     op.phase("replicas");
-                    self.log(op, &format!("Copying to {}", replica.name), SOURCE_RESTIC);
+                    self.log(op, &format!("Copying to {}", replica.name), SOURCE_QUICKREST);
                     // A repository that lets nothing go has every snapshot there was: those that the
                     // copy has forgotten would go there again each night, to be forgotten again. With one
                     // dated later than now the retention would keep that, and the one just made would not
@@ -1135,7 +1139,7 @@ impl Engine {
                 Err(OpError::Cancelled) => return Err(OpError::Cancelled),
                 Err(err) => {
                     let err = self.explained(op, replica_id, err).await;
-                    self.log(op, &format!("Replica {replica_id} failed: {}", err.text()), SOURCE_RESTIC);
+                    self.log(op, &format!("Replica {replica_id} failed: {}", err.text()), SOURCE_QUICKREST);
                     replicas.push(json!({"repo": replica_id, "ok": false, "code": err.code()}));
                     let unplugged = err.code() == "disk_unplugged";
                     op.warn(if unplugged { "copy_unplugged" } else { "replica_failed" }, err.text());
@@ -1187,7 +1191,7 @@ impl Engine {
             }
             Err(err) if err.is_cancelled() => Err(OpError::Cancelled),
             Err(err) => {
-                self.log(op, &format!("Cannot measure the repository: {}", err.text), SOURCE_RESTIC);
+                self.log(op, &format!("Cannot measure the repository: {}", err.text), SOURCE_QUICKREST);
                 Ok(())
             }
         }
@@ -1257,7 +1261,7 @@ impl Engine {
                 let stored = tokio::task::spawn_blocking(move || history.set_meta(&mark, &fingerprint)).await;
                 if !matches!(stored, Ok(Ok(()))) {
                     self.logs
-                        .add(SOURCE_RESTIC, &format!("#{} cannot note the configuration saved", op.id));
+                        .add(SOURCE_QUICKREST, &format!("#{} cannot note the configuration saved", op.id));
                 }
             }
             // The old ones can wait for the next to be saved: a long restore may be using the repository.
@@ -1285,7 +1289,7 @@ impl Engine {
         match result {
             Ok(saved) => {
                 if saved {
-                    self.log(op, &format!("Configuration saved in {}", repo.name), SOURCE_RESTIC);
+                    self.log(op, &format!("Configuration saved in {}", repo.name), SOURCE_QUICKREST);
                 }
                 Ok(())
             }
@@ -1294,7 +1298,7 @@ impl Engine {
                 self.log(
                     op,
                     &format!("Configuration not saved in {}: {}", repo.name, err.text()),
-                    SOURCE_RESTIC,
+                    SOURCE_QUICKREST,
                 );
                 op.warn("config_backup_failed", err.text());
                 Ok(())

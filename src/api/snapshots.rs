@@ -632,11 +632,30 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
     let mut seen = Preview::default();
     let mut partial = false;
     let mut spared_all: Vec<String> = Vec::new();
+    let cancel = CancellationToken::new();
+    let keeps = parts.engine.keeps_what_is_there(&target, &plan_id, &request, &runs, &cancel);
+    match tokio::time::timeout_at(deadline, keeps).await {
+        // What the restore makes first is counted below all the same.
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => return restic_error(err.code(), err.text()),
+        // What takes longer than that is told by the restore.
+        Err(_) => cancel.cancel(),
+    }
     'runs: for run in &runs {
         // A run that deletes is first asked what it would delete, as the restore itself
         // does (Engine::sparing): what the backups leave out is kept, and shown as kept.
         let mut run = run.clone();
-        if let Some(mut spared) = restoring::Spared::of(&run) {
+        let (of, cancel) = ((request.snapshot.as_str(), plan_id.as_str()), CancellationToken::new());
+        let names = match tokio::time::timeout_at(deadline, parts.engine.names_to_keep(&target, of, &run, &cancel)).await {
+            Ok(Ok(names)) => names,
+            Ok(Err(err)) => return restic_error(&err.code, &err.text),
+            Err(_) => {
+                cancel.cancel();
+                partial = true;
+                break;
+            }
+        };
+        if let Some(mut spared) = restoring::Spared::of(&run, names) {
             let told = run.excludes.len();
             for pass in 0.. {
                 if pass == restoring::SPARE_PASSES {
@@ -669,7 +688,7 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
             if kept.len() > restoring::SPARED_MAX {
                 return error(400, "restore_rollback_filters");
             }
-            spared_all.extend(kept);
+            spared_all.extend(kept.into_iter().filter(|path| !spared.is_named(path)));
         }
         let args = run.args(&request.snapshot, &plan_id, true);
         let cancel = CancellationToken::new();
@@ -686,6 +705,10 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
                 partial = true;
                 break;
             }
+        }
+        let (folder, passed) = (run.target.clone(), seen.passed);
+        if blocking(move || restoring::was_empty(&run, passed)).await.unwrap_or(false) {
+            return restic_error(restoring::ROLLBACK_EMPTY, &folder);
         }
     }
     let folder = std::path::PathBuf::from(runs.first().map(|r| r.target.clone()).unwrap_or_default());
@@ -722,6 +745,8 @@ struct Preview {
     same: u64,
     /// The bytes that would be written.
     bytes: u64,
+    /// The files and folders that the last one went through.
+    passed: u64,
     /// The first changes, each {action, path}.
     changes: Vec<Value>,
     /// Whether there were more changes than LS_LIMIT.
@@ -741,7 +766,10 @@ impl Preview {
     fn line(&mut self, data: &Value, target: &str) {
         let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or_default();
         match text("message_type") {
-            "summary" => self.bytes += data.get("bytes_restored").and_then(Value::as_u64).unwrap_or(0),
+            "summary" => {
+                self.bytes += data.get("bytes_restored").and_then(Value::as_u64).unwrap_or(0);
+                self.passed = restoring::passed(data);
+            }
             "verbose_status" => {
                 let item = text("item");
                 let path = if text("action") == "deleted" {

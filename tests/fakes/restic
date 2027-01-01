@@ -25,6 +25,21 @@ def out(data):
     print(json.dumps(data), flush=True)
 
 
+def node(entry, inner):
+    """A file or a folder of a snapshot, as ls tells it with --json: its time to the nanosecond, in UTC."""
+    stat = entry.stat()
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(stat.st_mtime_ns // 10**9)) + ".%09d+00:00" % (stat.st_mtime_ns % 10**9)
+    kind = "dir" if entry.is_dir() else "file"
+    size = {"size": stat.st_size} if kind == "file" else {}
+    look = {"uid": stat.st_uid, "gid": stat.st_gid, **size, "mode": stat.st_mode & 0o777, "mtime": stamp, "inode": stat.st_ino}
+    return {"name": told(entry.name), "type": kind, "path": told(inner), **look, "struct_type": "node"}
+
+
+def shown(snap):
+    """A snapshot as restic tells it: what its folders had is kept with it here, and is in its trees there."""
+    return {key: value for key, value in snap.items() if key != "folders"}
+
+
 def told(name):
     """A name as restic's JSON has it: U+FFFD in the place of each byte that is not UTF-8."""
     return os.fsencode(str(name)).decode("utf-8", "replace")
@@ -518,6 +533,9 @@ def main():
     if command == "list" and pos == ["locks"]:
         print("\n".join(readable_locks(folder)))
         return
+    if command == "list" and pos == ["snapshots"]:
+        print("\n".join(snap["id"] for snap in data["snapshots"]))
+        return
     if command == "cat" and pos[0] == "lock":
         lock = readable_locks(folder).get(pos[1])
         if lock is not None and "renewed_as" in lock:
@@ -572,14 +590,24 @@ def main():
             snap["paths"] = ["/" + name]
             files, size = 1, len(content)
         closed = []
+        # A file with more than one name is stored by each of them, and is one in the snapshot too.
+        names_of = {}
         # With a file leaves-out in FAKE_RESTIC_STATE it takes nothing of the folders of --exclude, whole or of all
         # that is in them ("/*"); without it, all of them, as a version of before that asked for none.
         leaves = (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "leaves-out").exists()
         apart = tuple(f"{folder.removesuffix('/*')}/" for folder in opts.get("exclude", []) if leaves and folder.startswith("/"))
+        # What each folder has, those above them too: who may do what in it, and its time.
+        had = snap["folders"] = {}
         for source in pos:
+            for above in Path(source).parents:
+                had[str(above)] = [above.stat().st_mode & 0o7777, above.stat().st_mtime_ns] if above.is_dir() else [0o755, 0]
             # All of it before anything is copied: the repository may be among the files, and what a
             # copy writes there would be found and copied again, with no end where it is listed last.
             for root, _dirs, names in list(os.walk(source, onerror=closed.append)):
+                if not f"{root}/".startswith(apart):
+                    had[root] = [os.stat(root).st_mode & 0o7777, os.stat(root).st_mtime_ns]
+                    # Also one with nothing in it.
+                    (target / root.lstrip("/")).mkdir(parents=True, exist_ok=True)
                 for name in names:
                     path = Path(root) / name
                     if str(path).startswith(apart):
@@ -592,9 +620,15 @@ def main():
                         continue
                     dest = target / str(path).lstrip("/")
                     dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(content)
                     stat = path.stat()
-                    os.utime(dest, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                    first = names_of.setdefault((stat.st_dev, stat.st_ino), dest)
+                    # One folder may be in another of the list, whose files were stored already.
+                    if first != dest:
+                        dest.unlink(missing_ok=True)
+                        os.link(first, dest)
+                    else:
+                        dest.write_bytes(content)
+                        os.utime(dest, ns=(stat.st_atime_ns, stat.st_mtime_ns))
                     files += 1
                     size += len(content)
             if os.path.isfile(source):
@@ -657,36 +691,30 @@ def main():
                 groups.setdefault((one["hostname"], tuple(one["paths"])), []).append(one["id"])
             last = {id for ids in groups.values() for id in ids[-int(opts["latest"][0]):]}
             found = [one for one in found if one["id"] in last]
-        out(found)
+        out([shown(snap) for snap in found])
     elif command == "ls":
         snap = find(data, pos[0], opts.get("tag", []))
         if snap is None:
             print(missing(pos[0], opts.get("tag", [])), file=sys.stderr)
             sys.exit(1)
         if len(pos) == 1:
-            # The whole snapshot, every file with its size and time (nanoseconds, UTC).
-            out({**snap, "struct_type": "snapshot"})
+            # The whole snapshot, every file.
+            out({**shown(snap), "struct_type": "snapshot"})
             root = folder / "data" / snap["id"]
             for entry in sorted(root.rglob("*")):
                 if entry.is_file():
-                    ns = entry.stat().st_mtime_ns
-                    stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ns // 10**9)) + ".%09d+00:00" % (ns % 10**9)
-                    inner = "/" + told(entry.relative_to(root))
-                    out({"name": told(entry.name), "type": "file", "path": inner, "size": entry.stat().st_size, "mtime": stamp, "struct_type": "node"})
+                    out(node(entry, f"/{entry.relative_to(root)}"))
             return
-        out({**snap, "struct_type": "snapshot"})
+        out({**shown(snap), "struct_type": "snapshot"})
         # As restic does: each path itself first when the snapshot holds it (the root has no entry
         # of its own), then what a folder holds; nothing for a path that is not there.
         for wanted in pos[1:]:
             base = folder / "data" / snap["id"] / wanted.lstrip("/")
             if wanted.strip("/") and (base.is_dir() or base.is_file()):
-                kind = "dir" if base.is_dir() else "file"
-                out({"name": told(base.name), "type": kind, "path": told("/" + wanted.strip("/")), "size": base.stat().st_size if kind == "file" else None, "struct_type": "node"})
+                out(node(base, "/" + wanted.strip("/")))
             if base.is_dir():
                 for entry in sorted(base.rglob("*") if "recursive" in opts else base.iterdir()):
-                    inner = "/" + told(entry.relative_to(folder / "data" / snap["id"]))
-                    kind = "dir" if entry.is_dir() else "file"
-                    out({"name": told(entry.name), "type": kind, "path": inner, "size": entry.stat().st_size if kind == "file" else None, "struct_type": "node"})
+                    out(node(entry, f"/{entry.relative_to(folder / 'data' / snap['id'])}"))
     elif command == "diff":
         # The changes from the first snapshot to the second, then the statistics.
         first, second = find(data, pos[0]), find(data, pos[1])
@@ -797,57 +825,110 @@ def main():
         # With a file preview-slow in FAKE_RESTIC_STATE one that writes nothing hangs.
         if dry and (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "preview-slow").exists():
             time.sleep(60)
-        wanted = lambda inner: not includes or any(pattern_matches(i, inner, False) for i in includes)
+
+
+        def wanted(inner):
+            """As restic: a pattern that begins with "!" takes back what those before it chose."""
+            chosen = not includes
+            for pattern in includes:
+                back = pattern.startswith("!")
+                if pattern_matches(pattern.removeprefix("!"), inner, False):
+                    chosen = not back
+            return chosen
+
         left_out = lambda inner: any(pattern_matches(e, inner, any_case) for e, any_case in excludes)
         tell = lambda action, item, size: dry and out({"message_type": "verbose_status", "action": action, "item": item, "size": size})
         restored = skipped = deleted = written = errors = 0
         absent = []
-        for root, _dirs, names in os.walk(base):
-            for name in names:
-                path = Path(root) / name
-                inner = "/" + str(path.relative_to(base))
-                if not wanted(inner) or left_out(inner):
-                    continue
-                dest = target / inner.lstrip("/")
-                there = dest.is_file()
-                keep = there and (
-                    overwrite == "never"
-                    or dest.read_bytes() == path.read_bytes()
-                    or (overwrite == "if-newer" and dest.stat().st_mtime >= path.stat().st_mtime)
-                )
-                if keep:
-                    skipped += 1
-                    tell("unchanged", inner, path.stat().st_size)
-                    continue
-                tell("updated" if there else "restored", inner, path.stat().st_size)
-                restored += 1
-                written += path.stat().st_size
-                if not dry:
-                    try:
-                        dest.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copyfile(path, dest)
-                        # With a file bare in FAKE_RESTIC_STATE each .txt is written, and then this is said of it,
-                        # with {} for where it is: what goes with it, that the disk there does not take. A link
-                        # that cannot be made is not counted.
-                        said = words_in(Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "bare")
-                        if said and name.endswith(".txt"):
-                            restored -= said.startswith("symlink ")
-                            errors += 1
-                            lacks = {"message": said.format(dest)}
-                            wrong({"message_type": "error", "error": lacks, "during": "restore", "item": inner})
-                    except OSError as err:
-                        # As restic: one that it may not open it gives other permissions first, and tells of that. At
-                        # the end it has no file to give its owner to. It counts it as restored all the same.
-                        words = f"open {dest}: {(err.strerror or str(err)).lower()}"
-                        if isinstance(err, PermissionError):
-                            why = "operation not permitted" if dest.exists() else "no such file or directory"
-                            words = f"chmod {dest}: {why}"
-                            absent.append((inner, f"lchown {dest}: {why}"))
+        # Where each file with more than one name went by the first of them.
+        first_names = {}
+        for path in sorted(path for path in base.rglob("*") if path.is_file()):
+            inner = "/" + str(path.relative_to(base))
+            if not wanted(inner) or left_out(inner):
+                continue
+            dest = target / inner.lstrip("/")
+            there = dest.is_file()
+            stands = [above for above in dest.parents if above.is_relative_to(target) and above != target and (above.is_symlink() or above.is_file())]
+            if dry and any(above.is_file() for above in stands):
+                errors += 1
+                wrong({"message_type": "error", "error": {"message": f"lstat {dest}: not a directory"}, "during": "restore", "item": inner})
+                continue
+            first = first_names.setdefault(path.stat().st_ino, dest)
+            keep = there and (
+                overwrite == "never"
+                or (first is dest and dest.read_bytes() == path.read_bytes())
+                or (overwrite == "if-newer" and dest.stat().st_mtime >= path.stat().st_mtime)
+            )
+            if keep:
+                skipped += 1
+                tell("unchanged", inner, path.stat().st_size)
+                continue
+            tell("updated" if there else "restored", inner, path.stat().st_size)
+            restored += 1
+            written += path.stat().st_size
+            if not dry:
+                try:
+                    # What stands where a folder goes is taken away, whatever --overwrite says.
+                    for above in stands:
+                        above.unlink()
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    if first is not dest:
+                        # Another name of a file is a link to what is there by the first one.
+                        dest.unlink(missing_ok=True)
+                        os.link(first, dest)
+                        continue
+                    shutil.copyfile(path, dest)
+                    # With a file bare in FAKE_RESTIC_STATE each .txt is written, and then this is said of it,
+                    # with {} for where it is: what goes with it, that the disk there does not take. A link
+                    # that cannot be made is not there, nor counted, as a folder with an attribute of its own is not.
+                    said = words_in(Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "bare")
+                    if said and path.name.endswith(".txt"):
+                        if said.startswith(("symlink ", "link ")):
+                            dest.unlink()
+                        restored -= said.startswith(("symlink ", "xattr.LRemove "))
                         errors += 1
-                        wrong({"message_type": "error", "error": {"message": words}, "during": "restore", "item": inner})
+                        lacks = {"message": said.format(dest)}
+                        wrong({"message_type": "error", "error": lacks, "during": "restore", "item": inner})
+                except OSError as err:
+                    # As restic: one that it may not open it gives other permissions first, and tells of that. At
+                    # the end it has no file to give its owner to. It counts it as restored all the same.
+                    words = f"open {dest}: {(err.strerror or str(err)).lower()}"
+                    if isinstance(err, PermissionError):
+                        why = "operation not permitted" if dest.exists() else "no such file or directory"
+                        words = f"chmod {dest}: {why}"
+                        absent.append((inner, f"lchown {dest}: {why}"))
+                    errors += 1
+                    wrong({"message_type": "error", "error": {"message": words}, "during": "restore", "item": inner})
         for inner, words in absent:
             errors += 1
             wrong({"message_type": "error", "error": {"message": words}, "during": "restore", "item": inner})
+        # As restic, at the end, those inside another first: each folder that it went through, chosen or on the way to what is,
+        # gets what it had in the backup, also when it was there, whatever --overwrite says; and it counts as restored.
+        top = "/" + sub.strip("/")
+        had = {("/" + str(Path(at).relative_to(top))): what for at, what in snap.get("folders", {}).items() if at != top and Path(at).is_relative_to(top)}
+        chosen = [inner for inner in [*had, *("/" + str(path.relative_to(base)) for path in base.rglob("*"))] if wanted(inner) and not left_out(inner)]
+        for inner in sorted(had, reverse=True):
+            if left_out(inner) or not any(one == inner or one.startswith(f"{inner}/") for one in chosen):
+                continue
+            dest = target / inner.lstrip("/")
+            # With a file bare-folders in FAKE_RESTIC_STATE this is said of each, with {} for where it is, and it is not counted.
+            said = None if dry else words_in(Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "bare-folders")
+            if said:
+                errors += 1
+                dest.mkdir(parents=True, exist_ok=True)
+                wrong({"message_type": "error", "error": {"message": said.format(dest)}, "during": "restore", "item": inner})
+                continue
+            restored += 1
+            tell("restored", inner, 0)
+            if not dry and not any(words.startswith(f"lchown {dest}/") for _, words in absent):
+                dest.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(dest, had[inner][0])
+                    os.utime(dest, ns=(had[inner][1], had[inner][1]))
+                except PermissionError:
+                    # A disk that keeps neither owners nor permissions: of the owner it is told first.
+                    errors += 1
+                    wrong({"message_type": "error", "error": {"message": f"lchown {dest}: operation not permitted"}, "during": "restore", "item": inner})
 
         def remove(path):
             """Delete a file, or a folder with all it holds, each told (what a folder holds first): its count."""
@@ -868,20 +949,23 @@ def main():
             """As restic: in a folder the snapshot holds, what it does not hold is deleted unless a pattern
             names it. A folder deleted goes with all it holds, whatever a pattern says of what is inside."""
             count = 0
+            apart = lambda path: not wanted(inner := "/" + str(path.relative_to(target))) or left_out(inner)
             for path in sorted(folder.iterdir()):
-                inner = "/" + str(path.relative_to(target))
                 twin = held / path.name
-                if not wanted(inner) or left_out(inner):
-                    continue
-                if path.is_dir() and not path.is_symlink() and twin.is_dir():
-                    count += unexpected(path, twin)
-                elif not twin.exists() or path.is_dir() != twin.is_dir():
+                if not apart(path) and (not twin.exists() or path.is_dir() != twin.is_dir()):
                     count += remove(path)
+            # It goes by the names of the snapshot: on a disk that does not tell capital letters from small ones the folder
+            # is there by another one too.
+            for twin in sorted(held.iterdir()):
+                path = folder / twin.name
+                if twin.is_dir() and path.is_dir() and not path.is_symlink() and not apart(path):
+                    count += unexpected(path, twin)
             return count
 
         if not dry:
             carry(lambda: out({"message_type": "status", "percent_done": 0.5, "total_bytes": written, "bytes_restored": written // 2}))
-        if "delete" in opts and target.is_dir():
+        # As restic: where it takes nothing of the snapshot it does not look at what is there.
+        if "delete" in opts and target.is_dir() and chosen:
             deleted = unexpected(target, base)
         out({"message_type": "summary", "files_restored": restored, "total_files": restored, "files_skipped": skipped,
              "files_deleted": deleted, "bytes_restored": written, "total_bytes": written})
@@ -998,7 +1082,12 @@ def main():
             count("packs", 40)
         print("no errors were found")
     elif command == "prune":
-        print("loading all snapshots...\nfinding data that is still in use for 8 snapshots")
+        # With a file prune-sees in FAKE_RESTIC_STATE the storage lists so many snapshots to it, and it is a while before
+        # it deletes anything.
+        sees = words_in(Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "prune-sees")
+        print(f"loading all snapshots...\nfinding data that is still in use for {sees or len(data['snapshots'])} snapshots", flush=True)
+        if sees:
+            time.sleep(5)
         count("snapshots", 8)
         print("searching used packs...\ncollecting packs for deletion and repacking")
         count("packs processed", 40)

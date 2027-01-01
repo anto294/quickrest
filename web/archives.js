@@ -97,7 +97,7 @@ async function archiveOffer(op) {
     if (answer.ok && answer.data.archives.some((one) => one.id === ready)) {
       return el("a", { class: "button small", href: archiveAddress(op.repo, ready), download: "" }, icon("download"), t("action.download"));
     }
-    gone = el("span", { class: "muted small", text: t(answer.ok ? "error.archive_gone" : `error.${answer.data.error}`) });
+    gone = el("span", { class: "muted small", text: sayError(answer.ok ? "archive_gone" : answer.data.error) });
   }
   const there = path && snapshot && STATE.config.repos.some((repo) => repo.id === op.repo);
   return [gone, there ? button(t("archive.again"), () => queue(`/api/v1/repos/${encodeURIComponent(op.repo)}/archives`, { snapshot, path, archive }), "secondary small", "storage") : null];

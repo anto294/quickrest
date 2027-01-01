@@ -3397,6 +3397,123 @@ details > summary {
   min-height: 40vh;
 }
 
+/* The extended log (steps.js): when, who says it, what. The words keep their own column. */
+.steps-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.steps-box > p:empty {
+  display: none;
+}
+
+.steps {
+  position: relative;
+  align-self: stretch;
+  margin: 0;
+  padding: 0.5rem 0.7rem;
+  max-height: 50vh;
+  overflow: auto;
+  /* The page itself keeps what one reads in its place, as older lines come before it. */
+  overflow-anchor: none;
+  list-style: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.step {
+  display: grid;
+  grid-template-columns: max-content 5.5rem minmax(0, 1fr);
+  gap: 0 0.8rem;
+  padding-block: 0.15rem;
+}
+
+.step > time,
+.step-source,
+.step.detail .step-text {
+  color: var(--muted);
+}
+
+.step > time {
+  font-variant-numeric: tabular-nums;
+}
+
+.step-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.step.warning .step-text {
+  color: var(--warn-text);
+}
+
+.step.error .step-text {
+  color: var(--danger-text);
+}
+
+.steps-help {
+  margin-bottom: 0.7rem;
+}
+
+/* The operations of a plan, one under the other, each with its lines once it is open. */
+.steps-plan {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-bottom: 0.8rem;
+}
+
+.step-op {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.6rem 0.8rem;
+}
+
+.step-op > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem 0.7rem;
+  font-weight: normal;
+  list-style: none;
+}
+
+.step-op > summary::-webkit-details-marker {
+  display: none;
+}
+
+.step-op > summary::before {
+  content: "▸";
+  color: var(--muted);
+  transition: transform var(--quick) var(--ease);
+}
+
+.step-op[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+.step-op[open] > summary {
+  margin-bottom: 0.7rem;
+}
+
+@media (max-width: 640px) {
+  /* When and who over the words, which have the whole width then. */
+  .step {
+    grid-template-columns: max-content minmax(0, 1fr);
+    padding-block: 0.3rem;
+  }
+
+  .step-text {
+    grid-column: 1 / -1;
+  }
+}
+
 /* ---------------------------
    Plans
    --------------------------- */
@@ -5509,6 +5626,32 @@ dialog.dialog[open]::backdrop {
   dialog.dialog[open]::backdrop {
     background: rgb(0 0 0 / 0%);
   }
+}
+
+/* What an error means (errors.js), over whatever is open: as wide as a text is read well. */
+dialog.explain {
+  width: min(560px, calc(100vw - 2rem));
+}
+
+.explain-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 1.2rem;
+  overflow-y: auto;
+}
+
+.explain-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.3rem 1rem;
+}
+
+/* A code in a text, in the color of it, whatever that stands on; never cut in two. */
+.error-code {
+  color: inherit;
+  white-space: nowrap;
 }
 
 #dialog-body {

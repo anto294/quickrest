@@ -246,6 +246,8 @@ followed too: **skip shortcuts** leaves them out.
 `.env`: vsftpd does, for one. QuickRest looks whether yours does, and asks it for them too; the log says so. A server that
 does not take the question leaves them out without a word: look that they are in the first backup, or reach it by SFTP.
 **force list hidden**, among the advanced options of the storage, has it always asked, or never.
+Nor does every FTP server say that the login may not read a folder: vsftpd shows it as an empty one, and the backup has
+nothing of it. SFTP says it.
 
 Google's own documents are downloaded as files of Office (`.docx`, `.xlsx`, `.pptx`). Its forms, sites and maps
 cannot be, and are in no backup. Nor can the notebooks of OneNote that are in a OneDrive: each backup names them among
@@ -256,7 +258,7 @@ what it lacks, until a pattern leaves them out. Export them from OneNote to have
 | Option | Default | Meaning |
 |---|---|---|
 | Often left out | none | a set of patterns each (below): a click leaves it out, another takes it back. Once the folders are counted, each says how much of them it is |
-| Leave out, by pattern | none | one restic pattern per line: `*.tmp` every .tmp file, `**/node_modules` every node_modules folder, a full path that one thing (up to 500) |
+| Leave out, by pattern | none | one restic pattern per line: `*.tmp` every .tmp file, `**/node_modules` every node_modules folder, a full path that one thing (up to 500). A `[`, a `*` or a `?` that belongs to a name has a `\` before it: `/srv/\[old] photos` |
 | Leave out, by pattern, whatever the case | none | the same, `*.jpg` also matching `PHOTO.JPG` (advanced) |
 | Leave out cache folders | on | folders with a `CACHEDIR.TAG` file inside, which programs rebuild by themselves |
 | Stay on the same disk | off | another disk or share mounted inside these folders is not backed up. Nor is a subvolume of btrfs, as `/home` is on Fedora, or a dataset of ZFS: the count of the files names what is left out so (advanced) |
@@ -407,6 +409,14 @@ Each task keeps the repository healthy on its own schedule:
 
 A prune or a check never overlaps the plan's backup: it waits for it.
 
+A prune deletes for good what no snapshot needs. It counts the snapshots first, and stops before it
+deletes anything when the storage then shows it fewer: it ends as failed, and the next one goes on if the
+storage shows them all again. With no snapshot at all it does not begin, for all that is in the repository
+would go: to free the room of a repository that you want no more, delete its folder in the storage.
+
+Up to 0.3.17 it believed any list, which could go wrong on Google Drive: with a repository there, press
+**Check now** once. A check that goes well has found all that the snapshots need.
+
 On an append-only storage, prune and retention cannot run from here: the page says "By the
 storage's own maintenance" (see [append-only storages](storages.md#append-only-storages-ransomware-protection)).
 
@@ -504,6 +514,12 @@ service warns you. See [Monitoring](monitoring.md#health-check-pings).
 year). When the last good backup is older than this, the plan is out of its objective, you are
 notified, and the [report](monitoring.md#compliance-report) counts it.
 
+### Extended log
+
+**Log every request of rclone** adds each request to the storage to the plan's
+[extended log](monitoring.md#every-request-of-rclone): for a storage that is slow, or fails now and then, until one
+knows why.
+
 ### Repository
 
 | Option | Default | Meaning |
@@ -576,6 +592,8 @@ Tabs:
   [Snapshots and restore](restore.md).
 - **Repositories**: the main repository and each copy: storage, format, key, size, packs,
   connections; their own actions.
+- **Log**: what each operation did, step by step: every program that was started, every new try, what was
+  waited for ([the extended log](monitoring.md#the-extended-log)).
 
 Two charts show the repository's size over time and the data added by each backup.
 

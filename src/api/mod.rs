@@ -81,7 +81,8 @@ mod system;
 pub mod tests;
 
 use self::activity::{
-    cancel_operation, get_logs, get_operation, get_operations, post_approval_notice, post_notify_test, post_remove_operations,
+    cancel_operation, get_logs, get_operation, get_operations, get_steps, post_approval_notice, post_notify_test,
+    post_remove_operations,
 };
 use self::archives::{delete_archive, get_all_archives, get_archive, get_archives, post_archive};
 use self::keyring::{
@@ -399,10 +400,11 @@ pub fn error(status: u16, code: &str) -> Response {
 // ---------------------------
 //   error_with
 // ---------------------------
-/// An error answer with its problems.
+/// An error answer with its problems: its name, and the code that people know it by.
 pub fn error_with(status: u16, code: &str, problems: &Value) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (status, Json(json!({"error": code, "problems": problems}))).into_response()
+    let number = crate::errors::code(code);
+    (status, Json(json!({"error": code, "number": number, "problems": problems}))).into_response()
 }
 
 // ---------------------------
@@ -760,6 +762,7 @@ fn routes(parts: Arc<Parts>, peers: Option<Vec<u32>>, commands: bool) -> (Router
         .route("/api/v1/operations", get(get_operations))
         .route("/api/v1/operations/remove", post(post_remove_operations))
         .route("/api/v1/operations/{op}", get(get_operation))
+        .route("/api/v1/operations/{op}/steps", get(get_steps))
         .route("/api/v1/operations/{op}/cancel", post(cancel_operation))
         .route("/api/v1/logs", get(get_logs))
         .route("/api/v1/notify/test", post(post_notify_test))
@@ -1386,7 +1389,7 @@ async fn submit(parts: &Parts, kind: &str, repo: &str, plan: Option<&str>, param
         Ok(op) => (StatusCode::ACCEPTED, Json(op.public())).into_response(),
         Err(SubmitError::Duplicate(op)) => (
             StatusCode::CONFLICT,
-            Json(json!({"error": "already_queued", "problems": [], "operation": op})),
+            Json(json!({"error": "already_queued", "number": crate::errors::code("already_queued"), "problems": [], "operation": op})),
         )
             .into_response(),
         Err(SubmitError::ShuttingDown) => error(409, "shutting_down"),

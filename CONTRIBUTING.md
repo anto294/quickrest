@@ -33,6 +33,7 @@ CI repeats all it can on every pull request, and nothing is merged into `main` w
 - **The page:** plain JavaScript with no build step and no framework. DOM nodes only: no `innerHTML`, no inline script, handler or style (the Content Security Policy refuses them). Every text goes through `t()` and is added to `web/i18n/en.json`, kept sorted.
 - **Style:** a banner comment above each section and a doc comment on every function and constant, saying what it is for. Plain words, short sentences.
 - **Commits:** one logical change each, its message in English: a first line that says what changed, then why.
+- **A new error gets its code:** a line in `web/errors.js`, with the next number of its part, and its words in `web/i18n/en.json` (`error.NAME`; `explain.NAME` where they do not say what to do). `QUICKREST_WRITE_DOCS=1 cargo test --lib errors::` then writes `docs/reference/errors.md`. A number that was released is never changed, nor given to another error.
 - **Docs in the same pull request:** `CHANGELOG.md` (under Unreleased) for anything a user would notice, `docs/` where the behavior is described (the guide, and the reference: environment variables, API routes, limits), `docs/internals/decisions.md` for a choice others would question, `SECURITY.md` when a protection changes.
 - **True words.** What a text says about QuickRest is true today. It says how the project is run or what it aims at; it promises nothing, neither support nor dates, and it compares QuickRest with no other product.
 - **The name:** QuickRest in sentences; `quickrest` for the command, paths, the package, addresses and code.
@@ -59,12 +60,38 @@ engine/build.sh
 QUICKREST_TEST_ENGINE=$PWD/target/engine/quickrest-engine cargo test real_engine
 ```
 
+Four of those hold the ways of restoring over files against what [the guide](docs/guide/restore.md#files-already-there)
+promises of each, with folders made up at random (`src/engine/tests/roundtrip.rs`). After a change of a restore ask for
+many of them, and for other ones than the last time. Run by root they have owners too:
+
+```bash
+QUICKREST_TEST_ROUNDS=50 QUICKREST_TEST_SEED=1000 \
+  QUICKREST_TEST_ENGINE=$PWD/target/engine/quickrest-engine cargo test real_engine_keeps_its_word
+```
+
 What stops and starts containers is tried on a real Docker or Podman too, by its socket, with an
 image made of the shell of your machine:
 
 ```bash
 tests/shell-image.sh docker quickrest-test
 QUICKREST_TEST_DOCKER=/var/run/docker.sock QUICKREST_TEST_IMAGE=quickrest-test cargo test real_daemon
+```
+
+A restore onto a disk that does not tell capital letters from small ones is tried on a real one too, by
+a folder on a disk with FAT that you may write in:
+
+```bash
+QUICKREST_TEST_FAT=/mnt/stick cargo test real_fat
+```
+
+One onto a disk that takes what it is given and loses it, as a share that is full, is tried on one made so: a disk of
+200 MB in a file that has room for 20.
+
+```bash
+mkdir small loses && sudo mount -t tmpfs -o size=20M tmpfs small
+sudo truncate -s 200M small/disk.img && sudo mkfs.ext4 -q -O ^has_journal small/disk.img
+sudo mount -o loop small/disk.img loses && sudo chown "$(id -u)" loses
+QUICKREST_TEST_LOSES=$PWD/loses cargo test real_loser
 ```
 
 The tests run beside each other in one process. A program that a test writes and runs, a hook for

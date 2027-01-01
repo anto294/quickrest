@@ -35,11 +35,14 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::checked::{self, Checked};
 use crate::config::REST_ENV;
+use crate::consts::{SOURCE_RCLONE, SOURCE_RESTIC};
 use crate::counts::{self, Counts, Told};
 use crate::paths::free_space;
 use crate::procs::{Line, Lines, Running, new_session, new_session_at};
 use crate::rclone;
+use crate::steps;
 use crate::storage::read_small;
 
 /// Done.
@@ -169,11 +172,13 @@ static OWN_FILE: LazyLock<Regex> = LazyLock::new(|| {
 static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\t\S+\.(go|s):\d+$").expect("a valid pattern"));
 /// How restic's check ends when it found something wrong: in the data, the index or the snapshots.
 const ERRORS_FOUND: &str = "repository contains errors";
+/// The page's code of that.
+pub const DAMAGED: &str = "repo_damaged";
 /// What restic says that has a code of the page: with a check, with "latest" where a plan has no
 /// snapshot, with the ID of one that is not there, and in a restore over what became something else since:
 /// a folder that is a file or a link now, a file that is a folder with something in it.
 const SAID: &[(&str, &str)] = &[
-    (ERRORS_FOUND, "repo_damaged"),
+    (ERRORS_FOUND, DAMAGED),
     ("no snapshot found", "no_snapshot"),
     ("no matching ID found", "snapshot_unknown"),
     ("not a directory", "in_the_way"),
@@ -585,19 +590,31 @@ pub struct Outcome {
     pub stderr: Vec<String>,
     /// What a dump gave it on its stdin.
     pub given: crate::dbdump::Given,
+    /// What the storage did not give it, redacted, when nothing else was wrong (checked.rs).
+    pub not_given: Option<String>,
 }
 
 // ---------------------------
 //   Outcome impl
 // ---------------------------
 impl Outcome {
-    /// The page's code for a run that failed (code_of).
+    /// The page's code for a run that failed (code_of). A check that the storage did not let look at all there is found
+    /// nothing wrong with the repository, whatever restic says at its end.
     pub fn code(&self, default: &str) -> String {
-        code_of(self.exit_code, &self.stderr.join("\n"), default)
+        let code = code_of(self.exit_code, &self.stderr.join("\n"), default);
+        if code == DAMAGED && self.not_given.is_some() {
+            return checked::INCOMPLETE.into();
+        }
+        code
     }
 
-    /// The last lines of stderr, for an error message.
+    /// The last lines of stderr, for an error message: of such a check what the storage did not give, for they say how to
+    /// repair what is whole.
     pub fn error_text(&self) -> String {
+        let incomplete = self.not_given.as_ref().filter(|_| self.code("") == checked::INCOMPLETE);
+        if let Some(refused) = incomplete {
+            return refused.clone();
+        }
         let start = self.stderr.len().saturating_sub(10);
         let lines: Vec<String> = self.stderr[start..].iter().map(|l| plain_error(l)).collect();
         let text = lines.join("\n");
@@ -633,6 +650,9 @@ fn plain_error(line: &str) -> String {
     words.map_or_else(|| line.to_string(), |words| without_calls(&words))
 }
 
+/// The attributes that the system gives to each file by itself: on a share of NFS the list of who may do what, on a machine with
+/// SELinux the label. restic would take away one that the backup has not, and cannot.
+const GIVEN_THERE: [&str; 2] = [" system.nfs4_acl", " security.selinux"];
 /// What restic could not do of a file that it restored without its owner, its permissions, its attributes or its times, in words.
 pub const BARE: &str = "restore all that goes with";
 /// How the message of a file that is not there ends.
@@ -710,6 +730,22 @@ impl FileError {
         } else {
             is(&["symlink ", "mknod "], &NOT_KEPT[..3]).then_some("restore")
         }
+    }
+
+    /// Whether it is no error of a file that is restored: it has all that the backup has, and an attribute more, which the
+    /// system gives to each file where it is now (GIVEN_THERE).
+    pub fn has_more(data: &Value) -> bool {
+        let message = data.pointer("/error/message").and_then(Value::as_str).unwrap_or_default();
+        let taken_away = message.strip_prefix("xattr.LRemove ").and_then(|rest| rest.rsplit_once(": "));
+        taken_away.is_some_and(|(of, _)| GIVEN_THERE.iter().any(|name| of.ends_with(name)))
+    }
+
+    /// Whether it is of what goes with a file or a folder that is restored, its owner, its permissions, its attributes or its
+    /// times, whatever the reason.
+    pub fn of_what_goes_with(data: &Value) -> bool {
+        let message = data.pointer("/error/message").and_then(Value::as_str).unwrap_or_default();
+        let starts = ["lchown ", "chmod ", "xattr.", "failed to restore timestamp of "];
+        starts.iter().any(|start| message.starts_with(start))
     }
 
     /// Whether it is of the owner of a restored file, and there is no such file to give it to.
@@ -1094,7 +1130,8 @@ impl Restic {
         let mut command_line = self.global_args(target, source);
         command_line.extend(self.cache_arg(target.asked).map(String::from));
         command_line.extend(args.iter().cloned());
-        (self.log)(&redact.apply(&format!("restic {}", command_line.join(" "))));
+        let line = redact.apply(&format!("restic {}", command_line.join(" ")));
+        (self.log)(&line);
         let mut command = self.command();
         command
             .args(&command_line)
@@ -1109,6 +1146,10 @@ impl Restic {
         if rclone_tells(command_of(args), target, source) {
             command.envs(rclone::SAYS_HOW_FAST);
         }
+        let sides = || std::iter::once(target).chain(source);
+        if steps::detail().is_some() && sides().any(|side| side.url.starts_with("rclone:")) {
+            command.env(rclone::SAYS_ALL.0, rclone::SAYS_ALL.1);
+        }
         new_session_at(&mut command, target.low_priority);
         if input {
             command.stdin(std::process::Stdio::piped());
@@ -1116,7 +1157,13 @@ impl Restic {
         if let Some(binds) = binds {
             binds.apply(command.as_std_mut());
         }
-        Ok((Running::new(command.spawn()?), redact))
+        let child = command.spawn()?;
+        // What this one is to do, and apart what each is told.
+        let places: Vec<&str> = sides().map(|side| side.url.as_str()).collect();
+        let line = redact.apply(&format!("restic {} [repository: {}]", args.join(" "), places.join(", from ")));
+        let usual = redact.apply(&command_line[..command_line.len() - args.len()].join(" "));
+        let told = steps::started(SOURCE_RESTIC, &format!("restic {}", command_of(args)), &line, &usual);
+        Ok((Running::new(child).told(told), redact))
     }
 
     /// restic dump of one file of a snapshot, read as it comes: its size and SHA-256. Nothing
@@ -1173,7 +1220,10 @@ impl Restic {
         let text = redact.apply(&String::from_utf8_lossy(&said.await.unwrap_or_default()));
         let code = status.code().unwrap_or(-1);
         if code != EXIT_OK {
-            return Err(ResticError::exited(&text, code, "restore_test_failed"));
+            // What the storage did not give is no proof that it cannot be restored.
+            let given = Checked::of(&text).not_given().is_none();
+            let code_of_it = if given { "restore_test_failed" } else { "restic_failed" };
+            return Err(ResticError::exited(&text, code, code_of_it));
         }
         Ok((size, hasher.finalize().into()))
     }
@@ -1545,9 +1595,15 @@ impl Restic {
         };
         let mut output = Vec::new();
         let mut counts = Counts::default();
+        let mut checked = Checked::default();
         // What restic writes on stdout: objects, words, and how far it is.
         let told = |one: Told<'_>, on_json: Option<&mut OnJson<'_>>, on_text: Option<&mut OnText<'_>>| match one {
-            Told::Line(line) => dispatch(line, &redact, on_json, on_text),
+            Told::Line(line) => {
+                if let Some(words) = summary_words(line) {
+                    steps::say(SOURCE_RESTIC, steps::Level::Step, &words);
+                }
+                dispatch(line, &redact, on_json, on_text);
+            }
             Told::Count(count) => {
                 if let Some(on_json) = on_json {
                     on_json(&count);
@@ -1579,6 +1635,13 @@ impl Restic {
                             }
                             continue;
                         }
+                        // What it says only when it is asked to say all: for the extended log.
+                        if let Some(words) = rclone::aside(&text) {
+                            if let Some(level) = rclone::matters(words) {
+                                steps::say(SOURCE_RCLONE, level, &redact.apply(words));
+                            }
+                            continue;
+                        }
                         let text = ASK_RESTIC.replace(&text, "").into_owned();
                         if let Some(code) = refusal.as_mut().and_then(|refusal| refusal.hears(&text)) {
                             running.stop(Signal::SIGINT).await;
@@ -1586,6 +1649,7 @@ impl Restic {
                             return Err(ResticError::new(&redact.apply(&text), code));
                         }
                         dispatch_error(&text, &redact, on_json.as_mut(), on_text.as_mut());
+                        checked.hears(&text);
                         keep(text);
                     }
                     None => stderr_open = false,
@@ -1625,6 +1689,7 @@ impl Restic {
         Ok(Outcome {
             exit_code: status.code().unwrap_or(-1),
             stdout: output,
+            not_given: checked.not_given().map(|line| redact.apply(line)),
             stderr: kept.into_iter().collect(),
             ..Outcome::default()
         })
@@ -1865,10 +1930,31 @@ fn dispatch(line: &str, redact: &Redactor, on_json: Option<&mut OnJson<'_>>, on_
 }
 
 // ---------------------------
+//   summary_words
+// ---------------------------
+/// The numbers of a summary of restic's in words, for the extended log, without those that are 0; None for any other line.
+fn summary_words(line: &str) -> Option<String> {
+    let data: Value = line.contains("\"summary\"").then(|| serde_json::from_str(line).ok())??;
+    let numbers = data.as_object().filter(|_| data["message_type"] == "summary")?.iter();
+    let words = numbers.filter_map(|(key, value)| {
+        let number = value.as_u64().filter(|number| *number > 0)?;
+        let is_size = key.contains("bytes") || key.starts_with("data_added");
+        let number = if is_size {
+            crate::text::size(number)
+        } else {
+            number.to_string()
+        };
+        Some(format!("{} {number}", key.replace('_', " ")))
+    });
+    Some(format!("Summary: {}", words.collect::<Vec<_>>().join(", ")))
+}
+
+// ---------------------------
 //   dispatch_error
 // ---------------------------
 /// Hand one line of stderr to on_json when it is about a file (what restic cannot read or write is
-/// told there, with --json, and not among the other objects); any other to on_text, in words.
+/// told there, with --json, and not among the other objects); any other to on_text, in words, and to the extended log of the
+/// operation when nobody else hears it.
 fn dispatch_error(line: &str, redact: &Redactor, on_json: Option<&mut OnJson<'_>>, on_text: Option<&mut OnText<'_>>) {
     let about_a_file = || {
         let told = serde_json::from_str::<Value>(line).unwrap_or_default();
@@ -1876,8 +1962,12 @@ fn dispatch_error(line: &str, redact: &Redactor, on_json: Option<&mut OnJson<'_>
     };
     if on_json.is_some() && line.starts_with('{') && about_a_file() {
         dispatch(line, redact, on_json, on_text);
-    } else if let Some(callback) = on_text {
-        callback(&redact.apply(&plain_error(line)));
+    } else {
+        let words = redact.apply(&plain_error(line));
+        match on_text {
+            Some(callback) => callback(&words),
+            None => steps::say(SOURCE_RESTIC, steps::Level::of(&words), &words),
+        }
     }
 }
 
@@ -1955,7 +2045,7 @@ pub mod tests {
         assert_eq!(code_of(12, "no space left on device", "x"), "repo_wrong_password");
         assert_eq!(code_of(1, "Fatal: no", "x"), "x");
         let found = "pack 8601c941: does not exist\nFatal: repository contains errors";
-        assert_eq!(code_of(1, found, "x"), "repo_damaged");
+        assert_eq!(code_of(1, found, "x"), DAMAGED);
         assert_eq!(code_of(1, &format!("no space left on device\n{found}"), "x"), "storage_full");
         let none = "Fatal: failed to find snapshot: snapshot filter (Paths:[] Tags:[[qr-plan-x]] Hosts:[]): no snapshot found";
         assert_eq!(code_of(1, none, "x"), "no_snapshot");
@@ -3386,6 +3476,75 @@ exit 3
         assert!(speeds.len() >= 2 && speeds.iter().any(near), "{speeds:?}");
     }
 
+    /// A storage that refuses some requests is asked again by the engine's rclone: each new try is in the extended log of the
+    /// operation, and each request too where that is asked for; the other log has nothing of either. Skipped as real_engine is.
+    #[tokio::test]
+    async fn real_engine_says_each_new_try() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let Ok(binary) = std::env::var("QUICKREST_TEST_ENGINE") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let folder = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        // A server that is asked too much three times, and then has nothing.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let place = listener.local_addr().unwrap();
+        let busy = Arc::new(std::sync::atomic::AtomicI64::new(3));
+        let left = Arc::clone(&busy);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (mut head, mut byte) = (Vec::new(), [0_u8]);
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).await.is_ok_and(|read| read > 0) {
+                    head.extend(byte);
+                }
+                let refused = left.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) > 0;
+                let status = if refused { "429 Too Many Requests" } else { "404 Not Found" };
+                let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        let conf = format!("[box]\ntype = webdav\nurl = http://{place}/\nvendor = other\n");
+        std::fs::write(folder("rclone.conf"), conf).unwrap();
+        let env = [
+            ("PATH", "/nonexistent".to_string()),
+            ("HOME", folder("home")),
+            ("RESTIC_CACHE_DIR", folder("cache")),
+            ("RCLONE_CONFIG", folder("rclone.conf")),
+        ];
+        let env = env.map(|(name, value)| (name.to_string(), value)).into();
+        let restic = Restic::new(&binary, env, Arc::new(|_: &str| {})).engine();
+        let (book, problem) = steps::Book::open(&dir.path().join("steps.db"));
+        assert_eq!(problem, None);
+        for (op, detailed) in [(1, false), (2, true)] {
+            busy.store(3, std::sync::atomic::Ordering::SeqCst);
+            let (mut texts, never) = (Vec::new(), CancellationToken::new());
+            let mut on_text = |text: &str| texts.push(text.to_string());
+            let (to, args) = (target("rclone:box:r"), ["snapshots".to_string()]);
+            let run = restic.run(&to, &args, None, Some(&mut on_text), None, false, &never);
+            let ran = steps::of(book.of(op, detailed), run).await.unwrap();
+            assert_eq!(ran.exit_code, EXIT_NO_REPO, "{texts:?}");
+            assert!(
+                !texts.iter().any(|text| text.contains("DEBUG") || text.contains("retry")),
+                "{texts:?}"
+            );
+            let told = steps::tests::told(&book, op);
+            let of_rclone = |level: &str| {
+                let one = |(source, of, text): &(String, &str, String)| {
+                    (source == SOURCE_RCLONE && *of == level).then(|| text.clone())
+                };
+                told.iter().filter_map(one).collect::<Vec<_>>()
+            };
+            let tries = of_rclone("warning");
+            let tried = tries.iter().filter(|text| text.contains("low level retry"));
+            assert_eq!(tried.filter(|text| text.contains("429")).count(), 3, "{told:?}");
+            assert_eq!(of_rclone("detail").is_empty(), !detailed, "{told:?}");
+            assert!(
+                !told.iter().any(|(.., text)| text.contains("environment variable")),
+                "{told:?}"
+            );
+        }
+    }
+
     /// The real restic says how far a copy, a check and a prune are, once a second, in the words that crate::counts knows;
     /// of what a copy has already it says nothing that is told. Skipped as real_engine is.
     #[tokio::test]
@@ -3469,6 +3628,57 @@ exit 3
                 counts.iter().filter(|count| count["message_type"] == "counted").count(),
                 "{texts:?}"
             );
+        }
+    }
+
+    /// A plan is not saved with a pattern for which the real restic would refuse each of its backups: of all those that can
+    /// be written with a few signs, it refuses none that is readable here. One that it finds wrong only when it comes to
+    /// it, after a "*", it takes. Skipped as real_engine is.
+    #[tokio::test]
+    async fn real_engine_reads_what_is_readable() {
+        let Ok(binary) = std::env::var("QUICKREST_TEST_ENGINE") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let folder = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let env = [
+            ("PATH", "/nonexistent".to_string()),
+            ("HOME", folder("home")),
+            ("RESTIC_CACHE_DIR", folder("cache")),
+        ];
+        let env = env.map(|(name, value)| (name.to_string(), value)).into();
+        let restic = Restic::new(&binary, env, Arc::new(|_: &str| {})).engine();
+        let (to, never) = (target(&folder("repo")), CancellationToken::new());
+        restic.json(&to, &["init"], &never).await.unwrap();
+        std::fs::create_dir(folder("data")).unwrap();
+        let mut patterns = vec![String::new()];
+        for from in [0, 1, 9, 73] {
+            let longer = patterns[from..]
+                .iter()
+                .flat_map(|start| r"[]^-\*!a".chars().map(move |sign| format!("{start}{sign}")));
+            patterns.extend(longer.collect::<Vec<_>>());
+        }
+        patterns.retain(|pattern| !pattern.is_empty());
+        assert_eq!(patterns.len(), 8 + 64 + 512 + 4096);
+        let mut args = vec!["backup".to_string(), "--dry-run".into()];
+        args.extend(patterns.iter().map(|pattern| format!("--exclude={pattern}")));
+        args.push(folder("data"));
+        let mut refused = Vec::new();
+        let mut on_text = |line: &str| refused.push(line.to_string());
+        let ran = restic
+            .run(&to, &args, None, Some(&mut on_text), None, false, &never)
+            .await
+            .unwrap();
+        assert!(
+            ran.exit_code != EXIT_OK && refused[0].ends_with("invalid pattern(s) provided:"),
+            "{refused:?}"
+        );
+        let refused: std::collections::BTreeSet<&str> = refused[1..].iter().map(String::as_str).collect();
+        assert!(refused.len() > 1000, "{}", refused.len());
+        for pattern in &patterns {
+            let taken = !refused.contains(pattern.as_str());
+            let readable = crate::restoring::readable(pattern);
+            assert!(readable == taken || (taken && pattern.contains('*')), "{pattern}");
         }
     }
 

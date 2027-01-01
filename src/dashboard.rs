@@ -46,9 +46,9 @@ const MOVED: &str = "moved:";
 /// its size, the slice checked last, the configuration saved in it. In another place, or made again in
 /// the same one, there is another repository.
 const KEPT_OF_REPO: &[&str] = &["verified:", "stats:", "check_slice:", crate::engine::CONFIG_SEALED];
-/// The codes of a check that found errors, and of a restore test that could not read a file back as it
+/// The codes of a check that found errors, or no snapshot, and of a restore test that could not read a file back as it
 /// was. With any other the look itself was not made: its storage did not answer, or was locked.
-const DAMAGED: &[&str] = &["repo_damaged", "restore_mismatch", "restore_test_failed"];
+const DAMAGED: &[&str] = &["repo_damaged", "check_no_snapshot", "restore_mismatch", "restore_test_failed"];
 
 // ---------------------------
 //   Since
@@ -593,7 +593,7 @@ mod tests {
             plan_state(schedule, true, &last, now)
         };
         for ended in [&ok, &old, &failed, &warned] {
-            for code in ["repo_damaged", "restore_mismatch", "restore_test_failed"] {
+            for code in DAMAGED {
                 assert_eq!(doubted(daily, Some(ended), &["repo_locked", code]), "damaged", "{code}");
                 assert_eq!(doubted("", Some(ended), &[code]), "damaged", "{code}");
             }

@@ -54,9 +54,11 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Remote;
+use crate::consts::SOURCE_RCLONE;
 use crate::procs::{Line, Lines, Running, new_session};
 use crate::providers;
 use crate::restic::{FileError, Redactor};
+use crate::steps::{self, Level};
 use crate::storage;
 
 /// The variables that have rclone say how much it carries while it serves restic, in one line every other second.
@@ -65,10 +67,14 @@ pub const SAYS_HOW_FAST: [(&str, &str); 3] = [
     ("RCLONE_STATS_LOG_LEVEL", "NOTICE"),
     ("RCLONE_STATS_ONE_LINE", "true"),
 ];
+/// The variable that has rclone say all that it does while it serves restic: the new tries are among it (matters).
+pub const SAYS_ALL: (&str, &str) = ("RCLONE_LOG_LEVEL", "DEBUG");
 /// The commands of restic's during which it is asked to: those that say how fast they go.
 pub const CARRYING: [&str; 3] = ["backup", "copy", "restore"];
 /// The message_type of what it says, among those of restic's.
 pub const CARRIED: &str = "carried";
+/// The commands whose words have nothing secret: of any other only the name is said.
+const PLAIN: [&str; 7] = ["about", "copy", "dedupe", "lsd", "lsf", "lsjson", "sync"];
 /// The head of an encrypted rclone.conf, as rclone writes it.
 const ENCRYPTED_HEAD: &str = "# Encrypted rclone configuration File\n\nRCLONE_ENCRYPT_V0:\n";
 /// The mark of an encrypted rclone.conf's data.
@@ -127,6 +133,10 @@ const OF_PATTERNS: [char; 7] = ['*', '?', '[', ']', '{', '}', '\\'];
 /// What has rclone tell of what it leaves out of its listings without a word: the notebooks of OneNote, which nobody can
 /// download from a OneDrive. They are among what a download did not bring, then.
 const TELLS_ALL: [(&str, &str); 1] = [("RCLONE_ONEDRIVE_EXPOSE_ONENOTE_FILES", "true")];
+/// What has it list a Google Drive folder by folder. It asks for many of them with one question otherwise, and may then lose
+/// the error of a list that Google refused, or some of the folders: the list is short, or empty, and ends well (its defects
+/// 10791 and 9810). A prune would take the snapshots that are not in it for gone, and delete what is theirs.
+const BY_FOLDER: (&str, &str) = ("RCLONE_DISABLE", "ListR");
 /// What has it ask an FTP server for its hidden files too (LIST -a): many leave them out of their lists, and say nothing.
 const HIDDEN_TOO: (&str, &str) = ("RCLONE_FTP_FORCE_LIST_HIDDEN", "true");
 /// The option of a storage that says so for good, or that it is not to be done.
@@ -157,6 +167,25 @@ const SAME_NAME: &str = "another one in the same folder has the same name";
 /// The exit codes of a download with some files that did not come: an error of no kind of its own, a folder or a file that is
 /// not there any more, one that may pass, one that would not with another try.
 const SOME_LEFT: [i32; 5] = [1, 3, 4, 5, 6];
+
+// ---------------------------
+//   told_of
+// ---------------------------
+/// What rclone is told by a variable of every storage of a type, whoever starts it: QuickRest or restic.
+#[must_use]
+pub fn told_of(kind: &str) -> Option<(&'static str, &'static str)> {
+    (kind == "drive").then_some(BY_FOLDER)
+}
+
+// ---------------------------
+//   allows_twins
+// ---------------------------
+/// Whether a storage of a type lets two folders with one name be in the same place, and can put them together: rclone goes to
+/// one of them alone.
+#[must_use]
+pub fn allows_twins(kind: &str) -> bool {
+    ["drive", "gofile", "mega"].contains(&kind)
+}
 
 // ---------------------------
 //   Bringing
@@ -415,6 +444,20 @@ impl Heard {
 }
 
 // ---------------------------
+//   started
+// ---------------------------
+/// Say in the extended log of an operation that rclone is started, with all that it is told for a command of PLAIN.
+fn started(args: &[&str]) -> Option<steps::Started> {
+    let name = args.first().copied().unwrap_or_default();
+    let line = if PLAIN.contains(&name) {
+        args.join(" ")
+    } else {
+        name.to_string()
+    };
+    steps::started(SOURCE_RCLONE, &format!("rclone {name}"), &format!("rclone {line}"), "")
+}
+
+// ---------------------------
 //   is_error
 // ---------------------------
 /// Whether a line of rclone's log is of something that went wrong: "critical" is what ends it before it began, as when it
@@ -634,6 +677,42 @@ pub fn carried(line: &str) -> Option<u64> {
 }
 
 // ---------------------------
+//   aside
+// ---------------------------
+/// The words of a line that rclone says only when it is asked to say all (`SAYS_ALL`), as restic passes it on; None for any
+/// other line. The one that is built into restic says some itself, with no name before.
+///
+/// ```text
+/// rclone: 2027/01/01 18:33:47 DEBUG : pacer: low level retry 1/10 (error 429 Too Many Requests)
+/// ```
+pub fn aside(line: &str) -> Option<&str> {
+    static ASIDE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:rclone: )?\d{4}/\d\d/\d\d \d\d:\d\d:\d\d (?:DEBUG|INFO) *: (.*)$").expect("a valid pattern")
+    });
+    ASIDE.captures(line)?.get(1).map(|words| words.as_str())
+}
+
+// ---------------------------
+//   matters
+// ---------------------------
+/// How much one of those matters in the extended log of an operation: a new try, or a service that slows it down, always; a
+/// request only where each is asked for. None for what is not said at all: that, and the variables that it was given.
+pub fn matters(words: &str) -> Option<Level> {
+    static TRIED: LazyLock<Regex> = LazyLock::new(|| {
+        let what =
+            "low level retry|rate limited|too many requests|quota|timed? ?out|connection reset|broken pipe|token expired";
+        Regex::new(&format!("(?i){what}")).expect("a valid pattern")
+    });
+    if words.contains(" from environment variable ") {
+        None
+    } else if TRIED.is_match(words) {
+        Some(Level::Warning)
+    } else {
+        steps::detail()?.then_some(Level::Detail)
+    }
+}
+
+// ---------------------------
 //   access_code
 // ---------------------------
 /// The page's code for a service that a person signed in to (signin.rs) and that lets rclone in no more,
@@ -778,24 +857,23 @@ impl Rclone {
         self
     }
 
-    /// The environment that makes rclone trust a remote's certificates, with the system's
-    /// (rclone trusts only the files it is given); none when it has none.
-    fn cert_env(&self, remote: &Remote) -> Vec<(String, String)> {
-        if !remote.ca_cert || self.certs_dir.as_os_str().is_empty() {
-            return Vec::new();
+    /// The environment for a remote: what rclone is told of its type (told_of), and what makes it trust its certificates,
+    /// with the system's (rclone trusts only the files it is given), when it has some.
+    fn env_on(&self, remote: &Remote) -> Vec<(String, String)> {
+        let told = told_of(&remote.kind).map(|(name, value)| (name.to_string(), value.to_string()));
+        let mut env: Vec<(String, String)> = told.into_iter().collect();
+        if remote.ca_cert && !self.certs_dir.as_os_str().is_empty() {
+            let file = crate::certs::file_of(&self.certs_dir, &remote.id);
+            let mut files = vec![file.to_string_lossy().into_owned()];
+            files.extend(crate::certs::system_bundle());
+            env.push(("RCLONE_CA_CERT".to_string(), files.join(",")));
         }
-        let mut files = vec![
-            crate::certs::file_of(&self.certs_dir, &remote.id)
-                .to_string_lossy()
-                .into_owned(),
-        ];
-        files.extend(crate::certs::system_bundle());
-        vec![("RCLONE_CA_CERT".to_string(), files.join(","))]
+        env
     }
 
     /// Run rclone on remote: with its certificates.
     async fn run_on(&self, remote: &Remote, args: &[&str]) -> Result<(i32, String, String), RcloneError> {
-        let env = self.cert_env(remote);
+        let env = self.env_on(remote);
         let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         self.run_with(args, None, &pairs).await
     }
@@ -838,11 +916,9 @@ impl Rclone {
         if stdin.is_some() {
             command.stdin(std::process::Stdio::piped());
         }
-        let mut running = Running::new(
-            command
-                .spawn()
-                .map_err(|err| RcloneError::new(format!("cannot run rclone: {err}"), "rclone_missing"))?,
-        );
+        let child = command.spawn();
+        let child = child.map_err(|err| RcloneError::new(format!("cannot run rclone: {err}"), "rclone_missing"))?;
+        let mut running = Running::new(child).told(started(args));
         if let (Some(mut pipe), Some(data)) = (running.child().stdin.take(), stdin) {
             tokio::spawn(async move {
                 let _ = pipe.write_all(&data).await;
@@ -1063,6 +1139,60 @@ impl Rclone {
             .collect())
     }
 
+    /// The folders of a repository of restic's, by its path in a remote, that are there more than once: it has none below the
+    /// second level.
+    pub async fn twins(&self, remote: &Remote, path: &str) -> Result<Vec<String>, RcloneError> {
+        let target = format!("{}:{path}", remote.name);
+        let args = [
+            "lsjson",
+            "--recursive",
+            "--max-depth=2",
+            "--dirs-only",
+            "--no-mimetype",
+            "--no-modtime",
+            "--",
+            &target,
+        ];
+        let (code, out, err) = self.run_on(remote, &args).await?;
+        let listed: Vec<Value> = match serde_json::from_str(&out) {
+            Ok(listed) if code == 0 => listed,
+            _ => return Err(RcloneError::new(crate::text::telling(&err), "rclone_failed")),
+        };
+        let (mut seen, mut twins) = (BTreeSet::new(), BTreeSet::new());
+        for folder in listed.iter().filter_map(|folder| folder["Path"].as_str()) {
+            if !seen.insert(folder) {
+                twins.insert(folder.to_string());
+            }
+        }
+        Ok(twins.into_iter().collect())
+    }
+
+    /// Put together the folders that are there more than once, in a folder of a remote: what is in them is moved into one, in the
+    /// cloud. Of two files with one name that are the same one stays.
+    pub async fn join_twins(&self, remote: &Remote, path: &str, cancel: &CancellationToken) -> Result<(), RcloneError> {
+        let (target, env) = (format!("{}:{path}", remote.name), self.env_on(remote));
+        let env: Vec<(&str, &str)> = env.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+        let mut running = self.start(&["dedupe", "--dedupe-mode=skip", "--", &target], None, &env)?;
+        let stdout = running.child().stdout.take().expect("piped");
+        let stderr = running.child().stderr.take().expect("piped");
+        let limit = usize::try_from(OUTPUT_LIMIT).unwrap_or(usize::MAX);
+        let (_, said) = tokio::select! {
+            said = async { tokio::join!(crate::procs::read_start(stdout, limit), crate::procs::read_start(stderr, limit)) } => said,
+            () = cancel.cancelled() => {
+                running.stop(Signal::SIGINT).await;
+                return Err(RcloneError::new("cancelled", "cancelled"));
+            }
+        };
+        let status = running.wait().await;
+        if status.is_ok_and(|status| status.success()) {
+            return Ok(());
+        }
+        Err(RcloneError::new(
+            crate::text::telling(&String::from_utf8_lossy(&said)),
+            "rclone_failed",
+        ))
+    }
+
     /// What is directly in path (clean, relative) of a remote: (name, is a folder), at most
     /// limit; true with them when there were more.
     pub async fn list(&self, remote: &Remote, path: &str, limit: usize) -> Result<(Vec<(String, bool)>, bool), RcloneError> {
@@ -1224,7 +1354,7 @@ impl Rclone {
             "--",
             folder,
         ];
-        let certs = self.cert_env(remote);
+        let certs = self.env_on(remote);
         let env = certs.iter().map(|(name, value)| (name.as_str(), value.as_str()));
         let env: Vec<(&str, &str)> = env.chain(hidden.then_some(HIDDEN_TOO)).collect();
         let (code, out, _) = self.run_with(&args, None, &env).await.ok()?;
@@ -1304,6 +1434,9 @@ impl Rclone {
         if !bringing.bwlimit.is_empty() {
             args.push(format!("--bwlimit={}", bringing.bwlimit));
         }
+        if steps::detail() == Some(true) {
+            args.push("--log-level=DEBUG".into());
+        }
         let here = bringing.dest.to_string_lossy();
         // After "--" neither address is read as an option.
         args.extend(["--".to_string(), bringing.from.to_string(), here.to_string()]);
@@ -1314,16 +1447,15 @@ impl Rclone {
             .env_clear()
             .envs(self.env.clone())
             .envs(bringing.env())
-            .envs(self.cert_env(bringing.remote))
+            .envs(self.env_on(bringing.remote))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .current_dir("/");
         new_session(&mut command);
-        let mut running = Running::new(
-            command
-                .spawn()
-                .map_err(|err| RcloneError::new(format!("cannot run rclone: {err}"), "rclone_missing"))?,
-        );
+        let child = command.spawn();
+        let child = child.map_err(|err| RcloneError::new(format!("cannot run rclone: {err}"), "rclone_missing"))?;
+        let told: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut running = Running::new(child).told(started(&told));
         let mut lines = Lines::new(running.child().stderr.take().expect("piped"), SYNC_LINE_LIMIT);
         let mut errors: Vec<String> = Vec::new();
         let mut heard = Heard::default();
@@ -1340,6 +1472,16 @@ impl Rclone {
             let entry: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             let message = entry.get("msg").and_then(Value::as_str).map_or(text.as_str(), str::trim);
             let message = bringing.redact.apply(message);
+            let level = entry.get("level").and_then(Value::as_str).unwrap_or_default();
+            // What it says only because it was asked for all.
+            if steps::detail() == Some(true) && ["debug", "info"].contains(&level) {
+                if let Some(level) = matters(&message) {
+                    let of = entry.get("object").and_then(Value::as_str).unwrap_or_default();
+                    let words = bringing.redact.apply(&format!("{of}: {message}"));
+                    steps::say(SOURCE_RCLONE, level, words.trim_start_matches(": "));
+                }
+                continue;
+            }
             heard.line(&entry, &message, &here, bringing.left_out);
             if let Some(stats) = entry.get("stats").filter(|s| s.is_object()) {
                 *done = with_those_before(stats, &before);
@@ -1385,7 +1527,7 @@ impl Rclone {
             "--",
             bringing.from,
         ];
-        let env = self.cert_env(bringing.remote);
+        let env = self.env_on(bringing.remote);
         let mut pairs: Vec<(&str, &str)> = bringing.env().collect();
         pairs.extend(env.iter().map(|(name, value)| (name.as_str(), value.as_str())));
         let began = Timestamp::now();
@@ -1494,6 +1636,33 @@ impl Rclone {
 pub mod tests {
     //! Tests, and the helper other modules' tests use to run the fake rclone.
     use super::*;
+
+    /// Asked to say all, rclone says each request and each new try: the words of those, and of no line that it says anyway. A new
+    /// try always matters, a request only to an operation that asks for each, and what it was given by variables to none.
+    #[tokio::test]
+    async fn what_it_says_when_asked_for_all() {
+        let line = |level: &str, words: &str| format!("rclone: 2027/01/01 18:33:47 {level}: {words}");
+        let tried = "pacer: low level retry 2/10 (error googleapi: Error 403: Rate Limit Exceeded)";
+        assert_eq!(aside(&line("DEBUG ", tried)), Some(tried));
+        assert_eq!(aside(&line("INFO  ", "x: Copied (new)")), Some("x: Copied (new)"));
+        assert_eq!(aside(&line("DEBUG ", tried)["rclone: ".len()..]), Some(tried));
+        let others = [
+            line("NOTICE", tried),
+            line("ERROR ", tried),
+            format!("rclone: {tried}"),
+            tried.to_string(),
+        ];
+        assert!(others.iter().all(|line| aside(line).is_none()));
+        let request = "data/1a/1ab2: size = 1597 OK";
+        let given = "Setting --log-level \"DEBUG\" from environment variable RCLONE_LOG_LEVEL=\"DEBUG\"";
+        assert_eq!([tried, request, given].map(matters), [Some(Level::Warning), None, None]);
+        let dir = tempfile::tempdir().unwrap();
+        let (book, _) = steps::Book::open(&dir.path().join("steps.db"));
+        for (detailed, of_a_request) in [(false, None), (true, Some(Level::Detail))] {
+            let matters = steps::of(book.of(1, detailed), async { [tried, request, given].map(matters) }).await;
+            assert_eq!(matters, [Some(Level::Warning), of_a_request, None]);
+        }
+    }
 
     /// What rclone says that it carries, in bytes a second; any other line is one for the log.
     #[test]
@@ -1826,17 +1995,24 @@ pub mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut dav = remote("dav00000", "dav00000", "webdav");
         // None without certificates, or without the folder they are in.
-        assert!(fake_rclone(dir.path()).cert_env(&dav).is_empty());
+        assert!(fake_rclone(dir.path()).env_on(&dav).is_empty());
         dav.ca_cert = true;
-        assert!(fake_rclone(dir.path()).cert_env(&dav).is_empty());
+        assert!(fake_rclone(dir.path()).env_on(&dav).is_empty());
         let rclone = fake_rclone(dir.path()).certs(dir.path().to_path_buf());
-        let env = rclone.cert_env(&dav);
+        let env = rclone.env_on(&dav);
         assert_eq!(env.len(), 1);
         assert_eq!(env[0].0, "RCLONE_CA_CERT");
         let file = crate::certs::file_of(dir.path(), "dav00000").to_string_lossy().into_owned();
         let mut files = vec![file];
         files.extend(crate::certs::system_bundle());
         assert_eq!(env[0].1, files.join(","));
+        // A Google Drive is listed folder by folder: with its certificates, and without any.
+        let mut drive = remote("drive000", "drive000", "drive");
+        let listed = ("RCLONE_DISABLE".to_string(), "ListR".to_string());
+        assert_eq!(rclone.env_on(&drive), std::slice::from_ref(&listed));
+        drive.ca_cert = true;
+        let env = rclone.env_on(&drive);
+        assert_eq!((env.len(), &env[0], env[1].0.as_str()), (2, &listed, "RCLONE_CA_CERT"));
     }
 
     /// rclone.conf encrypted as rclone does: a file rclone 1.76 encrypted opens, ours open
@@ -2076,6 +2252,23 @@ pub mod tests {
         assert!(messages.iter().any(|m| m == "a.jpg: Copied (new)"), "{messages:?}");
         // The remote is only read: nothing is written there.
         assert!(!root.join("Photos/stale.txt").exists());
+        // For an operation that asks for each request these lines are in its extended log, and not in the other one.
+        std::fs::write(root.join("Photos/c.jpg"), "c").unwrap();
+        let (book, _) = steps::Book::open(&dir.path().join("steps.db"));
+        let (said, nothing) = (messages.len(), |_: &str| false);
+        let (mut of_stats, mut of_messages) = (|_: &Value| {}, |m: &str| messages.push(m.to_string()));
+        let (stats, words): (OnStats<'_>, OnMessage<'_>) = (&mut of_stats, &mut of_messages);
+        let again = rclone.sync_into(&cloud, "Photos", &copy, "", &redact, &nothing, false, stats, words, &cancel);
+        steps::of(book.of(1, true), again).await.unwrap();
+        let told = steps::tests::told(&book, 1);
+        let copied = |one: &(String, &str, String)| one.1 == "detail" && one.2.contains("c.jpg: Copied (new)");
+        assert!(
+            told.iter().any(copied)
+                && told[0].2.starts_with("Start: rclone sync ")
+                && told[0].2.contains(" --log-level=DEBUG "),
+            "{told:?}"
+        );
+        assert_eq!(messages.len(), said, "{messages:?}");
         let err = rclone
             .sync_into(
                 &cloud,

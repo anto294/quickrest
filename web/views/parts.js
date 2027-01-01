@@ -164,7 +164,7 @@ function databaseSourcePart(draft, again) {
   };
   // Where this install cannot run a dump inside a Podman container (the service's sandbox),
   // choosing it says why: the plan would not save.
-  const podmanProblem = el("p", { class: "error small", text: STATE.config.podman_problem ? t(`error.${STATE.config.podman_problem}`) : "" });
+  const podmanProblem = el("p", { class: "error small", text: STATE.config.podman_problem ? sayError(STATE.config.podman_problem) : "" });
   const drawWhere = () => {
     containerField.hidden = !db.runtime;
     drawKnown();
@@ -369,7 +369,7 @@ function whatPart(draft, ctx) {
   // Where this install cannot take or use one (the service's sandbox, a container), the
   // switch says what is missing and cannot be turned on: only off, if it was on. Basic mode
   // leaves out a switch that could not be turned on.
-  const snapshotProblem = STATE.config.snapshots_problem ? t(`error.${STATE.config.snapshots_problem}`) : "";
+  const snapshotProblem = STATE.config.snapshots_problem ? sayError(STATE.config.snapshots_problem) : "";
   const snapshotToggle = (STATE.config.snapshots_possible && (advancedMode() || !snapshotProblem)) || draft.fs_snapshot
     ? named("fs_snapshot", toggle(t("plan.fs_snapshot"), draft.fs_snapshot, snapshotProblem || t("plan.fs_snapshot_help"), (e) => (draft.fs_snapshot = e.target.checked)))
     : null;
@@ -775,6 +775,8 @@ function advancedPart(draft) {
       named("pack_size", field(t("plan.pack_size"), packSize, t("plan.pack_size_help")))),
     moreSet(t("plan.section_monitor"), t("plan.monitor_help"), () => (callsHealth(draft) ? t("value.on") : ""),
       named("healthcheck_url", health)),
+    moreSet(t("steps.title"), t("plan.section_log_help"), () => (draft.log_requests ? t("plan.log_requests") : ""),
+      toggle(t("plan.log_requests"), Boolean(draft.log_requests), t("plan.log_requests_help"), (e) => (draft.log_requests = e.target.checked))),
     moreSet(t("plan.section_hooks"), t("plan.hooks_help"), () => PLAN_HOOKS.filter((key) => draft.hooks[key]).map((key) => `${t(`plan.hook_${key}`)}: ${draft.hooks[key]}`).join(" · "),
       STATE.config.hooks.length
         ? el("div", { class: "grid-fields" }, ...PLAN_HOOKS.map(hook))
@@ -890,6 +892,7 @@ function advancedNow(draft) {
     draft.retries !== usual.retries || (draft.retries && draft.retry_delay !== usual.retry_delay) ? t("plan.section_failures") : null,
     draft.pack_size ? t("plan.section_repository") : null,
     callsHealth(draft) ? t("plan.section_monitor") : null,
+    draft.log_requests ? t("steps.title") : null,
     hooks ? t("plan.section_hooks") : null,
     draft.tags.length ? t("plan.tags") : null,
   ].filter(Boolean);

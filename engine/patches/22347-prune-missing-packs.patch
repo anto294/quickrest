@@ -1,0 +1,101 @@
+Keep the data that is needed in prune when the index names packs that are not there.
+
+Of a piece of data in a pack that prune writes again, and in one that the index names and that is not there, prune took
+the second for a copy, did not write the first, and deleted it: what was in use was gone for good, and prune ended well.
+
+From https://github.com/restic/restic/pull/22347, merged on 2026-12-31 (commit 9b7bb6a691553de5397577a7ae30522d5c7689f7).
+The change is the same; the test is written for the interface of 0.20.0. To be taken out with the first restic that has it.
+
+--- a/internal/repository/prune.go
++++ b/internal/repository/prune.go
+@@ -146,6 +146,10 @@
+ 			if plan.removePacks.Has(packID) || plan.repackPacks.Has(packID) {
+ 				return
+ 			}
++			if plan.ignorePacks.Has(packID) {
++				// the pack is missing and therefore does not contain the blob
++				return
++			}
+ 			keepBlobs.Delete(blob.Handle())
+ 		})
+ 		if err != nil {
+--- a/internal/repository/prune_internal_test.go
++++ b/internal/repository/prune_internal_test.go
+@@ -7,6 +7,7 @@
+ 	"testing"
+ 	"time"
+ 
++	"github.com/restic/restic/internal/backend"
+ 	"github.com/restic/restic/internal/restic"
+ 	rtest "github.com/restic/restic/internal/test"
+ )
+@@ -89,3 +90,69 @@
+ 	rtest.Equals(t, rsize.Unref, uint64(0))
+ 	rtest.Equals(t, rsize.Uncompressed, uint64(0))
+ }
++
++// TestPruneRepackMissingDuplicate checks that prune does not drop a used blob from a
++// repacked pack if the index lists another copy in a pack file that does not exist.
++//
++// The repository has blobs a to d in two packs: a, b, c and a, d. Blobs a and b are used. The
++// second pack file is missing, but still listed in the index.
++func TestPruneRepackMissingDuplicate(t *testing.T) {
++	repo, _, be := TestRepositoryWithVersion(t, 0)
++	// ensure blobs are assembled into packs as expected
++	repo.packerCount = 1
++
++	random := rand.New(rand.NewSource(time.Now().UnixNano()))
++	bufs, blobs := [][]byte{}, []restic.BlobHandle{}
++	for range 4 {
++		buf := make([]byte, 100*1024)
++		random.Read(buf)
++		bufs = append(bufs, buf)
++		blobs = append(blobs, restic.BlobHandle{Type: restic.DataBlob, ID: restic.Hash(buf)})
++	}
++	packs := func() restic.IDSet {
++		ids := restic.NewIDSet()
++		rtest.OK(t, repo.ListBlobs(context.TODO(), func(blob restic.PackBlob) { ids.Insert(blob.PackID()) }))
++		return ids
++	}
++	save := func(some ...int) {
++		rtest.OK(t, repo.WithBlobUploader(context.TODO(), func(ctx context.Context, uploader restic.BlobSaverWithAsync) error {
++			for _, i := range some {
++				_, _, _, err := uploader.SaveBlob(ctx, restic.DataBlob, bufs[i], restic.ID{}, true)
++				rtest.OK(t, err)
++			}
++			return nil
++		}))
++	}
++	save(0, 1, 2)
++	repackPacks := packs()
++	save(0, 3)
++	missingPacks := packs().Sub(repackPacks)
++	rtest.Equals(t, 1, len(repackPacks))
++	rtest.Equals(t, 1, len(missingPacks))
++	for id := range missingPacks {
++		rtest.OK(t, be.Remove(context.TODO(), backend.Handle{Type: backend.PackFile, Name: id.String()}))
++	}
++
++	opts := PruneOptions{
++		MaxRepackBytes: math.MaxUint64,
++		MaxUnusedBytes: func(used uint64) (unused uint64) { return 0 },
++	}
++	plan, err := PlanPrune(context.TODO(), opts, repo, func(ctx context.Context, repo restic.Repository, usedBlobs restic.FindBlobSet) error {
++		usedBlobs.Insert(blobs[0])
++		usedBlobs.Insert(blobs[1])
++		return nil
++	}, restic.NewNoopPrinter())
++	rtest.OK(t, err)
++	rtest.Equals(t, repackPacks, plan.repackPacks)
++	rtest.Equals(t, missingPacks, plan.ignorePacks)
++	rtest.OK(t, plan.Execute(context.TODO(), restic.NewNoopPrinter()))
++
++	repo = TestOpenBackend(t, be)
++	rtest.OK(t, repo.LoadIndex(context.TODO(), restic.NoopTerminalCounterFactory))
++	TestCheckRepo(t, repo)
++	for i, blob := range blobs[:2] {
++		buf, err := repo.LoadBlob(context.TODO(), blob, nil)
++		rtest.OK(t, err)
++		rtest.Equals(t, bufs[i], buf)
++	}
++}

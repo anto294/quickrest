@@ -11,6 +11,7 @@ use crate::clock::local_text;
 use crate::config::within;
 use crate::containers::{database_name, runtime_name};
 use crate::engine::VERIFY;
+use crate::errors;
 use crate::history::{CANCELLED, DONE, FAILED, INTERRUPTED, WARNING};
 use crate::text::for_terminal;
 
@@ -124,6 +125,24 @@ fn text_of(key: &str, params: &Value) -> String {
     text(key, &params)
 }
 
+/// An error in words, by its name, with its code where there is more to say of it, as the page's sayError.
+pub fn error_words(name: &str, params: &Value) -> String {
+    errors::with_code(&text_of(&format!("error.{name}"), params), name)
+}
+
+/// What an error means and what to do about it, with the address of the documentation that has more.
+pub fn explained(error: &errors::Known) -> String {
+    let mut shown = format!("{}  {}\n{}\n", error.code(), error.name, error.words());
+    let more = error.explained();
+    if !more.is_empty() {
+        let _ = writeln!(shown, "\n{more}");
+    }
+    if !error.address().is_empty() {
+        let _ = writeln!(shown, "\nMore: {}", error.address());
+    }
+    shown
+}
+
 /// A JSON value as text.
 fn plain(value: &Value) -> String {
     value.as_str().map_or_else(|| value.to_string(), str::to_string)
@@ -150,7 +169,7 @@ pub fn error_text(data: &Value) -> String {
         })
         .collect();
     if !problems.iter().any(again) {
-        lines.insert(0, text_of(&format!("error.{code}"), &data["params"]));
+        lines.insert(0, error_words(code, &data["params"]));
     }
     let closed = problems.iter().filter(|problem| problem["code"] == "repo_outside_roots");
     let closed = closed.filter_map(|problem| problem["params"]["path"].as_str());
@@ -195,7 +214,8 @@ pub fn problem_text(problem: &Value) -> String {
     let code = problem["code"].as_str().unwrap_or("unknown");
     let mut more = problem["params"]["text"]
         .as_str()
-        .map_or_else(String::new, |t| format!(" ({t})"));
+        .filter(|said| !said.is_empty())
+        .map_or_else(String::new, |said| format!(" ({said})"));
     // The page shows the choices in a menu.
     let choices: Vec<String> = list(&problem["params"]["choices"])
         .iter()
@@ -205,7 +225,8 @@ pub fn problem_text(problem: &Value) -> String {
     if !choices.is_empty() {
         let _ = write!(more, " It is one of: {}.", choices.join(", "));
     }
-    format!("{field}{}{more}", text_of(&format!("error.{code}"), &problem["params"]))
+    let words = text_of(&format!("error.{code}"), &problem["params"]);
+    errors::with_code(&format!("{field}{words}{more}"), code)
 }
 
 /// A value as JSON for a terminal: what it must not show is written as \uXXXX, which reads back
@@ -478,7 +499,7 @@ fn why(op: &Value) -> Vec<String> {
     let code = op["error_code"].as_str().unwrap_or_default();
     // "Cancelled" says it all: its code would say it again.
     if !code.is_empty() && op["status"] != CANCELLED {
-        lines.push(text(&format!("error.{code}"), &[]));
+        lines.push(error_words(code, &Value::Null));
     }
     lines.extend(
         op["error"]
@@ -522,7 +543,7 @@ fn summary_pair(key: &str, value: &Value, names: &Names) -> (String, String) {
                 } else if copy["ok"] == true {
                     text("status.success", &[])
                 } else {
-                    text(&format!("error.{}", copy["code"].as_str().unwrap_or("unknown")), &[])
+                    error_words(copy["code"].as_str().unwrap_or("unknown"), &Value::Null)
                 };
                 format!(
                     "{}: {went}",
@@ -752,7 +773,7 @@ pub fn storages(names: &Names) -> String {
             let state = tested["state"].as_str().unwrap_or("untested");
             let mut test = text(&format!("tested.short_{state}"), &[]);
             if let Some(code) = tested["code"].as_str().filter(|code| !code.is_empty()) {
-                let _ = write!(test, ": {}", text_of(&format!("error.{code}"), &tested["params"]));
+                let _ = write!(test, ": {}", error_words(code, &tested["params"]));
             }
             // A cloud's: the kind rclone gives it.
             let kind = match storage["kind"].as_str().unwrap_or_default() {
@@ -1288,6 +1309,23 @@ pub fn log_lines(lines: &[Value]) -> String {
             "{} [{}] {}",
             local_when(&line["time"], WHEN_LOGGED),
             clean(&plain(&line["source"])),
+            clean(&plain(&line["text"]))
+        );
+    }
+    shown
+}
+
+/// Lines of the extended log of an operation: when, who says it, how much it matters, what.
+pub fn steps(lines: &[Value]) -> String {
+    let mut shown = String::new();
+    for line in lines {
+        let at = line["at"].as_f64().and_then(|at| local_text(whole(at), WHEN_LOGGED));
+        let _ = writeln!(
+            shown,
+            "{} {:<9} {:<7} {}",
+            at.unwrap_or_else(|| NOTHING.into()),
+            clean(&plain(&line["source"])),
+            clean(&plain(&line["level"])),
             clean(&plain(&line["text"]))
         );
     }
@@ -2286,7 +2324,7 @@ pub fn state_copies(copies: &Value) -> String {
                 String::new()
             };
             let (why, holds) = match copy["error"].as_str() {
-                Some(code) => (text(&format!("error.{code}"), &[]), NOTHING.to_string()),
+                Some(code) => (error_words(code, &Value::Null), NOTHING.to_string()),
                 None => (
                     word(&format!("reason_{}", plain(&copy["reason"]))),
                     format!("{}, {}{history}", count("plans"), count("storages")),
@@ -2428,7 +2466,7 @@ pub fn key_changed(report: &Value, names: &Names, entered: bool) -> String {
     for one in list(&report["repos"]) {
         let name = clean(&names.name("repos", &plain(&one["repo"])));
         let code = one["code"].as_str().unwrap_or_default();
-        let why = |code: &str| text(&format!("error.{code}"), &[]);
+        let why = |code: &str| error_words(code, &Value::Null);
         let _ = match (one["ok"] == true, code) {
             (true, "") if entered => writeln!(told, "{}", text("key.entered", &[("name", name)])),
             (true, "") => writeln!(told, "  {name}: changed"),

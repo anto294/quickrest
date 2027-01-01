@@ -36,9 +36,11 @@ Use `--cacert` with QuickRest's certificate (or your own) rather than `-k`.
   `X-Requested-With: fetch`, and an `Origin` that matches the `Host`, so other sites cannot
   send them. Requests with an API token do not need it.
 - **Errors** answer with a status of 400 or more and a body
-  `{"error": "<code>", "problems": [...]}`: the code names the error (`not_found`,
-  `storage_in_use`, `repo_locked`…); `problems` lists the fields that did not pass the checks,
-  for a save. `params`, there for some codes, has what the message needs: the limits of a
+  `{"error": "<name>", "number": "<code>", "problems": [...]}`: the error by its name (`not_found`,
+  `storage_in_use`, `repo_locked`…), and by [the code](errors.md) that people see (`QR-1010`), `""` for one that
+  has none. Neither changes from one version to the next. `problems` lists the fields that did not pass the
+  checks, for a save. In it, in `error_code` of an operation and in what was tested, errors go by their names.
+  `params`, there for some codes, has what the message needs: the limits of a
   password (`min`, `max`), the `address` of a server that does not answer, or in `text` what
   the system said.
 - **Operations** (backups, checks, restores…) are queued: the request answers `202 Accepted`
@@ -269,8 +271,9 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 
 | Method and path | Role | Does |
 |---|---|---|
-| `GET /api/v1/operations?plan=&repo=&kind=&status=&before=&limit=` | V | the history, newest first (limit 1 to 500, default 100); `before` is an operation's `id`: the next page is the one before the last `id` read. With `meta=1`: `{"operations", "total", "newer", "kinds"}`, where `total` is how many the filters let through, `newer` how many of them come before this page, `kinds` every kind the history holds |
+| `GET /api/v1/operations?plan=&repo=&kind=&status=&before=&limit=` | V | the history, newest first (limit 1 to 500, default 100); with `plan` and `all=1` also the checks, the restores and whatever else ran on the repositories of that plan; `before` is an operation's `id`: the next page is the one before the last `id` read. With `meta=1`: `{"operations", "total", "newer", "kinds"}`, where `total` is how many the filters let through, `newer` how many of them come before this page, `kinds` every kind the history holds |
 | `GET /api/v1/operations/{op}` | V | one operation, with its log and, while it runs, its `progress`: what is known of `phase`, `percent_done`, `bytes_done`, `total_bytes`, `bytes_per_second` (of the files gone through in the last seconds; while the storage is waited for, what goes to it or comes from it) and `seconds_remaining`; of a copy, a check and a prune `count` (`{"what", "done", "total"}`: restic counts packs, snapshots, files; `total` is `null` until it is known), where `percent_done` is the share of that count, `bytes_done` of `estimate_bytes` is what it makes in bytes (of a copy), and `step_seconds_remaining` takes the place of `seconds_remaining` when other counts come after it; `disk_out` (`{"storage", "until"}`), the storage whose disk was pulled out in the middle, and until when it waits for it; `share_out` (`{"folder", "until"}`), the folder on a share that does not answer any more, and until when |
+| `GET /api/v1/operations/{op}/steps?after=&before=&source=&level=&words=&limit=` | V | its [extended log](../guide/monitoring.md#the-extended-log), the oldest line first: `{"steps": [{"id", "at", "source", "level", "text"}], "more", "levels"}`. The last lines (limit 1 to 1,000, default 200), or those after or before the `id` of one; `source` is `quickrest`, `restic`, `rclone` or `hook`; `level` is `detail`, `step`, `warning` or `error`: that and what is worse; `words` are looked for in the lines, in any case. `more` says whether there are others on that side, `levels` how many there are of each |
 | `POST /api/v1/operations/{op}/cancel` | O, or R for a restore that they asked for | stop it. In `operations` of `GET /api/v1/status`, `yours` says of each whether it is one of these |
 | `POST /api/v1/operations/remove` | A | remove operations from the history |
 | `GET /api/v1/logs?since=` | V | the last 2,000 lines of the log since QuickRest started, oldest first: `[{"seq", "time", "source", "text"}]`; with `since`, the `seq` of the last line read, only those after it. The numbers go on from one start to the next |

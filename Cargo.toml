@@ -57,6 +57,8 @@ yaml-rust2 = { version = "0.13.2", default-features = false }
 # A reader of QR codes, not the library that makes them: the tests read the codes the page
 # shows back, as a phone's camera would.
 rqrr = { version = "0.11.0", default-features = false }
+# A clock that a test can put forward: a backup waits for minutes before its next try.
+tokio = { version = "1.54.1", features = ["test-util"] }
 
 # The password hash at its real speed in a debug build too: unoptimized, every login of a
 # development run would take seconds.

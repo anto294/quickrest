@@ -377,16 +377,34 @@ impl Store {
         Ok(self.target_opened(repo, vault, password))
     }
 
+    /// How to reach a repository at an address in a storage, one that no plan has yet, for an answer that somebody waits for.
+    pub fn target_in(&self, storage: &Storage, url: String, password: &str) -> Target {
+        let told = crate::rclone::told_of(&storage.rclone_type);
+        Target {
+            url,
+            password: password.to_string(),
+            env: self.vault().storage_secrets(&storage.id, &storage.env_names()),
+            plain: told.map(|(name, value)| (name.into(), value.into())).into_iter().collect(),
+            limit_upload: storage.limit_upload,
+            limit_download: storage.limit_download,
+            ca_cert: self.ca_file(storage),
+            asked: true,
+            hides: storage.hides(),
+            ..Target::default()
+        }
+    }
+
     /// target, opened with this key: one not known here yet.
     pub fn target_opened(&self, repo: &Repo, vault: &Vault, password: &str) -> Target {
         let limits = config::limits_now(repo, minute_of_day());
         let config = self.config();
         let storage = config.storage(&repo.storage);
+        let told = storage.and_then(|storage| crate::rclone::told_of(&storage.rclone_type));
         Target {
             url: repo.url.clone(),
             password: password.to_string(),
             env: vault.storage_secrets(&repo.storage, &repo.env_names),
-            plain: BTreeMap::new(),
+            plain: told.map(|(name, value)| (name.into(), value.into())).into_iter().collect(),
             options: config::connections_option(&repo.url, repo.connections).into_iter().collect(),
             limit_upload: limits.upload,
             limit_download: limits.download,
@@ -1180,6 +1198,10 @@ impl Store {
                 None
             }
         };
+        // restic refuses each backup for a pattern that it cannot read: said now, not at the first one.
+        if let Some(plan) = &plan {
+            problems.extend(config::unread_patterns(&plan.excludes, &plan.iexcludes));
+        }
         // A snapshot is taken of ZFS and btrfs only: said now, not at the first backup.
         // Nor where this install cannot take or use one (the service's sandbox).
         if let Some(plan) = plan.as_ref().filter(|p| p.fs_snapshot) {
@@ -2204,6 +2226,27 @@ pub mod tests {
         store.save_settings(&with_password).await.unwrap();
         assert_eq!(store.vault().email_password(), "");
     }
+
+    /// A repository on a Google Drive is listed folder by folder (rclone::told_of); on another cloud as rclone does by itself.
+    #[tokio::test]
+    async fn a_google_drive_is_listed_by_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        store.set_global_key("global-key-123").await.unwrap();
+        for (kind, told) in [("drive", Some("ListR")), ("b2", None)] {
+            let document = json!({"name": kind, "kind": "rclone", "rclone_type": kind});
+            let storage = store.save_storage(None, &document).await.unwrap().id;
+            let plan = plan_on(&store, dir.path(), &storage, "box/main", json!({})).await;
+            let target = store.target(store.config().repo(&plan.id).unwrap(), None).unwrap();
+            assert_eq!(target.plain.get("RCLONE_DISABLE").map(String::as_str), told, "{kind}");
+            // So is one that no plan has yet, as when a lost machine comes back.
+            let (config, url) = (store.config(), format!("rclone:{storage}:box/other"));
+            let target = store.target_in(config.storage(&storage).unwrap(), url.clone(), "its-key");
+            assert_eq!((target.url, target.password.as_str(), target.asked), (url, "its-key", true));
+            assert_eq!(target.plain.get("RCLONE_DISABLE").map(String::as_str), told, "{kind}");
+        }
+    }
+
     /// A login typed inside the address of a REST server is kept as logins are: config.json and
     /// the page, which everyone who logs in reads, say only the address.
     #[tokio::test]
@@ -2629,6 +2672,32 @@ pub mod tests {
             refused(store.save_settings(&email).await.unwrap_err()),
             vec![("email_password".into(), "secret_invalid".into(), Some(json!(MAX_SECRET)))]
         );
+    }
+
+    /// A pattern that restic cannot read is told when the plan is saved, each by its field; a plan that has one already is
+    /// read as it is.
+    #[tokio::test]
+    async fn a_pattern_that_restic_cannot_read_is_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        store.set_global_key("global-key-123").await.unwrap();
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        let mut document = json!({"name": "One", "storage": disk, "path": "one", "paths": [data]});
+        document["excludes"] = json!(["*.tmp", "photos[2024", "[2024] Photos"]);
+        document["iexcludes"] = json!(["thumbs.db", "old\\ "]);
+        let Err(StoreError::Invalid(400, _, told)) = store.save_plan(None, &document).await else {
+            panic!("it was saved");
+        };
+        let of =
+            |field: &str, pattern: &str| json!({"field": field, "code": "exclude_invalid", "params": {"pattern": pattern}});
+        assert_eq!(json!(told), json!([of("excludes", "photos[2024"), of("iexcludes", "old\\")]));
+        let config = store.config();
+        let kept = config::plan_from_json(&document, "pppp0000", None, &config.storages, &[], None).unwrap();
+        assert_eq!(kept.excludes.len(), 3);
+        document["excludes"] = json!(["*.tmp", "photos\\[2024", "[2024] Photos"]);
+        document["iexcludes"] = json!(["thumbs.db"]);
+        store.save_plan(None, &document).await.unwrap();
     }
 
     /// An SFTP private key pasted as it is, on its lines (from Windows here), is kept and

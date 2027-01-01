@@ -36,7 +36,7 @@ function planError(plan) {
   const last = statusPlan(plan.id).last;
   const warned = Boolean(last && last.status === "warning" && last.error_code && last.error_code !== "containers_uncovered");
   if (!warned && !(last && last.status === "failed" && boardPlan(plan.id).state === "failing")) return null;
-  const error = last.error_code ? t(`error.${last.error_code}`) : t("status.failed");
+  const error = last.error_code ? sayError(last.error_code) : t("status.failed");
   // Which folder, or which file: a warning says it in a few words. Those of a failure are the engine's,
   // many at times, and in its details.
   const which = warned && last.error !== last.error_code ? last.error : "";
@@ -56,7 +56,7 @@ function planDoubts(plan) {
   return (statusPlan(plan.id).doubts || []).map((look) => el("div", { class: `plan-error${look.damaged ? "" : " warned"}`, role: look.damaged ? "alert" : "status" },
     icon(look.damaged ? "error" : "warning"),
     el("div", { class: "grow" },
-      el("strong", { text: look.error_code ? t(`error.${look.error_code}`) : t("status.failed") }),
+      el("strong", { text: look.error_code ? sayError(look.error_code) : t("status.failed") }),
       el("span", { class: "muted small block", title: when(look.ended), text: t(`plan.doubt_${look.kind}`, { name: repoName(look.repo), time: relative(look.ended) }) })),
     button(t("action.details"), () => showOperation(look.id), "secondary small", "logs"),
     can("run") ? button(t("action.run_again"), () => queue(`/api/v1/repos/${look.repo}/${look.kind}`), "small", "play") : null));
@@ -774,7 +774,7 @@ async function writtenPlan(plan) {
 //   View
 // ---------------------------
 
-// The page of the plan id, on a tab (snapshots, runs, repositories); above them, what it
+// The page of the plan id, on a tab (snapshots, runs, repositories, log); above them, what it
 // is doing now.
 async function planPage(view, id, tab) {
   const plan = planOf(id);
@@ -843,5 +843,6 @@ async function planPage(view, id, tab) {
       list.load();
     }],
     ["repositories", t("plan.tab_repositories"), (pane) => repositoriesPane(pane, plan)],
+    ["log", t("plan.tab_log"), (pane) => stepsPane(pane, plan)],
   ], tab || "snapshots", (key) => history.replaceState(null, "", `#/plans/${plan.id}/${key}`)));
 }

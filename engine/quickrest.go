@@ -6,7 +6,8 @@
 // "<engine> rclone serve restic --stdio" (its rclone.program option), so nothing is looked
 // up on PATH. Only the rclone commands quickrest uses are built in: no self-update, no
 // mount, no other server. sync brings a storage's folder into a plan's local copy, and copy
-// what changed there and is as large as before.
+// what changed there and is as large as before; dedupe puts together two folders of a
+// repository that have one name, as Google Drive allows.
 //
 // With QR_ARGS_STDIN=1 in its environment, "rclone" also takes arguments from stdin, each
 // ended by a NUL byte: a secret one never shows in the command line other users can read
@@ -34,6 +35,7 @@ import (
 	_ "github.com/rclone/rclone/cmd/authorize"
 	_ "github.com/rclone/rclone/cmd/config"
 	_ "github.com/rclone/rclone/cmd/copy"
+	_ "github.com/rclone/rclone/cmd/dedupe"
 	_ "github.com/rclone/rclone/cmd/lsd"
 	_ "github.com/rclone/rclone/cmd/lsjson"
 	_ "github.com/rclone/rclone/cmd/mkdir"
