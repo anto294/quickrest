@@ -1866,6 +1866,19 @@ async fn beside_a_damaged_snapshot_the_others_are_there() {
     assert_eq!(ids(&ask(list.clone()).await), vec![second.clone()]);
     let found = ask(format!("/api/v1/repos/{plan}/find?pattern=a.txt")).await;
     assert_eq!(found["found"].as_array().map(Vec::len), Some(1), "{found}");
+    // A file of the index that is listed and gone: who waits for the answer is told at once, and only once.
+    let ghost = std::path::PathBuf::from(&path).join("ghost-index");
+    std::fs::write(&ghost, "9").unwrap();
+    let open = format!("/api/v1/repos/{plan}/ls?snapshot={second}&path=/");
+    let (status, _, body) = call(&core.socket, "GET", &open, &[], "").await;
+    assert_eq!(
+        (status, &parsed(&body)["error"]),
+        (502, &json!("index_gone")),
+        "{}",
+        parsed(&body)
+    );
+    assert_eq!(std::fs::read_to_string(&ghost).unwrap(), "8");
+    std::fs::remove_file(&ghost).unwrap();
     // With one more that is damaged only that of the configuration is left, which is not listed.
     std::fs::write(&place, format!("{first} {second}")).unwrap();
     let all = ask(format!("{list}1")).await;

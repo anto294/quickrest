@@ -1332,6 +1332,14 @@ It was written once, when the repository was made, and has not changed since: br
 
 [Troubleshooting, A damaged index or key](../admin/troubleshooting.md#a-damaged-index-or-key) · `repo_config_damaged`
 
+#### QR-4064
+
+**The storage lists a file of the index of this repository that is not there: it was deleted a moment ago, or the storage has lost it. Try again in some minutes.**
+
+Some storages list a file for a while after it was deleted, as a prune deletes the index that it has written anew. A backup, a check and a prune wait five minutes for that by themselves. If it is still so an hour later, the storage has lost that file. Nothing else is lost by it: type in the restic console repair index, which makes the index again from the data.
+
+[Troubleshooting, A storage whose lists are late](../admin/troubleshooting.md#a-storage-whose-lists-are-late) · `index_gone`
+
 The words of these say all there is to say:
 
 | Code | Words | Name |

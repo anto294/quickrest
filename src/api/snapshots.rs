@@ -1330,7 +1330,7 @@ pub(super) async fn get_find(
         let data = match tokio::time::timeout_at(deadline, parts.restic.json(&target, &args, &cancel)).await {
             Ok(Ok(data)) => data,
             // Too many matches in these snapshots, or no time left: what was found so far.
-            Ok(Err(err)) if err.code == "restic_output_too_large" => {
+            Ok(Err(err)) if err.code == crate::restic::TOO_LARGE => {
                 truncated = true;
                 break;
             }

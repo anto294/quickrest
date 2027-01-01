@@ -95,6 +95,8 @@ const CACHE_VERSION_LIMIT: u64 = 64;
 pub const LINE_LIMIT: usize = 1024 * 1024;
 /// The answers read whole (snapshots, stats, cat config) are at most this large.
 const OUTPUT_LIMIT: u64 = 64 * 1024 * 1024;
+/// The code of an answer that is larger than that.
+pub const TOO_LARGE: &str = "restic_output_too_large";
 /// What a secret becomes in any text.
 const REDACTED: &str = "***";
 /// The commands that only read a repository. Where no lock can be written, on a disk that is full or read-only or with
@@ -201,11 +203,17 @@ static NOT_AS_WRITTEN: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// The page's code of a snapshot whose file is not as it was written.
 pub const SNAPSHOT_DAMAGED: &str = "snapshot_damaged";
+/// What restic says of a file of the index that is in the list of the storage and is not there. It knows them by that list
+/// alone: that one was deleted a moment ago, as by a prune, and the storage lists it for a while.
+const INDEX_GONE: &str = r"<index/[0-9a-f]+>.*(?:does not exist|no such file or directory)";
+/// The same, as a pattern.
+static LISTED_GONE: LazyLock<Regex> = LazyLock::new(|| Regex::new(INDEX_GONE).expect("a valid pattern"));
 /// What restic says of the other files without which it does nothing at all, when one of them is not as it was written: of
 /// the index, of a key, whoever's it is, and the one that is there once.
 static DAMAGED_FILE: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
     [
         (r"LoadRaw\(<index/[0-9a-f]+>\): invalid data returned", "index_damaged"),
+        (INDEX_GONE, "index_gone"),
         (r"LoadRaw\(<key/[0-9a-f]+>\): invalid data returned", "key_damaged"),
         (
             r"config or key [0-9a-f]+ is damaged|config file has zero size",
@@ -215,6 +223,10 @@ static DAMAGED_FILE: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
     .map(|(words, code)| (Regex::new(words).expect("a valid pattern"), code))
     .into()
 });
+/// For how many seconds it is waited each time for the lists of a storage to be right: five minutes in all.
+pub const LIST_WAITS: [u32; 7] = [5, 10, 15, 30, 60, 90, 90];
+/// A second of them.
+pub const LIST_SECOND: Duration = Duration::from_millis(if cfg!(test) { 2 } else { 1000 });
 /// The snapshots that are named to restic at once, when it cannot list them all.
 const NAMED_AT_ONCE: usize = 500;
 /// The snapshots that it cannot load, at most, for the others to be asked for.
@@ -283,6 +295,19 @@ pub fn unloaded(said: &str) -> Option<Unloaded> {
         id: one[1].to_string(),
         damaged,
     })
+}
+
+// ---------------------------
+//   is_behind
+// ---------------------------
+/// Whether the list of the storage stopped a run, with a file that is not there any more: of the index, or a snapshot, when
+/// the run was to look at all of them. One that is asked for by its name is not there; and what only reads the list, or
+/// compares a backup, names the others then (Restic::snapshots).
+fn is_behind(args: &[String], said: &[String]) -> bool {
+    let all = ["forget", "copy"].contains(&command_of(args));
+    let named = |one: &Unloaded| args.iter().any(|arg| arg.starts_with(&one.id));
+    let gone = |line: &String| unloaded(line).is_some_and(|one| !one.damaged && !named(&one));
+    said.iter().any(|line| LISTED_GONE.is_match(line) || all && gone(line))
 }
 
 // ---------------------------
@@ -642,7 +667,16 @@ fn rclone_tells(command: &str, target: &Target, source: Option<&Target>) -> bool
 // ---------------------------
 //   After
 // ---------------------------
-/// What comes after a run that may have been stopped by a lock (Restic::after).
+/// What a run was made again for so far (Restic::after).
+#[derive(Default)]
+struct Tries {
+    /// The locks that there were at the look before.
+    locks: Vec<String>,
+    /// How many times a file was listed that is not there.
+    gone: usize,
+}
+
+/// What comes after a run that something stopped which may be over soon (Restic::after).
 enum After {
     /// Nothing: how it ended stands.
     Stop,
@@ -1313,7 +1347,7 @@ impl Restic {
         cancel: &CancellationToken,
     ) -> Result<Outcome, ResticError> {
         let input: Arc<[u8]> = input.into();
-        let (mut seen, mut last) = (Vec::new(), false);
+        let (mut tries, mut last) = (Tries::default(), false);
         loop {
             let (mut running, redact) = self
                 .spawn_with(target, args, None, true, Path::new("/"), None)
@@ -1331,7 +1365,7 @@ impl Restic {
             if last {
                 return Ok(outcome);
             }
-            match self.after(&outcome, target, None, None, &mut seen, cancel).await? {
+            match self.after((args, &outcome), target, None, None, &mut tries, cancel).await? {
                 After::Stop => return Ok(outcome),
                 After::Again => {}
                 After::Last => last = true,
@@ -1407,7 +1441,7 @@ impl Restic {
         keep_stdout: bool,
         cancel: &CancellationToken,
     ) -> Result<Outcome, ResticError> {
-        let (mut seen, mut last) = (Vec::new(), false);
+        let (mut tries, mut last) = (Tries::default(), false);
         let mut args = self.lock_or_not(target, args, source);
         loop {
             let refusal = Refusal::of(&args);
@@ -1437,7 +1471,10 @@ impl Restic {
                 return Ok(outcome);
             }
             let text = on_text.as_mut().map(|call| &mut **call as OnText<'_>);
-            match self.after(&outcome, target, source, text, &mut seen, cancel).await? {
+            match self
+                .after((&args, &outcome), target, source, text, &mut tries, cancel)
+                .await?
+            {
                 After::Stop => return Ok(outcome),
                 After::Again => {}
                 After::Last => last = true,
@@ -1445,24 +1482,49 @@ impl Restic {
         }
     }
 
-    /// What comes after a run: nothing, unless it could not take the lock (11). Then, when every
+    /// What comes after a run: nothing, unless a file was listed that is not there (is_behind), or it could not take the
+    /// lock (11).
+    ///
+    /// Of the first restic does nothing at all: the run goes again until the list is right, for five minutes at most. A
+    /// person who waits for the answer is told at once.
+    ///
+    /// Of a lock, when every
     /// lock of the repository (and of the source) is old, the run goes again after LOCK_MARGIN,
     /// and waits RETRY_LOCK more; and when the locks are still the same after it, they were left by runs
     /// that are no more: they are removed (restic unlock), and the run goes for the last time.
     /// Not at the first look: the age is told by the clock of the machine that wrote the lock,
     /// and by this one's, and either may be wrong by hours. A live run writes its lock anew,
-    /// under another name, in those minutes, whatever its clock says. seen: the locks of the
-    /// look before. Each step is said to on_text.
+    /// under another name, in those minutes, whatever its clock says. Each step is said to on_text.
     async fn after(
         &self,
-        outcome: &Outcome,
+        (args, outcome): (&[String], &Outcome),
         target: &Target,
         source: Option<&Target>,
         on_text: Option<OnText<'_>>,
-        seen: &mut Vec<String>,
+        tries: &mut Tries,
         cancel: &CancellationToken,
     ) -> Result<After, ResticError> {
-        if outcome.exit_code != EXIT_LOCKED || target.asked {
+        if target.asked {
+            return Ok(After::Stop);
+        }
+        if outcome.exit_code != EXIT_OK && is_behind(args, &outcome.stderr) {
+            let Some(wait) = LIST_WAITS.get(tries.gone) else {
+                return Ok(After::Stop);
+            };
+            if tries.gone == 0 {
+                let words = "The storage still lists a file that was deleted: trying again, for five minutes at most";
+                match on_text {
+                    Some(on_text) => on_text(words),
+                    None => steps::say(SOURCE_QUICKREST, steps::Level::Step, words),
+                }
+            }
+            tries.gone += 1;
+            return tokio::select! {
+                () = cancel.cancelled() => Err(ResticError::cancelled()),
+                () = tokio::time::sleep(LIST_SECOND * *wait) => Ok(After::Again),
+            };
+        }
+        if outcome.exit_code != EXIT_LOCKED {
             return Ok(After::Stop);
         }
         let mut found = Vec::new();
@@ -1482,15 +1544,15 @@ impl Restic {
         if names.is_empty() {
             return Ok(After::Stop);
         }
-        if seen.is_empty() {
-            *seen = names;
+        if tries.locks.is_empty() {
+            tries.locks = names;
             tell("The lock is over 30 minutes old: waiting 6 minutes more, to see that no live run renews it");
             return tokio::select! {
                 () = cancel.cancelled() => Err(ResticError::cancelled()),
                 () = tokio::time::sleep(LOCK_MARGIN) => Ok(After::Again),
             };
         }
-        if !names.iter().all(|name| seen.contains(name)) {
+        if !names.iter().all(|name| tries.locks.contains(name)) {
             return Ok(After::Stop);
         }
         for (repo, _) in found {
@@ -1554,7 +1616,7 @@ impl Restic {
         dump: &crate::dbdump::Dump,
         cancel: &CancellationToken,
     ) -> Result<Outcome, ResticError> {
-        let (mut seen, mut last) = (Vec::new(), false);
+        let (mut tries, mut last) = (Tries::default(), false);
         loop {
             let json = on_json.as_mut().map(|call| &mut **call as OnJson<'_>);
             let text = on_text.as_mut().map(|call| &mut **call as OnText<'_>);
@@ -1563,7 +1625,7 @@ impl Restic {
                 return Ok(outcome);
             }
             let text = on_text.as_mut().map(|call| &mut **call as OnText<'_>);
-            match self.after(&outcome, target, None, text, &mut seen, cancel).await? {
+            match self.after((args, &outcome), target, None, text, &mut tries, cancel).await? {
                 After::Stop => return Ok(outcome),
                 After::Again => {}
                 After::Last => last = true,
@@ -1756,10 +1818,7 @@ impl Restic {
         if too_large {
             running.stop(Signal::SIGINT).await;
             errors.abort();
-            return Err(ResticError::new(
-                "the answer of restic is too large",
-                "restic_output_too_large",
-            ));
+            return Err(ResticError::new("the answer of restic is too large", TOO_LARGE));
         }
         let status = tokio::select! {
             status = running.wait() => status.map_err(|err| ResticError::new(&err.to_string(), "restic_failed"))?,
@@ -1792,7 +1851,7 @@ impl Restic {
             .map_err(|_| ResticError::new("restic did not answer JSON", "restic_bad_output"))
     }
 
-    /// The snapshots of a repository, asked for with more of restic's words: --no-lock, and one tag at most.
+    /// The snapshots of a repository, asked for with more of restic's words: --no-lock, how many, and one tag at most.
     ///
     /// One whose file is damaged, a few hundred bytes, and restic lists none: nobody could restore from the others. So they
     /// are named to it then, for it loads no other.
@@ -1823,9 +1882,9 @@ impl Restic {
         if outcome.exit_code != EXIT_OK {
             return Err(ResticError::exited(&outcome.error_text(), outcome.exit_code, "restic_failed"));
         }
-        // restic does not look at the tags of those that are named.
+        // Of those that are named restic takes neither a tag nor how many.
         let tag = more.iter().find_map(|word| word.strip_prefix("--tag="));
-        let more: Vec<&str> = more.iter().copied().filter(|word| !word.starts_with("--tag=")).collect();
+        let more: Vec<&str> = more.iter().copied().filter(|word| !word.contains('=')).collect();
         let has = |one: &Value| {
             one["tags"]
                 .as_array()
@@ -2266,6 +2325,29 @@ pub mod tests {
         assert_eq!(snapshot_id(Some("latest")).as_deref(), Some("latest"));
         assert_eq!(snapshot_id(Some("abc")), None);
         assert_eq!(snapshot_id(Some("--x")), None);
+    }
+
+    /// A file that is listed and gone stops what reads the index, and what looks at every snapshot: it goes again. One that is
+    /// asked for by its name is not there, and one that is damaged stays so.
+    #[test]
+    fn a_list_that_is_behind() {
+        let words = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+        let snapshot = "failed to load snapshot 3780b7b9: <snapshot/3780b7b9d4> does not exist";
+        let index = "Load(<index/f72745b085>, 0, 0) failed: <index/f72745b085> does not exist";
+        let share = "Load(<index/f72745b085>, 0, 0) failed: open /mnt/r/index/f72745b085: no such file or directory";
+        for (args, said, behind) in [
+            ("forget --tag=x --keep-last=1", snapshot, true),
+            ("copy --tag=x", snapshot, true),
+            ("forget -- 3780b7b9d4aa", snapshot, false),
+            ("copy -- 3780b7b9d4aa", snapshot, false),
+            ("restore latest", snapshot, false),
+            ("restore latest", index, true),
+            ("check", share, true),
+            ("backup", "LoadRaw(<index/23eff9dc33>): invalid data returned", false),
+            ("check", "pack 8ee92878: does not exist", false),
+        ] {
+            assert_eq!(is_behind(&words(args), &[said.to_string()]), behind, "{args}: {said}");
+        }
     }
 
     #[test]

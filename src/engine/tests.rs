@@ -10,6 +10,7 @@ use crate::restoring;
 use crate::store::tests::{has_recovery_key, local_storage, plan_on, store_in, store_with};
 use std::os::unix::fs::PermissionsExt;
 
+mod late;
 mod roundtrip;
 
 /// An engine on a store in dir, with a global key, one local repository and one plan of data/.
@@ -4702,6 +4703,15 @@ async fn a_prune_waits_for_the_last_snapshot_to_be_shown() {
         }
         unshown(0);
     }
+    // Of very many the last ones are asked for.
+    std::fs::write(dir.path().join("very-many"), "").unwrap();
+    for (kind, looks, ended) in [(PRUNE, 0, SUCCESS), (CHECK, 2, SUCCESS), (PRUNE, 99, FAILED)] {
+        unshown(looks);
+        let (status, _, told) = made(kind, Value::Null).await;
+        assert_eq!((status.as_str(), told.contains(waits)), (ended, looks > 0), "{told}");
+    }
+    unshown(0);
+    std::fs::remove_file(dir.path().join("very-many")).unwrap();
     // Another one is deleted, and the last one is still waited for.
     well(BACKUP, Value::Null).await;
     let old = ids().into_iter().nth(1).unwrap();
@@ -4851,6 +4861,7 @@ async fn a_deleted_snapshot_may_be_listed_for_a_while() {
     let (engine, repos, _) = plan_with_a_copy(dir.path()).await;
     let mut document = serde_json::to_value(engine.store.config().plan(&repos[0]).unwrap()).unwrap();
     document["retention"] = json!({"keep_last": 1, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0});
+    document["retries"] = json!(0);
     engine.store.save_plan(Some(&repos[0]), &document).await.unwrap();
     std::fs::write(dir.path().join("ghosts"), "99").unwrap();
     let told = run(&engine, BACKUP, &repos[0], Some(&repos[0]), Value::Null).await.with_log();
@@ -4869,6 +4880,35 @@ async fn a_deleted_snapshot_may_be_listed_for_a_while() {
         let told = run(&engine, kind, &repos[0], None, Value::Null).await.with_log();
         assert_eq!(told["status"], json!(wanted), "{told}");
         assert!(told["log"].to_string().contains(waits), "{told}");
+    }
+    // So may a file of the index, which a prune writes anew: all that reads it goes again. And so does a copy to a
+    // repository that lists a snapshot still.
+    let _ = std::fs::remove_file(&gone);
+    std::fs::remove_file(dir.path().join("ghosts")).unwrap();
+    let there = PathBuf::from(&engine.store.config().repo(&repos[1]).unwrap().url).join("gone");
+    std::fs::write(there, format!("{} 3", "b".repeat(64))).unwrap();
+    let index = PathBuf::from(&engine.store.config().repo(&repos[0]).unwrap().url).join("ghost-index");
+    let waits = "The storage still lists a file that was deleted: trying again";
+    for (kind, looks, wanted) in [
+        (BACKUP, 3, Value::Null),
+        (PRUNE, 3, Value::Null),
+        (CHECK, 3, Value::Null),
+        (VERIFY, 3, Value::Null),
+        (BACKUP, 99, json!("index_gone")),
+        (CHECK, 99, json!("repo_damaged")),
+    ] {
+        std::fs::write(&index, looks.to_string()).unwrap();
+        let of = (kind == BACKUP).then_some(repos[0].as_str());
+        let op = run(&engine, kind, &repos[0], of, Value::Null).await;
+        let told = op.with_log();
+        assert_eq!(told["error_code"], wanted, "{told}");
+        // In the extended log it is for each of them, in the other one where restic's own words are.
+        let steps = steps::tests::told(&engine.steps, op.id);
+        assert!(
+            looks > 3 || steps.iter().any(|(_, _, words)| words.contains(waits)),
+            "{steps:?}"
+        );
+        assert_eq!(told["log"].to_string().contains(waits), kind != VERIFY, "{told}");
     }
 }
 

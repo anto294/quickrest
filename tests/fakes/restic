@@ -613,6 +613,20 @@ def main():
         sys.exit(1)
     if command in looks:
         refuse_unloaded(folder, opts, looks[command], command == "check")
+    # With a file ghost-index in the folder of the repository a file of its index was deleted, and is listed for as many
+    # looks as it says: what reads the index ends there.
+    ghost = words_in(folder / "ghost-index")
+    if ghost and int(ghost) and command in ("backup", "restore", "ls", "dump", "find", "diff", "stats", "check", "prune", "copy"):
+        (folder / "ghost-index").write_text(str(int(ghost) - 1))
+        said = "<index/f72745b085> does not exist"
+        print(f"Load(<index/f72745b085>, 0, 0) failed: {said}", file=sys.stderr)
+        if command == "check":
+            print(f"error: error loading index {'f7' * 32}: {said}\n\nThe repository index is damaged and must be repaired.\n\nFatal: repository contains errors", file=sys.stderr)
+        elif "json" in opts:
+            wrong({"message_type": "exit_error", "code": 1, "message": said})
+        else:
+            print(said, file=sys.stderr)
+        sys.exit(1)
     if command == "cat":
         out({"version": 2, "id": "1234abcd"})
     elif command == "backup":
@@ -747,6 +761,9 @@ def main():
                 groups.setdefault((one["hostname"], tuple(one["paths"])), []).append(one["id"])
             last = {id for ids in groups.values() for id in ids[-int(opts["latest"][0]):]}
             found = [one for one in found if one["id"] in last]
+        elif (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "very-many").exists():
+            # With that file there the list of all of them is longer than anybody reads.
+            print(" " * (65 << 20), end="")
         out([shown(snap) for snap in found])
     elif command == "ls":
         snap = find(data, pos[0], opts.get("tag", []))

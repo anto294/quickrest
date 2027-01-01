@@ -17,12 +17,11 @@
 //! and ends there: a prune and a check wait for that to be over, and a copy names those that it takes.
 
 use std::collections::HashSet;
-use std::time::Duration;
 
 use super::ahead::made_at;
 use super::elsewhere::exactly;
 use super::{Arc, Engine, OpError, OpResult, Operation, Repo, SOURCE_QUICKREST, Target, Value, local_time};
-use crate::restic::Snapshots;
+use crate::restic::{LIST_SECOND, LIST_WAITS, Snapshots, TOO_LARGE};
 
 /// The history's key, before the ID of a repository, of when the last snapshot of its plan was made that was put there, in
 /// nanoseconds.
@@ -30,10 +29,9 @@ pub const PUT: &str = "put:";
 /// The same of the configuration's.
 pub const PUT_CONFIG: &str = "put_config:";
 
-/// For how many seconds it is waited after each look: five minutes in all.
-const WAITS: [u32; 7] = [5, 10, 15, 30, 60, 90, 90];
-/// A second of them.
-const SECOND: Duration = Duration::from_millis(if cfg!(test) { 2 } else { 1000 });
+/// Of each machine and set of folders, how many of the last snapshots are asked for where the list of all is too long to be
+/// read: the last one that was put there is among them, also when some are dated later.
+const LAST: &str = "--latest=20";
 
 // ---------------------------
 //   Need
@@ -92,7 +90,7 @@ impl Engine {
     }
 
     /// The snapshots that the storage shows in a repository, as soon as they are what an operation needs; or those that there
-    /// are when it was waited for that in vain.
+    /// are when it was waited for that in vain. Of very many, for a prune and a check, the last ones alone.
     pub(super) async fn shown(&self, op: &Operation, repo: &Repo, target: &Target, need: Need) -> OpResult<Shown> {
         let keys = if need == Need::All { vec![PUT, PUT_CONFIG] } else { vec![PUT] };
         let keys: Vec<String> = keys.iter().map(|key| format!("{key}{}", repo.id)).collect();
@@ -102,9 +100,14 @@ impl Engine {
             kept.filter_map(|made| made.parse().ok()).collect()
         };
         let put = tokio::task::spawn_blocking(read).await.unwrap_or_default();
-        let mut waits = WAITS.iter();
+        let mut waits = LIST_WAITS.iter();
         loop {
-            let listed = self.restic.snapshots(target, &["--no-lock"], &op.cancel).await?;
+            let listed = match self.restic.snapshots(target, &["--no-lock"], &op.cancel).await {
+                Err(err) if need == Need::All && err.code == TOO_LARGE => {
+                    self.restic.snapshots(target, &["--no-lock", LAST], &op.cancel).await?
+                }
+                listed => listed?,
+            };
             let made: HashSet<i64> = listed.all.iter().filter_map(made_of).collect();
             let lacks = put.iter().find(|put| !made.contains(put));
             let lacks = lacks.map(|put| local_time(put / 1_000_000_000));
@@ -116,7 +119,7 @@ impl Engine {
                 None if need == Need::All && listed.gone => "The storage still lists a snapshot that was deleted".to_string(),
                 None => String::new(),
             };
-            let first = waits.len() == WAITS.len();
+            let first = waits.len() == LIST_WAITS.len();
             let Some(wait) = waits.next().filter(|_| !why.is_empty()) else {
                 if !first && why.is_empty() {
                     self.log(op, "Its list is as it should be now", SOURCE_QUICKREST);
@@ -128,7 +131,7 @@ impl Engine {
                 self.log(op, &text, SOURCE_QUICKREST);
             }
             tokio::select! {
-                () = tokio::time::sleep(SECOND * *wait) => {}
+                () = tokio::time::sleep(LIST_SECOND * *wait) => {}
                 () = op.cancel.cancelled() => return Err(OpError::Cancelled),
             }
         }

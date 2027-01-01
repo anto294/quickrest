@@ -192,6 +192,22 @@ and nothing is said of them.
 Up to 0.3.13 nobody said it. If you have cloned or moved a machine with QuickRest, look once at the latest
 snapshots of its plans: they should have the files that you expect.
 
+### A storage whose lists are late
+
+Most storages list a file as soon as they have it, and no longer once it is deleted. Some do so only after a while,
+seconds or minutes: now and then a cloud drive, OpenStack Swift, a server that looks into each new file for viruses. For
+restic a file is there when it is in the list. QuickRest waits for such a storage, for five minutes at most, and the log
+of the operation says it:
+
+- **A new snapshot that is not shown yet** is waited for by a prune, a check and a copy. Without it a prune does not begin
+  (QR-4019), a copy is made without it (QR-4059), and a check says that it is not there (QR-4058).
+- **A file that is listed and was deleted** is waited for by all that uses the repository, the page excepted, which says
+  QR-4064 at once: try again in some minutes.
+
+If it is so every time, give the prune and the check of the plan an hour well after that of the backup, and not one right
+after the other. What stays so for an hour is another matter: the storage has lost a file. A snapshot is in the next
+backup again; of the index, `repair index` in the [restic console](../guide/plans.md#restic-console) makes another one.
+
 ### A damaged snapshot
 
 A snapshot is a file of some hundred bytes in the folder `snapshots` of the repository. A power cut while the storage
@@ -250,7 +266,7 @@ begin. The folder `snapshots` of the repository was moved, or the login may not 
 then that there is nothing. Put it right in the storage, and check again; the backups are there as they were.
 
 Where it shows some, and **not the last one that was put there**, the check ends with a warning, and a prune does not
-begin. A storage that shows new files late has it some minutes later: check again. Otherwise somebody deleted that
+begin. A [storage whose lists are late](#a-storage-whose-lists-are-late) has it some minutes later: check again. Otherwise somebody deleted that
 snapshot in the storage or with restic itself, the storage was brought back to an earlier day, or it lost the file.
 Make a backup: it has all the files, and the prune goes by that one from then on.
 

@@ -871,8 +871,8 @@ impl Engine {
     /// restic's backup of folders, run in folder dir or with binds over them: its exit code.
     ///
     /// It looks among all the snapshots for the last one, to read only what changed since, and does not begin when it cannot
-    /// load one of them. So it is run again then, with the one to compare with named: what it said the first time comes too, when a
-    /// snapshot is damaged.
+    /// load one of them. So it is run again then, with the name of the one to compare with. What it said the first time comes
+    /// too, when that was of a damaged one.
     async fn restic_backup(
         &self,
         op: &Operation,

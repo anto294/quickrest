@@ -270,6 +270,7 @@ const ERRORS = {
   "index_damaged": { "number": 4061, "see": "troubleshooting#a-damaged-index-or-key" },
   "key_damaged": { "number": 4062, "see": "troubleshooting#a-damaged-index-or-key" },
   "repo_config_damaged": { "number": 4063, "see": "troubleshooting#a-damaged-index-or-key" },
+  "index_gone": { "number": 4064, "see": "troubleshooting#a-storage-whose-lists-are-late" },
   "already_queued": { "number": 5001 },
   "plan_busy": { "number": 5002 },
   "plan_unknown": { "number": 5003 },
