@@ -4,7 +4,8 @@ the name it is started as, or its first argument after a runtime's container).
 
 It writes a few lines of SQL naming itself, its arguments and which secrets its
 environment holds. A database named "broken" fails after half a dump, as a server that
-goes away does.
+goes away does. Of every database of MySQL or MariaDB it names those that it dumps, the
+server's own among them; the user "few" sees one alone.
 """
 
 import os
@@ -21,6 +22,9 @@ def main(name, args):
         print("CREATE TABLE half (", flush=True)
         print('pg_dump: error: connection to server failed: FATAL:  database "broken" does not exist', file=sys.stderr)
         sys.exit(1)
+    for name in ("mysql", "shop") if "--all-databases" in args else ():
+        if name == "shop" or "--user=few" not in args:
+            print(f"\nUSE `{name}`;\n")
     for n in range(100):
         print(f"INSERT INTO t VALUES ({n});")
 

@@ -2009,6 +2009,25 @@ async fn backs_up_database_dumps() {
         "{}",
         dumps[0]
     );
+    // A user who sees one of them alone has that one in the dump, whose program says nothing: a warning, with who it is.
+    for (user, name, status, code) in [
+        ("few", "", WARNING, Some("dump_not_all")),
+        ("few", "shop", SUCCESS, None),
+        ("root", "", SUCCESS, None),
+    ] {
+        (document["database"]["user"], document["database"]["name"]) = (json!(user), json!(name));
+        engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+        let told = run(&engine, BACKUP, &repo, Some(&plan.id), Value::Null).await.with_log();
+        assert_eq!(
+            (told["status"].as_str(), told["error_code"].as_str()),
+            (Some(status), code),
+            "{user} {name}: {told}"
+        );
+        assert!(
+            code.is_none() || told["error"].as_str().unwrap().contains("that few may see"),
+            "{told}"
+        );
+    }
     // A container that is not running.
     document["database"]["container"] = json!("stopped");
     engine.store.save_plan(Some(&plan.id), &document).await.unwrap();

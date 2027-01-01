@@ -42,11 +42,21 @@ that of MySQL 5.7, or any where a `my.cnf` says `utf8`, wrote a `?` in the place
 held to rows of 16 MB, as Debian does, failed at a larger one ("Lost connection to server"). The
 events of the scheduler (`CREATE EVENT`) are dumped too when the plan's **Scheduled events
 too** is on (`events: true` in a YAML file). It is off unless you turn it on, since the
-database user then needs the `EVENT` privilege and a dump without it fails:
+database user then needs the `EVENT` privilege, and a dump without it fails.
+
+**What the database user may not see is not in the dump, and MySQL and MariaDB say nothing of it**: without
+`TRIGGER` the triggers, without `SELECT` on all of it the other databases, the users and the routines.
+`root` sees everything, and so it is in a container. A user for the backups alone is made so:
 
 ```sql
+CREATE USER 'backup'@'localhost' IDENTIFIED BY 'a long password';
+GRANT SELECT, SHOW VIEW, TRIGGER, PROCESS ON *.* TO 'backup'@'localhost';
+-- for the scheduled events too
 GRANT EVENT ON *.* TO 'backup'@'localhost';
 ```
+
+A plan of every database whose user sees only some of them ends with a warning. PostgreSQL refuses the whole
+dump instead, and says what the user may not read.
 
 The rows of the past that a table of MariaDB keeps when it is made `WITH SYSTEM VERSIONING` are not in the dump: those
 of now are.

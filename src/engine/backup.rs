@@ -970,6 +970,10 @@ impl Engine {
                 retry: outcome.exit_code != EXIT_NO_REPO && outcome.exit_code != EXIT_WRONG_PASSWORD,
             });
         }
+        if db.name.is_empty() && db.kind != "postgresql" && !outcome.given.servers_own {
+            let who = if db.user.is_empty() { "its user" } else { &db.user };
+            op.warn("dump_not_all", &format!("In the dump are the databases that {who} may see"));
+        }
         Ok(())
     }
 

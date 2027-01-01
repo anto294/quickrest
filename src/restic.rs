@@ -583,6 +583,8 @@ pub struct Outcome {
     pub stdout: Vec<u8>,
     /// The last STDERR_LINES lines of stderr.
     pub stderr: Vec<String>,
+    /// What a dump gave it on its stdin.
+    pub given: crate::dbdump::Given,
 }
 
 // ---------------------------
@@ -1462,9 +1464,9 @@ impl Restic {
         let dump = dump.clone();
         let mut feeder = tokio::spawn(async move {
             match crate::dbdump::feed(&dump, stdin).await {
-                Ok((_, stdin)) => {
+                Ok((given, stdin)) => {
                     drop(stdin);
-                    Ok(())
+                    Ok(given)
                 }
                 Err((err, stdin)) => {
                     // restic is stopped while its stdin is still open: it never sees an end.
@@ -1495,7 +1497,10 @@ impl Restic {
         };
         match fed {
             Err(err) if stopped_for_dump && !cancel.is_cancelled() => Err(ResticError::new(&err.text, err.code)),
-            _ => outcome,
+            fed => outcome.map(|outcome| Outcome {
+                given: fed.unwrap_or_default(),
+                ..outcome
+            }),
         }
     }
 
@@ -1621,6 +1626,7 @@ impl Restic {
             exit_code: status.code().unwrap_or(-1),
             stdout: output,
             stderr: kept.into_iter().collect(),
+            ..Outcome::default()
         })
     }
 
@@ -2103,6 +2109,7 @@ pub mod tests {
                 r#"{"message_type":"error","item":"/x"}"#.into(),
                 "{not json".into(),
             ],
+            ..Outcome::default()
         };
         let words = [
             "unable to open the cache",
