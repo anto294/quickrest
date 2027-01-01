@@ -681,6 +681,13 @@ impl Engine {
         };
         let target = &self.with_key_now(&target, &repo.id);
         self.start(op);
+        let first = self.keeps_what_is_there(target, &repo.plan, request, &runs, &op.cancel);
+        let first = first.await?;
+        for name in first.iter().flat_map(|run| &run.includes) {
+            let text = format!("Restored by itself, for it is another name of a file that is kept as it is here: {name}");
+            self.log(op, &text, SOURCE_QUICKREST);
+        }
+        let runs = [first, runs].concat();
         // Set aside last, once nothing is left to wait for: the file is away from its place
         // only while restic writes the one of the backup.
         let mut kept: Vec<(String, String)> = Vec::new();

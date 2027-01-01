@@ -917,6 +917,7 @@
   "error.restore_inside": "The files would be inside the container, out of sight from the machine, and go away with it at the next update. Mount a folder of the machine there first.",
   "error.restore_into_invalid": "Not a valid destination.",
   "error.restore_keep_failed": "The file in place could not be set aside: nothing was restored.",
+  "error.restore_linked": "Too many files of this backup are other names (hard links) of files that are here with another content, which this choice keeps. Choose \"Replace the changed\", or restore into a new folder. The reason names the first.",
   "error.restore_merged": "Some files are not there. This disk does not tell capital letters from small ones: of two files whose names differ by that alone it keeps one. The log says which are missing: restore them into a folder on another disk.",
   "error.restore_mismatch": "A file read back differs from its unchanged source.",
   "error.restore_name_invalid": "Not a valid folder name.",

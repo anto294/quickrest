@@ -632,6 +632,15 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
     let mut seen = Preview::default();
     let mut partial = false;
     let mut spared_all: Vec<String> = Vec::new();
+    let cancel = CancellationToken::new();
+    let keeps = parts.engine.keeps_what_is_there(&target, &plan_id, &request, &runs, &cancel);
+    match tokio::time::timeout_at(deadline, keeps).await {
+        // What the restore makes first is counted below all the same.
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => return restic_error(err.code(), err.text()),
+        // What takes longer than that is told by the restore.
+        Err(_) => cancel.cancel(),
+    }
     'runs: for run in &runs {
         // A run that deletes is first asked what it would delete, as the restore itself
         // does (Engine::sparing): what the backups leave out is kept, and shown as kept.

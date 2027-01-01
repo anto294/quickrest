@@ -5,6 +5,7 @@ use crate::history::Filter;
 use crate::procs::tests::program;
 use crate::rclone::tests::fake_rclone_reading;
 use crate::restic::tests::{fake_restic, leave_lock, leave_lock_until};
+use crate::restoring;
 use crate::store::tests::{has_recovery_key, local_storage, plan_on, store_in, store_with};
 use std::os::unix::fs::PermissionsExt;
 
@@ -15,6 +16,11 @@ pub(super) async fn setup(dir: &std::path::Path) -> (Arc<Engine>, String, String
 
 /// The same, with a store of its own.
 async fn setup_with(dir: &std::path::Path, store: Store) -> (Arc<Engine>, String, String) {
+    setup_by(dir, store, fake_restic(dir).0).await
+}
+
+/// The same, with a restic of its own.
+async fn setup_by(dir: &std::path::Path, store: Store, restic: Restic) -> (Arc<Engine>, String, String) {
     let store = Arc::new(store);
     store.set_global_key("global-key-123").await.unwrap();
     let disk = local_storage(&store, dir, "disk").await;
@@ -29,7 +35,6 @@ async fn setup_with(dir: &std::path::Path, store: Store) -> (Arc<Engine>, String
     )
     .await;
     let repo = store.config().repo(&plan.id).unwrap().clone();
-    let (restic, _) = fake_restic(dir);
     let logs = LogBuffer::new(1000, false);
     let engine = Engine::new(store, Arc::new(restic), logs, "testhost", dir.join("tmp"), false);
     let init = engine
@@ -4006,6 +4011,11 @@ async fn real_fat_has_one_file_of_two() {
         println!("QUICKREST_TEST_FAT is not set: no real disk with FAT to test with");
         return;
     };
+    // It is known by the first name that has a letter, however deep that is.
+    let deep = fat.path().join("2026/12/31");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("a"), "").unwrap();
+    assert!(crate::samename::merges(&fat.path().join("2026")));
     let told = back(fat.path()).await;
     assert_eq!(
         (&told["status"], &told["error_code"]),
@@ -4025,6 +4035,160 @@ async fn real_fat_has_one_file_of_two() {
         2,
         "{told}"
     );
+}
+
+/// The restic of the engine that QUICKREST_TEST_ENGINE names, when it names one (CONTRIBUTING.md), with its cache in dir.
+fn real_restic(dir: &std::path::Path) -> Option<Restic> {
+    let binary = std::env::var("QUICKREST_TEST_ENGINE").ok()?;
+    let folder = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let env = [("HOME", folder("home")), ("RESTIC_CACHE_DIR", folder("cache"))];
+    let env = env.map(|(name, value)| (name.to_string(), value));
+    Some(Restic::new(&binary, env.into_iter().collect(), Arc::new(|_: &str| {})).engine())
+}
+
+/// A restore that keeps what is there changes none of it, and what comes back is as in the backup: a file by its other names
+/// too, when one of them is kept. What stands where the backup has a folder is named, and nothing is restored. With the
+/// engine that QUICKREST_TEST_ENGINE names, when there is one (CONTRIBUTING.md).
+#[tokio::test]
+async fn real_engine_keeps_what_is_there() {
+    use std::os::unix::fs::MetadataExt as _;
+    const THEN: u64 = 1_600_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let restic = real_restic(dir.path()).unwrap_or_else(|| fake_restic(dir.path()).0);
+    let (engine, repo, plan) = setup_by(dir.path(), store_in(dir.path()), restic).await;
+    let docs = dir.path().join("data/docs");
+    let write = |name: &str, text: &str, time: u64| {
+        let path = docs.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(time)).unwrap();
+    };
+    let link = |from: &str, to: &str| std::fs::hard_link(docs.join(from), docs.join(to)).unwrap();
+    let held = |name: &str| std::fs::read_to_string(docs.join(name)).ok();
+    let found = |name: &str| std::fs::symlink_metadata(docs.join(name)).unwrap();
+    std::fs::remove_dir_all(&docs).unwrap();
+    write("notes/n.txt", "then", THEN);
+    for (name, others) in [
+        ("one", &["one [2]", "zz/one 3"][..]),
+        ("same", &["same 1", "same 2"]),
+        ("two", &["two 2"]),
+        ("gone", &["gone 2"]),
+    ] {
+        write(name, "then", THEN);
+        std::fs::create_dir_all(docs.join("zz")).unwrap();
+        for other in others {
+            link(name, other);
+        }
+    }
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let back = async |path: &std::path::Path, existing: &str| {
+        let params = json!({"snapshot": "latest", "paths": [path], "into": "in_place", "existing": existing});
+        run(&engine, RESTORE, &repo, None, params).await.with_log()
+    };
+    let said = |told: &Value, words: &str| {
+        let lines = told["log"].as_array().unwrap().iter().filter_map(Value::as_str);
+        lines
+            .filter(|line| line.starts_with(words))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    for existing in ["keep", "newer"] {
+        std::fs::remove_dir_all(&docs).unwrap();
+        write("one", "since", THEN + 1000);
+        write("same", "then", THEN);
+        write("same 1", "since", THEN + 1000);
+        write("two", "since", THEN + 1000);
+        write("two 2", "before", THEN - 1000);
+        let told = back(&docs, existing).await;
+        let ended = (&told["status"], &told["error_code"]);
+        assert_eq!(ended, (&json!(SUCCESS), &Value::Null), "{existing}: {told}");
+        // What is there is as it was, and is no other name of what came back.
+        for name in ["one", "two"] {
+            let found = found(name);
+            assert_eq!(
+                (held(name).as_deref(), found.nlink()),
+                (Some("since"), 1),
+                "{existing}: {told}"
+            );
+            assert_eq!(found.mtime(), (THEN + 1000).cast_signed(), "{existing}: {told}");
+        }
+        for name in ["one [2]", "zz/one 3", "same 2", "notes/n.txt"] {
+            assert_eq!(held(name).as_deref(), Some("then"), "{existing}, {name}: {told}");
+        }
+        assert_eq!(found("one [2]").ino(), found("zz/one 3").ino(), "{existing}: {told}");
+        assert_eq!(found("same").ino(), found("same 2").ino(), "{existing}: {told}");
+        assert_eq!(found("gone").ino(), found("gone 2").ino(), "{existing}: {told}");
+        let (second, by_themselves) = if existing == "keep" { ("before", 2) } else { ("then", 3) };
+        assert_eq!(held("two 2").as_deref(), Some(second), "{existing}: {told}");
+        let words = "Restored by itself, for it is another name of a file that is kept as it is here: /";
+        assert_eq!(said(&told, words).len(), by_themselves, "{existing}: {told}");
+    }
+    // A file where the backup has a folder, and a link there: for the folder, and for a file in it.
+    for (existing, linked) in [("keep", false), ("newer", true)] {
+        std::fs::remove_dir_all(&docs).unwrap();
+        write("notes", "mine", THEN);
+        if linked {
+            std::fs::rename(docs.join("notes"), docs.join("mine")).unwrap();
+            std::os::unix::fs::symlink("mine", docs.join("notes")).unwrap();
+        }
+        for asked in [docs.clone(), docs.join("notes/n.txt")] {
+            let told = back(&asked, existing).await;
+            let ended = (&told["status"], &told["error_code"]);
+            assert_eq!(ended, (&json!(FAILED), &json!("in_the_way")), "{told}");
+            assert!(told["error"].as_str().unwrap().ends_with("/docs/notes"), "{told}");
+            assert_eq!(
+                (held("notes").as_deref(), found("notes").is_symlink()),
+                (Some("mine"), linked),
+                "{told}"
+            );
+            assert_eq!(held("one"), None, "{told}");
+        }
+    }
+    // Not where the restore leaves all as it is, as a repository there.
+    let asked = json!({"snapshot": "latest", "paths": [docs], "into": "in_place", "existing": "keep"});
+    let asked = restoring::Request::parse(&asked).unwrap();
+    let folder = docs.to_string_lossy().into_owned();
+    let of = engine.store.config().repo(&repo).unwrap().clone();
+    let (target, never) = (engine.store.target(&of, None).unwrap(), CancellationToken::new());
+    for (apart, ended) in [(vec![format!("{folder}/notes")], "ok"), (Vec::new(), "in_the_way")] {
+        let run = restoring::Run {
+            target: folder.clone(),
+            subfolder: folder.clone(),
+            apart,
+            ..restoring::Run::default()
+        };
+        let looked = engine.keeps_what_is_there(&target, &plan, &asked, &[run], &never).await;
+        assert_eq!(looked.map_or_else(|err| err.code().to_string(), |_| "ok".into()), ended);
+    }
+}
+
+/// So many names of files that are kept as they are would each be a pattern for restic: such a restore is refused, and one of
+/// fewer is not.
+#[tokio::test]
+async fn names_of_kept_files_beyond_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let docs = dir.path().join("data/docs");
+    for n in 0..501 {
+        std::fs::hard_link(docs.join("a.txt"), docs.join(format!("b{n:03}"))).unwrap();
+    }
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    std::fs::remove_dir_all(&docs).unwrap();
+    std::fs::create_dir(&docs).unwrap();
+    std::fs::write(docs.join("a.txt"), "since").unwrap();
+    let back = json!({"snapshot": "latest", "paths": [docs], "into": "in_place", "existing": "keep"});
+    let told = run(&engine, RESTORE, &repo, None, back.clone()).await.with_log();
+    let ended = (&told["status"], &told["error_code"]);
+    assert_eq!(ended, (&json!(FAILED), &json!("restore_linked")), "{told}");
+    assert!(told["error"].as_str().unwrap().ends_with("/docs/b000"), "{told}");
+    assert_eq!(std::fs::read_dir(&docs).unwrap().count(), 1);
+    // One of them is there.
+    std::fs::write(docs.join("b007"), "since").unwrap();
+    let told = run(&engine, RESTORE, &repo, None, back).await.with_log();
+    assert_eq!(told["status"], json!(SUCCESS), "{told}");
+    let held = ["a.txt", "b000", "b007", "b500"].map(|name| std::fs::read_to_string(docs.join(name)).unwrap());
+    assert_eq!(held, ["since", "hello", "since", "hello"]);
 }
 
 /// The backup made before a restore in place does not take away the snapshot that is restored, the oldest

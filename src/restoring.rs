@@ -280,6 +280,17 @@ impl Request {
         !matches!(self.destination, Destination::New { .. })
     }
 
+    /// Whether what is there stays, and then whether only what is newer does; None for a restore that writes over it, or
+    /// into a folder of its own.
+    #[must_use]
+    pub fn keeps(&self) -> Option<bool> {
+        match self.existing {
+            Existing::Keep if self.writes_over() => Some(false),
+            Existing::Newer if self.writes_over() => Some(true),
+            _ => None,
+        }
+    }
+
     /// Whether it puts the files back where they were.
     #[must_use]
     pub fn in_place(&self) -> bool {
@@ -367,6 +378,30 @@ impl Run {
             format!("{snapshot}:{}", self.subfolder)
         });
         args
+    }
+
+    /// Those of some paths of the snapshot that this run restores: the folder that it starts from, or what it takes of it.
+    #[must_use]
+    pub fn asked(&self, paths: &[String]) -> Vec<String> {
+        let top = if self.subfolder.is_empty() { "/" } else { &self.subfolder };
+        if self.includes.is_empty() {
+            return vec![top.to_string()];
+        }
+        let takes = |path: &&String| below(path, top).is_some_and(|inner| self.includes.contains(&literal(&inner)));
+        paths.iter().filter(takes).cloned().collect()
+    }
+
+    /// A run of some files of this one and of nothing else, by where they go.
+    #[must_use]
+    pub fn alone(&self, places: &[String]) -> Self {
+        let inner = places.iter().filter_map(|place| below(place, &self.target));
+        Self {
+            target: self.target.clone(),
+            subfolder: self.subfolder.clone(),
+            includes: inner.map(|inner| literal(&inner)).collect(),
+            overwrite: self.overwrite,
+            ..Self::default()
+        }
     }
 
     /// restic's arguments to list what this run would delete, with nothing written and no
@@ -1242,6 +1277,33 @@ mod tests {
             Request::parse(&json!({"snapshot": "latest", "paths": ["/a"], "into": "folder", "folder": "x"})).unwrap_err(),
             "restore_folder_invalid"
         );
+    }
+
+    /// What a run restores of the paths that are asked for, and a run of some files of it alone: a name with characters that
+    /// restic reads as a pattern is told as it is.
+    #[test]
+    fn some_files_of_a_run() {
+        let paths = ["/srv/docs", "/srv/a [1]", "/srv", "/etc/x"].map(String::from);
+        let of = |target: &str, subfolder: &str, includes: &[&str]| Run {
+            target: target.into(),
+            subfolder: subfolder.into(),
+            includes: includes.iter().map(ToString::to_string).collect(),
+            overwrite: Some("never"),
+            excludes: vec!["/repo".into()],
+            ..Run::default()
+        };
+        let some = of("/mnt/back", "/srv", &["/docs", "/a \\[1\\]"]);
+        assert_eq!(some.asked(&paths), ["/srv/docs", "/srv/a [1]"]);
+        assert_eq!(of("/", "", &["/etc/x", "/srv"]).asked(&paths), ["/srv", "/etc/x"]);
+        assert_eq!(of("/srv", "/srv", &[]).asked(&paths), ["/srv"]);
+        assert_eq!(of("/", "", &[]).asked(&paths), ["/"]);
+        let places = ["/mnt/back/docs/b", "/mnt/back/a [1]/c*"].map(String::from);
+        let alone = Run {
+            includes: vec!["/docs/b".into(), "/a \\[1\\]/c\\*".into()],
+            excludes: Vec::new(),
+            ..some.clone()
+        };
+        assert_eq!(some.alone(&places), alone);
     }
 
     #[test]

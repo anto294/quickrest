@@ -1789,6 +1789,45 @@ async fn a_name_that_starts_with_a_dash_is_found() {
     assert_eq!((status, found["found"].as_array().map(Vec::len)), (200, Some(1)), "{found}");
 }
 
+/// A link to a folder where the backup has the folder itself: a restore that keeps what is there would take it away. Its
+/// preview says so, and not that of one that writes over what is there.
+#[tokio::test]
+async fn a_link_where_a_folder_goes_is_told_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let store = &core.parts.store;
+    let at = |name: &str| dir.path().join("data").join(name);
+    std::fs::create_dir_all(at("docs/notes")).unwrap();
+    std::fs::write(at("docs/notes/n.txt"), "then").unwrap();
+    let disk = crate::store::tests::local_storage(store, dir.path(), "disk").await;
+    let folders = json!({"paths": [at("docs")]});
+    let plan = crate::store::tests::plan_on(store, dir.path(), &disk, "main", folders)
+        .await
+        .id;
+    assert_eq!(test_and_record(&core.parts, &plan, true).await["state"], "ok");
+    let run = format!("/api/v1/plans/{plan}/run");
+    assert_eq!(call(&core.socket, "POST", &run, &[], "").await.0, 202);
+    idle(&core).await;
+    std::fs::rename(at("docs/notes"), at("moved")).unwrap();
+    std::os::unix::fs::symlink(at("moved"), at("docs/notes")).unwrap();
+    for (existing, refused) in [("keep", true), ("newer", true), ("replace", false)] {
+        let asked = json!({"snapshot": "latest", "paths": [at("docs")], "into": "in_place", "existing": existing});
+        let path = format!("/api/v1/repos/{plan}/restore/preview");
+        let (status, _, body) = call(&core.socket, "POST", &path, &[], &asked.to_string()).await;
+        let told = parsed(&body);
+        if refused {
+            assert_eq!((status, &told["error"]), (502, &json!("in_the_way")), "{existing}: {told}");
+            assert_eq!(
+                told["problems"][0]["params"]["text"],
+                json!(at("docs/notes")),
+                "{existing}: {told}"
+            );
+        } else {
+            assert_eq!((status, &told["error"]), (200, &Value::Null), "{existing}: {told}");
+        }
+    }
+}
+
 /// The own key of a repository that was brought back without it is asked for: one made at random would open
 /// nothing.
 #[tokio::test]

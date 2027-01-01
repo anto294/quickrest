@@ -67,7 +67,7 @@ impl Alike {
 //   place_of
 // ---------------------------
 /// Where a restore wrote a file of a snapshot: by the run that started nearest to it.
-fn place_of(runs: &[Run], path: &str) -> Option<String> {
+pub(super) fn place_of(runs: &[Run], path: &str) -> Option<String> {
     let inside = |run: &Run| {
         let rest = path.strip_prefix(run.subfolder.trim_end_matches('/'))?;
         rest.starts_with('/')
@@ -113,7 +113,7 @@ impl Engine {
     }
 
     /// Go through what a snapshot has under some paths, with the place on the disk where the runs of a restore write it.
-    async fn go_through(
+    pub(super) async fn go_through(
         &self,
         target: &Target,
         (snapshot, plan): (&str, &str),
@@ -251,12 +251,12 @@ mod tests {
         assert_eq!(place_of(&apart, "/srv/a").as_deref(), Some("/mnt/back/srv/a"));
         let in_place = [
             run("/srv", "/srv"),
-            run("/srv/deep", "/srv/deep"),
+            run("/srv/deep", "/mnt/deep"),
             run("/home/me", "/mnt/me/"),
         ];
         for (path, place) in [
             ("/srv/a", Some("/srv/a")),
-            ("/srv/deep/b", Some("/srv/deep/b")),
+            ("/srv/deep/b", Some("/mnt/deep/b")),
             ("/home/me/c", Some("/mnt/me/c")),
             ("/home/meg/c", None),
             ("/srv", None),
