@@ -826,6 +826,9 @@ mod tests {
         let said: Vec<String> = logs.since(0).into_iter().map(|line| line.text).collect();
         let words = |name: &str| format!("{} does not answer: a share whose server is off, perhaps", at(name));
         assert!(said.contains(&format!("ERROR: {}", words("nas/staging"))), "{said:?}");
+        if let Some(folder) = core.socket.as_ref().and_then(|s| s.parent()) {
+            std::fs::remove_dir_all(folder).unwrap();
+        }
         drop(core);
         // What root asks beside that: who else can change a folder that it writes in.
         let open = dir.path().join("open");
