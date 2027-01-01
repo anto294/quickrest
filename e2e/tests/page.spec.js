@@ -4566,10 +4566,13 @@ test("the snapshots of the plan that was here before are listed, each said to be
   // Each beside the one before it of its plan, or of the same folders; not the only one of others.
   const changes = page.locator("#view table.list tbody tr").getByRole("button", { name: "Changes" });
   await expect(changes).toHaveCount(2);
+  const told = page.getByRole("dialog");
   for (const n of [0, 1]) {
     await changes.nth(n).click();
-    await expect.poll(() => compared.length).toBe(n + 1);
+    // It opens once the answer is there: closed before that, it would stand over the next button.
+    await expect(told).toBeVisible();
     await page.keyboard.press("Escape");
+    await expect(told).toBeHidden();
   }
   expect(compared).toEqual(["2 to 4", "1 to 2"]);
 });
