@@ -112,6 +112,8 @@ const SYNC_LINE_LIMIT: usize = 256 * 1024;
 const SYNC_ERRORS_KEPT: usize = 10;
 /// Two times of a file that are less than so many seconds from each other are the same: a disk with FAT keeps the even ones.
 const SAME_TIME: i64 = 3;
+/// A day, in seconds.
+const DAY: i64 = 24 * 3600;
 /// With a limit to the age of what is listed, which leaves nothing out, rclone asks for the times while it lists the folders,
 /// several of them at once, and not one after the other once they are listed. An FTP server that does not have them in its
 /// lists, as vsftpd, is asked for each file apart: ten thousand on a server that is far would take minutes at every backup.
@@ -231,10 +233,17 @@ impl Listed {
         }
         std::fs::symlink_metadata(dest.join(&self.path)).is_ok_and(|here| {
             let time = here.modified().ok().and_then(|time| Timestamp::try_from(time).ok());
-            here.is_file()
-                && i64::try_from(here.len()) == Ok(self.size)
-                && time.is_some_and(|time| apart(time, self.mod_time) >= SAME_TIME)
+            here.is_file() && i64::try_from(here.len()) == Ok(self.size) && time.is_some_and(|time| !self.is_of(time))
         })
+    }
+
+    /// Whether it is of that time, as far as the service tells. Of what is older than half a year many an FTP server says the
+    /// day alone, as ls does, and rclone takes it for the midnight of that day: each file there, when it gets so old, would be
+    /// downloaded once more.
+    fn is_of(&self, time: Timestamp) -> bool {
+        let (here, there) = (time.as_second(), self.mod_time.as_second());
+        let day_alone = there.rem_euclid(DAY) == 0;
+        apart(time, self.mod_time) < SAME_TIME || day_alone && here.div_euclid(DAY) == there.div_euclid(DAY)
     }
 }
 
@@ -2560,6 +2569,11 @@ pub mod tests {
             ("a", 5, "2026-12-31T10:00:00+01:00", true),
             ("a", 5, "2026-12-29T10:00:00.5Z", true),
             ("a", 5, "2026-12-30T10:00:02Z", false),
+            // The day alone, as of a file that is old: that one, the one before and the one after; and no midnight.
+            ("a", 5, "2026-12-30T00:00:00Z", false),
+            ("a", 5, "2026-12-29T00:00:00Z", true),
+            ("a", 5, "2026-12-31T00:00:00Z", true),
+            ("a", 5, "2026-12-30T00:01:00Z", true),
             ("a", 4, "2026-12-31T10:00:00Z", false),
             ("a", -1, "2026-12-31T10:00:00Z", false),
             // Of now, or of a clock that is ahead.
