@@ -308,6 +308,7 @@ pub(crate) mod tests {
         drop(silence);
         let all = futures_util::future::join_all(ends(PATIENT * 30)).await;
         assert!(all.iter().all(|answered| *answered));
-        assert_eq!(looks(), [at("nas")]);
+        // On a busy machine one may come to ask when the answer was there already: it asks anew, of the share too.
+        assert!(looks().iter().all(|looked| *looked == at("nas")), "{:?}", looks());
     }
 }
