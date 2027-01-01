@@ -1412,6 +1412,7 @@
   "phase.counts": "Counting the files",
   "phase.download": "Downloading",
   "phase.failure_hook": "Failure hook",
+  "phase.joins": "Putting together folders of the repository that are there twice",
   "phase.prune": "Pruning",
   "phase.replicas": "Copying",
   "phase.restore": "Restoring",

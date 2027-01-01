@@ -66,6 +66,11 @@ A browser on the very machine where QuickRest runs needs no pasting: the page mo
   where it would count for 30 days more (**use trash**, off).
 - **Limits.** Google takes 750 GB a day from each account, and slows down many small files. A first backup
   that is large goes on over some days.
+- **Two folders with one name.** Google allows them in the same place, and one may come to be twice when an answer of
+  Google's is lost on the way. Then what is in one of the two cannot be found. QuickRest looks for them in its
+  repositories before it uses them, and puts them together; the log of the operation says which they were. Leave them
+  to it, and do not repair a repository for files that a restore does not find: update QuickRest, up to 0.3.17 it did
+  not do it.
 - **To withdraw the access**, remove it in your Google account, among the apps with access. The backups
   then stop, with "The service takes this sign-in no more". To give it back: **Edit** the storage, **Sign in
   again**, or `sudo quickrest change-storage Drive --sign-in`.

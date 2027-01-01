@@ -131,6 +131,7 @@ mod still;
 #[cfg(test)]
 mod tests;
 pub mod turns;
+mod twins;
 pub mod undo;
 mod upkeep;
 
@@ -1643,6 +1644,7 @@ impl Engine {
                 return Err(OpError::failed("disk_not_mounted", &name));
             }
             self.wake_repo(&op, &op.repo).await;
+            self.join_twins(&op).await?;
             match op.kind.as_str() {
                 BACKUP => self.backup(&op).await,
                 FORGET => self.forget_op(&op).await,

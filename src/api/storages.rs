@@ -2,13 +2,11 @@
 //! or a person through a browser), their certificates, the repositories already in them and
 //! their folders.
 
-use std::collections::BTreeMap;
-
 use super::{
     App, Arc, Bytes, CONFIG_TAG, CancellationToken, FOLDER_LIMIT, Failure, HashMap, ID, IntoResponse, JOTTACLOUD, Json,
     LOGIN_TOKEN, PLAN_TAG_PREFIX, PROBE_NAMES, Parts, Path, Query, Redactor, Response, SOURCE_RCLONE, State, StatusCode,
-    TEST_TIMEOUT, Target, Value, blocking, check_local_repo, check_repo_path, error, error_with, heard, heard_all, json,
-    paths, query, read_json, restic_error, store_error,
+    TEST_TIMEOUT, Value, blocking, check_local_repo, check_repo_path, error, error_with, heard, heard_all, json, paths, query,
+    read_json, restic_error, store_error,
 };
 
 use crate::config::{Config, Remote, Repo, Storage};
@@ -755,22 +753,7 @@ pub(super) async fn post_probe_repository(State(app): State<App>, Path(id): Path
             &json!([{"field": "path", "code": "repo_path_taken", "params": {}}]),
         );
     }
-    let target = Target {
-        url,
-        password: password.to_string(),
-        env: parts.store.vault().storage_secrets(&storage.id, &storage.env_names()),
-        plain: BTreeMap::new(),
-        options: Vec::new(),
-        limit_upload: storage.limit_upload,
-        limit_download: storage.limit_download,
-        pack_size: 0,
-        bwlimit: String::new(),
-        ca_cert: parts.store.ca_file(&storage),
-        low_priority: false,
-        asked: true,
-        unlocked: false,
-        hides: storage.hides(),
-    };
+    let target = parts.store.target_in(&storage, url, password);
     let (address, roots) = (target.url.clone(), parts.store.roots.repo.clone());
     if let Err(silent) = heard_all(std::slice::from_ref(&address), &roots).await {
         return silent;

@@ -377,6 +377,23 @@ impl Store {
         Ok(self.target_opened(repo, vault, password))
     }
 
+    /// How to reach a repository at an address in a storage, one that no plan has yet, for an answer that somebody waits for.
+    pub fn target_in(&self, storage: &Storage, url: String, password: &str) -> Target {
+        let told = crate::rclone::told_of(&storage.rclone_type);
+        Target {
+            url,
+            password: password.to_string(),
+            env: self.vault().storage_secrets(&storage.id, &storage.env_names()),
+            plain: told.map(|(name, value)| (name.into(), value.into())).into_iter().collect(),
+            limit_upload: storage.limit_upload,
+            limit_download: storage.limit_download,
+            ca_cert: self.ca_file(storage),
+            asked: true,
+            hides: storage.hides(),
+            ..Target::default()
+        }
+    }
+
     /// target, opened with this key: one not known here yet.
     pub fn target_opened(&self, repo: &Repo, vault: &Vault, password: &str) -> Target {
         let limits = config::limits_now(repo, minute_of_day());
@@ -2217,6 +2234,11 @@ pub mod tests {
             let storage = store.save_storage(None, &document).await.unwrap().id;
             let plan = plan_on(&store, dir.path(), &storage, "box/main", json!({})).await;
             let target = store.target(store.config().repo(&plan.id).unwrap(), None).unwrap();
+            assert_eq!(target.plain.get("RCLONE_DISABLE").map(String::as_str), told, "{kind}");
+            // So is one that no plan has yet, as when a lost machine comes back.
+            let (config, url) = (store.config(), format!("rclone:{storage}:box/other"));
+            let target = store.target_in(config.storage(&storage).unwrap(), url.clone(), "its-key");
+            assert_eq!((target.url, target.password.as_str(), target.asked), (url, "its-key", true));
             assert_eq!(target.plain.get("RCLONE_DISABLE").map(String::as_str), told, "{kind}");
         }
     }

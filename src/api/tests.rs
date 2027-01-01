@@ -1789,6 +1789,36 @@ async fn a_name_that_starts_with_a_dash_is_found() {
     assert_eq!((status, found["found"].as_array().map(Vec::len)), (200, Some(1)), "{found}");
 }
 
+/// A configuration that is not found in a repository on a Google Drive, or cannot be read there, is looked for again once the
+/// folders that are there twice are put together; on another cloud there is nothing more to look for.
+#[tokio::test]
+async fn a_configuration_is_looked_for_where_folders_are_there_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let cloud = dir.path().join("cloud");
+    std::fs::create_dir(&cloud).unwrap();
+    let mut store = store_in(dir.path());
+    store.rclone = Arc::new(crate::rclone::tests::fake_rclone_reading(dir.path(), &cloud));
+    let core = start_on(store, dir.path(), None, false, None).await;
+    let twins = dir.path().join("cloud.twins");
+    for (kind, looks) in [("drive", true), ("b2", false)] {
+        let document = json!({"name": kind, "kind": "rclone", "rclone_type": kind});
+        let storage = core.parts.store.save_storage(None, &document).await.unwrap().id;
+        std::fs::write(&twins, "data/4f snapshots").unwrap();
+        let asked = json!({"storage": storage, "path": "box/docs", "key": "global-key-123"}).to_string();
+        let reauth = [(HEADER_REAUTH, "1")];
+        let (status, _, body) = call(&core.socket, "POST", "/api/v1/recovery/restore", &reauth, &asked).await;
+        assert!(status >= 400, "{}", parsed(&body));
+        assert_eq!(twins.exists(), !looks, "{kind}");
+        let said = core
+            .parts
+            .logs
+            .since(0)
+            .into_iter()
+            .filter(|line| line.text.contains("data/4f, snapshots"));
+        assert_eq!(said.count(), 1);
+    }
+}
+
 /// A link to a folder where the backup has the folder itself: a restore that keeps what is there would take it away. Its
 /// preview says so, and not that of one that writes over what is there.
 #[tokio::test]

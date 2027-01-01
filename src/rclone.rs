@@ -172,6 +172,16 @@ pub fn told_of(kind: &str) -> Option<(&'static str, &'static str)> {
 }
 
 // ---------------------------
+//   allows_twins
+// ---------------------------
+/// Whether a storage of a type lets two folders with one name be in the same place, and can put them together: rclone goes to
+/// one of them alone.
+#[must_use]
+pub fn allows_twins(kind: &str) -> bool {
+    ["drive", "gofile", "mega"].contains(&kind)
+}
+
+// ---------------------------
 //   Bringing
 // ---------------------------
 /// A download: from where, into which folder, and how.
@@ -1073,6 +1083,60 @@ impl Rclone {
             .into_iter()
             .filter_map(|key| data.get(key).filter(|v| v.is_u64()).map(|v| (key.to_string(), v.clone())))
             .collect())
+    }
+
+    /// The folders of a repository of restic's, by its path in a remote, that are there more than once: it has none below the
+    /// second level.
+    pub async fn twins(&self, remote: &Remote, path: &str) -> Result<Vec<String>, RcloneError> {
+        let target = format!("{}:{path}", remote.name);
+        let args = [
+            "lsjson",
+            "--recursive",
+            "--max-depth=2",
+            "--dirs-only",
+            "--no-mimetype",
+            "--no-modtime",
+            "--",
+            &target,
+        ];
+        let (code, out, err) = self.run_on(remote, &args).await?;
+        let listed: Vec<Value> = match serde_json::from_str(&out) {
+            Ok(listed) if code == 0 => listed,
+            _ => return Err(RcloneError::new(crate::text::telling(&err), "rclone_failed")),
+        };
+        let (mut seen, mut twins) = (BTreeSet::new(), BTreeSet::new());
+        for folder in listed.iter().filter_map(|folder| folder["Path"].as_str()) {
+            if !seen.insert(folder) {
+                twins.insert(folder.to_string());
+            }
+        }
+        Ok(twins.into_iter().collect())
+    }
+
+    /// Put together the folders that are there more than once, in a folder of a remote: what is in them is moved into one, in the
+    /// cloud. Of two files with one name that are the same one stays.
+    pub async fn join_twins(&self, remote: &Remote, path: &str, cancel: &CancellationToken) -> Result<(), RcloneError> {
+        let (target, env) = (format!("{}:{path}", remote.name), self.env_on(remote));
+        let env: Vec<(&str, &str)> = env.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+        let mut running = self.start(&["dedupe", "--dedupe-mode=skip", "--", &target], None, &env)?;
+        let stdout = running.child().stdout.take().expect("piped");
+        let stderr = running.child().stderr.take().expect("piped");
+        let limit = usize::try_from(OUTPUT_LIMIT).unwrap_or(usize::MAX);
+        let (_, said) = tokio::select! {
+            said = async { tokio::join!(crate::procs::read_start(stdout, limit), crate::procs::read_start(stderr, limit)) } => said,
+            () = cancel.cancelled() => {
+                running.stop(Signal::SIGINT).await;
+                return Err(RcloneError::new("cancelled", "cancelled"));
+            }
+        };
+        let status = running.wait().await;
+        if status.is_ok_and(|status| status.success()) {
+            return Ok(());
+        }
+        Err(RcloneError::new(
+            crate::text::telling(&String::from_utf8_lossy(&said)),
+            "rclone_failed",
+        ))
     }
 
     /// What is directly in path (clean, relative) of a remote: (name, is a folder), at most

@@ -4327,6 +4327,91 @@ async fn real_engine_says_what_its_prune_goes_by() {
     assert_eq!(lines.filter_map(pruning::goes_by).collect::<Vec<_>>(), [there], "{told}");
 }
 
+/// Two folders of a repository with one name, as a Google Drive allows, are put together before what uses it: rclone finds by
+/// its path what is in one of them alone. What goes wrong with it is in the log, and stops nothing. On another cloud, and
+/// before what does not need all of it, nobody looks.
+#[tokio::test]
+async fn folders_that_are_there_twice_are_put_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _, _) = setup(dir.path()).await;
+    let cloud = dir.path().join("cloud");
+    std::fs::create_dir(&cloud).unwrap();
+    let rclone = Arc::new(fake_rclone_reading(dir.path(), &cloud));
+    engine.set_sources(rclone, dir.path().join("staging"));
+    let beside = |end: &str| dir.path().join(format!("cloud.{end}"));
+    let joined = || std::fs::read_to_string(beside("joined")).unwrap_or_default();
+    std::fs::write(dir.path().join("says-check"), "Fatal: it is far away").unwrap();
+    for (of, twins, log) in [
+        ("drive", "data/4f data/a0", "for each of these: data/4f, data/a0"),
+        ("drive", "", ""),
+        ("mega", "data/4f", "for each of these: data/4f"),
+        ("b2", "data/4f", ""),
+    ] {
+        let storage = json!({"name": format!("{of} {}", twins.len()), "kind": "rclone", "rclone_type": of});
+        let storage = engine.store.save_storage(None, &storage).await.unwrap().id;
+        let plan = plan_on(&engine.store, dir.path(), &storage, &format!("box/{of}"), json!({}))
+            .await
+            .id;
+        // A prune may do without where each look is one more sign-in.
+        for kind in [UNLOCK, PRUNE, CHECK] {
+            let _ = std::fs::write(beside("twins"), twins);
+            let _ = std::fs::remove_file(beside("joined"));
+            let told = run(&engine, kind, &plan, None, Value::Null).await.with_log();
+            let looked = kind == CHECK || (kind == PRUNE && of == "drive");
+            let wanted = if looked { log } else { "" };
+            let said = told["log"].to_string();
+            assert_eq!(said.contains("two folders with the same name"), !wanted.is_empty(), "{told}");
+            assert!(said.contains(wanted), "{told}");
+            let by_folder = if of == "drive" { "ListR" } else { "" };
+            let asked = format!("dedupe --dedupe-mode=skip -- {storage}:box/{of} {by_folder}\n");
+            assert_eq!(joined(), if wanted.is_empty() { String::new() } else { asked }, "{told}");
+        }
+    }
+    // So they are where no plan has the repository yet.
+    let drive = engine
+        .store
+        .config()
+        .storages
+        .iter()
+        .find(|one| one.rclone_type == "drive")
+        .unwrap()
+        .id
+        .clone();
+    let never = CancellationToken::new();
+    for twins in ["data/4f", ""] {
+        std::fs::write(beside("twins"), twins).unwrap();
+        let _ = std::fs::remove_file(beside("joined"));
+        assert_eq!(engine.join_twins_in(&drive, "box/other", &never).await, !twins.is_empty());
+        assert_eq!(joined().contains(&format!("{drive}:box/other")), !twins.is_empty());
+    }
+    // Where nothing is deleted from here nothing is moved.
+    let storage = json!({"name": "kept", "kind": "rclone", "rclone_type": "drive", "append_only": true});
+    let storage = engine.store.save_storage(None, &storage).await.unwrap().id;
+    let kept = plan_on(&engine.store, dir.path(), &storage, "box/kept", json!({})).await.id;
+    std::fs::write(beside("twins"), "data/4f").unwrap();
+    let _ = std::fs::remove_file(beside("joined"));
+    let told = run(&engine, CHECK, &kept, None, Value::Null).await.with_log();
+    assert!(
+        !told["log"].to_string().contains("two folders") && joined().is_empty(),
+        "{told}"
+    );
+    // They could not be: the check is made all the same.
+    let drive = engine
+        .store
+        .config()
+        .plans
+        .iter()
+        .find(|plan| plan.path == "box/drive")
+        .unwrap()
+        .id
+        .clone();
+    std::fs::write(beside("twins"), "data/4f").unwrap();
+    std::fs::write(beside("apart"), "ERROR : merge duplicate dirs: rate limit").unwrap();
+    let told = run(&engine, CHECK, &drive, None, Value::Null).await.with_log();
+    assert!(told["log"].to_string().contains("They could not be put together: "), "{told}");
+    assert!(told["error"].as_str().unwrap().contains("it is far away"), "{told}");
+}
+
 /// A check that the storage did not let look at all there is says so, and what it was refused, and that nothing is to be
 /// repaired: no plan has errors for it. So of a restore test. One that finds damage says that; of a repository that is not
 /// there any more at its end, that it is gone.
