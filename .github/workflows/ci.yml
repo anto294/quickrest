@@ -387,6 +387,12 @@ jobs:
           first="$(sha256sum < target/engine/quickrest-engine)"
           engine/build.sh
           test "$first" = "$(sha256sum < target/engine/quickrest-engine)"
+      - name: The corrections of restic that are built in hold
+        # Those of engine/patches, each with its test.
+        run: |
+          set -o pipefail
+          engine/build.sh test | tee "$RUNNER_TEMP/corrections"
+          test "$(grep -c '^--- PASS: ' "$RUNNER_TEMP/corrections")" -ge "$(ls engine/patches/*.patch | wc -l)"
       - name: Check that web/providers.json matches the engine
         run: |
           engine/providers.py target/engine/quickrest-engine > target/providers.json

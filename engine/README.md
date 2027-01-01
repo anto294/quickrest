@@ -11,12 +11,16 @@
 |---|---|
 | `versions` | restic, rclone and Go versions; hash of restic's source archive |
 | `quickrest.go` | Added to restic's command at build time: picks restic, rclone or the scan of a dry run |
+| `patches/` | Corrections that restic has made since the release in `versions`, until the next one has them |
 | `go.mod`, `go.sum` | restic's module with rclone added: every Go module pinned by hash |
 | `build.sh` | Builds `target/engine/quickrest-engine` |
 
 ```bash
 engine/build.sh          # build (Go, curl, bash)
 engine/build.sh update   # after a change of versions: remake go.mod and go.sum, then review them
+engine/build.sh test     # the tests that come with the corrections of restic
 ```
+
+restic is built as its release has it, but for the **corrections in `patches/`**: each was merged by restic after that release, concerns data that would be lost or wrong without a word, and has its test with it. The head of each file says what it is and where it comes from. The build puts them in and ends when one does not fit, as when a new release has it: take the file out then. Nothing that restic has not merged goes there ([why](../docs/internals/decisions.md#corrections-of-restic-before-its-next-release)).
 
 The build is reproducible: no paths, no build id, no cgo, the pinned Go toolchain (`GOTOOLCHAIN`). restic is under the BSD 2-Clause license, rclone under the MIT license; `packaging/licenses.py` collects their texts, and those of every Go module in the engine, for the releases.

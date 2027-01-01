@@ -193,7 +193,8 @@ def main():
         items = modules(args.engine.resolve())
         written["engine.txt"] = document(
             "The engine of QuickRest, quickrest-engine, is restic with rclone built in, and the Go modules\n"
-            "they are made of, under the licenses below.",
+            "they are made of, under the licenses below. restic is built with the corrections that are in\n"
+            "engine/patches of QuickRest's sources: each comes from restic itself.",
             items,
         )
     library = Path(output_of("rustc", "--print", "sysroot").strip()) / "share/doc/rust/COPYRIGHT-library.html"
