@@ -6,8 +6,8 @@ use super::elsewhere::exactly;
 use super::undo::is_one;
 use super::{
     ADOPT_CHUNK, ARCHIVE, CONFIG_TAG, EXIT_OK, Engine, OpError, OpResult, Operation, PIN_TAG, Plan, RESTORE, RETENTION_WAITS,
-    Repo, SOURCE_QUICKREST, SOURCE_RESTIC, Target, Value, config, first_id, has_tag, is_pinned, json, local_time, lock,
-    now_seconds, same_snapshot, snapshot_id,
+    Repo, SOURCE_QUICKREST, SOURCE_RESTIC, Target, UNLOCK, Value, config, first_id, has_tag, is_pinned, json, local_time,
+    lock, now_seconds, same_snapshot, snapshot_id,
 };
 use crate::deletions::Removed;
 use std::collections::HashSet;
@@ -602,19 +602,13 @@ impl Engine {
         Ok(())
     }
 
-    /// prune or unlock: one restic command on the repository, held alone.
-    pub(super) async fn simple(&self, op: &Operation, kind: &str, args: &[&str], record: bool) -> OpResult<()> {
+    /// restic unlock, with the repository held alone.
+    pub(super) async fn unlock(&self, op: &Operation) -> OpResult<()> {
         let (repo, target) = self.repo(op, &op.repo).await?;
-        {
-            let (_slot, _alone) = self.slot_and_exclusive(op, kind, &[&repo.storage], &repo.id).await?;
-            let target = self.with_key_now(&target, &repo.id);
-            self.start(op);
-            let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
-            self.restic(op, &target, &args, None, None).await?;
-        }
-        if record {
-            self.tested(&repo, true, "").await;
-        }
+        let (_slot, _alone) = self.slot_and_exclusive(op, UNLOCK, &[&repo.storage], &repo.id).await?;
+        let target = self.with_key_now(&target, &repo.id);
+        self.start(op);
+        self.restic(op, &target, &["unlock".to_string()], None, None).await?;
         Ok(())
     }
 }

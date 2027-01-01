@@ -877,6 +877,8 @@
   "error.proxy_login": "The proxy at {address} asks for a login, or refuses the one it was given: it goes in the proxy's address, http://user:password@proxy:3128, in the environment of the service.",
   "error.proxy_refused": "The proxy at {address} does not connect to this server. Whoever runs the proxy may allow it, or NO_PROXY in the environment of the service may name the server, to reach it straight.",
   "error.proxy_unreachable": "The proxy does not answer at {address}, and nothing is reached through it. HTTPS_PROXY, HTTP_PROXY and NO_PROXY in the environment of the service say which proxy is used, and for what.",
+  "error.prune_no_snapshot": "The storage shows no snapshot in this repository, and a prune would delete all that is in it: nothing was deleted. If there should be some, look at the storage, and at who may read its folder \"snapshots\". If there are none any more, delete the repository's folder there to free its room.",
+  "error.prune_unseen": "Stopped before it deleted anything. The storage showed it fewer snapshots than there were a moment before, and the data of the others would have gone. Look at the storage, then prune again.",
   "error.range_invalid": "This part of the file is not there.",
   "error.rclone_failed": "Rclone failed.",
   "error.rclone_missing": "Rclone is not installed.",

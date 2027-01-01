@@ -123,6 +123,7 @@ pub mod elsewhere;
 mod kept;
 mod merged;
 mod pace;
+mod pruning;
 mod snapshots;
 mod stands;
 mod still;
@@ -1648,7 +1649,7 @@ impl Engine {
                 CHECK => self.check(&op).await,
                 RESTORE => self.restore(&op).await,
                 ARCHIVE => self.archive(&op).await,
-                UNLOCK => self.simple(&op, UNLOCK, &["unlock"], false).await,
+                UNLOCK => self.unlock(&op).await,
                 STATS => self.stats(&op).await,
                 KEY => self.key(&op).await,
                 RECOVERY => self.recovery(&op).await,
@@ -2787,16 +2788,4 @@ fn maintenance_target(
         _ => return Err(invalid("append_only_not_here")),
     }
     Ok(())
-}
-
-// ---------------------------
-//   prune_args
-// ---------------------------
-/// restic's words for a prune that rewrites at most budget GiB (0: no limit).
-fn prune_args(budget: i64) -> Vec<String> {
-    let mut args = vec!["prune".to_string()];
-    if budget > 0 {
-        args.push(format!("--max-repack-size={budget}G"));
-    }
-    args
 }

@@ -109,6 +109,14 @@ The build (`engine/build.sh`) checks restic's source archive against a pinned ha
 
 That program runs as a child process of the core, not linked into it. Inside the core, which runs as root, a crash of restic, one of its `os.Exit` calls or the Go runtime's signal handling would stop or confuse QuickRest itself; a child process can also be cancelled cleanly by stopping it.
 
+## A prune sees every snapshot, or deletes nothing
+
+restic's prune asks the storage which snapshots there are, and deletes what none of them needs. It believes the list. With one that is without some of them it deletes what is theirs; with an empty one, all the data that there is, and the prune is a success. No storage should give such a list without an error. A Google Drive could: rclone lists many folders there with one question (ListR), and its code for that may lose the error of a list that Google refused, which it did in about half of the tries made here (its defect 10791); with many folders at once some may be missing (9810). Neither is corrected.
+
+So rclone is told not to list a Google Drive in that way (`rclone::told_of`): folder by folder, as it does where a storage knows no other, which for a repository is some seconds more. It is told by a variable, for QuickRest's own runs and for the rclone that restic starts. Written in the storage's section of rclone.conf (`override.disable`) it has no effect.
+
+And no prune believes a list any more, on any storage (`pruning.rs`): the snapshots are counted first, and restic says by how many it goes before it looks for what to delete. With fewer it is stopped there, and says so. The next prune may go well. Without any snapshot it does not begin: for rclone a folder that an FTP server lets nobody read is not there, and what is not there is an empty list, for restic too. Who wants nothing of a repository any more deletes its folder; a first backup that was interrupted keeps what it has sent. To have it looked at twice costs one list of a folder; the other way, once in a repository's life, costs the repository.
+
 ## Corrections of restic before its next release
 
 restic is released two or three times a year, and what it corrects meanwhile is in nobody's hands. Most of it can wait. In December 2026 two were found that cannot, both in 0.20.0 and both without a word: `prune` deleted data in use when the index named a pack that was not there any more (#22347), and a restore gave a file the content of another that had had its inode number (#22342). Both were tried here with the engine as it was released: the data was gone, and the exit code was 0.

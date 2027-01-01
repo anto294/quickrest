@@ -127,6 +127,10 @@ const OF_PATTERNS: [char; 7] = ['*', '?', '[', ']', '{', '}', '\\'];
 /// What has rclone tell of what it leaves out of its listings without a word: the notebooks of OneNote, which nobody can
 /// download from a OneDrive. They are among what a download did not bring, then.
 const TELLS_ALL: [(&str, &str); 1] = [("RCLONE_ONEDRIVE_EXPOSE_ONENOTE_FILES", "true")];
+/// What has it list a Google Drive folder by folder. It asks for many of them with one question otherwise, and may then lose
+/// the error of a list that Google refused, or some of the folders: the list is short, or empty, and ends well (its defects
+/// 10791 and 9810). A prune would take the snapshots that are not in it for gone, and delete what is theirs.
+const BY_FOLDER: (&str, &str) = ("RCLONE_DISABLE", "ListR");
 /// What has it ask an FTP server for its hidden files too (LIST -a): many leave them out of their lists, and say nothing.
 const HIDDEN_TOO: (&str, &str) = ("RCLONE_FTP_FORCE_LIST_HIDDEN", "true");
 /// The option of a storage that says so for good, or that it is not to be done.
@@ -157,6 +161,15 @@ const SAME_NAME: &str = "another one in the same folder has the same name";
 /// The exit codes of a download with some files that did not come: an error of no kind of its own, a folder or a file that is
 /// not there any more, one that may pass, one that would not with another try.
 const SOME_LEFT: [i32; 5] = [1, 3, 4, 5, 6];
+
+// ---------------------------
+//   told_of
+// ---------------------------
+/// What rclone is told by a variable of every storage of a type, whoever starts it: QuickRest or restic.
+#[must_use]
+pub fn told_of(kind: &str) -> Option<(&'static str, &'static str)> {
+    (kind == "drive").then_some(BY_FOLDER)
+}
 
 // ---------------------------
 //   Bringing
@@ -778,24 +791,23 @@ impl Rclone {
         self
     }
 
-    /// The environment that makes rclone trust a remote's certificates, with the system's
-    /// (rclone trusts only the files it is given); none when it has none.
-    fn cert_env(&self, remote: &Remote) -> Vec<(String, String)> {
-        if !remote.ca_cert || self.certs_dir.as_os_str().is_empty() {
-            return Vec::new();
+    /// The environment for a remote: what rclone is told of its type (told_of), and what makes it trust its certificates,
+    /// with the system's (rclone trusts only the files it is given), when it has some.
+    fn env_on(&self, remote: &Remote) -> Vec<(String, String)> {
+        let told = told_of(&remote.kind).map(|(name, value)| (name.to_string(), value.to_string()));
+        let mut env: Vec<(String, String)> = told.into_iter().collect();
+        if remote.ca_cert && !self.certs_dir.as_os_str().is_empty() {
+            let file = crate::certs::file_of(&self.certs_dir, &remote.id);
+            let mut files = vec![file.to_string_lossy().into_owned()];
+            files.extend(crate::certs::system_bundle());
+            env.push(("RCLONE_CA_CERT".to_string(), files.join(",")));
         }
-        let mut files = vec![
-            crate::certs::file_of(&self.certs_dir, &remote.id)
-                .to_string_lossy()
-                .into_owned(),
-        ];
-        files.extend(crate::certs::system_bundle());
-        vec![("RCLONE_CA_CERT".to_string(), files.join(","))]
+        env
     }
 
     /// Run rclone on remote: with its certificates.
     async fn run_on(&self, remote: &Remote, args: &[&str]) -> Result<(i32, String, String), RcloneError> {
-        let env = self.cert_env(remote);
+        let env = self.env_on(remote);
         let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         self.run_with(args, None, &pairs).await
     }
@@ -1224,7 +1236,7 @@ impl Rclone {
             "--",
             folder,
         ];
-        let certs = self.cert_env(remote);
+        let certs = self.env_on(remote);
         let env = certs.iter().map(|(name, value)| (name.as_str(), value.as_str()));
         let env: Vec<(&str, &str)> = env.chain(hidden.then_some(HIDDEN_TOO)).collect();
         let (code, out, _) = self.run_with(&args, None, &env).await.ok()?;
@@ -1314,7 +1326,7 @@ impl Rclone {
             .env_clear()
             .envs(self.env.clone())
             .envs(bringing.env())
-            .envs(self.cert_env(bringing.remote))
+            .envs(self.env_on(bringing.remote))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .current_dir("/");
@@ -1385,7 +1397,7 @@ impl Rclone {
             "--",
             bringing.from,
         ];
-        let env = self.cert_env(bringing.remote);
+        let env = self.env_on(bringing.remote);
         let mut pairs: Vec<(&str, &str)> = bringing.env().collect();
         pairs.extend(env.iter().map(|(name, value)| (name.as_str(), value.as_str())));
         let began = Timestamp::now();
@@ -1826,17 +1838,24 @@ pub mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut dav = remote("dav00000", "dav00000", "webdav");
         // None without certificates, or without the folder they are in.
-        assert!(fake_rclone(dir.path()).cert_env(&dav).is_empty());
+        assert!(fake_rclone(dir.path()).env_on(&dav).is_empty());
         dav.ca_cert = true;
-        assert!(fake_rclone(dir.path()).cert_env(&dav).is_empty());
+        assert!(fake_rclone(dir.path()).env_on(&dav).is_empty());
         let rclone = fake_rclone(dir.path()).certs(dir.path().to_path_buf());
-        let env = rclone.cert_env(&dav);
+        let env = rclone.env_on(&dav);
         assert_eq!(env.len(), 1);
         assert_eq!(env[0].0, "RCLONE_CA_CERT");
         let file = crate::certs::file_of(dir.path(), "dav00000").to_string_lossy().into_owned();
         let mut files = vec![file];
         files.extend(crate::certs::system_bundle());
         assert_eq!(env[0].1, files.join(","));
+        // A Google Drive is listed folder by folder: with its certificates, and without any.
+        let mut drive = remote("drive000", "drive000", "drive");
+        let listed = ("RCLONE_DISABLE".to_string(), "ListR".to_string());
+        assert_eq!(rclone.env_on(&drive), std::slice::from_ref(&listed));
+        drive.ca_cert = true;
+        let env = rclone.env_on(&drive);
+        assert_eq!((env.len(), &env[0], env[1].0.as_str()), (2, &listed, "RCLONE_CA_CERT"));
     }
 
     /// rclone.conf encrypted as rclone does: a file rclone 1.76 encrypted opens, ours open

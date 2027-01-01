@@ -407,6 +407,14 @@ Each task keeps the repository healthy on its own schedule:
 
 A prune or a check never overlaps the plan's backup: it waits for it.
 
+A prune deletes for good what no snapshot needs. It counts the snapshots first, and stops before it
+deletes anything when the storage then shows it fewer: it ends as failed, and the next one goes on if the
+storage shows them all again. With no snapshot at all it does not begin, for all that is in the repository
+would go: to free the room of a repository that you want no more, delete its folder in the storage.
+
+Up to 0.3.17 it believed any list, which could go wrong on Google Drive: with a repository there, press
+**Check now** once. A check that goes well has found all that the snapshots need.
+
 On an append-only storage, prune and retention cannot run from here: the page says "By the
 storage's own maintenance" (see [append-only storages](storages.md#append-only-storages-ransomware-protection)).
 

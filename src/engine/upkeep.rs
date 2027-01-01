@@ -1,4 +1,4 @@
-//! The other operations: waking a storage's machine, prune, maintenance with a login typed
+//! The other operations: waking a storage's machine, maintenance with a login typed
 //! for it, the console, check, stats, restore, keys, the restore test, the recovery copy,
 //! hooks and health check pings.
 
@@ -9,7 +9,7 @@ use super::{
     OpResult, Operation, PRUNE, Plan, RESTORE, RETENTION_WAITS, Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK,
     SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Shared, Signal, SubmitError, Target, VERIFY,
     VERIFY_FILES, VERIFY_MAX_SIZE, VERIFY_PART, Value, WAKE_FRESH, WARNING, config, config_mark, history, json, keys, lock,
-    maintenance_target, new_session, notify, paths, pick, progress_of, prune_args, random, recovery, unchanged_source_hash,
+    maintenance_target, new_session, notify, paths, pick, progress_of, random, recovery, unchanged_source_hash,
 };
 use crate::alive;
 use crate::checked;
@@ -79,17 +79,6 @@ impl Engine {
         }
     }
 
-    /// A prune, rewriting at most the plan's budget (the rest waits for the next prune).
-    pub(super) async fn prune(&self, op: &Operation) -> OpResult<()> {
-        if let Some(code) = self.store.config().repo(&op.repo).and_then(|r| self.keeps_all(r)) {
-            return Err(OpError::failed(code, ""));
-        }
-        let budget = self.store.config().repo(&op.repo).map_or(0, |r| r.prune_budget);
-        let args = prune_args(budget);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.simple(op, PRUNE, &args, true).await
-    }
-
     /// The maintenance of a repository on an append-only storage: the plan's retention and a
     /// prune, through a login that may delete, typed in the page and kept in memory only. A
     /// REST server is reached at the maintenance address (a second server without
@@ -150,7 +139,7 @@ impl Engine {
         }
         if prune {
             op.phase("prune");
-            self.restic(op, &target, &prune_args(repo.prune_budget), None, None).await?;
+            self.prune_held(op, &repo, &target).await?;
         }
         Ok(())
     }
@@ -213,7 +202,20 @@ impl Engine {
         let target = self.with_key_now(&target, &repo.id);
         self.start(op);
         self.log(op, &format!("$ restic {}", args.join(" ")), SOURCE_RESTIC);
-        let mut on_text = |text: &str| lock(&op.state).push_log(text, true);
+        // One that is typed here is listened to as the plan's own.
+        let prunes = args.first().is_some_and(|name| name == "prune");
+        let mut watched = if prunes {
+            Some(self.watched(op, &repo, &target).await?)
+        } else {
+            None
+        };
+        let stop = watched.as_ref().map_or_else(|| op.cancel.clone(), |one| one.stop.clone());
+        let mut on_text = |text: &str| {
+            lock(&op.state).push_log(text, true);
+            if let Some(watched) = &mut watched {
+                watched.hears(text);
+            }
+        };
         let mut on_count = |count: &Value| op.counts(count, false);
         let outcome = if crate::console::writes_packs(&args) {
             let failed = |err: std::io::Error| OpError::failed("save_failed", &err.to_string());
@@ -231,20 +233,16 @@ impl Engine {
                     Some(&mut on_text),
                     &op.cancel,
                 )
-                .await?
+                .await
         } else {
             self.restic
-                .run(
-                    &target,
-                    &args,
-                    Some(&mut on_count),
-                    Some(&mut on_text),
-                    None,
-                    false,
-                    &op.cancel,
-                )
-                .await?
+                .run(&target, &args, Some(&mut on_count), Some(&mut on_text), None, false, &stop)
+                .await
         };
+        if let Some(watched) = &watched {
+            watched.went()?;
+        }
+        let outcome = outcome?;
         if outcome.exit_code != EXIT_OK {
             return Err(OpError::Failed {
                 code: outcome.code("restic_failed"),
@@ -1324,7 +1322,7 @@ impl Engine {
 
     /// Whether no backup was put in a repository yet, as far as the history knows: the first of its plan, or the
     /// first copy to it, has not ended.
-    async fn never_written(&self, repo: &Repo) -> bool {
+    pub(super) async fn never_written(&self, repo: &Repo) -> bool {
         let (history, repo) = (Arc::clone(&self.history), repo.clone());
         let look = move || {
             let filter = Filter {

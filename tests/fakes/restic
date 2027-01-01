@@ -528,6 +528,9 @@ def main():
     if command == "list" and pos == ["locks"]:
         print("\n".join(readable_locks(folder)))
         return
+    if command == "list" and pos == ["snapshots"]:
+        print("\n".join(snap["id"] for snap in data["snapshots"]))
+        return
     if command == "cat" and pos[0] == "lock":
         lock = readable_locks(folder).get(pos[1])
         if lock is not None and "renewed_as" in lock:
@@ -1026,7 +1029,12 @@ def main():
             count("packs", 40)
         print("no errors were found")
     elif command == "prune":
-        print("loading all snapshots...\nfinding data that is still in use for 8 snapshots")
+        # With a file prune-sees in FAKE_RESTIC_STATE the storage lists so many snapshots to it, and it is a while before
+        # it deletes anything.
+        sees = words_in(Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "prune-sees")
+        print(f"loading all snapshots...\nfinding data that is still in use for {sees or len(data['snapshots'])} snapshots", flush=True)
+        if sees:
+            time.sleep(5)
         count("snapshots", 8)
         print("searching used packs...\ncollecting packs for deletion and repacking")
         count("packs processed", 40)

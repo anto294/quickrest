@@ -382,11 +382,12 @@ impl Store {
         let limits = config::limits_now(repo, minute_of_day());
         let config = self.config();
         let storage = config.storage(&repo.storage);
+        let told = storage.and_then(|storage| crate::rclone::told_of(&storage.rclone_type));
         Target {
             url: repo.url.clone(),
             password: password.to_string(),
             env: vault.storage_secrets(&repo.storage, &repo.env_names),
-            plain: BTreeMap::new(),
+            plain: told.map(|(name, value)| (name.into(), value.into())).into_iter().collect(),
             options: config::connections_option(&repo.url, repo.connections).into_iter().collect(),
             limit_upload: limits.upload,
             limit_download: limits.download,
@@ -2204,6 +2205,22 @@ pub mod tests {
         store.save_settings(&with_password).await.unwrap();
         assert_eq!(store.vault().email_password(), "");
     }
+
+    /// A repository on a Google Drive is listed folder by folder (rclone::told_of); on another cloud as rclone does by itself.
+    #[tokio::test]
+    async fn a_google_drive_is_listed_by_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        store.set_global_key("global-key-123").await.unwrap();
+        for (kind, told) in [("drive", Some("ListR")), ("b2", None)] {
+            let document = json!({"name": kind, "kind": "rclone", "rclone_type": kind});
+            let storage = store.save_storage(None, &document).await.unwrap().id;
+            let plan = plan_on(&store, dir.path(), &storage, "box/main", json!({})).await;
+            let target = store.target(store.config().repo(&plan.id).unwrap(), None).unwrap();
+            assert_eq!(target.plain.get("RCLONE_DISABLE").map(String::as_str), told, "{kind}");
+        }
+    }
+
     /// A login typed inside the address of a REST server is kept as logins are: config.json and
     /// the page, which everyone who logs in reads, say only the address.
     #[tokio::test]

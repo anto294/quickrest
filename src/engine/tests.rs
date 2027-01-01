@@ -1,4 +1,5 @@
 use super::pace::Pace;
+use super::pruning::prune_args;
 use super::*;
 use crate::deletions::Deletion;
 use crate::history::Filter;
@@ -4197,6 +4198,84 @@ async fn names_of_kept_files_beyond_count() {
     assert_eq!(told["status"], json!(SUCCESS), "{told}");
     let held = ["a.txt", "b000", "b007", "b500"].map(|name| std::fs::read_to_string(docs.join(name)).unwrap());
     assert_eq!(held, ["since", "hello", "since", "hello"]);
+}
+
+/// A prune that sees fewer snapshots than there are would delete what the others have: it is stopped before that, and says
+/// so. One that sees them all goes on, and so it is with one more, that somebody has just made there.
+#[tokio::test]
+async fn a_prune_that_does_not_see_every_snapshot_is_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    for _ in 0..2 {
+        assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    }
+    // That of the configuration is one of them.
+    for sees in ["0", "2"] {
+        std::fs::write(dir.path().join("prune-sees"), sees).unwrap();
+        let told = run(&engine, PRUNE, &repo, None, Value::Null).await.with_log();
+        let ended = (&told["status"], &told["error_code"]);
+        assert_eq!(ended, (&json!(FAILED), &json!("prune_unseen")), "{told}");
+        assert_eq!(
+            told["error"],
+            format!("It saw {sees} of the 3 snapshots that were there a moment before")
+        );
+        assert!(!told["log"].to_string().contains("removing"), "{told}");
+        // One typed in the console too.
+        let typed = json!({"args": ["prune", "--max-unused=0"]});
+        let told = run(&engine, COMMAND, &repo, Some(&plan), typed).await.with_log();
+        assert_eq!((&told["status"], &told["error_code"]), ended, "{told}");
+        assert!(!told["log"].to_string().contains("removing"), "{told}");
+    }
+    std::fs::write(dir.path().join("prune-sees"), "4").unwrap();
+    assert_eq!(run(&engine, PRUNE, &repo, None, Value::Null).await.status(), SUCCESS);
+    std::fs::remove_file(dir.path().join("prune-sees")).unwrap();
+    let told = run(&engine, PRUNE, &repo, None, Value::Null).await.with_log();
+    assert_eq!(told["status"], json!(SUCCESS), "{told}");
+    assert!(told["log"].to_string().contains("still in use for 3 snapshots"), "{told}");
+}
+
+/// Where the storage shows no snapshot a prune would delete all there is: it does not begin, and fails. At its time on a
+/// repository that no backup was written to yet there is only nothing to do.
+#[tokio::test]
+async fn a_prune_without_any_snapshot_does_not_begin() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let prune = async |trigger: &str| {
+        let op = engine.submit(PRUNE, &repo, None, trigger, Value::Null).await.unwrap();
+        op.finished().await;
+        let told = op.with_log();
+        assert!(!told["log"].to_string().contains("still in use for"), "{told}");
+        (op.status(), op.error_code().unwrap_or_default())
+    };
+    let refused = (FAILED.to_string(), "prune_no_snapshot".to_string());
+    assert_eq!(prune("schedule").await.0, CANCELLED);
+    assert_eq!(prune("manual").await, refused);
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    // Its folder of the snapshots cannot be read any more: that is an empty list, without an error.
+    let place = std::path::PathBuf::from(engine.store.config().repo(&repo).unwrap().url.clone()).join("repo.json");
+    let mut data: Value = serde_json::from_slice(&std::fs::read(&place).unwrap()).unwrap();
+    data["snapshots"] = json!([]);
+    std::fs::write(&place, data.to_string()).unwrap();
+    assert_eq!(prune("schedule").await, refused);
+    let typed = run(&engine, COMMAND, &repo, Some(&plan), json!({"args": ["prune"]})).await;
+    assert_eq!((typed.status(), typed.error_code().unwrap_or_default()), refused);
+}
+
+/// The true engine says how many snapshots its prune goes by, in the words that are listened for.
+#[tokio::test]
+async fn real_engine_says_what_its_prune_goes_by() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(restic) = real_restic(dir.path()) else { return };
+    let (engine, repo, plan) = setup_by(dir.path(), store_in(dir.path()), restic).await;
+    for _ in 0..2 {
+        assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    }
+    let told = run(&engine, PRUNE, &repo, None, Value::Null).await.with_log();
+    assert_eq!(told["status"], json!(SUCCESS), "{told}");
+    let lines = told["log"].as_array().unwrap().iter().filter_map(Value::as_str);
+    let place = std::path::PathBuf::from(engine.store.config().repo(&repo).unwrap().url.clone());
+    let there = std::fs::read_dir(place.join("snapshots")).unwrap().count();
+    assert_eq!(lines.filter_map(pruning::goes_by).collect::<Vec<_>>(), [there], "{told}");
 }
 
 /// A check that the storage did not let look at all there is says so, and what it was refused, and that nothing is to be
