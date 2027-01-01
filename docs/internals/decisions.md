@@ -383,6 +383,12 @@ The keys are in `secrets.json` and the places in `config.json`, and two files ca
 
 The repository of before stays as a copy unless one says no. If its storage is gone for good each backup then ends with a warning, which is what it should do: the plan has one copy less than was wanted. The button is in the notice of a repository that is not there, and otherwise in the menu of the copy: somebody who loses no disk never has to think of it.
 
+## What the storage did not give is not damage
+
+restic's check ends with "repository contains errors" for a pack that has lost its bytes, and for a server that was off for a quarter of an hour. Of packs that it could not list it says that each does not exist, and it prints the commands to repair them (its defect 22361, known and not corrected). Such an alarm does harm: who follows it at night takes good data away, and who has seen two that were nothing does not read the third.
+
+So each line is heard as it comes (`checked.rs`). What restic gave up asking for, with the reason, explains what it says of the same files afterwards. A check whose every error is explained so is told as one that could not look at all there is; the plan is not proven, and not damaged. One line that is left without a reason makes it damage, for what is not known counts for the worse; and so does a reason that is of the file and not of who keeps it: it is not there, it is too short, the disk cannot read it. The words are those of the restic that is built in, and a test has the true engine say them, with files that are refused and files that are damaged.
+
 ## A repair leaves the copies as they are
 
 `restic repair snapshots` writes a snapshot of a damaged repository again without what was lost: it has less in it and another ID, and is of the same moment. To `restic copy` that is one which the copy lacks. Up to version 0.3.16 the next backup put it there, beside the whole one, and of two that are of the same moment the retention keeps either: a repository repaired as the guide says took good snapshots out of its own copy, and the day of a damaged repository is what the copy is for. Tried with five of them, two were gone after one backup.

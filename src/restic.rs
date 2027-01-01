@@ -35,6 +35,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::checked::{self, Checked};
 use crate::config::REST_ENV;
 use crate::counts::{self, Counts, Told};
 use crate::paths::free_space;
@@ -169,11 +170,13 @@ static OWN_FILE: LazyLock<Regex> = LazyLock::new(|| {
 static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\t\S+\.(go|s):\d+$").expect("a valid pattern"));
 /// How restic's check ends when it found something wrong: in the data, the index or the snapshots.
 const ERRORS_FOUND: &str = "repository contains errors";
+/// The page's code of that.
+pub const DAMAGED: &str = "repo_damaged";
 /// What restic says that has a code of the page: with a check, with "latest" where a plan has no
 /// snapshot, with the ID of one that is not there, and in a restore over what became something else since:
 /// a folder that is a file or a link now, a file that is a folder with something in it.
 const SAID: &[(&str, &str)] = &[
-    (ERRORS_FOUND, "repo_damaged"),
+    (ERRORS_FOUND, DAMAGED),
     ("no snapshot found", "no_snapshot"),
     ("no matching ID found", "snapshot_unknown"),
     ("not a directory", "in_the_way"),
@@ -585,19 +588,31 @@ pub struct Outcome {
     pub stderr: Vec<String>,
     /// What a dump gave it on its stdin.
     pub given: crate::dbdump::Given,
+    /// What the storage did not give it, redacted, when nothing else was wrong (checked.rs).
+    pub not_given: Option<String>,
 }
 
 // ---------------------------
 //   Outcome impl
 // ---------------------------
 impl Outcome {
-    /// The page's code for a run that failed (code_of).
+    /// The page's code for a run that failed (code_of). A check that the storage did not let look at all there is found
+    /// nothing wrong with the repository, whatever restic says at its end.
     pub fn code(&self, default: &str) -> String {
-        code_of(self.exit_code, &self.stderr.join("\n"), default)
+        let code = code_of(self.exit_code, &self.stderr.join("\n"), default);
+        if code == DAMAGED && self.not_given.is_some() {
+            return checked::INCOMPLETE.into();
+        }
+        code
     }
 
-    /// The last lines of stderr, for an error message.
+    /// The last lines of stderr, for an error message: of such a check what the storage did not give, for they say how to
+    /// repair what is whole.
     pub fn error_text(&self) -> String {
+        let incomplete = self.not_given.as_ref().filter(|_| self.code("") == checked::INCOMPLETE);
+        if let Some(refused) = incomplete {
+            return refused.clone();
+        }
         let start = self.stderr.len().saturating_sub(10);
         let lines: Vec<String> = self.stderr[start..].iter().map(|l| plain_error(l)).collect();
         let text = lines.join("\n");
@@ -1173,7 +1188,10 @@ impl Restic {
         let text = redact.apply(&String::from_utf8_lossy(&said.await.unwrap_or_default()));
         let code = status.code().unwrap_or(-1);
         if code != EXIT_OK {
-            return Err(ResticError::exited(&text, code, "restore_test_failed"));
+            // What the storage did not give is no proof that it cannot be restored.
+            let given = Checked::of(&text).not_given().is_none();
+            let code_of_it = if given { "restore_test_failed" } else { "restic_failed" };
+            return Err(ResticError::exited(&text, code, code_of_it));
         }
         Ok((size, hasher.finalize().into()))
     }
@@ -1545,6 +1563,7 @@ impl Restic {
         };
         let mut output = Vec::new();
         let mut counts = Counts::default();
+        let mut checked = Checked::default();
         // What restic writes on stdout: objects, words, and how far it is.
         let told = |one: Told<'_>, on_json: Option<&mut OnJson<'_>>, on_text: Option<&mut OnText<'_>>| match one {
             Told::Line(line) => dispatch(line, &redact, on_json, on_text),
@@ -1586,6 +1605,7 @@ impl Restic {
                             return Err(ResticError::new(&redact.apply(&text), code));
                         }
                         dispatch_error(&text, &redact, on_json.as_mut(), on_text.as_mut());
+                        checked.hears(&text);
                         keep(text);
                     }
                     None => stderr_open = false,
@@ -1625,6 +1645,7 @@ impl Restic {
         Ok(Outcome {
             exit_code: status.code().unwrap_or(-1),
             stdout: output,
+            not_given: checked.not_given().map(|line| redact.apply(line)),
             stderr: kept.into_iter().collect(),
             ..Outcome::default()
         })
@@ -1955,7 +1976,7 @@ pub mod tests {
         assert_eq!(code_of(12, "no space left on device", "x"), "repo_wrong_password");
         assert_eq!(code_of(1, "Fatal: no", "x"), "x");
         let found = "pack 8601c941: does not exist\nFatal: repository contains errors";
-        assert_eq!(code_of(1, found, "x"), "repo_damaged");
+        assert_eq!(code_of(1, found, "x"), DAMAGED);
         assert_eq!(code_of(1, &format!("no space left on device\n{found}"), "x"), "storage_full");
         let none = "Fatal: failed to find snapshot: snapshot filter (Paths:[] Tags:[[qr-plan-x]] Hosts:[]): no snapshot found";
         assert_eq!(code_of(1, none, "x"), "no_snapshot");

@@ -12,8 +12,9 @@ use super::{
     maintenance_target, new_session, notify, paths, pick, progress_of, prune_args, random, recovery, unchanged_source_hash,
 };
 use crate::alive;
+use crate::checked;
 use crate::history::{Filter, Record};
-use crate::restic::{BARE, FileError};
+use crate::restic::{BARE, DAMAGED, FileError};
 use crate::restoring::{self, Request};
 use crate::storage::PACKS_PREFIX;
 use std::io::Write as _;
@@ -22,6 +23,8 @@ use tokio::io::AsyncRead;
 /// What restic says when the service behind rclone refuses something, whatever it was, and when rclone waits
 /// for one that does not answer until restic waits for it no more.
 const RELAYED: [&str; 2] = ["500 Internal Server Error", "error talking HTTP to rclone"];
+/// How long a repository that a check found damaged is asked whether it is still there, at most.
+const OPENS_WITHIN: Duration = Duration::from_secs(60);
 /// The page's code of a restore with files that could not be written, all the others in their place.
 const UNWRITTEN: &str = "restore_unwritten";
 /// How often a restore in place looks at the backups of its plan that it waits for.
@@ -283,7 +286,9 @@ impl Engine {
             alone.lets_read();
             let target = self.with_key_now(&target, &repo.id);
             self.start(op);
-            self.restic(op, &target, &args, None, None).await?;
+            if let Err(err) = self.restic(op, &target, &args, None, None).await {
+                return Err(self.found_wrong(op, &target, err).await);
+            }
         }
         if let Some(next) = slice {
             let history = Arc::clone(&self.history);
@@ -296,6 +301,26 @@ impl Engine {
         }
         self.tested(&repo, true, "").await;
         Ok(())
+    }
+
+    /// Why a check failed, as it is told. What the storage did not give is not damage, whatever restic says of it and of how to
+    /// repair it: the log says that after its words. Nor is a repository damaged that is not there any more at the end, as on a
+    /// server whose proxy has no such place while it starts again: all its files are missing then.
+    async fn found_wrong(&self, op: &Operation, target: &Target, err: OpError) -> OpError {
+        if err.code() == checked::INCOMPLETE {
+            let text =
+                "What is said above to be damaged, or not to be there, is what the storage did not give: do not repair it";
+            self.log(op, text, SOURCE_QUICKREST);
+        }
+        if err.code() != DAMAGED {
+            return err;
+        }
+        // Of one that does not answer in that time nobody can tell.
+        let opens = tokio::time::timeout(OPENS_WITHIN, self.answers(target, &op.cancel)).await;
+        match opens {
+            Ok(Err(gone)) if gone.code() == "repo_missing" => gone,
+            _ => err,
+        }
     }
 
     /// restic stats in raw-data mode: the size the repository takes.
@@ -333,7 +358,8 @@ impl Engine {
     pub(super) async fn explained(&self, op: &Operation, repo: &str, err: OpError) -> OpError {
         let (text, retry) = match &err {
             OpError::Failed { code, text, retry }
-                if code == "restic_failed" && RELAYED.iter().any(|said| text.contains(said)) =>
+                if ["restic_failed", checked::INCOMPLETE].contains(&code.as_str())
+                    && RELAYED.iter().any(|said| text.contains(said)) =>
             {
                 (text.clone(), *retry)
             }
@@ -1144,7 +1170,10 @@ impl Engine {
             .run(&target, &args, Some(&mut on_json), None, None, false, &op.cancel)
             .await?;
         if listed.exit_code != EXIT_OK {
-            return Err(OpError::failed(&listed.code("restore_test_failed"), &listed.error_text()));
+            // What the storage did not give is no proof that it cannot be restored.
+            let given = listed.not_given.is_none();
+            let code = listed.code(if given { "restore_test_failed" } else { "restic_failed" });
+            return Err(OpError::failed(&code, &listed.error_text()));
         }
         // Nothing is proved by reading nothing: said, though nothing is known to be wrong with them.
         if chosen.is_empty() && untold > 0 {

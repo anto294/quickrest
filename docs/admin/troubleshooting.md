@@ -195,9 +195,13 @@ not see it: it does not read again what is there. The checks and the
 **Errors found**, and the dashboard is red until the same goes well. The backups go on meanwhile: what
 they add is whole, and what is damaged stays so.
 
+A storage that did not answer, or refused the login, is no damage: the check says that it could not look at all
+of the repository, and why, and the plan is **Not proven** until the next one goes well. There is nothing
+to repair then, though restic's own words in the log say how. Up to 0.3.17 it was told as damage.
+
 1. **Check it again**, with **Check now** on the plan's page (Repositories) or `sudo quickrest check
-   PLAN`. A storage that stops answering in the middle of a check looks the same as a damaged one, and
-   a repair would then take away good data with the bad. Only errors that stay are damage.
+   PLAN`. Only errors that stay are damage. A disk with a loose cable may look the same, and so may a
+   server that was starting again behind a proxy: a repair would then take away good data with the bad.
 2. **Look at what is under it**, before anything else is written there: the disk
    (`sudo smartctl -a /dev/sdX`), its cable, the server. If the disk is failing, first copy the whole
    storage to another one, and give the storage its new address.

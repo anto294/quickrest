@@ -3130,6 +3130,14 @@ async fn a_storage_is_asked_why_where_restic_does_not_know() {
             error.lines().next().unwrap().contains(says) && error.ends_with(relayed),
             "{error}"
         );
+        // A check that was refused the list of the packs.
+        fails(
+            "check",
+            &format!("List(data) failed: {relayed}\nFatal: repository contains errors"),
+        );
+        let check = run(&engine, CHECK, &on_share.id, None, Value::Null).await;
+        let why = if code == "restic_failed" { "check_incomplete" } else { code };
+        assert_eq!(check.error_code().as_deref(), Some(why), "{:?}", check.with_log());
         // The words of any other failure are its own.
         fails("backup", "Fatal: something else");
         let other = backup().await;
@@ -4189,6 +4197,130 @@ async fn names_of_kept_files_beyond_count() {
     assert_eq!(told["status"], json!(SUCCESS), "{told}");
     let held = ["a.txt", "b000", "b007", "b500"].map(|name| std::fs::read_to_string(docs.join(name)).unwrap());
     assert_eq!(held, ["since", "hello", "since", "hello"]);
+}
+
+/// A check that the storage did not let look at all there is says so, and what it was refused, and that nothing is to be
+/// repaired: no plan has errors for it. So of a restore test. One that finds damage says that; of a repository that is not
+/// there any more at its end, that it is gone.
+#[tokio::test]
+async fn a_storage_that_does_not_answer_is_no_damage() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let says = |file: &str, words: &str| std::fs::write(dir.path().join(file), words).unwrap();
+    let damaged = || {
+        let told = crate::dashboard::doubts_told(&engine.store.config(), &engine.history, &plan).unwrap();
+        let told = told.as_array().unwrap().iter();
+        told.map(|look| look["damaged"] == true).collect::<Vec<_>>()
+    };
+    let pack = format!("pack {}: does not exist", "8ee92878".repeat(8));
+    let refused = "List(data) failed: unexpected HTTP response (502): 502 Bad Gateway";
+    let end = "\nrestic repair packs 8ee92878\n\nFatal: repository contains errors";
+    says("says-check", &format!("{refused}\n{pack}\n{end}"));
+    let told = run(&engine, CHECK, &repo, None, Value::Null).await.with_log();
+    let ended = (&told["status"], &told["error_code"], &told["error"]);
+    assert_eq!(ended, (&json!(FAILED), &json!("check_incomplete"), &json!(refused)), "{told}");
+    assert!(told["log"].to_string().contains("did not give: do not repair it"), "{told}");
+    assert_eq!(damaged(), [false]);
+    says("says-check", &format!("{pack}\n{end}"));
+    let told = run(&engine, CHECK, &repo, None, Value::Null).await.with_log();
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(FAILED), &json!("repo_damaged")),
+        "{told}"
+    );
+    assert!(!told["log"].to_string().contains("do not repair it"), "{told}");
+    assert_eq!(damaged(), [true]);
+    // A restore test, that lists the files and then reads the one that there is.
+    let asked = "Load(<data/8ee9287842>, 99, 0) failed: unexpected HTTP response (502): 502 Bad Gateway";
+    for command in ["ls", "dump"] {
+        for (words, code, damage) in [
+            (asked, "restic_failed", [true, false]),
+            ("Fatal: ciphertext verification failed", "restore_test_failed", [true, true]),
+        ] {
+            says(&format!("says-{command}"), words);
+            let test = run(&engine, VERIFY, &repo, None, Value::Null).await;
+            let ended = (test.status(), test.error_code());
+            assert_eq!(ended, (FAILED.into(), Some(code.into())), "{command}: {:?}", test.with_log());
+            assert_eq!(damaged(), damage, "{command}: {words}");
+        }
+        std::fs::remove_file(dir.path().join(format!("says-{command}"))).unwrap();
+    }
+    // All of it is gone, as a check would say too.
+    let place = std::path::PathBuf::from(engine.store.config().repo(&repo).unwrap().url.clone());
+    std::fs::remove_file(place.join("repo.json")).unwrap();
+    let told = run(&engine, CHECK, &repo, None, Value::Null).await.with_log();
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(FAILED), &json!("repo_missing")),
+        "{told}"
+    );
+}
+
+/// The same with the engine that QUICKREST_TEST_ENGINE names, and a repository whose files are refused, or damaged for good.
+/// Who may read every file is refused none: not for root.
+#[tokio::test]
+async fn real_engine_tells_damage_from_what_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(restic) = real_restic(dir.path()).filter(|_| !nix::unistd::geteuid().is_root()) else {
+        return;
+    };
+    let (engine, repo, plan) = setup_by(dir.path(), store_in(dir.path()), restic).await;
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["check_subset"] = json!("100%");
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let data = std::path::PathBuf::from(engine.store.config().repo(&repo).unwrap().url.clone()).join("data");
+    let mode = |path: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let packs = || {
+        let folders = std::fs::read_dir(&data).unwrap().map(|folder| folder.unwrap().path());
+        let files = folders.flat_map(|folder| std::fs::read_dir(folder).unwrap().map(|file| file.unwrap().path()));
+        files.collect::<Vec<_>>()
+    };
+    let packs = packs();
+    let ends = async |kind: &str| {
+        let op = run(&engine, kind, &repo, None, Value::Null).await;
+        (op.error_code().unwrap_or_default(), op.with_log())
+    };
+    assert_eq!(ends(CHECK).await.0, "");
+    // The list of the packs, and then each of them.
+    mode(&data, 0o300);
+    let (code, told) = ends(CHECK).await;
+    assert_eq!(code, "check_incomplete", "{told}");
+    assert!(told["error"].as_str().unwrap().starts_with("List(data) failed: "), "{told}");
+    mode(&data, 0o700);
+    for pack in &packs {
+        mode(pack, 0o000);
+    }
+    let (code, told) = ends(CHECK).await;
+    assert_eq!(code, "check_incomplete", "{told}");
+    let (code, told) = ends(VERIFY).await;
+    assert_eq!(code, "restic_failed", "{told}");
+    for pack in &packs {
+        mode(pack, 0o600);
+    }
+    assert_eq!(ends(CHECK).await.0, "");
+    // One that is gone, also when nobody lists them, and one with other bytes.
+    let (pack, away) = (&packs[0], dir.path().join("away"));
+    std::fs::rename(pack, &away).unwrap();
+    for refused in [false, true] {
+        mode(&data, if refused { 0o300 } else { 0o700 });
+        let (code, told) = ends(CHECK).await;
+        assert_eq!(code, "repo_damaged", "{told}");
+    }
+    mode(&data, 0o700);
+    std::fs::rename(&away, pack).unwrap();
+    for pack in &packs {
+        let mut bytes = std::fs::read(pack).unwrap();
+        bytes[0] ^= 255;
+        std::fs::write(pack, bytes).unwrap();
+    }
+    let (code, told) = ends(CHECK).await;
+    assert_eq!(code, "repo_damaged", "{told}");
+    let (code, told) = ends(VERIFY).await;
+    assert_eq!(code, "restore_test_failed", "{told}");
 }
 
 /// The backup made before a restore in place does not take away the snapshot that is restored, the oldest

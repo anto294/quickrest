@@ -40,6 +40,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `onedrive.rs` | Which drive, and which folder of it, a storage on OneDrive is, asked of Microsoft once somebody signed in |
 | `restic.rs`, `rclone.rs`, `procs.rs` | Programs started without a shell, their output and their stop |
 | `counts.rs` | How far a copy, a check and a prune are, from what restic says in words |
+| `checked.rs` | Whether what failed found damage, or a storage that did not give what it was asked for, from what restic says in words |
 | `console.rs` | The restic console of a plan: the commands and flags that may run, a closed list |
 | `restoring.rs` | Where a restore writes, and what it does with the files already there |
 | `samename.rs` | Names that a disk takes for one, for it does not tell capital letters from small ones |
