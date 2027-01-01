@@ -838,6 +838,10 @@ impl Engine {
         if nothing {
             return Err(OpError::failed("restore_nothing", &request.paths.join(", ")));
         }
+        // What is not there before what goes with that which is.
+        if let Some(merged) = self.merged(op, request, (repo, target), runs).await? {
+            op.warn("restore_merged", &merged);
+        }
         if bare.count > 0 {
             op.warn("restore_bare", &bare.words());
         }

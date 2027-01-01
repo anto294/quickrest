@@ -5,12 +5,17 @@ use crate::history::Filter;
 use crate::procs::tests::program;
 use crate::rclone::tests::fake_rclone_reading;
 use crate::restic::tests::{fake_restic, leave_lock, leave_lock_until};
-use crate::store::tests::{has_recovery_key, local_storage, plan_on, store_in};
+use crate::store::tests::{has_recovery_key, local_storage, plan_on, store_in, store_with};
 use std::os::unix::fs::PermissionsExt;
 
 /// An engine on a store in dir, with a global key, one local repository and one plan of data/.
 pub(super) async fn setup(dir: &std::path::Path) -> (Arc<Engine>, String, String) {
-    let store = Arc::new(store_in(dir));
+    setup_with(dir, store_in(dir)).await
+}
+
+/// The same, with a store of its own.
+async fn setup_with(dir: &std::path::Path, store: Store) -> (Arc<Engine>, String, String) {
+    let store = Arc::new(store);
     store.set_global_key("global-key-123").await.unwrap();
     let disk = local_storage(&store, dir, "disk").await;
     std::fs::create_dir_all(dir.join("data/docs")).unwrap();
@@ -3902,6 +3907,64 @@ async fn a_disk_that_keeps_no_owners_has_the_files() {
     );
     assert!(
         told["error"].as_str().unwrap().ends_with("a.txt: operation not permitted"),
+        "{told}"
+    );
+}
+
+/// Of two files whose names differ by a capital letter alone a disk with FAT keeps one. A restore onto it says which are not
+/// there; onto another disk, where both are, there is nothing to say. QUICKREST_TEST_FAT names a folder on a real one that
+/// who runs the test may write in (CONTRIBUTING.md).
+#[tokio::test]
+async fn real_fat_has_one_file_of_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let fat = std::env::var("QUICKREST_TEST_FAT")
+        .ok()
+        .map(|fat| tempfile::tempdir_in(fat).unwrap());
+    let plain = store_in(dir.path());
+    let mut roots = plain.roots.clone();
+    drop(plain);
+    roots
+        .restore
+        .extend(fat.as_ref().map(|fat| fat.path().to_string_lossy().into_owned()));
+    let (engine, repo, plan) = setup_with(dir.path(), store_with(dir.path(), roots)).await;
+    let docs = dir.path().join("data/docs");
+    std::fs::create_dir_all(docs.join("Sub")).unwrap();
+    std::fs::create_dir_all(docs.join("sub")).unwrap();
+    for name in ["Note.txt", "note.txt", "Sub/same", "sub/same", "sub/other"] {
+        std::fs::write(docs.join(name), name).unwrap();
+    }
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let back = async |root: &std::path::Path| {
+        let params = json!({"snapshot": "latest", "paths": [docs], "root": root, "name": "back"});
+        run(&engine, RESTORE, &repo, None, params).await.with_log()
+    };
+    let told = back(&dir.path().join("restore")).await;
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(SUCCESS), &Value::Null),
+        "{told}"
+    );
+    let Some(fat) = fat else {
+        println!("QUICKREST_TEST_FAT is not set: no real disk with FAT to test with");
+        return;
+    };
+    let told = back(fat.path()).await;
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(WARNING), &json!("restore_merged")),
+        "{told}"
+    );
+    let reason = told["error"].as_str().unwrap();
+    assert!(
+        reason.to_lowercase().contains("/note.txt, ") && reason.to_lowercase().ends_with("/sub/same"),
+        "{told}"
+    );
+    let lines = told["log"].as_array().unwrap().iter().filter_map(Value::as_str);
+    assert_eq!(
+        lines
+            .filter(|line| line.starts_with("The disk took another file for this one: "))
+            .count(),
+        2,
         "{told}"
     );
 }

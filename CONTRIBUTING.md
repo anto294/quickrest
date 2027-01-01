@@ -67,6 +67,13 @@ tests/shell-image.sh docker quickrest-test
 QUICKREST_TEST_DOCKER=/var/run/docker.sock QUICKREST_TEST_IMAGE=quickrest-test cargo test real_daemon
 ```
 
+A restore onto a disk that does not tell capital letters from small ones is tried on a real one too, by
+a folder on a disk with FAT that you may write in:
+
+```bash
+QUICKREST_TEST_FAT=/mnt/stick cargo test real_fat
+```
+
 The tests run beside each other in one process. A program that a test writes and runs, a hook for
 example, is written with `crate::procs::tests::program`: with `std::fs::write` it fails now and
 then with "Text file busy".

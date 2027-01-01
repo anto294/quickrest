@@ -139,6 +139,10 @@ that is enough; to put them to use on a machine again, restore them onto ext4 or
 (a hard link) is there with one alone: the other is missing, and the restore is said to have failed for it. Up to
 0.3.16 any such restore was said to have failed.
 
+**Nor do such disks tell capital letters from small ones.** Of `Note.txt` and `note.txt` in one folder they keep one: the
+restore writes the one over the other. It ends with a warning that names those that are not there, and its log has more
+of them: restore them into a folder on another disk. Up to 0.3.17 it was said to be a success.
+
 A file that cannot be written, one made immutable with `chattr +i` for example, stops none of the others, in no
 folder of those chosen: the restore ends as failed, says which one it is, and all the rest is in its place.
 

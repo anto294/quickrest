@@ -45,6 +45,15 @@ jobs:
         run: |
           tests/shell-image.sh docker quickrest-test
           QUICKREST_TEST_DOCKER=/var/run/docker.sock QUICKREST_TEST_IMAGE=quickrest-test cargo test --locked real_daemon
+      - name: Restore onto a real disk with FAT
+        # A small one in a file: of two files whose names differ by a capital letter alone it keeps one.
+        run: |
+          command -v mkfs.vfat >/dev/null || sudo apt-get install -y --no-install-recommends dosfstools
+          truncate -s 40M "$RUNNER_TEMP/fat.img"
+          mkfs.vfat "$RUNNER_TEMP/fat.img"
+          mkdir "$RUNNER_TEMP/fat"
+          sudo mount -o "loop,uid=$(id -u),gid=$(id -g)" "$RUNNER_TEMP/fat.img" "$RUNNER_TEMP/fat"
+          QUICKREST_TEST_FAT="$RUNNER_TEMP/fat" cargo test --locked real_fat
 
   msrv:
     name: Oldest supported Rust
