@@ -130,6 +130,9 @@ and its log says which they are: make them again by hand. Of a socket there is n
 that uses it makes it. Up to 0.3.16 the packaged service could not put back the setuid and setgid bits either: the
 folders that a group shares (`chmod g+s`) came back closed to everybody but their owner.
 
+**What `chattr` set is in no backup**, since restic does not keep it: a file made immutable (`+i`), or a folder without
+copy-on-write on btrfs (`+C`, as for the disks of virtual machines), comes back without that. Set it again by hand.
+
 **Onto a stick or a share** the files are all there, but a disk with FAT or exFAT, and many shares, cannot keep
 owners, permissions and links. The restore ends with a warning, and its log says what is missing. To read the files
 that is enough; to put them to use on a machine again, restore them onto ext4 or the like. A file that has two names
