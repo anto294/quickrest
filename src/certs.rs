@@ -221,7 +221,7 @@ fn time_of(tag: u8, value: &[u8]) -> Option<i64> {
     let text = std::str::from_utf8(value).ok()?.strip_suffix('Z')?;
     let full = match tag {
         // Two digits of year: 50 and over are 19xx (RFC 5280).
-        0x17 if text.len() == 12 => format!("{}{text}", if text[..2] >= *"50" { "19" } else { "20" }),
+        0x17 if text.len() == 12 => format!("{}{text}", if text.get(..2)? >= "50" { "19" } else { "20" }),
         0x18 if text.len() == 14 => text.to_string(),
         _ => return None,
     };
@@ -616,6 +616,8 @@ pub(crate) mod tests {
         assert_eq!(time_of(0x18, b"20000101000000Z"), Some(946_684_800));
         assert_eq!(time_of(0x18, b"2000010100000Z"), None);
         assert_eq!(time_of(0x17, b"700101000000"), None);
+        // A server may write there what it likes, a letter of three bytes across the year too.
+        assert_eq!(time_of(0x17, "1€01000000Z".as_bytes()), None);
         assert_eq!(time_of(0x02, b"700101000000Z"), None);
         assert!(read(&[0x30, 0x00]).is_none());
         assert!(name_of(&[0x31, 0x00]).is_empty());

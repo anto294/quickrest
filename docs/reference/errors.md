@@ -511,7 +511,7 @@ What a person or a token may do is decided by its roles, which an admin gives. A
 
 **users.json cannot be read: fix or remove it by hand.**
 
-web/users.json, in the folder of the configuration, has the people beside the main account. Put back a copy of it, or take it away and make them again. The main account logs in meanwhile.
+web/users.json, in the folder of the configuration, has the people beside the main account. Put back a copy of it, or take it away and make them again; either holds once QuickRest was started again. The main account logs in meanwhile.
 
 [Files and paths, In the configuration folder](files.md#in-the-configuration-folder) · `users_file_broken`
 
@@ -533,7 +533,7 @@ Who made this token kept it to some plans, and this is not one of them, or is ab
 
 **tokens.json cannot be read: fix or remove it by hand.**
 
-web/tokens.json, in the folder of the configuration, has the API tokens: none works while it cannot be read. Put back a copy of it, or take it away and make them again.
+web/tokens.json, in the folder of the configuration, has the API tokens: none works while it cannot be read. Put back a copy of it, or take it away and make them again; either holds once QuickRest was started again.
 
 [Files and paths, In the configuration folder](files.md#in-the-configuration-folder) · `tokens_file_broken`
 
