@@ -22,6 +22,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::ahead::{made_at, newest_first};
+use super::shown::PUT;
 use super::{Arc, BACKUP, Engine, Mutex, Operation, Plan, Target, Value, json, local_time, lock};
 use crate::history::{self, History};
 
@@ -250,6 +251,9 @@ impl Engine {
         let began = began.map_or(now, |began| (began * 1000.0).floor() as i64);
         let copies: Vec<String> = plan.replicas.iter().map(|copy| copy.id.clone()).collect();
         let (here, history, plan) = (Arc::clone(&self.here), Arc::clone(&self.history), plan.id.clone());
+        if let Some(made) = made {
+            self.remember_put(PUT, &op.repo, made).await;
+        }
         let keep = move || {
             let mut known = Made::of(&history, &plan).unwrap_or_default();
             match made {
@@ -282,9 +286,15 @@ impl Engine {
 
     /// Remember that a copy has every snapshot of its plan, up to the one made at a time (made_last).
     pub(super) async fn remember_copied(&self, plan: &Plan, copy: &str, upto: i64) {
-        let (history, plan, copy) = (Arc::clone(&self.history), plan.id.clone(), copy.to_string());
-        let keep = move || crate::copies::copied(&history, &copy, upto, &made_here(&history, &plan));
-        let _ = tokio::task::spawn_blocking(keep).await;
+        let (history, plan, repo) = (Arc::clone(&self.history), plan.id.clone(), copy.to_string());
+        let keep = move || {
+            let made = made_here(&history, &plan);
+            let _ = crate::copies::copied(&history, &repo, upto, &made);
+            made.contains(&upto)
+        };
+        if tokio::task::spawn_blocking(keep).await.unwrap_or(false) {
+            self.remember_put(PUT, copy, upto).await;
+        }
     }
 
     /// What is known of the snapshots of a plan, for one of its operations or for the list of them; None before its

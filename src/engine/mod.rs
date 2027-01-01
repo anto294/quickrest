@@ -128,6 +128,7 @@ mod merged;
 mod pace;
 mod pruning;
 mod settled;
+pub mod shown;
 mod snapshots;
 mod stands;
 mod still;
@@ -1026,15 +1027,17 @@ impl Engine {
         .await;
     }
 
-    /// Drop every cached snapshot list: after the state or the history were replaced, a
-    /// repository ID may now be another repository, and a history brought back holds
-    /// the lists of its own day.
+    /// Drop every cached snapshot list, and what is known of the last snapshots that were put in each
+    /// repository: after the state or the history were replaced, a repository ID may now be another
+    /// repository, and a history brought back holds those of its own day.
     pub async fn drop_all_snapshot_lists(&self) {
         let (history, lists) = (Arc::clone(&self.history), Arc::clone(&self.lists));
         let _ = tokio::task::spawn_blocking(move || {
             let mut count = lock(&lists);
             *count += 1;
-            let _ = history.delete_meta_prefix(&snapshot_list_key(""));
+            for key in [snapshot_list_key("").as_str(), shown::PUT, shown::PUT_CONFIG] {
+                let _ = history.delete_meta_prefix(key);
+            }
         })
         .await;
     }

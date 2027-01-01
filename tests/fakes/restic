@@ -299,6 +299,17 @@ def words_in(file):
         return None
 
 
+def not_shown_yet(folder, data):
+    """The last snapshot, while the storage does not show it: with a file unshown in FAKE_RESTIC_STATE that is so for as
+    many looks as it says, in the repository whose path has the words after the number."""
+    unshown = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "unshown"
+    looks, _, where = (words_in(unshown) or "0").partition(" ")
+    if int(looks) == 0 or where not in str(folder) or not data["snapshots"]:
+        return None
+    unshown.write_text(f"{int(looks) - 1} {where}")
+    return data["snapshots"][-1]
+
+
 def carries(tell):
     """With a file carries in FAKE_RESTIC_STATE say how fast rclone goes by it, as restic passes its words on, and how far
     this is (tell); whether it is there."""
@@ -683,7 +694,8 @@ def main():
             sys.exit(3)
     elif command == "snapshots":
         tags = opts.get("tag", [])
-        found = [s for s in data["snapshots"] if all(t in s["tags"] for t in tags)]
+        late = not_shown_yet(folder, data)
+        found = [s for s in data["snapshots"] if all(t in s["tags"] for t in tags) and s is not late]
         if "latest" in opts:
             # As restic does: the last ones of each machine and set of folders.
             groups = {}
@@ -1003,9 +1015,12 @@ def main():
         have = {first(s) for s in data["snapshots"]}
         # Those named, else those with the tags.
         chosen = lambda s: any(s["id"].startswith(p) for p in pos) if pos else all(t in s["tags"] for t in tags)
+        late = not_shown_yet(source_folder, source)
         copied = []
         for snap in filter(chosen, source["snapshots"]):
             named = f"\nsnapshot {snap['id'][:8]} of [{' '.join(snap['paths'])}] at {snap['time']} by root@{snap['hostname']}"
+            if snap is late:
+                continue
             if first(snap) in have:
                 # It says it of each, with --verbose.
                 if "verbose" in opts:

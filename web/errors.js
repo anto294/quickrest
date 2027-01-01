@@ -264,6 +264,8 @@ const ERRORS = {
   "command_too_long": { "number": 4055 },
   "flag_not_allowed": { "number": 4056, "see": "plans#restic-console" },
   "argument_not_allowed": { "number": 4057, "see": "plans#restic-console" },
+  "check_unseen": { "number": 4058, "see": "troubleshooting#a-damaged-repository" },
+  "copy_unseen": { "number": 4059, "see": "plans#copies-3-2-1" },
   "already_queued": { "number": 5001 },
   "plan_busy": { "number": 5002 },
   "plan_unknown": { "number": 5003 },

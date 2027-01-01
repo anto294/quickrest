@@ -1146,7 +1146,9 @@ The folder of the snapshots was moved, or the login may not read it any more: ma
 
 #### QR-4019
 
-**Stopped before it deleted anything. The storage showed it fewer snapshots than there were a moment before, and the data of the others would have gone. Look at the storage, then prune again.**
+**Stopped before it deleted anything: the storage does not show it every snapshot that there is, and the data of the others would have gone. Look at the storage, then prune again.**
+
+Some storages show a new file only after a while, as a cloud drive, or a server that looks into each file for viruses first. Wait for some minutes, and prune again. If it is so each time, give the prune an hour well after that of the backup. If the snapshot was deleted with restic itself, or the storage was brought back to an earlier day, make a backup first: the prune goes by that one then.
 
 [Troubleshooting, A damaged repository](../admin/troubleshooting.md#a-damaged-repository) · `prune_unseen`
 
@@ -1281,6 +1283,22 @@ So it is on an append-only storage, which refuses every deletion. If others may 
 **This argument is not allowed here.**
 
 [Plans, Restic console](../guide/plans.md#restic-console) · `argument_not_allowed`
+
+#### QR-4058
+
+**The check found no error in what there is, but the last snapshot that was put in this repository is not there. Look at the storage.**
+
+QuickRest put it there and did not delete it, and for five minutes the storage did not show it: that backup cannot be restored from here now. Somebody deleted it there, or with restic itself, the storage was brought back to an earlier day, or it lost the file. Make a backup now: it has all the files. Then look at who may delete in that storage.
+
+[Troubleshooting, A damaged repository](../admin/troubleshooting.md#a-damaged-repository) · `check_unseen`
+
+#### QR-4059
+
+**The storage of the plan does not show the new snapshot yet: this copy is without it, and gets it with the next backup.**
+
+The backup itself was a success. Some storages show a new file only after a while, and it was waited for it for five minutes. To have it in the copy sooner, back up again.
+
+[Plans, Copies (3-2-1)](../guide/plans.md#copies-3-2-1) · `copy_unseen`
 
 The words of these say all there is to say:
 

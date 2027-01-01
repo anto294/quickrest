@@ -208,6 +208,11 @@ Where the storage shows **no snapshot at all**, though backups were made there, 
 begin. The folder `snapshots` of the repository was moved, or the login may not read it any more: many storages say
 then that there is nothing. Put it right in the storage, and check again; the backups are there as they were.
 
+Where it shows some, and **not the last one that was put there**, the check ends with a warning, and a prune does not
+begin. A storage that shows new files late has it some minutes later: check again. Otherwise somebody deleted that
+snapshot in the storage or with restic itself, the storage was brought back to an earlier day, or it lost the file.
+Make a backup: it has all the files, and the prune goes by that one from then on.
+
 1. **Check it again**, with **Check now** on the plan's page (Repositories) or `sudo quickrest check
    PLAN`. Only errors that stay are damage. A disk with a loose cable may look the same, and so may a
    server that was starting again behind a proxy: a repair would then take away good data with the bad.

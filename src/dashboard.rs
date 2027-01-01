@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 
 use crate::config::{Config, Plan};
 use crate::cron;
+use crate::engine::shown::{PUT, PUT_CONFIG};
 use crate::engine::{BACKUP, CHECK, PRUNE, VERIFY};
 use crate::history::{CANCELLED, DONE, FAILED, History, LOOKED, Record, SUCCESS, WARNING};
 use crate::scheduler::schedules_of;
@@ -43,9 +44,16 @@ const SINCE: &str = "since:";
 /// The meta key, before the ID of a repository, of when it was put in another place.
 const MOVED: &str = "moved:";
 /// What is kept of a repository from one operation to the next, before its ID: its last restore test,
-/// its size, the slice checked last, the configuration saved in it. In another place, or made again in
-/// the same one, there is another repository.
-const KEPT_OF_REPO: &[&str] = &["verified:", "stats:", "check_slice:", crate::engine::CONFIG_SEALED];
+/// its size, the slice checked last, the configuration saved in it, the last snapshots that were put there.
+/// In another place, or made again in the same one, there is another repository.
+const KEPT_OF_REPO: &[&str] = &[
+    "verified:",
+    "stats:",
+    "check_slice:",
+    crate::engine::CONFIG_SEALED,
+    PUT,
+    PUT_CONFIG,
+];
 /// The codes of a check that found errors, or no snapshot, and of a restore test that could not read a file back as it
 /// was. With any other the look itself was not made: its storage did not answer, or was locked.
 const DAMAGED: &[&str] = &["repo_damaged", "check_no_snapshot", "restore_mismatch", "restore_test_failed"];
@@ -636,6 +644,8 @@ mod tests {
             "stats:",
             "check_slice:",
             "config_sealed:",
+            "put:",
+            "put_config:",
             "moved:",
             "recovery_opens:",
             "create_on_plug:",

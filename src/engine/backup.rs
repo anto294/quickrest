@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::ahead::older;
+use super::elsewhere::made_by;
+use super::shown::{PUT, PUT_CONFIG};
 use super::stands::{INCOMPLETE, Looked, PART_SILENT, Stood};
 use super::still::Stopped;
 use super::{
@@ -1085,6 +1087,7 @@ impl Engine {
                     let chosen = forget && self.keeps_all(repo).is_some() && self.keeps_all(&replica).is_none();
                     // Those that there are now: one that is made while these are copied may not be among them.
                     let upto = self.made_last(plan).await;
+                    let lacks = self.shown(op, repo, &source, &[PUT]).await?.lacks;
                     let wanted = if chosen
                         && self.ahead(op, plan, repo, &source).await.is_none()
                         && self.made_elsewhere(op, plan, &source).await.is_none()
@@ -1108,6 +1111,11 @@ impl Engine {
                     let mut on_count = |count: &Value| op.counts(count, whole);
                     self.restic(op, &replica_target, &args, Some(&mut on_count), Some(&source))
                         .await?;
+                    if let Some(when) = lacks {
+                        let text =
+                            format!("The storage of the plan does not show the snapshot of {when}: the copy is without it");
+                        return Err(OpError::failed("copy_unseen", &text));
+                    }
                     self.remember_copied(plan, &replica.id, upto).await;
                 }
                 if forget && self.keeps_all(&replica).is_none() && !self.retention_left(op, &plan.id) {
@@ -1248,12 +1256,18 @@ impl Engine {
                     "backup".to_string(),
                     "--stdin".into(),
                     format!("--stdin-filename={}", recovery::BUNDLE_FILE),
+                    "--json".into(),
                     format!("--tag={CONFIG_TAG}"),
                     format!("--host={}", self.host),
                 ];
                 let outcome = self.restic.run_input(&target, &args, sealed.into_bytes(), &op.cancel).await?;
                 if outcome.exit_code != EXIT_OK {
                     return Err(OpError::failed(&outcome.code("config_backup_failed"), &outcome.error_text()));
+                }
+                let told = outcome.stdout.split(|byte| *byte == b'\n');
+                let mut told = told.filter_map(|line| serde_json::from_slice::<Value>(line).ok());
+                if let Some(made) = told.find_map(|line| made_by(&line)) {
+                    self.remember_put(PUT_CONFIG, &repo.id, made).await;
                 }
                 // Noted before the repository is let go: a key change that comes next takes the
                 // note away, and it must find it.
