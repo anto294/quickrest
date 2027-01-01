@@ -76,9 +76,8 @@ impl Watched {
 }
 
 impl Engine {
-    /// What a prune of a repository, held alone, is listened to with. Without any snapshot there is none: all that is in the
-    /// repository would go, as what a first backup has sent before it was interrupted.
-    pub(super) async fn watched(&self, op: &Operation, repo: &Repo, target: &Target) -> OpResult<Watched> {
+    /// How many snapshots the storage shows in a repository.
+    pub(super) async fn snapshots_shown(&self, op: &Operation, target: &Target) -> OpResult<usize> {
         let mut there = 0;
         // What it says of the storage is no snapshot.
         let mut count = |line: &str| there += usize::from(snapshot_id(Some(line)).is_some());
@@ -87,6 +86,13 @@ impl Engine {
             .restic
             .run(target, &list, None, Some(&mut count), None, false, &op.cancel);
         ended(&listed.await?)?;
+        Ok(there)
+    }
+
+    /// What a prune of a repository, held alone, is listened to with. Without any snapshot there is none: all that is in the
+    /// repository would go, as what a first backup has sent before it was interrupted.
+    pub(super) async fn watched(&self, op: &Operation, repo: &Repo, target: &Target) -> OpResult<Watched> {
+        let there = self.snapshots_shown(op, target).await?;
         if there == 0 {
             // Its time comes also while the first backup is made, for days perhaps.
             if op.row().trigger != "manual" && self.never_written(repo).await {

@@ -199,6 +199,10 @@ A storage that did not answer, or refused the login, is no damage: the check say
 of the repository, and why, and the plan is **Not proven** until the next one goes well. There is nothing
 to repair then, though restic's own words in the log say how. Up to 0.3.17 it was told as damage.
 
+Where the storage shows **no snapshot at all**, though backups were made there, the check says that, and a prune does not
+begin. The folder `snapshots` of the repository was moved, or the login may not read it any more: many storages say
+then that there is nothing. Put it right in the storage, and check again; the backups are there as they were.
+
 1. **Check it again**, with **Check now** on the plan's page (Repositories) or `sudo quickrest check
    PLAN`. Only errors that stay are damage. A disk with a loose cable may look the same, and so may a
    server that was starting again behind a proxy: a repair would then take away good data with the bad.

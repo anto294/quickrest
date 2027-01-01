@@ -4299,6 +4299,7 @@ async fn a_prune_without_any_snapshot_does_not_begin() {
     let refused = (FAILED.to_string(), "prune_no_snapshot".to_string());
     assert_eq!(prune("schedule").await.0, CANCELLED);
     assert_eq!(prune("manual").await, refused);
+    assert_eq!(run(&engine, CHECK, &repo, None, Value::Null).await.status(), SUCCESS);
     assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
     // Its folder of the snapshots cannot be read any more: that is an empty list, without an error.
     let place = std::path::PathBuf::from(engine.store.config().repo(&repo).unwrap().url.clone()).join("repo.json");
@@ -4306,6 +4307,12 @@ async fn a_prune_without_any_snapshot_does_not_begin() {
     data["snapshots"] = json!([]);
     std::fs::write(&place, data.to_string()).unwrap();
     assert_eq!(prune("schedule").await, refused);
+    // restic's check finds no error there, and nothing can be restored.
+    let check = run(&engine, CHECK, &repo, None, Value::Null).await;
+    let ended = (check.status(), check.error_code().unwrap_or_default());
+    assert_eq!(ended, (FAILED.into(), "check_no_snapshot".into()), "{:?}", check.with_log());
+    let doubts = crate::dashboard::doubts_told(&engine.store.config(), &engine.history, &plan).unwrap();
+    assert_eq!(doubts[0]["damaged"], json!(true), "{doubts}");
     let typed = run(&engine, COMMAND, &repo, Some(&plan), json!({"args": ["prune"]})).await;
     assert_eq!((typed.status(), typed.error_code().unwrap_or_default()), refused);
 }
