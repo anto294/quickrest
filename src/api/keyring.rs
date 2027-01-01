@@ -383,9 +383,10 @@ async fn last_shown(
         .map_err(|_| Unread::coded(500, "internal_error"))?
         .map_err(|err| Unread::coded(409, err.code))?;
     let tag = format!("--tag={CONFIG_TAG}");
-    let mut found = parts.restic.json(&target, &["snapshots", &tag, "--no-lock"], cancel).await?;
-    let all = found.as_array_mut().map(std::mem::take).unwrap_or_default().into_iter();
-    let snapshot = all
+    let found = parts.restic.snapshots(&target, &[&tag, "--no-lock"], cancel).await?;
+    let snapshot = found
+        .all
+        .into_iter()
         .filter(|snapshot| snapshot["id"].is_string())
         .min_by_key(newest_first)
         .ok_or_else(|| Unread::coded(404, NOT_SAVED))?;

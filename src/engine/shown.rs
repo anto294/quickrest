@@ -12,6 +12,9 @@
 //! of the configuration. A prune waits until the storage shows them, and does not begin without. So does a copy for the one
 //! of the plan, or it would be without the backup that it follows. A check too, for what is not shown is damage to restic;
 //! and it says when they are not there after all.
+//!
+//! Such a storage may also list a snapshot for a while after it was deleted. That does no harm, but restic does not find it
+//! and ends there: a prune and a check wait for that to be over, and a copy names those that it takes.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -19,14 +22,13 @@ use std::time::Duration;
 use super::ahead::made_at;
 use super::elsewhere::exactly;
 use super::{Arc, Engine, OpError, OpResult, Operation, Repo, SOURCE_QUICKREST, Target, Value, local_time};
+use crate::restic::Snapshots;
 
 /// The history's key, before the ID of a repository, of when the last snapshot of its plan was made that was put there, in
 /// nanoseconds.
 pub const PUT: &str = "put:";
 /// The same of the configuration's.
 pub const PUT_CONFIG: &str = "put_config:";
-/// Both of them.
-pub(super) const ALL: [&str; 2] = [PUT, PUT_CONFIG];
 
 /// For how many seconds it is waited after each look: five minutes in all.
 const WAITS: [u32; 7] = [5, 10, 15, 30, 60, 90, 90];
@@ -34,13 +36,25 @@ const WAITS: [u32; 7] = [5, 10, 15, 30, 60, 90, 90];
 const SECOND: Duration = Duration::from_millis(if cfg!(test) { 2 } else { 1000 });
 
 // ---------------------------
+//   Need
+// ---------------------------
+/// What an operation needs a storage to show of a repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Need {
+    /// The last snapshot of the plan: a copy is to have it.
+    Last,
+    /// Every snapshot, and none that was deleted: a prune and a check go by all that they see.
+    All,
+}
+
+// ---------------------------
 //   Shown
 // ---------------------------
 /// What a storage shows of a repository.
 #[derive(Debug)]
 pub(super) struct Shown {
-    /// How many snapshots there are.
-    pub(super) there: usize,
+    /// The snapshots.
+    pub(super) listed: Snapshots,
     /// When the one was made that was put there last and is not among them, in words.
     pub(super) lacks: Option<String>,
 }
@@ -64,7 +78,7 @@ impl Engine {
     /// Snapshots are deleted from a repository: those made at these times, or any for None. They are not waited for there any
     /// more.
     pub(super) async fn not_waited_for(&self, repo: &str, times: Option<Vec<i64>>) {
-        let (history, keys) = (Arc::clone(&self.history), ALL.map(|key| format!("{key}{repo}")));
+        let (history, keys) = (Arc::clone(&self.history), [PUT, PUT_CONFIG].map(|key| format!("{key}{repo}")));
         let drop = move || {
             for key in keys {
                 let put = history.get_meta(&key)?.and_then(|made| made.parse().ok());
@@ -77,11 +91,12 @@ impl Engine {
         let _ = tokio::task::spawn_blocking(drop).await;
     }
 
-    /// The snapshots that the storage shows in a repository, as soon as the last ones that were put there are among them, by
-    /// these keys (PUT, PUT_CONFIG); or those that there are when it was waited for them in vain.
-    pub(super) async fn shown(&self, op: &Operation, repo: &Repo, target: &Target, keys: &[&str]) -> OpResult<Shown> {
-        let history = Arc::clone(&self.history);
+    /// The snapshots that the storage shows in a repository, as soon as they are what an operation needs; or those that there
+    /// are when it was waited for that in vain.
+    pub(super) async fn shown(&self, op: &Operation, repo: &Repo, target: &Target, need: Need) -> OpResult<Shown> {
+        let keys = if need == Need::All { vec![PUT, PUT_CONFIG] } else { vec![PUT] };
         let keys: Vec<String> = keys.iter().map(|key| format!("{key}{}", repo.id)).collect();
+        let history = Arc::clone(&self.history);
         let read = move || -> Vec<i64> {
             let kept = keys.iter().filter_map(|key| history.get_meta(key).ok().flatten());
             kept.filter_map(|made| made.parse().ok()).collect()
@@ -89,23 +104,27 @@ impl Engine {
         let put = tokio::task::spawn_blocking(read).await.unwrap_or_default();
         let mut waits = WAITS.iter();
         loop {
-            let listed = self.restic.json(target, &["snapshots", "--no-lock"], &op.cancel).await?;
-            let all = listed.as_array().map(Vec::as_slice).unwrap_or_default();
-            let made: HashSet<i64> = all.iter().filter_map(made_of).collect();
+            let listed = self.restic.snapshots(target, &["--no-lock"], &op.cancel).await?;
+            let made: HashSet<i64> = listed.all.iter().filter_map(made_of).collect();
             let lacks = put.iter().find(|put| !made.contains(put));
             let lacks = lacks.map(|put| local_time(put / 1_000_000_000));
+            let why = match &lacks {
+                // It may be the one that cannot be read, and that is so later too.
+                _ if !listed.damaged.is_empty() => String::new(),
+                Some(when) => format!("The storage does not show the snapshot of {when}, the last one that was put there"),
+                // restic finds nothing where it is, and looks at none of the others then.
+                None if need == Need::All && listed.gone => "The storage still lists a snapshot that was deleted".to_string(),
+                None => String::new(),
+            };
             let first = waits.len() == WAITS.len();
-            let (Some(when), Some(wait)) = (&lacks, waits.next()) else {
-                if !first && lacks.is_none() {
-                    self.log(op, "The storage shows it now", SOURCE_QUICKREST);
+            let Some(wait) = waits.next().filter(|_| !why.is_empty()) else {
+                if !first && why.is_empty() {
+                    self.log(op, "Its list is as it should be now", SOURCE_QUICKREST);
                 }
-                return Ok(Shown { there: all.len(), lacks });
+                return Ok(Shown { listed, lacks });
             };
             if first {
-                let text = format!(
-                    "The storage does not show the snapshot of {when}, the last one that was put there: waiting for it, five \
-                     minutes at most"
-                );
+                let text = format!("{why}: looking again for it, for five minutes at most");
                 self.log(op, &text, SOURCE_QUICKREST);
             }
             tokio::select! {

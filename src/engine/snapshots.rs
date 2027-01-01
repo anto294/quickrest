@@ -261,9 +261,9 @@ impl Engine {
         if due.is_empty() {
             return Ok(Vec::new());
         }
-        let listed = self.restic.json(target, &["snapshots"], &op.cancel).await?;
+        let listed = self.restic.snapshots(target, &[], &op.cancel).await?;
         // A pinned snapshot is not deleted: its deletion ends here, as that of one gone.
-        let all = listed.as_array().into_iter().flatten().filter(|s| !is_pinned(s));
+        let all = listed.all.iter().filter(|s| !is_pinned(s));
         let there: Vec<Removed> = all.filter_map(removed_of).collect();
         let (mut present, mut gone) = (Vec::new(), Vec::new());
         for id in due {
@@ -322,8 +322,7 @@ impl Engine {
             let chosen: Vec<Removed> = if delayed {
                 self.chosen_due(op, &repo, &target, &ids).await?
             } else {
-                let listed = self.restic.json(&target, &["snapshots"], &op.cancel).await?;
-                let all = listed.as_array().map(Vec::as_slice).unwrap_or_default();
+                let all = self.restic.snapshots(&target, &[], &op.cancel).await?.all;
                 let found = |id: &str| {
                     all.iter()
                         .find(|one| one["id"].as_str().is_some_and(|one| same_snapshot(id, one)))
@@ -413,17 +412,13 @@ impl Engine {
             let _alone = self.exclusive(op, &repo.id).await?;
             let target = self.with_key_now(&target, &repo.id);
             self.start(op);
-            let listed = self.restic.json(&target, &["snapshots"], &op.cancel).await?;
+            let mut listed = self.restic.snapshots(&target, &[], &op.cancel).await?.all.into_iter();
             let found = listed
-                .as_array()
-                .into_iter()
-                .flatten()
                 .find(|s| {
                     s.get("id")
                         .and_then(Value::as_str)
                         .is_some_and(|id| same_snapshot(id, &asked))
                 })
-                .cloned()
                 .ok_or_else(|| OpError::failed("snapshot_unknown", &asked))?;
             // The configuration's own snapshots are not a plan's: nothing to keep or let go.
             if has_tag(&found, CONFIG_TAG) {
@@ -455,14 +450,8 @@ impl Engine {
                 let (other, other_target) = self.repo(op, &other.id).await?;
                 let _alone = self.exclusive(op, &other.id).await?;
                 let other_target = self.with_key_now(&other_target, &other.id);
-                let listed = self.restic.json(&other_target, &["snapshots"], &op.cancel).await?;
-                let same: Vec<Value> = listed
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|s| first_id(s) == first && !has_tag(s, CONFIG_TAG))
-                    .cloned()
-                    .collect();
+                let mut same = self.restic.snapshots(&other_target, &[], &op.cancel).await?.all;
+                same.retain(|s| first_id(s) == first && !has_tag(s, CONFIG_TAG));
                 self.set_pin(op, &other_target, &same, pinned).await?;
                 Ok(same.len())
             }
@@ -571,8 +560,7 @@ impl Engine {
     /// The snapshots of a repository that are not a plan's: another's, or of restic alone.
     async fn not_of_plan(&self, op: &Operation, target: &Target, plan: &str) -> OpResult<Vec<Value>> {
         let tag = format!("{}{plan}", config::PLAN_TAG_PREFIX);
-        let mut listed = self.restic.json(target, &["snapshots"], &op.cancel).await?;
-        let mut others = listed.as_array_mut().map(std::mem::take).unwrap_or_default();
+        let mut others = self.restic.snapshots(target, &[], &op.cancel).await?.all;
         others.retain(|s| !has_tag(s, CONFIG_TAG) && !has_tag(s, &tag));
         Ok(others)
     }

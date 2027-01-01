@@ -418,11 +418,10 @@ impl Engine {
         for own in [true, false] {
             // A lock is not waited for, nor taken away: that is the backup's, which says so; and it tells
             // why when nothing can be read.
-            let asked = ["snapshots", "--no-lock", &tag];
-            let asked = if own { &asked[..] } else { &asked[..2] };
-            let listed = self.restic.json(target, asked, &op.cancel).await.unwrap_or_default();
-            let all = listed.as_array().into_iter().flatten();
-            let of_it = all.filter(|one| own || folders(one) == Some(true));
+            let asked = ["--no-lock", &tag];
+            let asked = if own { &asked[..] } else { &asked[..1] };
+            let listed = self.restic.snapshots(target, asked, &op.cancel).await.unwrap_or_default();
+            let of_it = listed.all.iter().filter(|one| own || folders(one) == Some(true));
             let newest = of_it.min_by_key(|one| newest_first(one));
             last = newest.and_then(|snapshot| {
                 let files = snapshot["summary"]["total_files_processed"].as_u64()?;
@@ -494,7 +493,7 @@ impl Engine {
         present: &[String],
     ) -> bool {
         let tag = format!("--tag={}", plan.tag());
-        let Ok(listed) = self.restic.json(target, &["snapshots", &tag], &op.cancel).await else {
+        let Ok(listed) = self.restic.snapshots(target, &[&tag], &op.cancel).await else {
             return true;
         };
         // One made of a folder over it, when the plan had that one, may have it too; one that the plan
@@ -504,7 +503,7 @@ impl Engine {
             present.iter().all(|other| other != path) && missing.iter().any(of)
         };
         let paths = |snapshot: &Value| snapshot["paths"].as_array().cloned().unwrap_or_default();
-        let mut all = listed.as_array().into_iter().flatten().flat_map(paths);
+        let mut all = listed.all.iter().flat_map(paths);
         all.any(|path| path.as_str().is_some_and(holds))
     }
 

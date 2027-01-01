@@ -4,7 +4,7 @@
 
 use super::ahead::newest_first;
 use super::folders::Folder;
-use super::shown;
+use super::shown::Need;
 use super::{
     Arc, BACKUP, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, DUMP, Duration, EXIT_OK,
     EXIT_WRONG_PASSWORD, Engine, FileErrors, FilesAlone, HOOK_LAST_WORDS, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError,
@@ -32,8 +32,6 @@ const RELAYED: [&str; 2] = ["500 Internal Server Error", "error talking HTTP to 
 const OPENS_WITHIN: Duration = Duration::from_secs(60);
 /// The page's code of a check of a repository that shows none of the snapshots that were made there.
 pub const NO_SNAPSHOT_LEFT: &str = "check_no_snapshot";
-/// What restic says of a snapshot whose file is not as it was written: it lists none then.
-const UNREADABLE_SNAPSHOT: &str = "failed to load snapshot";
 /// The page's code of a restore with files that could not be written, all the others in their place.
 const UNWRITTEN: &str = "restore_unwritten";
 /// How often a restore in place looks at the backups of its plan that it waits for.
@@ -300,25 +298,19 @@ impl Engine {
             alone.lets_read();
             let target = self.with_key_now(&target, &repo.id);
             self.start(op);
-            // First: what the storage does not show yet restic would say not to exist. Of a snapshot that cannot be read,
-            // and of no other then, the check tells.
-            let shown = match self.shown(op, &repo, &target, &shown::ALL).await {
-                Err(err) if err.text().contains(UNREADABLE_SNAPSHOT) => None,
-                shown => Some(shown?),
-            };
+            // First: what the storage does not show yet restic would say not to exist.
+            let shown = self.shown(op, &repo, &target, Need::All).await?;
             if let Err(err) = self.restic(op, &target, &args, None, None).await {
                 return Err(self.found_wrong(op, &target, err).await);
             }
             // restic finds no error where it sees no snapshot, as in a folder that nobody may read any more; nor where it does
             // not see one of them.
-            if let Some(shown) = shown {
-                if shown.there == 0 && !self.never_written(&repo).await {
-                    return Err(OpError::failed(NO_SNAPSHOT_LEFT, ""));
-                }
-                if let Some(when) = shown.lacks {
-                    let text = format!("The snapshot of {when} is not there, the last one that was put there");
-                    op.warn("check_unseen", &text);
-                }
+            if shown.listed.all.is_empty() && !self.never_written(&repo).await {
+                return Err(OpError::failed(NO_SNAPSHOT_LEFT, ""));
+            }
+            if let Some(when) = shown.lacks {
+                let text = format!("The snapshot of {when} is not there, the last one that was put there");
+                op.warn("check_unseen", &text);
             }
         }
         if let Some(next) = slice {
@@ -1220,8 +1212,8 @@ impl Engine {
         self.start(op);
         let tag = format!("--tag={}{}", config::PLAN_TAG_PREFIX, repo.plan);
         // Not the one that restic calls the latest, which a clock that was wrong may have dated years ahead.
-        let found = self.restic.json(&target, &["snapshots", &tag], &op.cancel).await?;
-        let newest = found.as_array().into_iter().flatten().min_by_key(|one| newest_first(one));
+        let found = self.restic.snapshots(&target, &[&tag], &op.cancel).await?;
+        let newest = found.all.iter().min_by_key(|one| newest_first(one));
         let Some(snapshot) = newest.and_then(|one| one["id"].as_str()).map(str::to_string) else {
             // Its time comes also while the first backup is made, or the first copy, for days perhaps.
             if op.row().trigger != "manual" && self.never_written(&repo).await {

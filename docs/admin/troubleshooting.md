@@ -192,6 +192,47 @@ and nothing is said of them.
 Up to 0.3.13 nobody said it. If you have cloned or moved a machine with QuickRest, look once at the latest
 snapshots of its plans: they should have the files that you expect.
 
+### A damaged snapshot
+
+A snapshot is a file of some hundred bytes in the folder `snapshots` of the repository. A power cut while the storage
+wrote it, or a disk that fails, may leave it empty or wrong. restic then works with none of the others unless it is
+told which, by name. QuickRest does so: the backups and the copies go on, each with a warning, and the other snapshots
+can be listed, restored and tested. The retention and the prune wait, for they would go by what they do not see.
+What only the damaged one had is as good as lost: it is in the repository until the next prune, but nothing says any
+more which files those are (restic's own `recover` looks for them).
+
+Take it away in the [restic console](../guide/plans.md#restic-console), with its name from the page or from the log in
+the place of `1a2b3c4d`, then press **Check now**, for other files may be damaged too:
+
+```bash
+repair snapshots --forget 1a2b3c4d
+```
+
+With [delayed deletions](safeguards.md#delayed-deletions) or [`PROTECT_SNAPSHOTS`](safeguards.md#protect_snapshots) the
+console refuses it, and so does an append-only storage. Delete that one file in the storage itself then: it is in the
+folder `snapshots` of the repository, and its name begins so.
+
+Up to 0.3.17, where restic's cache on the machine did not have that snapshot, none of the repository could be listed, and
+no backup was made there until it was repaired.
+
+### A damaged index or key
+
+Three more kinds of files stop restic when one of them is damaged, as by a power cut while the storage wrote it. QuickRest
+says which it is:
+
+- **The index** says where the data are. Nothing can be backed up nor restored until it is made again from the data, by
+  which nothing is lost: `repair index` in the [restic console](../guide/plans.md#restic-console), or
+  `sudo quickrest restic PLAN repair index`. Then press **Check now**.
+- **A key.** Each repository has more than one, each in a file of its folder `keys`: your own, and that of the
+  [recovery kit](keys-and-recovery.md#recovery-kit). One that is damaged shuts the others out. Move it out of the
+  repository, in the storage itself: of `LoadRaw(<key/1a2b3c4d5e>)` it is the file whose name begins with `1a2b3c4d5e`.
+  If it was the only one, nothing opens the repository any more.
+- **The file `config`**, which was written once, when the repository was made. Bring it back from a backup or a snapshot
+  of the storage itself. Without one the repository cannot be opened any more.
+
+What cannot be opened any more is in the [copies](../guide/plans.md#copies-3-2-1) of the plan, and
+[one of them can take its place](#a-storage-that-is-lost).
+
 ### A damaged repository
 
 A disk that fails, a server that loses files or a cable may damage what is in a storage. A backup does

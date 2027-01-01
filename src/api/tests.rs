@@ -1819,6 +1819,89 @@ async fn a_configuration_is_looked_for_where_folders_are_there_twice() {
     }
 }
 
+/// With one snapshot whose file is damaged restic lists none, unless the others are named to it. They are listed, and that one is
+/// named; files are found in them; who imports the repository sees them; and the configuration of a machine that was lost comes
+/// back from there.
+#[tokio::test]
+async fn beside_a_damaged_snapshot_the_others_are_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let store = &core.parts.store;
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    std::fs::write(dir.path().join("data/a.txt"), "x").unwrap();
+    let disk = crate::store::tests::local_storage(store, dir.path(), "disk").await;
+    let plan = crate::store::tests::plan_on(store, dir.path(), &disk, "main", json!({}))
+        .await
+        .id;
+    assert_eq!(test_and_record(&core.parts, &plan, true).await["state"], "ok");
+    for _ in 0..2 {
+        let (status, _, _) = call(&core.socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await;
+        assert_eq!(status, 202);
+        idle(&core).await;
+    }
+    let list = format!("/api/v1/repos/{plan}/snapshots?refresh=1&meta=");
+    let ask = async |path: String| {
+        let (status, _, body) = call(&core.socket, "GET", &path, &[], "").await;
+        assert_eq!(status, 200, "{}", parsed(&body));
+        parsed(&body)
+    };
+    let all = ask(format!("{list}1")).await;
+    assert!(all.get("damaged").is_none(), "{all}");
+    let ids = |list: &Value| -> Vec<String> {
+        let all = list.as_array().unwrap().iter();
+        all.map(|one| one["id"].as_str().unwrap().to_string()).collect()
+    };
+    let [second, first] = ids(&all["snapshots"]).try_into().unwrap();
+    let path = store.config().repo(&plan).unwrap().url.clone();
+    let place = std::path::PathBuf::from(&path).join("damaged");
+    std::fs::write(&place, &first).unwrap();
+    let all = ask(format!("{list}1")).await;
+    assert_eq!(
+        (ids(&all["snapshots"]), &all["damaged"]),
+        (vec![second.clone()], &json!([first[..8]]))
+    );
+    // The list that is kept says it too, and the list alone is as it was.
+    let kept = ask(format!("/api/v1/repos/{plan}/snapshots?meta=1")).await;
+    assert_eq!((&kept["damaged"], &kept["cached"]), (&json!([first[..8]]), &json!(true)));
+    assert_eq!(ids(&ask(list.clone()).await), vec![second.clone()]);
+    let found = ask(format!("/api/v1/repos/{plan}/find?pattern=a.txt")).await;
+    assert_eq!(found["found"].as_array().map(Vec::len), Some(1), "{found}");
+    // With one more that is damaged only that of the configuration is left, which is not listed.
+    std::fs::write(&place, format!("{first} {second}")).unwrap();
+    let all = ask(format!("{list}1")).await;
+    assert_eq!(
+        (ids(&all["snapshots"]).len(), &all["damaged"]),
+        (0, &json!([first[..8], second[..8]]))
+    );
+    std::fs::write(&place, &first).unwrap();
+    // On another machine, that knows nothing of it.
+    let (other, name) = (tempfile::tempdir().unwrap(), std::path::Path::new(&path).file_name().unwrap());
+    let new = start(other.path(), None, false).await;
+    let copied = other.path().join("repos/disk").join(name);
+    std::fs::create_dir_all(copied.parent().unwrap()).unwrap();
+    let done = std::process::Command::new("cp")
+        .arg("-a")
+        .arg(&path)
+        .arg(&copied)
+        .status()
+        .unwrap();
+    assert!(done.success());
+    let document = json!({"name": "Disk", "kind": "local", "location": copied.parent().unwrap()}).to_string();
+    let (status, _, body) = call(&new.socket, "POST", "/api/v1/storages", &[], &document).await;
+    assert_eq!(status, 201, "{}", parsed(&body));
+    let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+    let key = "global-key-123";
+    let asked = json!({"path": name.to_str(), "password": key}).to_string();
+    let probe = format!("/api/v1/storages/{storage}/repository");
+    let (status, _, body) = call(&new.socket, "POST", &probe, &[], &asked).await;
+    assert_eq!((status, &parsed(&body)["snapshots"]), (200, &json!(1)), "{}", parsed(&body));
+    let asked = json!({"storage": storage, "path": name.to_str(), "key": key}).to_string();
+    let reauth = [(HEADER_REAUTH, "1")];
+    let (status, _, body) = call(&new.socket, "POST", "/api/v1/recovery/restore", &reauth, &asked).await;
+    assert_eq!(status, 200, "{}", parsed(&body));
+    assert!(new.parts.store.config().plan(&plan).is_some(), "{}", parsed(&body));
+}
+
 /// A link to a folder where the backup has the folder itself: a restore that keeps what is there would take it away. Its
 /// preview says so, and not that of one that writes over what is there.
 #[tokio::test]
@@ -2423,7 +2506,7 @@ async fn snapshots_go_by_the_instant_they_were_made() {
         .iter()
         .map(|(id, time)| json!({"id": id.repeat(8), "short_id": id, "time": time, "hostname": "nas", "paths": [id]}))
         .collect();
-    let found = repository_summary(&json!(listed));
+    let found = repository_summary(&listed);
     assert_eq!((&found["first"], &found["last"]), (&json!(times[0].1), &json!(times[3].1)));
     assert_eq!(found["paths"], json!(["dddddddd"]), "of the newest");
     let mut newest_first = listed;

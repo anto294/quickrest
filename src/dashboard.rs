@@ -56,7 +56,16 @@ const KEPT_OF_REPO: &[&str] = &[
 ];
 /// The codes of a check that found errors, or no snapshot, and of a restore test that could not read a file back as it
 /// was. With any other the look itself was not made: its storage did not answer, or was locked.
-const DAMAGED: &[&str] = &["repo_damaged", "check_no_snapshot", "restore_mismatch", "restore_test_failed"];
+const DAMAGED: &[&str] = &[
+    "repo_damaged",
+    "snapshot_damaged",
+    "index_damaged",
+    "key_damaged",
+    "repo_config_damaged",
+    "check_no_snapshot",
+    "restore_mismatch",
+    "restore_test_failed",
+];
 
 // ---------------------------
 //   Since

@@ -302,6 +302,12 @@ async function snapshotsPane(pane, plan) {
       el("span", { class: "muted small", title: t("snapshot.read_help"), text: t("snapshot.read_at", { time: relative(answer.data.at) }) }),
       reread));
     const snaps = answer.data.snapshots;
+    // Those whose file is damaged, by the first letters of their names: nobody can see what they have.
+    const damaged = answer.data.damaged || [];
+    if (damaged.length) {
+      const said = t("snapshot.damaged", { count: damaged.length, n: number(damaged.length), ids: damaged.join(", ") });
+      body.append(banner("error", withCode(said, "snapshot_damaged")));
+    }
     // Snapshots the plan did not make (an imported repository's, or those of the plan that was here before a
     // machine was lost): its retention leaves them alone until an admin makes them the plan's, with the
     // password again. They are listed as the others: to restore from them is what one is here for then.

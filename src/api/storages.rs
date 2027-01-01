@@ -764,15 +764,14 @@ pub(super) async fn post_probe_repository(State(app): State<App>, Path(id): Path
         Err(response) => return response,
     }
     let cancel = CancellationToken::new();
-    let listed =
-        match tokio::time::timeout(TEST_TIMEOUT, parts.restic.json(&target, &["snapshots", "--no-lock"], &cancel)).await {
-            Ok(Ok(listed)) => listed,
-            Ok(Err(err)) => return restic_error(&err.code, &err.text),
-            Err(_) => {
-                cancel.cancel();
-                return error(504, "test_timeout");
-            }
-        };
+    let listed = match tokio::time::timeout(TEST_TIMEOUT, parts.restic.snapshots(&target, &["--no-lock"], &cancel)).await {
+        Ok(Ok(listed)) => listed.all,
+        Ok(Err(err)) => return restic_error(&err.code, &err.text),
+        Err(_) => {
+            cancel.cancel();
+            return error(504, "test_timeout");
+        }
+    };
     Json(repository_summary(&listed)).into_response()
 }
 
@@ -783,13 +782,13 @@ pub(super) async fn post_probe_repository(State(app): State<App>, Path(id): Path
 /// configuration's own left out), the first and the last time, the hosts (at most
 /// PROBE_NAMES), the folders and the patterns left out of the newest, how many were made by
 /// a QuickRest plan, and whether a QuickRest configuration is there.
-pub(super) fn repository_summary(listed: &Value) -> Value {
+pub(super) fn repository_summary(listed: &[Value]) -> Value {
     let has = |snapshot: &Value, wanted: &dyn Fn(&str) -> bool| {
         snapshot["tags"]
             .as_array()
             .is_some_and(|tags| tags.iter().filter_map(Value::as_str).any(wanted))
     };
-    let all: Vec<&Value> = listed.as_array().into_iter().flatten().collect();
+    let all: Vec<&Value> = listed.iter().collect();
     let config = all.iter().any(|s| has(s, &|t| t == CONFIG_TAG));
     let mut snapshots: Vec<&Value> = all.into_iter().filter(|s| !has(s, &|t| t == CONFIG_TAG)).collect();
     snapshots.sort_by_cached_key(|s| made_at(s));

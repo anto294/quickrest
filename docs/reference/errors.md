@@ -1300,6 +1300,38 @@ The backup itself was a success. Some storages show a new file only after a whil
 
 [Plans, Copies (3-2-1)](../guide/plans.md#copies-3-2-1) · `copy_unseen`
 
+#### QR-4060
+
+**The file of one snapshot of this repository is damaged. The backups go on, and the other snapshots can be restored; but the retention and the prune wait until that one is taken away.**
+
+A disk that fails, or a power cut while the storage wrote that file, leaves it so, and restic then works with no snapshot unless it is named. Which one it is stands in what restic said: of "failed to load snapshot 1a2b3c4d" it is 1a2b3c4d. What only that one had is as good as lost. Type in the restic console, with your own in the place of 1a2b3c4d: repair snapshots --forget 1a2b3c4d. That takes it away and leaves the others. Then press Check now, for other files may be damaged too.
+
+[Troubleshooting, A damaged snapshot](../admin/troubleshooting.md#a-damaged-snapshot) · `snapshot_damaged`
+
+#### QR-4061
+
+**A file of the index of this repository is damaged. Until the index is made again, nothing can be backed up there nor restored from it. The backups themselves are there.**
+
+The index says where the data are, and restic makes it again from the data: nothing is lost by that. A disk that fails, or a power cut while the storage wrote that file, leaves it so. Type in the restic console: repair index. Then press Check now, for other files may be damaged too.
+
+[Troubleshooting, A damaged index or key](../admin/troubleshooting.md#a-damaged-index-or-key) · `index_damaged`
+
+#### QR-4062
+
+**The file of one of the keys of this repository is damaged, and restic opens it with none of the others then.**
+
+Each repository has more than one key, your own and that of the recovery kit, each in a file of its folder "keys". Of LoadRaw(&lt;key/1a2b3c4d5e>) the damaged one is the file whose name begins with 1a2b3c4d5e. If there are others beside it, move that one out of the repository in the storage itself, and try again. When it is the only one, nothing opens the repository any more: a copy of the plan has the same snapshots.
+
+[Troubleshooting, A damaged index or key](../admin/troubleshooting.md#a-damaged-index-or-key) · `key_damaged`
+
+#### QR-4063
+
+**The file "config" of this repository is damaged, and nothing opens the repository without it.**
+
+It was written once, when the repository was made, and has not changed since: bring that one file back from any backup or snapshot of the storage itself. Without one the repository cannot be opened any more: a copy of the plan has the same snapshots, and can take its place.
+
+[Troubleshooting, A damaged index or key](../admin/troubleshooting.md#a-damaged-index-or-key) · `repo_config_damaged`
+
 The words of these say all there is to say:
 
 | Code | Words | Name |

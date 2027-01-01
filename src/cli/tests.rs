@@ -1969,6 +1969,18 @@ async fn snapshots_compared_pinned_and_measured() {
     bench.ok(&["backup", "Data"]).await;
     let list = bench.json(&["snapshots", "Data", "--json"]).await;
     let id = |at: usize| list[at]["id"].as_str().unwrap()[..8].to_string();
+    // One whose file is damaged is told beside the others.
+    let repo = std::path::PathBuf::from(&bench.core.parts.store.config().repo(&bench.plan).unwrap().url);
+    std::fs::write(repo.join("damaged"), list[2]["id"].as_str().unwrap()).unwrap();
+    bench.core.parts.engine.drop_all_snapshot_lists().await;
+    let (code, out, err) = bench.run(&["snapshots", "Data"]).await;
+    assert!(code == EXIT_OK && out.contains(&id(1)) && !out.contains(&id(2)), "{out}");
+    assert!(
+        err.contains(&format!("damaged: {}.", id(2))) && err.contains("(QR-4060)"),
+        "{err}"
+    );
+    std::fs::remove_file(repo.join("damaged")).unwrap();
+    bench.core.parts.engine.drop_all_snapshot_lists().await;
     // The last backup alone, then from the first to the newest, then to another.
     let gone = format!("  -  {}/a.txt\n", docs.display());
     let out = bench.ok(&["diff", "Data"]).await;

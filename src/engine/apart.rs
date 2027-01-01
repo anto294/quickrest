@@ -13,7 +13,8 @@ use std::collections::HashMap;
 use jiff::Timestamp;
 
 use super::ahead::made_at;
-use super::{Engine, OpError, OpResult, Operation, Plan, SOURCE_QUICKREST, Target, Value};
+use super::{Engine, OpError, OpResult, Operation, Plan, SOURCE_QUICKREST, Target, Value, has_tag};
+use crate::restic::Snapshots;
 
 // ---------------------------
 //   apart
@@ -44,8 +45,8 @@ fn was_written_again(snapshot: &Value) -> bool {
 }
 
 impl Engine {
-    /// Which snapshots of a plan are copied from its repository (source) to a copy of it, with its name: those wanted, or
-    /// None for every one of the plan, less those that each of the two keeps as it has them (apart).
+    /// Which snapshots of a plan are copied from its repository, which has these, to a copy of it, with its name: those
+    /// wanted, or None for every one of the plan, less those that each of the two keeps as it has them (apart).
     ///
     /// The copy is asked only when some were written again: in most repositories none ever was.
     pub(super) async fn to_copy(
@@ -53,21 +54,20 @@ impl Engine {
         op: &Operation,
         plan: &Plan,
         wanted: Option<Vec<String>>,
-        source: &Target,
+        source: Snapshots,
         (copy, name): (&Target, &str),
     ) -> OpResult<Option<Vec<String>>> {
-        let asked = ["snapshots", "--no-lock", &format!("--tag={}", plan.tag())];
-        let listed = async |target: &Target| -> OpResult<Vec<Value>> {
-            let mut all = self.restic.json(target, &asked, &op.cancel).await?;
-            Ok(all.as_array_mut().map(std::mem::take).unwrap_or_default())
+        let mut mine = source.all;
+        mine.retain(|one| has_tag(one, &plan.tag()));
+        let there = if mine.iter().any(was_written_again) {
+            let asked = ["--no-lock", &format!("--tag={}", plan.tag())];
+            self.restic.snapshots(copy, &asked, &op.cancel).await?.all
+        } else {
+            Vec::new()
         };
-        let mine = listed(source).await?;
-        if !mine.iter().any(was_written_again) {
-            return Ok(wanted);
-        }
-        let there = listed(copy).await?;
         let left = apart(&mine, &there);
-        if left.is_empty() {
+        // With one that it cannot load restic copies only those that are named.
+        if left.is_empty() && source.damaged.is_empty() && !source.gone {
             return Ok(wanted);
         }
         let ids = mine.iter().filter_map(|one| one["id"].as_str().map(str::to_string));

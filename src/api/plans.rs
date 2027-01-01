@@ -497,11 +497,8 @@ async fn has_snapshots(parts: &Arc<Parts>, repo: &crate::config::Repo, plan: &cr
     let mut target = repo_target(parts, &repo.id).await?;
     let _shared = read_repo(parts, &repo.id, &mut target).await?;
     let tag = format!("--tag={}", plan.tag());
-    let list = parts
-        .restic
-        .json(&target, &["snapshots", &tag, "--latest=1"], &CancellationToken::new())
-        .await;
-    list.map(|list| list.as_array().is_some_and(|list| !list.is_empty()))
+    let list = parts.restic.snapshots(&target, &[&tag], &CancellationToken::new()).await;
+    list.map(|list| !list.all.is_empty())
         .map_err(|err| restic_error(&err.code, &err.text))
 }
 

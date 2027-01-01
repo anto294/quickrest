@@ -191,6 +191,34 @@ static NO_FOLDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bpath [^"\n]
 static NO_SNAPSHOT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"failed to load snapshot [0-9a-f]+: .*(no such file or directory|does not exist)").expect("a valid pattern")
 });
+/// What restic says of a snapshot that it could not load, the first letters of its ID and why.
+static UNLOADED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"failed to load snapshot ([0-9a-f]{8,}): (.+)").expect("a valid pattern"));
+/// Why, when its file is not as it was written, or the disk cannot read it.
+static NOT_AS_WRITTEN: LazyLock<Regex> = LazyLock::new(|| {
+    let words = "invalid data returned|input/output error|structure needs cleaning|bad message|too short";
+    Regex::new(&format!("(?i){words}")).expect("a valid pattern")
+});
+/// The page's code of a snapshot whose file is not as it was written.
+pub const SNAPSHOT_DAMAGED: &str = "snapshot_damaged";
+/// What restic says of the other files without which it does nothing at all, when one of them is not as it was written: of
+/// the index, of a key, whoever's it is, and the one that is there once.
+static DAMAGED_FILE: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
+    [
+        (r"LoadRaw\(<index/[0-9a-f]+>\): invalid data returned", "index_damaged"),
+        (r"LoadRaw\(<key/[0-9a-f]+>\): invalid data returned", "key_damaged"),
+        (
+            r"config or key [0-9a-f]+ is damaged|config file has zero size",
+            "repo_config_damaged",
+        ),
+    ]
+    .map(|(words, code)| (Regex::new(words).expect("a valid pattern"), code))
+    .into()
+});
+/// The snapshots that are named to restic at once, when it cannot list them all.
+const NAMED_AT_ONCE: usize = 500;
+/// The snapshots that it cannot load, at most, for the others to be asked for.
+const UNLOADED_MOST: usize = 20;
 /// Where restic sends who has a damaged repository: to its own list of bugs. A disk or a server is what
 /// damages one, and what to do is in the documentation.
 static ASK_RESTIC: LazyLock<Regex> = LazyLock::new(|| {
@@ -211,6 +239,14 @@ pub fn code_of(exit_code: i32, said: &str, default: &str) -> String {
         EXIT_WRONG_PASSWORD => "repo_wrong_password",
         _ => {
             let known = || SAID.iter().find(|(words, _)| said.contains(words)).map(|(_, code)| *code);
+            let known = || known().or_else(|| unloaded(said)?.damaged.then_some(SNAPSHOT_DAMAGED));
+            let file = || {
+                DAMAGED_FILE
+                    .iter()
+                    .find(|(words, _)| words.is_match(said))
+                    .map(|(_, code)| *code)
+            };
+            let known = || known().or_else(file);
             let gone = || NO_SNAPSHOT.is_match(said).then_some("snapshot_unknown");
             let lacks = || NO_FOLDER.is_match(said).then_some("restore_nothing");
             let codes = no_room(said).or_else(known).or_else(gone).or_else(lacks);
@@ -221,6 +257,46 @@ pub fn code_of(exit_code: i32, said: &str, default: &str) -> String {
         }
     }
     .to_string()
+}
+
+// ---------------------------
+//   Unloaded
+// ---------------------------
+/// A snapshot that restic could not load. It lists none of the others then, compares no backup with them, and removes none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unloaded {
+    /// The first letters of its ID.
+    pub id: String,
+    /// Whether its file is damaged; or else it was deleted, and the storage has it in its lists for a while.
+    pub damaged: bool,
+}
+
+// ---------------------------
+//   unloaded
+// ---------------------------
+/// The snapshot that could not be loaded, when that is what was said. None also for one that the storage did not give, as a
+/// server that does not answer: the others are not given either.
+pub fn unloaded(said: &str) -> Option<Unloaded> {
+    let one = UNLOADED.captures(said)?;
+    let damaged = NOT_AS_WRITTEN.is_match(&one[2]);
+    (damaged || NO_SNAPSHOT.is_match(said)).then(|| Unloaded {
+        id: one[1].to_string(),
+        damaged,
+    })
+}
+
+// ---------------------------
+//   Snapshots
+// ---------------------------
+/// The snapshots of a repository, as restic lists them.
+#[derive(Debug, Default)]
+pub struct Snapshots {
+    /// Those that it could load.
+    pub all: Vec<Value>,
+    /// The first letters of the IDs of those whose file is damaged.
+    pub damaged: Vec<String>,
+    /// Whether it lists one that was deleted, and is not there any more.
+    pub gone: bool,
 }
 
 // ---------------------------
@@ -1716,6 +1792,76 @@ impl Restic {
             .map_err(|_| ResticError::new("restic did not answer JSON", "restic_bad_output"))
     }
 
+    /// The snapshots of a repository, asked for with more of restic's words: --no-lock, and one tag at most.
+    ///
+    /// One whose file is damaged, a few hundred bytes, and restic lists none: nobody could restore from the others. So they
+    /// are named to it then, for it loads no other.
+    pub async fn snapshots(
+        &self,
+        target: &Target,
+        more: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<Snapshots, ResticError> {
+        let taken = |mut listed: Value| listed.as_array_mut().map(std::mem::take).unwrap_or_default();
+        let mut without = match self.json(target, &[&["snapshots"], more].concat(), cancel).await {
+            Ok(listed) => {
+                let all = taken(listed);
+                return Ok(Snapshots {
+                    all,
+                    ..Snapshots::default()
+                });
+            }
+            Err(err) => match unloaded(&err.text) {
+                Some(one) => vec![one],
+                None => return Err(err),
+            },
+        };
+        let mut ids: Vec<String> = Vec::new();
+        let mut on_text = |line: &str| ids.extend(snapshot_id(Some(line)));
+        let list = ["list", "--no-lock", "snapshots"].map(str::to_string);
+        let outcome = self.run(target, &list, None, Some(&mut on_text), None, false, cancel).await?;
+        if outcome.exit_code != EXIT_OK {
+            return Err(ResticError::exited(&outcome.error_text(), outcome.exit_code, "restic_failed"));
+        }
+        // restic does not look at the tags of those that are named.
+        let tag = more.iter().find_map(|word| word.strip_prefix("--tag="));
+        let more: Vec<&str> = more.iter().copied().filter(|word| !word.starts_with("--tag=")).collect();
+        let has = |one: &Value| {
+            one["tags"]
+                .as_array()
+                .is_some_and(|tags| tags.iter().any(|own| own.as_str() == tag))
+        };
+        let mut all = Vec::new();
+        for some in ids.chunks(NAMED_AT_ONCE) {
+            loop {
+                let named = some.iter().filter(|id| !without.iter().any(|one| id.starts_with(&one.id)));
+                let named: Vec<&str> = named.map(String::as_str).collect();
+                if named.is_empty() {
+                    break;
+                }
+                match self
+                    .json(target, &[&["snapshots"], &more[..], &["--"], &named].concat(), cancel)
+                    .await
+                {
+                    Ok(listed) => {
+                        all.extend(taken(listed).into_iter().filter(|one| tag.is_none() || has(one)));
+                        break;
+                    }
+                    Err(err) => match unloaded(&err.text).filter(|_| without.len() < UNLOADED_MOST) {
+                        Some(one) => without.push(one),
+                        None => return Err(err),
+                    },
+                }
+            }
+        }
+        let (damaged, gone): (Vec<Unloaded>, Vec<Unloaded>) = without.into_iter().partition(|one| one.damaged);
+        Ok(Snapshots {
+            all,
+            damaged: damaged.into_iter().map(|one| one.id).collect(),
+            gone: !gone.is_empty(),
+        })
+    }
+
     /// The version restic reports.
     pub async fn version(&self) -> Result<String, ResticError> {
         let mut command = self.command();
@@ -2052,6 +2198,31 @@ pub mod tests {
         assert_eq!(code_of(1, "Fatal: no", "x"), "x");
         let found = "pack 8601c941: does not exist\nFatal: repository contains errors";
         assert_eq!(code_of(1, found, "x"), DAMAGED);
+        for (said, code) in [
+            (
+                "Error loading snapshot eddf61e3: failed to load snapshot eddf61e3: LoadRaw(<snapshot/eddf61e373>): invalid data returned",
+                SNAPSHOT_DAMAGED,
+            ),
+            ("LoadRaw(<index/23eff9dc33>): invalid data returned", "index_damaged"),
+            ("Fatal: LoadRaw(<key/455d1414c1>): invalid data returned", "key_damaged"),
+            (
+                "Fatal: config or key 204808b0 is damaged: ciphertext verification failed",
+                "repo_config_damaged",
+            ),
+            ("config file has zero size, invalid repository?", "repo_config_damaged"),
+            // Gone since it was listed; and one that the server did not give says nothing of its file.
+            (
+                "failed to load snapshot 3780b7b9: <snapshot/3780b7b9d4> does not exist",
+                "snapshot_unknown",
+            ),
+            (
+                "failed to load snapshot 3780b7b9: unexpected HTTP response (500): 500 Internal Server Error",
+                "x",
+            ),
+            ("LoadRaw(<data/28f878fed5>): invalid data returned", "x"),
+        ] {
+            assert_eq!(code_of(1, said, "x"), code, "{said}");
+        }
         assert_eq!(code_of(1, &format!("no space left on device\n{found}"), "x"), "storage_full");
         let none = "Fatal: failed to find snapshot: snapshot filter (Paths:[] Tags:[[qr-plan-x]] Hosts:[]): no snapshot found";
         assert_eq!(code_of(1, none, "x"), "no_snapshot");
@@ -3635,6 +3806,62 @@ exit 3
                 "{texts:?}"
             );
         }
+    }
+
+    /// With one damaged file of the index, of the keys, of the snapshots, or the one of the configuration, the real restic
+    /// begins no backup, and says it in the words that the codes go by: also of one with nothing in it, as after a power cut.
+    /// Skipped as real_engine is.
+    #[tokio::test]
+    async fn real_engine_names_the_damaged_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Ok(binary) = std::env::var("QUICKREST_TEST_ENGINE") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let folder = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let env = [
+            ("PATH", "/nonexistent".to_string()),
+            ("HOME", folder("home")),
+            ("RESTIC_CACHE_DIR", folder("cache")),
+        ];
+        let env = env.map(|(name, value)| (name.to_string(), value)).into();
+        let restic = Restic::new(&binary, env, Arc::new(|_: &str| {})).engine();
+        let (to, never) = (target(&folder("repo")), CancellationToken::new());
+        std::fs::create_dir(folder("data")).unwrap();
+        std::fs::write(folder("data/a.txt"), "hello").unwrap();
+        let run = async |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+            let _ = std::fs::remove_dir_all(folder("cache"));
+            let ran = restic.run(&to, &args, None, None, None, false, &never).await.unwrap();
+            if ran.exit_code == EXIT_OK {
+                String::new()
+            } else {
+                ran.code("?")
+            }
+        };
+        let data = folder("data");
+        for args in [&["init"][..], &["backup", &data]] {
+            assert_eq!(run(args).await, "");
+        }
+        for (place, code) in [
+            ("repo/index", "index_damaged"),
+            ("repo/keys", "key_damaged"),
+            ("repo/snapshots", SNAPSHOT_DAMAGED),
+            ("repo", "repo_config_damaged"),
+        ] {
+            let mut files = std::fs::read_dir(folder(place)).unwrap().map(|one| one.unwrap().path());
+            let file = files.find(|file| file.is_file()).unwrap();
+            let whole = std::fs::read(&file).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let mut wrong = whole.clone();
+            wrong[40] ^= 1;
+            for damaged in [Vec::new(), wrong] {
+                std::fs::write(&file, damaged).unwrap();
+                assert_eq!(run(&["backup", &data]).await, code, "{place}");
+            }
+            std::fs::write(&file, whole).unwrap();
+        }
+        assert_eq!(run(&["check"]).await, "");
     }
 
     /// A plan is not saved with a pattern for which the real restic would refuse each of its backups: of all those that can

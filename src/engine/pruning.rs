@@ -11,7 +11,7 @@
 
 use tokio_util::sync::CancellationToken;
 
-use super::shown;
+use super::shown::{Need, Shown};
 use super::{Engine, OpError, OpResult, Operation, PRUNE, Repo, SOURCE_QUICKREST, Target, Value, ended};
 
 /// The page's code of a prune that was stopped, for it did not see every snapshot.
@@ -82,8 +82,10 @@ impl Engine {
     /// repository would go, as what a first backup has sent before it was interrupted. Nor without the last that was put there:
     /// what is that one's would go.
     pub(super) async fn watched(&self, op: &Operation, repo: &Repo, target: &Target) -> OpResult<Watched> {
-        let shown::Shown { there, lacks } = self.shown(op, repo, target, &shown::ALL).await?;
-        if there == 0 {
+        let Shown { listed, lacks } = self.shown(op, repo, target, Need::All).await?;
+        // Beside one that is damaged restic's own prune does not begin, and says which it is.
+        let (there, whole) = (listed.all.len(), listed.damaged.is_empty());
+        if there == 0 && whole {
             // Its time comes also while the first backup is made, for days perhaps.
             if op.row().trigger != "manual" && self.never_written(repo).await {
                 self.log(op, "Not made: there is no snapshot here yet", SOURCE_QUICKREST);
@@ -91,7 +93,7 @@ impl Engine {
             }
             return Err(OpError::failed(NONE, ""));
         }
-        if let Some(when) = lacks {
+        if let Some(when) = lacks.filter(|_| whole) {
             let text = format!("It does not show the snapshot of {when}, the last one that was put there");
             return Err(OpError::failed(UNSEEN, &text));
         }
