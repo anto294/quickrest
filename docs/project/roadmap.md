@@ -55,6 +55,7 @@
 ## 5. Operations (done)
 
 - **Notifications:** ntfy, Gotify, Discord, Slack, Telegram, SMTP email, JSON webhooks, health check pings; a summary of the week; a notice when a plan goes past its objective (the most hours without a good backup) and when it is back, and when a copy is left behind, as on a USB disk that nobody brought for a month.
+- **An extended log of each operation:** every program that was started and how it ended, every new try, what was waited for; each request of rclone too, where a plan asks for it.
 - **Bandwidth limits by time of day:** upload and download, for each storage, within a window of the day.
 - **Low priority**, for each plan: its backups give way to the other programs, for the processors and the disks.
 - **Storage forecast:** "at this pace, this storage is full in about N days".

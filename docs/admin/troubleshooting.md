@@ -11,7 +11,9 @@ less /var/log/quickrest/quickrest.log   # the log file (packages)
 ```
 
 In the page: **Activity → Operations** (each operation's log and error) and, in advanced
-mode, **Activity → Log**. **Settings → System** checks the install: programs, roots, disk
+mode, **Activity → Log**. Where the log of an operation does not say enough, its
+[extended log](../guide/monitoring.md#the-extended-log) has each step of it: **Log** on the page of the plan, or
+`sudo quickrest log ID --full`. **Settings → System** checks the install: programs, roots, disk
 space, time zone.
 
 ## The page does not open

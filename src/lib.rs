@@ -67,6 +67,7 @@ pub mod sealing;
 pub mod selfbackup;
 pub mod signin;
 pub mod single;
+pub mod steps;
 pub mod storage;
 pub mod store;
 pub mod syslog;

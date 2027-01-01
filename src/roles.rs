@@ -118,6 +118,7 @@ pub fn need(method: &Method, template: &str, path: &str) -> Need {
             | "/api/v1/report"
             | "/api/v1/operations"
             | "/api/v1/operations/{op}"
+            | "/api/v1/operations/{op}/steps"
             | "/api/v1/logs"
             | "/api/v1/cron"
             | "/api/v1/calendar"

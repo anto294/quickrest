@@ -1110,6 +1110,8 @@ pub struct Plan {
     pub copy_days: i64,
     /// Its backups (restic, and the copies to its replicas) run at low priority.
     pub low_priority: bool,
+    /// Each request of rclone to its storages is in the extended log of its operations.
+    pub log_requests: bool,
     /// What forget keeps.
     pub retention: Retention,
     /// Run forget with the retention after each successful backup (and on each replica).
@@ -2353,6 +2355,7 @@ pub fn plan_from_json(
         rpo_hours: check.number("rpo_hours", 0, 0, MAX_RPO_HOURS),
         copy_days: check.number("copy_days", COPY_DAYS, 0, MAX_COPY_DAYS),
         low_priority: check.flag("low_priority", false),
+        log_requests: check.flag("log_requests", false),
         retention,
         forget,
         hooks: Hooks {

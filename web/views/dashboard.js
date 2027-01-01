@@ -213,7 +213,7 @@ function againButton(op) {
 }
 
 // The details of an operation: status, what to do when it failed, the summary in words, the
-// log (copied in one click) and a way to run it again.
+// log (copied in one click), the extended one and a way to run it again.
 async function showOperation(id) {
   const still = stillHere();
   const answer = await api("GET", `/api/v1/operations/${id}`);
@@ -252,6 +252,7 @@ async function showOperation(id) {
     errorHint(op),
     facts(pairs),
     el("details", { open: op.status === "failed" }, el("summary", { text: t("operation.log") }), el("div", { class: "log-tools" }, copy), logLines(lines)),
+    stepsOf(op),
     el("div", { class: "actions" }, remove, el("span", { class: "spacer" }), againButton(op), offer)));
 }
 

@@ -41,6 +41,7 @@ function newPlanDocument(on = "") {
     schedule: "0 3 * * *",
     run_missed: true,
     low_priority: false,
+    log_requests: false,
     start_delay: 0,
     resume: true,
     forget: true,

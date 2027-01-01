@@ -4634,6 +4634,91 @@ async fn real_engine_says_what_its_prune_goes_by() {
     assert_eq!(lines.filter_map(pruning::goes_by).collect::<Vec<_>>(), [there], "{told}");
 }
 
+/// The extended log of an operation has what each of its steps did, and the log of it has none of that: the programs that were
+/// started, each new try of the plan, each new try of rclone and, where the plan asks for them, its requests. So has a check of
+/// the repository of that plan, which is no operation of a plan.
+#[tokio::test]
+async fn the_extended_log_has_each_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let says = |command: &str, words: &str| std::fs::write(dir.path().join(format!("says-{command}")), words).unwrap();
+    let of_rclone = |words: &str| format!("rclone: 2027/01/01 18:33:47 DEBUG : {words}");
+    let (tried, request) = ("pacer: low level retry 1/10 (error 429)", "data/1a/1ab2: size = 5 OK");
+    let given = "Setting --log-level \"DEBUG\" from environment variable RCLONE_LOG_LEVEL=\"DEBUG\"";
+    let all = [tried, request, given].map(of_rclone).join("\n");
+    says("backup", &format!("{all}\nFatal: it is far away"));
+    says("check", &all);
+    for detailed in [false, true] {
+        let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+        document["retries"] = json!(1);
+        document["retry_delay"] = json!(1);
+        document["log_requests"] = json!(detailed);
+        engine.store.save_plan(Some(&plan), &document).await.unwrap();
+        let backup = engine
+            .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
+            .await
+            .unwrap();
+        while !lock(&backup.state).progress.contains_key("retry_at") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The minute until its next try is over at once.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::resume();
+        backup.finished().await;
+        let check = run(&engine, CHECK, &repo, None, Value::Null).await;
+        assert_eq!((backup.status(), check.status()), (FAILED.into(), FAILED.into()));
+        for (op, tries) in [(&backup, 2), (&check, 1)] {
+            let told = steps::tests::told(&engine.steps, op.id);
+            let count = |source: &str, level: &str, words: &str| {
+                let is_it = |one: &&(String, &str, String)| one.0 == source && one.1 == level && one.2.starts_with(words);
+                told.iter().filter(is_it).count()
+            };
+            let command = format!("restic {}", op.kind);
+            assert_eq!(count(SOURCE_RESTIC, "step", &format!("Start: {command} ")), tries, "{told:?}");
+            let ended = format!("End: {command} ended with code 1, after ");
+            assert_eq!(count(SOURCE_RESTIC, "warning", &ended), tries, "{told:?}");
+            assert_eq!(count(SOURCE_RCLONE, "warning", tried), tries, "{told:?}");
+            assert_eq!(
+                count(SOURCE_RCLONE, "detail", request),
+                if detailed { tries } else { 0 },
+                "{told:?}"
+            );
+            assert_eq!(count(SOURCE_RCLONE, "detail", "Setting"), 0, "{told:?}");
+            assert_eq!(count(SOURCE_QUICKREST, "warning", "Attempt 2 of 2"), tries - 1, "{told:?}");
+            let (first, last) = (&told[0].2, told.last().unwrap());
+            let kind = if op.kind == BACKUP { "Backup" } else { "Check" };
+            assert!(first.starts_with(&format!("{kind} #{} of ", op.id)) && first.contains(", on disk. Started by: "));
+            assert!(last.1 == "error" && last.2.starts_with("Failed, after "), "{last:?}");
+            let log = op.with_log()["log"].to_string();
+            let nothing = ["low level retry", "size = 5", "Start: ", "Attempt"];
+            assert!(nothing.iter().all(|words| !log.contains(words)), "{log}");
+        }
+    }
+    // What waits for its turn says so, once.
+    for command in ["backup", "check"] {
+        std::fs::remove_file(dir.path().join(format!("says-{command}"))).unwrap();
+    }
+    let (size, places) = lock(&engine.slots).clone();
+    let all = places.acquire_many_owned(u32::try_from(size).unwrap()).await.unwrap();
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
+        .await
+        .unwrap();
+    let waits = || {
+        let told = steps::tests::told(&engine.steps, op.id);
+        told.iter().filter(|one| one.2.starts_with("Waiting for its turn")).count()
+    };
+    let began = std::time::Instant::now();
+    while waits() == 0 {
+        assert!(began.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(all);
+    op.finished().await;
+    assert_eq!((op.status().as_str(), waits()), (SUCCESS, 1));
+}
+
 /// Two folders of a repository with one name, as a Google Drive allows, are put together before what uses it: rclone finds by
 /// its path what is in one of them alone. What goes wrong with it is in the log, and stops nothing. On another cloud, and
 /// before what does not need all of it, nobody looks.

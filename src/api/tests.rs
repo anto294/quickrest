@@ -2201,6 +2201,106 @@ async fn restic_console() {
     core.stop.cancel();
 }
 
+/// The extended log of an operation: a page of it, by where it begins, by who says the lines, by how much they matter and by
+/// words in them; of the operations of a plan, or of its repositories, and for nobody who may not see them. It goes with its
+/// operation.
+#[tokio::test]
+async fn the_extended_log_of_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let (socket, store) = (&core.socket, &core.parts.store);
+    std::fs::write(dir.path().join("data/a.txt"), "a").unwrap();
+    let disk = local_storage(store, dir.path(), "disk").await;
+    let one = plan_on(store, dir.path(), &disk, "one", json!({})).await.id;
+    let two = plan_on(store, dir.path(), &disk, "two", json!({"name": "Two"})).await.id;
+    let get = async |path: &str, headers: &[(&str, &str)]| {
+        let (status, _, body) = call(socket, "GET", path, headers, "").await;
+        (status, parsed(&body))
+    };
+    let run = async |path: String| {
+        let (status, _, body) = call(socket, "POST", &path, &[], "").await;
+        assert_eq!(status, 202, "{path}");
+        idle(&core).await;
+        parsed(&body)["id"].as_i64().unwrap()
+    };
+    for plan in [&one, &two] {
+        let create = json!({"create": true}).to_string();
+        let (status, ..) = call(socket, "POST", &format!("/api/v1/repos/{plan}/test"), &[], &create).await;
+        assert_eq!(status, 200);
+    }
+    idle(&core).await;
+    let backup = run(format!("/api/v1/plans/{one}/run")).await;
+    let check = run(format!("/api/v1/repos/{one}/check")).await;
+    let other = run(format!("/api/v1/plans/{two}/run")).await;
+
+    let steps = async |query: &str| get(&format!("/api/v1/operations/{backup}/steps{query}"), &[]).await.1;
+    let (texts, all) = (|page: &Value| page["steps"].clone(), steps("").await);
+    let lines = all["steps"].as_array().unwrap();
+    assert!(
+        lines[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("Backup #{backup} of ")),
+        "{all}"
+    );
+    let has = |source: &str, begins: &str| {
+        lines
+            .iter()
+            .any(|line| line["source"] == source && line["text"].as_str().unwrap().starts_with(begins))
+    };
+    assert!(has("restic", "Start: restic backup --json") && has("restic", "End: restic backup ended well"));
+    assert!(all["more"] == false && all["levels"]["step"].as_u64() > Some(4), "{all}");
+    let id = |at: usize| lines[at]["id"].as_i64().unwrap();
+    let last = lines.len() - 1;
+    for (query, wanted, more) in [
+        ("?limit=2".to_string(), &lines[last - 1..], true),
+        (format!("?limit=2&before={}", id(3)), &lines[1..3], true),
+        (format!("?limit=2&before={}", id(2)), &lines[..2], false),
+        (format!("?limit=2&after={}", id(0)), &lines[1..3], true),
+        (format!("?after={}", id(last - 1)), &lines[last..], false),
+        (format!("?after={}", id(last)), &[], false),
+        ("?level=error".to_string(), &[], false),
+        ("?words=STARTED%20BY".to_string(), &lines[..1], false),
+        ("?words=STARTED%20BY&source=restic".to_string(), &[], false),
+    ] {
+        let page = steps(&query).await;
+        assert_eq!((texts(&page), &page["more"]), (json!(wanted), &json!(more)), "{query}");
+        // How many there are in all says whether another choice would show some.
+        assert_eq!(page["levels"], all["levels"], "{query}");
+    }
+    let path = format!("/api/v1/operations/{backup}/steps");
+    for wrong in ["?level=odd", "?after=x", "?before=x", "?limit=x"] {
+        assert_eq!(get(&format!("{path}{wrong}"), &[]).await.0, 400, "{wrong}");
+    }
+    assert_eq!(get("/api/v1/operations/x/steps", &[]).await.0, 400);
+    assert_eq!(get("/api/v1/operations/9999/steps", &[]).await.0, 404);
+    // Who sees the operation sees them; a token kept to a plan only that one's.
+    let token = [(HEADER_ROLES, "viewer"), (HEADER_PLANS, one.as_str())];
+    assert_eq!(get(&path, &[(HEADER_ROLES, "viewer")]).await, (200, all.clone()));
+    assert_eq!(get(&path, &token).await, (200, all.clone()));
+    assert_eq!(get(&format!("/api/v1/operations/{other}/steps"), &token).await.0, 404);
+    assert_eq!(get(&path, &[(HEADER_ROLES, "nobody")]).await.0, 403);
+
+    // Those of a plan are its backups, or with all=1 whatever ran on its repositories.
+    let ids = async |query: &str| {
+        let list = get(&format!("/api/v1/operations?plan={one}{query}"), &[]).await.1;
+        let ids = list.as_array().unwrap().iter().map(|op| op["id"].as_i64().unwrap());
+        ids.collect::<Vec<_>>()
+    };
+    assert_eq!(ids("").await, [backup]);
+    let of_it = ids("&all=1").await;
+    assert!(of_it.starts_with(&[check, backup]) && !of_it.contains(&other), "{of_it:?}");
+    assert_eq!(ids("&all=1&kind=check").await, [check]);
+
+    let body = json!({"ids": [backup]}).to_string();
+    let removed = call(socket, "POST", "/api/v1/operations/remove", &[], &body).await;
+    assert_eq!(removed.0, 200);
+    assert_eq!(get(&path, &[]).await.0, 404);
+    let asked = crate::steps::tests::all_of(backup);
+    assert_eq!(core.parts.engine.steps.page(&asked).unwrap()["steps"], json!([]));
+    core.stop.cancel();
+}
+
 #[tokio::test]
 async fn operations_removed_from_the_history() {
     let dir = tempfile::tempdir().unwrap();

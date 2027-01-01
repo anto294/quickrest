@@ -106,6 +106,7 @@ const PLAN_CHANGES = [
   [["run_missed"], "plan.run_missed", (plan) => onOff(plan.run_missed)],
   [["resume"], "plan.resume", (plan) => onOff(plan.resume)],
   [["low_priority"], "plan.low_priority", (plan) => onOff(plan.low_priority)],
+  [["log_requests"], "plan.log_requests", (plan) => onOff(plan.log_requests)],
   [["start_delay"], "plan.start_delay", (plan) => (plan.start_delay ? t("plan.start_delay_up_to", { time: minutes(plan.start_delay) }) : t("plan.start_delay_none"))],
   [["rpo_hours"], "plan.rpo", (plan) => rpoText(plan.rpo_hours || 0)],
   [["copy_days"], "plan.copy_days", (plan) => copyDaysText(plan.copy_days)],

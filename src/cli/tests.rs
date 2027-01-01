@@ -648,7 +648,7 @@ async fn exit_codes() {
     for (wrong, says) in [
         (&["operations", "--limit", "0"][..], "from 1 to 500"),
         (&["operations", "--limit", "many"], "from 1 to 500"),
-        (&["log", "one"], "is not the number of an operation"),
+        (&["cancel", "one"], "is not the number of an operation"),
         (&["cancel", "-1"], "has no option -1"),
     ] {
         let (code, _, err) = bench.run(wrong).await;
@@ -657,6 +657,7 @@ async fn exit_codes() {
     }
     for (wrong, says) in [
         (["log", "99"], "there is no operation #99"),
+        (["log", "one"], "there is no plan \"one\""),
         (["cancel", "99"], "does not run"),
     ] {
         let (code, _, err) = bench.run(&wrong).await;
@@ -1638,8 +1639,14 @@ async fn the_log_of_the_service() {
     for (wrong, says) in [
         (&["log", "--source", "sudo"][..], "--source is one of: quickrest, scheduler"),
         (&["log", "--lines", "2001"], "--lines is a number from 1 to 2000"),
-        (&["log", "1", "--follow"], "--follow is for the service's log"),
-        (&["log", "1", "--source", "audit"], "--source is for the service's log"),
+        (
+            &["log", "1", "--follow"],
+            "--follow is for the extended log of an operation: add --full",
+        ),
+        (&["log", "1", "--source", "audit"], "--source is for the extended log"),
+        (&["log", "1", "--level", "step"], "--level is for the extended log"),
+        (&["log", "--full"], "--full is for an operation, or the newest of a plan"),
+        (&["log", "--level", "step"], "--level is for an operation"),
         (&["log", "--follow", "--json"], "--follow goes without --json"),
     ] {
         let (code, out, err) = bench.run(wrong).await;
@@ -1685,6 +1692,120 @@ async fn the_log_of_the_service() {
     let stop = CancellationToken::new();
     let left = run(&arguments, &bench.service, &mut console, &stop);
     assert_eq!(tokio::time::timeout(LOST_FOR * 5, left).await, Ok(EXIT_OK));
+}
+
+/// The extended log of an operation, by its number or as the newest of a plan: all of it whatever it is long, its last lines,
+/// those of one source or that matter, and those that come until it ends.
+#[tokio::test]
+async fn the_extended_log_of_an_operation() {
+    let bench = Bench::new().await;
+    let (code, _, err) = bench.run(&["log", "Data", "--full"]).await;
+    assert!(
+        code == EXIT_FAILED && err.contains("nothing ran for this plan so far"),
+        "{err}"
+    );
+    bench.ok(&["backup", "Data"]).await;
+    let all = bench.ok(&["log", "1", "--full"]).await;
+    let lines: Vec<&str> = all.lines().collect();
+    assert!(
+        lines[0].ends_with(" quickrest step    Backup #1 of Data, on disk. Started by: Manual"),
+        "{all}"
+    );
+    assert!(all.contains(" restic    step    Start: restic backup "), "{all}");
+    assert!(
+        all.contains(" restic    step    End: restic backup ended well, after "),
+        "{all}"
+    );
+    assert!(lines.last().unwrap().contains(" quickrest step    Success, after "), "{all}");
+    // A check is no backup of the plan, but it is of its repository.
+    assert_eq!(bench.ok(&["log", "Data", "--full"]).await, all);
+    bench.ok(&["check", "Data"]).await;
+    let newest = bench.ok(&["log", "data", "--full"]).await;
+    assert!(newest.contains("Check #2 of Data"), "{newest}");
+    assert!(bench.ok(&["log", "Data"]).await.starts_with("Check #2 of Data"));
+    let out = bench.ok(&["log", "1", "--full", "--lines", "2"]).await;
+    assert_eq!(out.lines().collect::<Vec<_>>(), lines[lines.len() - 2..]);
+    let out = bench
+        .ok(&["log", "1", "--full", "--source", "quickrest", "--level", "step"])
+        .await;
+    let of_it: Vec<&&str> = lines.iter().filter(|line| line.contains(" quickrest step ")).collect();
+    assert_eq!(out.lines().collect::<Vec<_>>().iter().collect::<Vec<_>>(), of_it);
+    let (code, out, err) = bench.run(&["log", "1", "--full", "--level", "error"]).await;
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (EXIT_OK, "", "No line of it is what you chose.\n")
+    );
+    let told = bench.json(&["log", "1", "--full", "--json"]).await;
+    assert_eq!(
+        (told.as_array().unwrap().len(), &told[0]["source"]),
+        (lines.len(), &json!("quickrest"))
+    );
+    for (wrong, says) in [
+        (
+            &["log", "1", "--full", "--source", "audit"][..],
+            "--source is one of: quickrest, restic",
+        ),
+        (&["log", "1", "--full", "--level", "odd"], "--level is one of: detail, step"),
+        (&["log", "1", "--full", "--lines", "0"], "--lines is a number from 1 to 2000"),
+        (&["log", "1", "--full", "--follow", "--json"], "--follow goes without --json"),
+    ] {
+        let (code, _, err) = bench.run(wrong).await;
+        assert!(code == EXIT_USAGE && err.contains(says), "{err}");
+    }
+    let (code, _, err) = bench.run(&["log", "99", "--full"]).await;
+    assert!(code == EXIT_FAILED && err.contains("there is no operation #99"), "{err}");
+
+    // More than two pages of them, each line once and in its place.
+    let engine = &bench.core.parts.engine;
+    let many = 2 * STEPS_PAGE + 300;
+    for n in 0..many {
+        engine
+            .steps
+            .of(1, false)
+            .say(SOURCE_RESTIC, steps::Level::Step, &format!("one of many {n}"));
+    }
+    let of_many = |out: &str| -> Vec<usize> {
+        let numbers = out.lines().filter_map(|line| line.split_once("one of many "));
+        numbers.map(|(_, n)| n.parse().unwrap()).collect()
+    };
+    let out = bench.ok(&["log", "1", "--full"]).await;
+    assert_eq!(
+        (of_many(&out), out.lines().count()),
+        ((0..many).collect(), lines.len() + many)
+    );
+    let out = bench.ok(&["log", "1", "--full", "--lines", "1500"]).await;
+    assert_eq!(of_many(&out), (many - 1500..many).collect::<Vec<_>>());
+    // Nothing is left of one whose lines are gone.
+    engine.steps.forget(vec![1]);
+    let (code, out, err) = bench.run(&["log", "1", "--full"]).await;
+    assert!(
+        code == EXIT_OK && out.is_empty() && err.contains("older than 30 days"),
+        "{err}"
+    );
+
+    // One that runs is followed to its end.
+    let hold = bench.path("hold");
+    std::fs::write(&hold, "").unwrap();
+    bench.hook("wait.sh", &format!("while [ -e '{hold}' ]; do sleep 0.05; done"));
+    bench.change(json!({"hooks": {"before": "wait.sh"}})).await;
+    bench.ok(&["backup", "Data", "--no-wait"]).await;
+    let arguments = ["log", "Data", "--full", "--follow"].map(String::from);
+    let (shown, stop) = (Shared::default(), CancellationToken::new());
+    let (mut out, mut err) = (shown.clone(), Vec::new());
+    let mut console = Console::new(&mut out, &mut err, true);
+    let goes_on = async {
+        while !shown.text().contains(" Before hook") {
+            tokio::time::sleep(POLL).await;
+        }
+        assert!(!shown.text().contains("Start: restic backup"), "{}", shown.text());
+        std::fs::remove_file(&hold).unwrap();
+    };
+    let (code, ()) = tokio::join!(run(&arguments, &bench.service, &mut console, &stop), goes_on);
+    let shown = shown.text();
+    assert_eq!(code, EXIT_OK);
+    // The other one that it starts saves the configuration.
+    assert_eq!(shown.matches("Start: restic backup --json").count(), 1, "{shown}");
+    assert!(shown.lines().last().unwrap().contains(" Success, after "), "{shown}");
 }
 
 /// What is scheduled, how the objectives are kept, and the health of the install.

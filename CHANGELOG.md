@@ -4,6 +4,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- **An extended log of what each operation did, step by step.** The log of an operation says how it went, and not why it took four hours, or what a storage answered before it failed. This one has each program that was started, restic and rclone, with what it was told, how it ended and after how long; each new try, of restic, of rclone and of QuickRest itself; and what was waited for. It is under **Log** on the page of a plan, for all that ran for it, and in the details of each operation; in a terminal `quickrest log PLAN --full`, with `--follow` while it runs. A plan whose storage goes through rclone can have each request to it there too: **Advanced → Extended log → Log every request of rclone**. It is kept for 30 days, in a file of its own that no backup waits for. See [The extended log](docs/guide/monitoring.md#the-extended-log).
+- `quickrest log PLAN` shows the newest operation of a plan, without looking for its number first.
+
 ### Fixed
 
 - **A prune of a repository on a Google Drive could delete all its data, and be a success.** When Google refuses a list, or has a fault for some seconds, rclone may lose the error and say that the folder is empty: a defect of rclone 1.76.1, and of those before it, reported on 28 December 2026 and not corrected yet. With that of the snapshots, a prune took all the data of the repository for data that no snapshot needs. It had to happen in the moment in which a prune asks for them. rclone lists a Google Drive folder by folder now, where no error is lost; a prune and a check take some seconds more. And a prune, on any storage, is stopped before it deletes anything when it sees fewer snapshots than there were a moment before, and does not begin when it sees none at all: an FTP server that lets nobody read the folder of the snapshots had it delete everything too. A check of such a repository was a success, and fails now. If you have a repository there, press **Check now** on its plan's page: a check that goes well has found all that the snapshots need. See [Maintenance](docs/guide/plans.md#maintenance).

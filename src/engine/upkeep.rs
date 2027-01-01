@@ -67,19 +67,23 @@ impl Engine {
         }
         let broadcast = storage.wake_broadcast.parse().unwrap_or(std::net::Ipv4Addr::BROADCAST);
         if let Err(err) = crate::wake::send(mac, broadcast) {
-            self.log(op, &format!("Cannot wake {}: {err}", storage.name), SOURCE_RESTIC);
+            self.log(op, &format!("Cannot wake {}: {err}", storage.name), SOURCE_QUICKREST);
             return;
         }
-        self.log(op, &format!("Waking {} ({})", storage.name, storage.wake_mac), SOURCE_RESTIC);
+        self.log(
+            op,
+            &format!("Waking {} ({})", storage.name, storage.wake_mac),
+            SOURCE_QUICKREST,
+        );
         let wait = Duration::from_secs(u64::try_from(storage.wake_wait).unwrap_or(0));
         if crate::wake::wait_for(storage.wake_address(), wait, &op.cancel).await {
             lock(&self.woken).insert(storage.id.clone(), std::time::Instant::now());
-            self.log(op, &format!("{} is awake", storage.name), SOURCE_RESTIC);
+            self.log(op, &format!("{} is awake", storage.name), SOURCE_QUICKREST);
         } else {
             self.log(
                 op,
                 &format!("{} did not answer within {}s", storage.name, storage.wake_wait),
-                SOURCE_RESTIC,
+                SOURCE_QUICKREST,
             );
         }
     }
@@ -130,7 +134,7 @@ impl Engine {
         self.log(
             op,
             &format!("Maintenance of {} with a login typed now", repo.name),
-            SOURCE_RESTIC,
+            SOURCE_QUICKREST,
         );
         if retention && self.retention_waits(&plan.id).await {
             self.log(op, RETENTION_WAITS, SOURCE_QUICKREST);
@@ -303,7 +307,7 @@ impl Engine {
             let saved = tokio::task::spawn_blocking(move || history.set_meta(&key, &next.to_string())).await;
             if !matches!(saved, Ok(Ok(()))) {
                 self.logs
-                    .add(SOURCE_RESTIC, &format!("#{} cannot save the slice checked", op.id));
+                    .add(SOURCE_QUICKREST, &format!("#{} cannot save the slice checked", op.id));
             }
         }
         self.tested(&repo, true, "").await;
@@ -652,7 +656,7 @@ impl Engine {
         self.log(
             op,
             &format!("Waiting for a backup of the plan first (operation {})", backup.id),
-            SOURCE_RESTIC,
+            SOURCE_QUICKREST,
         );
         tokio::select! {
             () = backup.finished() => {}
@@ -747,7 +751,7 @@ impl Engine {
             .await
             .map_err(|err| OpError::failed("internal_error", &err.to_string()))?;
             for (_, aside) in &kept {
-                self.log(op, &format!("The file in place is kept as {aside}"), SOURCE_RESTIC);
+                self.log(op, &format!("The file in place is kept as {aside}"), SOURCE_QUICKREST);
             }
         }
         let result = if let Some(err) = refused {
@@ -779,7 +783,7 @@ impl Engine {
                 self.log(
                     op,
                     &format!("Nothing was restored: {path} is back in its place"),
-                    SOURCE_RESTIC,
+                    SOURCE_QUICKREST,
                 );
             }
             kept = beside;
@@ -993,7 +997,7 @@ impl Engine {
             self.log(
                 op,
                 &format!("Kept though the snapshot does not hold it, with what the plan's backups leave out: {path}"),
-                SOURCE_RESTIC,
+                SOURCE_QUICKREST,
             );
         }
         if !kept.is_empty() {
@@ -1057,7 +1061,7 @@ impl Engine {
                 self.log(
                     op,
                     "The key saved here no longer opened it: opened with the recovery key",
-                    SOURCE_RESTIC,
+                    SOURCE_QUICKREST,
                 );
                 (target, added)
             }
@@ -1077,13 +1081,13 @@ impl Engine {
             }
             return Err(err);
         }
-        self.log(op, "The new key opens the repository, and is saved", SOURCE_RESTIC);
+        self.log(op, "The new key opens the repository, and is saved", SOURCE_QUICKREST);
         // From here on the change is made: nothing below may say that it failed.
         if !same && let Err(err) = self.retire_key(op, &repo, &old, &now).await {
             self.log(
                 op,
                 &format!("The old key still opens the repository, it was not removed: {}", err.text()),
-                SOURCE_RESTIC,
+                SOURCE_QUICKREST,
             );
             op.warn("key_old_kept", err.text());
         }
@@ -1324,14 +1328,14 @@ impl Engine {
         self.log(
             op,
             &format!("Restore test: {read} read back{large}, {compared} compared with the source"),
-            SOURCE_RESTIC,
+            SOURCE_QUICKREST,
         );
         let history = Arc::clone(&self.history);
         let key = format!("verified:{}", repo.id);
         let stored = tokio::task::spawn_blocking(move || history.set_meta(&key, &outcome.to_string())).await;
         if !matches!(stored, Ok(Ok(()))) {
             self.logs
-                .add(SOURCE_RESTIC, &format!("#{} cannot record the restore test", op.id));
+                .add(SOURCE_QUICKREST, &format!("#{} cannot record the restore test", op.id));
         }
         Ok(())
     }
@@ -1361,7 +1365,7 @@ impl Engine {
                 .set_recovery_key(&repo.id, &key)
                 .await
                 .map_err(|err| OpError::failed("save_failed", &format!("{err:?}")))?;
-            self.log(op, "Recovery key added", SOURCE_RESTIC);
+            self.log(op, "Recovery key added", SOURCE_QUICKREST);
         }
         let (history, mark) = (Arc::clone(&self.history), format!("{}{}", recovery::OPENS, repo.id));
         let opens = recovery::opens(&repo.url, &key);
@@ -1577,7 +1581,7 @@ impl Engine {
             log.push(reason.to_string());
         }
         if let Err(err) = notify::ping(&url, event, reason, &log.join("\n")).await {
-            self.log(op, &format!("Health check ping failed ({event}): {err}"), SOURCE_RESTIC);
+            self.log(op, &format!("Health check ping failed ({event}): {err}"), SOURCE_QUICKREST);
         }
     }
 }

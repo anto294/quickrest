@@ -1294,6 +1294,23 @@ pub fn log_lines(lines: &[Value]) -> String {
     shown
 }
 
+/// Lines of the extended log of an operation: when, who says it, how much it matters, what.
+pub fn steps(lines: &[Value]) -> String {
+    let mut shown = String::new();
+    for line in lines {
+        let at = line["at"].as_f64().and_then(|at| local_text(whole(at), WHEN_LOGGED));
+        let _ = writeln!(
+            shown,
+            "{} {:<9} {:<7} {}",
+            at.unwrap_or_else(|| NOTHING.into()),
+            clean(&plain(&line["source"])),
+            clean(&plain(&line["level"])),
+            clean(&plain(&line["text"]))
+        );
+    }
+    shown
+}
+
 /// What is scheduled in some days.
 pub fn calendar(calendar: &Value, names: &Names, days: u32) -> String {
     let rows: Vec<Vec<String>> = list(&calendar["runs"])

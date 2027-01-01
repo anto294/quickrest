@@ -514,6 +514,12 @@ service warns you. See [Monitoring](monitoring.md#health-check-pings).
 year). When the last good backup is older than this, the plan is out of its objective, you are
 notified, and the [report](monitoring.md#compliance-report) counts it.
 
+### Extended log
+
+**Log every request of rclone** adds each request to the storage to the plan's
+[extended log](monitoring.md#every-request-of-rclone): for a storage that is slow, or fails now and then, until one
+knows why.
+
 ### Repository
 
 | Option | Default | Meaning |
@@ -586,6 +592,8 @@ Tabs:
   [Snapshots and restore](restore.md).
 - **Repositories**: the main repository and each copy: storage, format, key, size, packs,
   connections; their own actions.
+- **Log**: what each operation did, step by step: every program that was started, every new try, what was
+  waited for ([the extended log](monitoring.md#the-extended-log)).
 
 Two charts show the repository's size over time and the data added by each backup.
 

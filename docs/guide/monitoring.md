@@ -1,8 +1,8 @@
 # Monitoring and notifications
 
 How to see what QuickRest did and will do, how to be told when something goes wrong, and how
-to feed other systems: the dashboard, Activity, the compliance report, notifications, health
-check pings, metrics, the audit log.
+to feed other systems: the dashboard, Activity, the extended log, the compliance report, notifications,
+health check pings, metrics, the audit log.
 
 ## Dashboard
 
@@ -79,6 +79,47 @@ advanced mode **Export CSV** saves every operation the filters let through, on a
 
 **Activity → Calendar**: every scheduled run of the month, and the runs already made, as far
 back as the history goes. A day with many shows the failed ones first.
+
+## The extended log
+
+The log of an operation says how it went. Its extended log says how it got there: each program that was
+started (restic, rclone) with what it was told, how it ended and after how long; each new try, of restic, of
+rclone and of QuickRest itself; what was waited for. It is for two questions: why a backup took so long, and
+what a storage answered before it failed.
+
+- **Of a plan**: **Log** on its page, with the backups, the checks, the restores and whatever else ran on its
+  repositories, newest first.
+- **Of one operation**: **Extended log** in its details.
+- **In a terminal**: `quickrest log PLAN --full` for the newest of a plan, or `quickrest log ID --full`; with
+  `--follow` it goes on until the operation ends ([more](../reference/cli.md#the-log-of-an-operation)).
+
+**Steps** leaves out the details, **Everything** has them, **Problems** is the new tries, the warnings and the
+errors alone. **Download** saves all of it in a file, to look for something in it or to ask somebody for help. No
+password and no key is in it, but the names of your folders, files, storages and servers are: read it before you
+give it to somebody.
+
+| A line | What it means |
+|---|---|
+| `Load(…) returned error, retrying after 1.2s` | restic did not get something from the storage, or could not write it there, and asks again by itself, for 15 minutes at most |
+| `pacer: low level retry 2/10 (error …)` | the same of rclone's, which asks ten times at most. A few in a night are nothing to care about; many say that the storage, or the network on the way to it, does not keep up |
+| `pacer: Rate limited, increasing sleep to 2s` | the service wants fewer requests, and rclone waits longer between one and the next. On Google Drive an [access of your own](cloud-drives.md#google-drive) helps |
+| `Attempt 2 of 4` | QuickRest begins the whole backup again, as the plan says under **When a backup fails** |
+| `Waiting for its turn` | as many operations are at work as the [limits](storages.md#concurrency-and-limits) let |
+
+### Every request of rclone
+
+Where a storage goes through rclone (a cloud drive, S3, SFTP, SMB, FTP, WebDAV), the log can have each of its
+requests too: **Edit → Advanced → Extended log → Log every request of rclone**, in the plan that it is for. They
+are under **Everything**, from the next operation on. They are very many, two or three for each pack of data: turn
+it off once you know what you wanted to.
+
+### What is kept
+
+The lines of the last 30 days, 300,000 at most, which take some 45 MB. Of one operation that says more than 20,000
+only the warnings and the errors are kept from there on, up to 25,000, and its last line says how many are not
+there. They are in a file of their own, `steps.db` in the
+[configuration folder](../reference/files.md#in-the-configuration-folder), which no backup waits for: where it cannot
+be written, as on a full disk, the lines are lost and the backup goes on. No copy of QuickRest's state has it.
 
 ## Compliance report
 

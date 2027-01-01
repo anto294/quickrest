@@ -8,13 +8,14 @@ use super::{
 
 use crate::history::{Filter, STATES};
 use crate::roles::{self, Need};
+use crate::steps::{Asked, Level};
 
 // ---------------------------
 //   get_operations
 // ---------------------------
-/// The history of the operations, newest first, by plan, repository, kind or status, a page at
-/// a time (before: an ID). With meta=1 the page comes with how many there are in all, how many
-/// are newer than the page, and the kinds the history holds.
+/// The history of the operations, newest first, by plan, repository, kind or status, a page at a time (before: an ID). With
+/// all=1 those of a plan come with all the others on its repositories. With meta=1 the page comes with how many there are in
+/// all, how many are newer than the page, and the kinds the history holds.
 pub(super) async fn get_operations(State(app): State<App>, Query(query): Query<HashMap<String, String>>) -> Response {
     let before = match query.get("before").map(|b| b.parse::<i64>()) {
         None => None,
@@ -26,7 +27,13 @@ pub(super) async fn get_operations(State(app): State<App>, Query(query): Query<H
     };
     let history = Arc::clone(&app.parts.history);
     let given = |name: &str| Some(self::query(&query, name).to_string()).filter(|v| !v.is_empty());
+    let (config, all) = (app.parts.store.config(), self::query(&query, "all") == "1");
+    let mine = config
+        .repos
+        .iter()
+        .filter(|repo| all && Some(&repo.plan) == given("plan").as_ref());
     let filter = Filter {
+        with: mine.map(|repo| repo.id.clone()).collect(),
         plan: given("plan"),
         repo: given("repo"),
         kind: given("kind"),
@@ -73,6 +80,7 @@ pub(super) async fn post_remove_operations(State(app): State<App>, body: Bytes) 
     let Ok(Ok(removed)) = blocking(move || history.remove(&ids)).await else {
         return error(500, "internal_error");
     };
+    parts.engine.steps.forget(removed.clone());
     if !removed.is_empty() {
         let shown: Vec<String> = removed.iter().take(AUDIT_IDS).map(|id| format!("#{id}")).collect();
         let rest = removed.len().saturating_sub(AUDIT_IDS);
@@ -115,6 +123,62 @@ pub(super) async fn get_operation(
             error(404, "not_found")
         }
         Ok(Ok(Some(record))) => Json(record).into_response(),
+        Ok(Ok(None)) => error(404, "not_found"),
+        _ => error(500, "internal_error"),
+    }
+}
+
+// ---------------------------
+//   get_steps
+// ---------------------------
+/// A page of the extended log of an operation (steps.rs), the oldest line first: the last ones, or those before or after a
+/// line (before, after: its ID); of one source, of a level or worse, with some words.
+pub(super) async fn get_steps(
+    State(app): State<App>,
+    Extension(caller): Extension<Caller>,
+    Path(op): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let number = |name: &str| match self::query(&query, name) {
+        "" => Ok(None),
+        text => text.parse::<i64>().map(Some).map_err(drop),
+    };
+    let level = match self::query(&query, "level") {
+        "" => Some(Level::Detail),
+        name => Level::named(name),
+    };
+    let (Ok(op), Ok(after), Ok(before), Ok(limit), Some(least)) =
+        (op.parse::<i64>(), number("after"), number("before"), number("limit"), level)
+    else {
+        return error(400, "invalid_query");
+    };
+    let given = |name: &str| Some(self::query(&query, name).to_string()).filter(|text| !text.is_empty());
+    let asked = Asked {
+        op,
+        after,
+        before,
+        least,
+        source: given("source"),
+        words: given("words"),
+        limit: limit.unwrap_or(200),
+    };
+    let config = app.parts.store.config();
+    let (engine, history) = (Arc::clone(&app.parts.engine), Arc::clone(&app.parts.history));
+    let active = engine.active(op).map(|op| op.repo.clone());
+    let read = blocking(move || -> rusqlite::Result<Option<Value>> {
+        let of = match active {
+            Some(repo) => Some(repo),
+            None => history.get(op)?.map(|record| record.row.repo.unwrap_or_default()),
+        };
+        if of.is_none_or(|repo| !caller.sees_repo(&config, &repo)) {
+            return Ok(None);
+        }
+        // With no file to read there is nothing in it.
+        let none = || json!({"steps": [], "more": false, "levels": {}});
+        Ok(Some(engine.steps.page(&asked).unwrap_or_else(|_| none())))
+    });
+    match read.await {
+        Ok(Ok(Some(page))) => Json(page).into_response(),
         Ok(Ok(None)) => error(404, "not_found"),
         _ => error(500, "internal_error"),
     }

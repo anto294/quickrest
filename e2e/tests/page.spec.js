@@ -1963,6 +1963,212 @@ for (const [how, copies] of [["a page open over plain HTTP", true], ["a browser 
   });
 }
 
+test("the log of a plan has each step of what ran for it", async ({ page }) => {
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("tab", { name: "Log", exact: true }).click();
+  const view = page.locator("#view");
+  const open = view.locator(".step-op[open]");
+  // The newest is open, and no other one is read.
+  await expect(open).toHaveCount(1);
+  const steps = open.locator(".step");
+  await expect(steps.last()).toBeVisible();
+  const backup = view.locator(".step-op", { hasText: "Backup #" }).last();
+  if (!(await backup.evaluate((node) => /** @type {HTMLDetailsElement} */ (node).open))) await backup.locator("summary").click();
+  const lines = backup.locator(".step");
+  const words = async () => (await lines.locator(".step-text").allInnerTexts()).join("\n");
+  await expect.poll(words).toMatch(/^Backup #\d+ of Documents, on .+\. Started by: Manual\n/);
+  expect(await words()).toMatch(/\nStart: restic backup --json [^]+\nEnd: restic backup ended well, after [^]+\nSuccess, after [\d.]+ s$/);
+  expect(await words()).not.toContain("Told as always");
+  expect(await overflows(page)).toEqual([]);
+  // All of it, or only what went wrong; of one source; with some words.
+  const level = view.getByRole("radiogroup", { name: "How much of it" });
+  await level.getByRole("radio", { name: "Everything" }).click();
+  await expect.poll(words).toContain("Told as always: ");
+  await level.getByRole("radio", { name: "Problems" }).click();
+  await expect(backup.getByText("No line of it is what you chose.")).toBeVisible();
+  await expect(backup.locator(".steps")).toBeHidden();
+  await level.getByRole("radio", { name: "Steps" }).click();
+  await view.getByLabel("Source").selectOption({ label: "QuickRest" });
+  await expect.poll(words).not.toContain("restic");
+  await expect.poll(words).toContain("Backing up");
+  await view.getByLabel("Filter", { exact: true }).fill("success, AFTER");
+  await expect(lines).toHaveCount(1);
+  // A file has all of it, whatever is shown.
+  const [file] = await Promise.all([page.waitForEvent("download"), backup.getByRole("button", { name: "Download" }).click()]);
+  expect(file.suggestedFilename()).toMatch(/^quickrest-backup-\d+\.txt$/);
+  const text = fs.readFileSync(/** @type {string} */ (await file.path()), "utf8");
+  expect(text).toMatch(/^\d{4}-\d\d-\d\dT[\d:.]+Z quickrest step {4}Backup #\d+ of Documents/);
+  expect(text).toMatch(/ restic {4}detail {2}Told as always: /);
+  // The same one in the details of the operation, read once it is opened there.
+  await backup.getByRole("button", { name: "Details of the operation" }).click();
+  const details = page.getByRole("dialog");
+  await expect(details.locator(".step")).toHaveCount(0);
+  await details.getByText("Extended log", { exact: true }).click();
+  await expect(details.locator(".step-text").first()).toHaveText(/^Backup #\d+ of Documents/);
+  expect(await overflows(page)).toEqual([]);
+});
+
+test("the log of an operation that runs goes on by itself, and older lines come when they are asked for", async ({ page }) => {
+  const state = { runs: new Set([999999]), last: 450, asked: [], more: [], ends: 0 };
+  const runs = (id) => state.runs.has(id);
+  const op = (id) => ({ id, kind: "backup", trigger: "schedule", status: runs(id) ? "running" : "success", queued: 1_800_000_000, started: 1_800_000_000, ended: runs(id) ? null : 1_800_000_060, attempt: 1, summary: null, error: null, error_code: null });
+  let plan = "";
+  await answerWith(page, "/api/v1/config", (config) => (plan = config.plans[0].id));
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.operations = [...state.more, 999999].filter(runs).map((id) => ({ ...op(id), plan, repo: plan }));
+    // The last lines are there from when it is said that it ended.
+    state.last = Math.max(state.last, state.runs.size ? 0 : state.ends);
+  });
+  await page.route("**/api/v1/operations?*", (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    if (query.get("all") !== "1") return route.continue();
+    const before = Number(query.get("before")) || Infinity;
+    const all = [...state.more, 999999, ...Array.from({ length: 20 }, (_, n) => 90 - n)].filter((id) => id < before);
+    return route.fulfill({ json: all.slice(0, Number(query.get("limit"))).map((id) => ({ ...op(id), plan, repo: plan })) });
+  });
+  await page.route("**/api/v1/operations/*/steps?*", (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    state.asked.push(query);
+    const all = Array.from({ length: state.last }, (_, n) => ({ id: n + 1, at: 1_800_000_000 + n / 10, source: "rclone", level: ["step", "detail", "warning", "error"][n % 4], text: `line ${n + 1}` }));
+    const [after, before, limit] = ["after", "before", "limit"].map((name) => Number(query.get(name)));
+    const some = after || query.has("after") ? all.filter((step) => step.id > after).slice(0, limit) : all.filter((step) => step.id < (before || Infinity)).slice(-limit);
+    const more = query.has("after") ? some.length > 0 && some[some.length - 1].id < state.last : some.length > 0 && some[0].id > 1;
+    return route.fulfill({ json: { steps: some, more, levels: { detail: 0, step: state.last, warning: 0, error: 0 } } });
+  });
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("tab", { name: "Log", exact: true }).click();
+  const view = page.locator("#view");
+  const box = view.locator(".step-op").first();
+  const texts = async () => (await box.locator(".step-text").allInnerTexts()).map((text) => Number(text.slice(5)));
+  const upTo = (first, last) => Array.from({ length: last - first + 1 }, (_, n) => first + n);
+  await expect.poll(texts).toEqual(upTo(251, 450));
+  const list = box.locator(".steps");
+  expect(await faintWords(page, ".step-op")).toEqual([]);
+  const atEnd = () => list.evaluate((node) => node.scrollHeight - node.scrollTop - node.clientHeight < 5);
+  await expect.poll(atEnd).toBe(true);
+  // New ones are added, and who is at the end stays there.
+  state.last = 460;
+  await expect.poll(texts).toEqual(upTo(251, 460));
+  await expect.poll(atEnd).toBe(true);
+  // Older ones go before those one reads, which do not move.
+  await list.evaluate((node) => (node.scrollTop = 15));
+  const first = list.locator(".step", { hasText: /line 251$/ });
+  const place = async () => Math.round((await first.boundingBox()).y - (await list.boundingBox()).y);
+  const at = await place();
+  await box.getByRole("button", { name: "Older lines" }).click();
+  await expect.poll(texts).toEqual(upTo(51, 460));
+  expect(Math.abs((await place()) - at)).toBeLessThan(3);
+  await box.getByRole("button", { name: "Older lines" }).click();
+  await expect.poll(texts).toEqual(upTo(1, 460));
+  await expect(box.getByRole("button", { name: "Older lines" })).toBeHidden();
+  // It ends: the whole page is drawn again, and who reads stays where they are. The last lines come, and nothing is asked
+  // for any more.
+  await list.evaluate((node) => (node.scrollTop = 1234));
+  Object.assign(state, { runs: new Set(), last: 470 });
+  await expect(box.getByText("Success")).toBeVisible();
+  await expect.poll(texts).toEqual(upTo(1, 470));
+  expect(await list.evaluate((node) => node.scrollTop)).toBe(1234);
+  await expect(async () => {
+    const before = state.asked.length;
+    await page.waitForTimeout(2500);
+    expect(state.asked.length).toBe(before);
+  }).toPass();
+  // Fifteen operations at a time.
+  await expect(view.locator(".step-op")).toHaveCount(15);
+  await view.getByRole("button", { name: "Older operations" }).click();
+  await expect(view.locator(".step-op")).toHaveCount(21);
+  await expect(view.getByRole("button", { name: "Older operations" })).toBeHidden();
+  // An answer that comes after another choice was made is of nobody.
+  let late = null;
+  await page.route("**/steps?*level=warning*", (route) => (late = route));
+  const level = view.getByRole("radiogroup", { name: "How much of it" });
+  await level.getByRole("radio", { name: "Problems" }).click();
+  await expect.poll(() => late !== null).toBe(true);
+  await level.getByRole("radio", { name: "Steps" }).click();
+  await expect.poll(texts).toEqual(upTo(271, 470));
+  await late.fulfill({ json: { steps: [], more: false, levels: { detail: 0, step: 470, warning: 0, error: 0 } } });
+  await page.waitForTimeout(300);
+  expect(await texts()).toEqual(upTo(271, 470));
+  await expect(list).toBeVisible();
+  await list.evaluate((node) => (node.scrollTop = 1234));
+  // So it is after another of the plan's tabs.
+  await page.getByRole("tab", { name: "Runs" }).click();
+  await expect(list).toHaveCount(0);
+  await page.getByRole("tab", { name: "Log", exact: true }).click();
+  await expect(view.locator(".step-op")).toHaveCount(21);
+  await expect.poll(texts).toEqual(upTo(271, 470));
+  expect(await list.evaluate((node) => node.scrollTop)).toBe(1234);
+  // One that begins meanwhile is there by itself, open.
+  await expect(view.locator(".step-op[open]")).toHaveCount(1);
+  Object.assign(state, { runs: new Set([1_000_001]), more: [1_000_001] });
+  await expect(view.locator(".step-op")).toHaveCount(22);
+  await expect(view.locator(".step-op[open] summary").first()).toContainText("Backup #1000001");
+  // In the details of an operation nothing is drawn again as it ends: its last lines come there too.
+  await page.route("**/api/v1/operations/1000001", (route) => route.fulfill({ json: { ...op(1_000_001), plan, repo: plan, log: [], progress: {} } }));
+  await view.locator(".step-op").first().getByRole("button", { name: "Details of the operation" }).click();
+  const details = page.getByRole("dialog");
+  await details.getByText("Extended log", { exact: true }).click();
+  await expect(details.locator(".step-text").last()).toHaveText("line 470");
+  Object.assign(state, { runs: new Set(), ends: 475 });
+  await expect(details.locator(".step-text").last()).toHaveText("line 475");
+});
+
+test("every request of rclone is in the log where the plan asks for it", async ({ page }) => {
+  let cloud = false;
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+    if (cloud) Object.assign(config.storages.find((storage) => storage.id === config.plans[0].storage), { kind: "rclone", rclone_type: "drive" });
+  });
+  const sent = [];
+  await page.route("**/api/v1/plans/*", (route) => {
+    if (route.request().method() !== "PUT") return route.fallback();
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({ status: 400, json: { error: "invalid_config", problems: [] } });
+  });
+  await logIn(page);
+  const hint = page.locator("#view .hint", { hasText: "The requests of rclone to the storage are not in the log of this plan." });
+  const everything = async () => {
+    await openPlan(page);
+    await page.getByRole("tab", { name: "Log", exact: true }).click();
+    await expect(page.locator("#view .step").first()).toBeVisible();
+    await expect(hint).toHaveCount(0);
+    await page.locator("#view").getByRole("radio", { name: "Everything" }).click();
+    await expect(page.locator("#view .step-text", { hasText: "Told as always" }).first()).toBeVisible();
+  };
+  // A storage that rclone does not carry has none.
+  await everything();
+  await expect(hint).toHaveCount(0);
+  cloud = true;
+  await page.reload();
+  await everything();
+  await expect(hint).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  await hint.getByRole("button", { name: "Edit the plan" }).click();
+  const panel = page.locator("#panel");
+  await expect(panel.getByRole("heading", { name: "Advanced", level: 2, exact: true })).toBeVisible();
+  const part = panel.locator("details.more", { hasText: "Extended log" });
+  await expect(part.locator("summary")).toContainText("Each step of what runs for this plan is under Log, on its page.");
+  await part.locator("summary").click();
+  await part.locator(".toggle", { hasText: "Log every request of rclone" }).click();
+  await expect(part.getByRole("switch")).toBeChecked();
+  await expect(part.locator("summary")).toContainText("Log every request of rclone");
+  // It is one of the changes that are shown before they are saved.
+  await openList(panel);
+  const change = panel.getByRole("button", { name: "One change to save" });
+  await change.click();
+  const review = page.getByRole("dialog", { name: "One change to Documents" });
+  await expect(review).toContainText("Log every request of rclone");
+  await page.keyboard.press("Escape");
+  await expect(review).toBeHidden();
+  expect(await overflows(page)).toEqual([]);
+  await openList(panel);
+  await panel.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0].log_requests).toBe(true);
+});
+
 test.describe("half past midnight in Rome, still the day before in UTC", () => {
   test.use({ timezoneId: "Europe/Rome" });
 
@@ -2965,7 +3171,7 @@ test("a plan is duplicated with its choices, and without what is its own", async
     config.plans.push({ ...config.plans[0], id: "otherpla", name: "documents 2", path: "other" });
     original = Object.assign(config.plans[0], {
       path: "family/Documents", own_key: true, compression: "max", pack_size: 64, excludes: ["*.iso"], iexcludes: ["*.bak"], exclude_caches: false, one_file_system: true, exclude_larger_than: "2G", tags: ["family"],
-      schedule: "15 4 * * 1", run_missed: false, resume: false, low_priority: true, start_delay: 15, rpo_hours: 48, retention: { ...config.plans[0].retention, keep_daily: 9, keep_yearly: 4 },
+      schedule: "15 4 * * 1", run_missed: false, resume: false, low_priority: true, log_requests: true, start_delay: 15, rpo_hours: 48, retention: { ...config.plans[0].retention, keep_daily: 9, keep_yearly: 4 },
       prune_schedule: "", prune_budget: 7, check_schedule: "0 6 2 * *", check_subset: "10%", verify_schedule: "", hooks: { before: "dump.sh", after: "", failure: "dump.sh", restore_before: "", restore_after: "" },
       retries: 5, retry_delay: 30, enabled: false, healthcheck_set: true, problems: [{ field: "paths", code: "required" }],
       replicas: [{ id: "copyone1", storage: "nasnasna", path: "copies/of/Documents", own_key: true }, { id: "copytwo2", storage: "nasnasna", path: "elsewhere", own_key: false }],

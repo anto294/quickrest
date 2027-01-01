@@ -81,7 +81,8 @@ mod system;
 pub mod tests;
 
 use self::activity::{
-    cancel_operation, get_logs, get_operation, get_operations, post_approval_notice, post_notify_test, post_remove_operations,
+    cancel_operation, get_logs, get_operation, get_operations, get_steps, post_approval_notice, post_notify_test,
+    post_remove_operations,
 };
 use self::archives::{delete_archive, get_all_archives, get_archive, get_archives, post_archive};
 use self::keyring::{
@@ -760,6 +761,7 @@ fn routes(parts: Arc<Parts>, peers: Option<Vec<u32>>, commands: bool) -> (Router
         .route("/api/v1/operations", get(get_operations))
         .route("/api/v1/operations/remove", post(post_remove_operations))
         .route("/api/v1/operations/{op}", get(get_operation))
+        .route("/api/v1/operations/{op}/steps", get(get_steps))
         .route("/api/v1/operations/{op}/cancel", post(cancel_operation))
         .route("/api/v1/logs", get(get_logs))
         .route("/api/v1/notify/test", post(post_notify_test))

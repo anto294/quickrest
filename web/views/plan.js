@@ -774,7 +774,7 @@ async function writtenPlan(plan) {
 //   View
 // ---------------------------
 
-// The page of the plan id, on a tab (snapshots, runs, repositories); above them, what it
+// The page of the plan id, on a tab (snapshots, runs, repositories, log); above them, what it
 // is doing now.
 async function planPage(view, id, tab) {
   const plan = planOf(id);
@@ -843,5 +843,6 @@ async function planPage(view, id, tab) {
       list.load();
     }],
     ["repositories", t("plan.tab_repositories"), (pane) => repositoriesPane(pane, plan)],
+    ["log", t("plan.tab_log"), (pane) => stepsPane(pane, plan)],
   ], tab || "snapshots", (key) => history.replaceState(null, "", `#/plans/${plan.id}/${key}`)));
 }

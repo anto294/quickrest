@@ -511,6 +511,7 @@ impl Scheduler {
             let history = Arc::clone(&self.engine.history);
             #[allow(clippy::cast_precision_loss)]
             let now = minute as f64;
+            self.engine.steps.purge(now);
             let gone = tokio::task::spawn_blocking(move || history.purge(now)).await;
             match gone {
                 Ok(Ok(0)) => {}

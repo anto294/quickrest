@@ -30,7 +30,8 @@ The commands ask the service that runs on the machine, so they need it running, 
 | `quickrest plans`, `quickrest storages` | the plans and the storages, with their IDs |
 | `quickrest containers` | the [containers](../guide/plans.md#containers) of this machine, what each keeps, the plans that back it up, and what the plans made for some of them leave out |
 | `quickrest operations [PLAN]` | what ran and what runs, newest first (`--limit N`, 20 unless set) |
-| `quickrest log ID` | one operation: how it went, and its log |
+| `quickrest log ID` | one operation: how it went, and its log. With `PLAN` in the place of `ID`, the newest one of that plan and of its repositories |
+| `quickrest log ID --full` | its [extended log](#the-log-of-an-operation): each program that was started and how it ended, each new try, what was waited for |
 | `quickrest log` | the service's log: its last lines (`--lines N`, 50 unless set), those of one part of it (`--source restic`), and with `--follow` those that come |
 | `quickrest calendar [PLAN]` | what is scheduled in the next days (`--days N`, 7 unless set, at most 62) |
 | `quickrest report` | the [report](../guide/monitoring.md#compliance-report): how each plan kept its objective, with its backups, restore tests, checks and copies (`--days N`, 30 unless set, at most 365) |
@@ -362,6 +363,21 @@ sudo quickrest cat Documents /home/anna --zip > anna.zip
 `cat` writes the bytes and nothing else, without a file on the way. It is refused on a terminal,
 where the content of a file could act on it. When the exit code is not 0, what was written is not
 the whole of it: a script that reads from a pipe needs `set -o pipefail` to see that.
+
+### The log of an operation
+
+```bash
+sudo quickrest log Documents --full
+sudo quickrest log 1204 --full --level warning
+sudo quickrest log Documents --full --follow
+```
+
+`quickrest log` with the number of an operation, or with a plan for the newest one of it, says how it went and
+prints its log. With `--full` it is the [extended log](../guide/monitoring.md#the-extended-log), one line for each
+step: when, who says it, how much it matters, what. It is whole unless `--lines N` asks for its last ones,
+`--source` for those of `quickrest`, `restic`, `rclone` or `hook` alone, `--level` for those that matter as much as
+`detail`, `step`, `warning` or `error`, or more. `--follow` goes on with those that come, until the operation ends.
+It is kept for 30 days. A plan whose name is a number is named by its ID.
 
 ### The service's log
 

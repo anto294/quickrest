@@ -37,10 +37,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::checked::{self, Checked};
 use crate::config::REST_ENV;
+use crate::consts::{SOURCE_RCLONE, SOURCE_RESTIC};
 use crate::counts::{self, Counts, Told};
 use crate::paths::free_space;
 use crate::procs::{Line, Lines, Running, new_session, new_session_at};
 use crate::rclone;
+use crate::steps;
 use crate::storage::read_small;
 
 /// Done.
@@ -1128,7 +1130,8 @@ impl Restic {
         let mut command_line = self.global_args(target, source);
         command_line.extend(self.cache_arg(target.asked).map(String::from));
         command_line.extend(args.iter().cloned());
-        (self.log)(&redact.apply(&format!("restic {}", command_line.join(" "))));
+        let line = redact.apply(&format!("restic {}", command_line.join(" ")));
+        (self.log)(&line);
         let mut command = self.command();
         command
             .args(&command_line)
@@ -1143,6 +1146,10 @@ impl Restic {
         if rclone_tells(command_of(args), target, source) {
             command.envs(rclone::SAYS_HOW_FAST);
         }
+        let sides = || std::iter::once(target).chain(source);
+        if steps::detail().is_some() && sides().any(|side| side.url.starts_with("rclone:")) {
+            command.env(rclone::SAYS_ALL.0, rclone::SAYS_ALL.1);
+        }
         new_session_at(&mut command, target.low_priority);
         if input {
             command.stdin(std::process::Stdio::piped());
@@ -1150,7 +1157,13 @@ impl Restic {
         if let Some(binds) = binds {
             binds.apply(command.as_std_mut());
         }
-        Ok((Running::new(command.spawn()?), redact))
+        let child = command.spawn()?;
+        // What this one is to do, and apart what each is told.
+        let places: Vec<&str> = sides().map(|side| side.url.as_str()).collect();
+        let line = redact.apply(&format!("restic {} [repository: {}]", args.join(" "), places.join(", from ")));
+        let usual = redact.apply(&command_line[..command_line.len() - args.len()].join(" "));
+        let told = steps::started(SOURCE_RESTIC, &format!("restic {}", command_of(args)), &line, &usual);
+        Ok((Running::new(child).told(told), redact))
     }
 
     /// restic dump of one file of a snapshot, read as it comes: its size and SHA-256. Nothing
@@ -1585,7 +1598,12 @@ impl Restic {
         let mut checked = Checked::default();
         // What restic writes on stdout: objects, words, and how far it is.
         let told = |one: Told<'_>, on_json: Option<&mut OnJson<'_>>, on_text: Option<&mut OnText<'_>>| match one {
-            Told::Line(line) => dispatch(line, &redact, on_json, on_text),
+            Told::Line(line) => {
+                if let Some(words) = summary_words(line) {
+                    steps::say(SOURCE_RESTIC, steps::Level::Step, &words);
+                }
+                dispatch(line, &redact, on_json, on_text);
+            }
             Told::Count(count) => {
                 if let Some(on_json) = on_json {
                     on_json(&count);
@@ -1614,6 +1632,13 @@ impl Restic {
                         if let Some(speed) = rclone::carried(&text) {
                             if let Some(on_json) = on_json.as_mut() {
                                 on_json(&json!({"message_type": rclone::CARRIED, "bytes_per_second": speed}));
+                            }
+                            continue;
+                        }
+                        // What it says only when it is asked to say all: for the extended log.
+                        if let Some(words) = rclone::aside(&text) {
+                            if let Some(level) = rclone::matters(words) {
+                                steps::say(SOURCE_RCLONE, level, &redact.apply(words));
                             }
                             continue;
                         }
@@ -1905,10 +1930,31 @@ fn dispatch(line: &str, redact: &Redactor, on_json: Option<&mut OnJson<'_>>, on_
 }
 
 // ---------------------------
+//   summary_words
+// ---------------------------
+/// The numbers of a summary of restic's in words, for the extended log, without those that are 0; None for any other line.
+fn summary_words(line: &str) -> Option<String> {
+    let data: Value = line.contains("\"summary\"").then(|| serde_json::from_str(line).ok())??;
+    let numbers = data.as_object().filter(|_| data["message_type"] == "summary")?.iter();
+    let words = numbers.filter_map(|(key, value)| {
+        let number = value.as_u64().filter(|number| *number > 0)?;
+        let is_size = key.contains("bytes") || key.starts_with("data_added");
+        let number = if is_size {
+            crate::text::size(number)
+        } else {
+            number.to_string()
+        };
+        Some(format!("{} {number}", key.replace('_', " ")))
+    });
+    Some(format!("Summary: {}", words.collect::<Vec<_>>().join(", ")))
+}
+
+// ---------------------------
 //   dispatch_error
 // ---------------------------
 /// Hand one line of stderr to on_json when it is about a file (what restic cannot read or write is
-/// told there, with --json, and not among the other objects); any other to on_text, in words.
+/// told there, with --json, and not among the other objects); any other to on_text, in words, and to the extended log of the
+/// operation when nobody else hears it.
 fn dispatch_error(line: &str, redact: &Redactor, on_json: Option<&mut OnJson<'_>>, on_text: Option<&mut OnText<'_>>) {
     let about_a_file = || {
         let told = serde_json::from_str::<Value>(line).unwrap_or_default();
@@ -1916,8 +1962,12 @@ fn dispatch_error(line: &str, redact: &Redactor, on_json: Option<&mut OnJson<'_>
     };
     if on_json.is_some() && line.starts_with('{') && about_a_file() {
         dispatch(line, redact, on_json, on_text);
-    } else if let Some(callback) = on_text {
-        callback(&redact.apply(&plain_error(line)));
+    } else {
+        let words = redact.apply(&plain_error(line));
+        match on_text {
+            Some(callback) => callback(&words),
+            None => steps::say(SOURCE_RESTIC, steps::Level::of(&words), &words),
+        }
     }
 }
 
@@ -3424,6 +3474,75 @@ exit 3
         assert_eq!((ran.exit_code, ran.stderr.len(), texts.len()), (EXIT_OK, 0, 0), "{texts:?}");
         let near = |speed: &u64| (300_000..4_000_000).contains(speed);
         assert!(speeds.len() >= 2 && speeds.iter().any(near), "{speeds:?}");
+    }
+
+    /// A storage that refuses some requests is asked again by the engine's rclone: each new try is in the extended log of the
+    /// operation, and each request too where that is asked for; the other log has nothing of either. Skipped as real_engine is.
+    #[tokio::test]
+    async fn real_engine_says_each_new_try() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let Ok(binary) = std::env::var("QUICKREST_TEST_ENGINE") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let folder = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        // A server that is asked too much three times, and then has nothing.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let place = listener.local_addr().unwrap();
+        let busy = Arc::new(std::sync::atomic::AtomicI64::new(3));
+        let left = Arc::clone(&busy);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (mut head, mut byte) = (Vec::new(), [0_u8]);
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).await.is_ok_and(|read| read > 0) {
+                    head.extend(byte);
+                }
+                let refused = left.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) > 0;
+                let status = if refused { "429 Too Many Requests" } else { "404 Not Found" };
+                let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        let conf = format!("[box]\ntype = webdav\nurl = http://{place}/\nvendor = other\n");
+        std::fs::write(folder("rclone.conf"), conf).unwrap();
+        let env = [
+            ("PATH", "/nonexistent".to_string()),
+            ("HOME", folder("home")),
+            ("RESTIC_CACHE_DIR", folder("cache")),
+            ("RCLONE_CONFIG", folder("rclone.conf")),
+        ];
+        let env = env.map(|(name, value)| (name.to_string(), value)).into();
+        let restic = Restic::new(&binary, env, Arc::new(|_: &str| {})).engine();
+        let (book, problem) = steps::Book::open(&dir.path().join("steps.db"));
+        assert_eq!(problem, None);
+        for (op, detailed) in [(1, false), (2, true)] {
+            busy.store(3, std::sync::atomic::Ordering::SeqCst);
+            let (mut texts, never) = (Vec::new(), CancellationToken::new());
+            let mut on_text = |text: &str| texts.push(text.to_string());
+            let (to, args) = (target("rclone:box:r"), ["snapshots".to_string()]);
+            let run = restic.run(&to, &args, None, Some(&mut on_text), None, false, &never);
+            let ran = steps::of(book.of(op, detailed), run).await.unwrap();
+            assert_eq!(ran.exit_code, EXIT_NO_REPO, "{texts:?}");
+            assert!(
+                !texts.iter().any(|text| text.contains("DEBUG") || text.contains("retry")),
+                "{texts:?}"
+            );
+            let told = steps::tests::told(&book, op);
+            let of_rclone = |level: &str| {
+                let one = |(source, of, text): &(String, &str, String)| {
+                    (source == SOURCE_RCLONE && *of == level).then(|| text.clone())
+                };
+                told.iter().filter_map(one).collect::<Vec<_>>()
+            };
+            let tries = of_rclone("warning");
+            let tried = tries.iter().filter(|text| text.contains("low level retry"));
+            assert_eq!(tried.filter(|text| text.contains("429")).count(), 3, "{told:?}");
+            assert_eq!(of_rclone("detail").is_empty(), !detailed, "{told:?}");
+            assert!(
+                !told.iter().any(|(.., text)| text.contains("environment variable")),
+                "{told:?}"
+            );
+        }
     }
 
     /// The real restic says how far a copy, a check and a prune are, once a second, in the words that crate::counts knows;
