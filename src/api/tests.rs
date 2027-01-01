@@ -2460,10 +2460,14 @@ async fn dry_run_of_a_plan() {
     for (draft, code) in [
         (json!({}), "required"),
         (json!({"paths": ["/etc"]}), "path_outside_roots"),
-        (json!({"paths": [at("docs")], "excludes": [""]}), "pattern_invalid"),
+        (json!({"paths": [at("docs")], "excludes": [""]}), "exclude_invalid"),
+        (
+            json!({"paths": [at("docs")], "iexcludes": ["photos[2024"]}),
+            "exclude_invalid",
+        ),
         (
             json!({"paths": [at("docs")], "apart": {"caches": ["!cache"]}}),
-            "pattern_invalid",
+            "exclude_invalid",
         ),
         (json!({"database": {"kind": "postgres"}}), "dry_run_folders_only"),
     ] {

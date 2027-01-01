@@ -438,6 +438,16 @@ fn well_formed(part: &[char]) -> bool {
 }
 
 // ---------------------------
+//   readable
+// ---------------------------
+/// Whether restic can read a pattern of what a plan leaves out, also one that takes back what others do ("!" is a sign as
+/// any other here). It refuses the whole backup for one that it cannot.
+#[must_use]
+pub fn readable(pattern: &str) -> bool {
+    pattern.split('/').all(|part| well_formed(&folded(part, false)))
+}
+
+// ---------------------------
 //   class
 // ---------------------------
 /// A character class of a pattern, from after its opening bracket: how many characters it
@@ -1660,6 +1670,40 @@ mod tests {
         // Any case.
         let thumbs = Pattern::parse("*/THUMBS.db", true).unwrap();
         assert!(thumbs.matches("/a/Thumbs.DB") && !pattern("*/THUMBS.db").matches("/a/Thumbs.DB"));
+    }
+
+    /// What restic refuses a whole backup for, and what looks like it and is none: a class with all that it needs, a
+    /// character that is said as it is, a pattern that takes back what another left out.
+    #[test]
+    fn what_restic_cannot_read_is_known() {
+        for good in [
+            "*.tmp",
+            "**/node_modules",
+            "/srv/[2024] Photos",
+            "[^a-c]*",
+            "a]",
+            "[\\]]",
+            "\\[x",
+            "!*.log",
+            "!",
+        ] {
+            assert!(readable(good), "{good}");
+        }
+        for bad in [
+            "photos[2024",
+            "/srv/[/x",
+            "a/[]",
+            "[a-]",
+            "[^]",
+            "*.txt[",
+            "x[a]*[",
+            "a\\",
+            "a\\/b",
+            "!b[",
+            "[a/b]",
+        ] {
+            assert!(!readable(bad), "{bad}");
+        }
     }
 
     #[test]

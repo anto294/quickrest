@@ -1198,6 +1198,10 @@ impl Store {
                 None
             }
         };
+        // restic refuses each backup for a pattern that it cannot read: said now, not at the first one.
+        if let Some(plan) = &plan {
+            problems.extend(config::unread_patterns(&plan.excludes, &plan.iexcludes));
+        }
         // A snapshot is taken of ZFS and btrfs only: said now, not at the first backup.
         // Nor where this install cannot take or use one (the service's sandbox).
         if let Some(plan) = plan.as_ref().filter(|p| p.fs_snapshot) {
@@ -2668,6 +2672,32 @@ pub mod tests {
             refused(store.save_settings(&email).await.unwrap_err()),
             vec![("email_password".into(), "secret_invalid".into(), Some(json!(MAX_SECRET)))]
         );
+    }
+
+    /// A pattern that restic cannot read is told when the plan is saved, each by its field; a plan that has one already is
+    /// read as it is.
+    #[tokio::test]
+    async fn a_pattern_that_restic_cannot_read_is_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        store.set_global_key("global-key-123").await.unwrap();
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        let mut document = json!({"name": "One", "storage": disk, "path": "one", "paths": [data]});
+        document["excludes"] = json!(["*.tmp", "photos[2024", "[2024] Photos"]);
+        document["iexcludes"] = json!(["thumbs.db", "old\\ "]);
+        let Err(StoreError::Invalid(400, _, told)) = store.save_plan(None, &document).await else {
+            panic!("it was saved");
+        };
+        let of =
+            |field: &str, pattern: &str| json!({"field": field, "code": "exclude_invalid", "params": {"pattern": pattern}});
+        assert_eq!(json!(told), json!([of("excludes", "photos[2024"), of("iexcludes", "old\\")]));
+        let config = store.config();
+        let kept = config::plan_from_json(&document, "pppp0000", None, &config.storages, &[], None).unwrap();
+        assert_eq!(kept.excludes.len(), 3);
+        document["excludes"] = json!(["*.tmp", "photos\\[2024", "[2024] Photos"]);
+        document["iexcludes"] = json!(["thumbs.db"]);
+        store.save_plan(None, &document).await.unwrap();
     }
 
     /// An SFTP private key pasted as it is, on its lines (from Windows here), is kept and

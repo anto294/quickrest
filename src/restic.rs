@@ -3504,6 +3504,57 @@ exit 3
         }
     }
 
+    /// A plan is not saved with a pattern for which the real restic would refuse each of its backups: of all those that can
+    /// be written with a few signs, it refuses none that is readable here. One that it finds wrong only when it comes to
+    /// it, after a "*", it takes. Skipped as real_engine is.
+    #[tokio::test]
+    async fn real_engine_reads_what_is_readable() {
+        let Ok(binary) = std::env::var("QUICKREST_TEST_ENGINE") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let folder = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let env = [
+            ("PATH", "/nonexistent".to_string()),
+            ("HOME", folder("home")),
+            ("RESTIC_CACHE_DIR", folder("cache")),
+        ];
+        let env = env.map(|(name, value)| (name.to_string(), value)).into();
+        let restic = Restic::new(&binary, env, Arc::new(|_: &str| {})).engine();
+        let (to, never) = (target(&folder("repo")), CancellationToken::new());
+        restic.json(&to, &["init"], &never).await.unwrap();
+        std::fs::create_dir(folder("data")).unwrap();
+        let mut patterns = vec![String::new()];
+        for from in [0, 1, 9, 73] {
+            let longer = patterns[from..]
+                .iter()
+                .flat_map(|start| r"[]^-\*!a".chars().map(move |sign| format!("{start}{sign}")));
+            patterns.extend(longer.collect::<Vec<_>>());
+        }
+        patterns.retain(|pattern| !pattern.is_empty());
+        assert_eq!(patterns.len(), 8 + 64 + 512 + 4096);
+        let mut args = vec!["backup".to_string(), "--dry-run".into()];
+        args.extend(patterns.iter().map(|pattern| format!("--exclude={pattern}")));
+        args.push(folder("data"));
+        let mut refused = Vec::new();
+        let mut on_text = |line: &str| refused.push(line.to_string());
+        let ran = restic
+            .run(&to, &args, None, Some(&mut on_text), None, false, &never)
+            .await
+            .unwrap();
+        assert!(
+            ran.exit_code != EXIT_OK && refused[0].ends_with("invalid pattern(s) provided:"),
+            "{refused:?}"
+        );
+        let refused: std::collections::BTreeSet<&str> = refused[1..].iter().map(String::as_str).collect();
+        assert!(refused.len() > 1000, "{}", refused.len());
+        for pattern in &patterns {
+            let taken = !refused.contains(pattern.as_str());
+            let readable = crate::restoring::readable(pattern);
+            assert!(readable == taken || (taken && pattern.contains('*')), "{pattern}");
+        }
+    }
+
     /// The real engine, when QUICKREST_TEST_ENGINE names one (engine/build.sh makes it): a
     /// backup to a local repository and to one through the engine's own rclone. Skipped otherwise.
     #[tokio::test]

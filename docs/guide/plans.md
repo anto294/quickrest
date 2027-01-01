@@ -258,7 +258,7 @@ what it lacks, until a pattern leaves them out. Export them from OneNote to have
 | Option | Default | Meaning |
 |---|---|---|
 | Often left out | none | a set of patterns each (below): a click leaves it out, another takes it back. Once the folders are counted, each says how much of them it is |
-| Leave out, by pattern | none | one restic pattern per line: `*.tmp` every .tmp file, `**/node_modules` every node_modules folder, a full path that one thing (up to 500) |
+| Leave out, by pattern | none | one restic pattern per line: `*.tmp` every .tmp file, `**/node_modules` every node_modules folder, a full path that one thing (up to 500). A `[`, a `*` or a `?` that belongs to a name has a `\` before it: `/srv/\[old] photos` |
 | Leave out, by pattern, whatever the case | none | the same, `*.jpg` also matching `PHOTO.JPG` (advanced) |
 | Leave out cache folders | on | folders with a `CACHEDIR.TAG` file inside, which programs rebuild by themselves |
 | Stay on the same disk | off | another disk or share mounted inside these folders is not backed up. Nor is a subvolume of btrfs, as `/home` is on Fedora, or a dataset of ZFS: the count of the files names what is left out so (advanced) |

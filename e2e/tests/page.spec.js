@@ -2858,6 +2858,31 @@ test("the folders chosen are counted once, and each click on what is left out sa
   await expect(box).toBeHidden();
 });
 
+test("a pattern that cannot be read is told by its field, as the files are counted and as the plan is saved", async ({ page }) => {
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  await page.getByLabel("What to back up").fill(path.join(root, "data", "docs"));
+  await page.locator("summary", { hasText: "Filters" }).click();
+  const patterns = page.getByLabel("Leave out, by pattern", { exact: true });
+  const said = page.locator('[data-field="excludes"] .field-error');
+  const words = /^"photos\[2024" cannot be used\. A \[ needs its \], .* write \\\[ or \\\\\. /;
+  await patterns.fill("*.iso\nphotos[2024");
+  await expect(said).toHaveText(words);
+  // Said again, and not saved, with another part open.
+  await page.getByRole("button", { name: "Next: Where" }).click();
+  await expect(page.getByLabel("Folder in the storage")).toHaveValue("Docs");
+  await openList(view);
+  const refused = page.waitForResponse((response) => response.url().endsWith("/api/v1/plans") && response.request().method() === "POST");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  expect((await refused).status()).toBe(400);
+  await expect(patterns).toBeVisible();
+  await expect(said).toHaveText(words);
+  expect(await overflows(page)).toEqual([]);
+  await patterns.fill("*.iso\nphotos\\[2024");
+  await expect(said).toBeEmpty();
+});
+
 test("a folder that is a link is told while one chooses, and what it leads to can take its place", async ({ page }) => {
   const asked = [];
   const folder = (at, files) => ({ path: at, files, dirs: 0, others: files ? 0 : 1, bytes: files * 1024 });

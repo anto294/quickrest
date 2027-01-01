@@ -835,6 +835,8 @@ fn review_plans(
                 continue;
             }
         };
+        let unread = config::unread_patterns(&plan.excludes, &plan.iexcludes);
+        review.problems.extend(unread.iter().map(|p| problem_text(&at, p)));
         let mut found = Vec::new();
         let mut known = serde_json::to_value(&plan).unwrap_or_default();
         // The replicas' keys are checked with their IDs, above.
@@ -1593,7 +1595,7 @@ mod tests {
         assert_eq!(added.changes[2], "+ plan Fresh");
         assert!(matches!(&added.steps[1], Step::Plan { id: Some(id), .. } if *id == config.plans[0].id));
         let wrong = look(format!(
-            "version: 2\nmode: all\ncolour: blue\nstorages:\n  - name: Disk\n    id: abcdefgh\n    kind: local\n    location: {location}\n    colour: red\n  - name: Disk\n    kind: local\nplans:\n  - name: P\n    storage: Nowhere\n    path: p\n    paths: [{data}]\n  - name: Q\n    storage: Disk\n    path: q\n    paths: [{data}]\n    retention: {{keep_dayly: 3}}\nglobal_key: another-key-1234567\n"
+            "version: 2\nmode: all\ncolour: blue\nstorages:\n  - name: Disk\n    id: abcdefgh\n    kind: local\n    location: {location}\n    colour: red\n  - name: Disk\n    kind: local\nplans:\n  - name: P\n    storage: Nowhere\n    path: p\n    paths: [{data}]\n  - name: Q\n    storage: Disk\n    path: q\n    paths: [{data}]\n    excludes: [\"*.tmp\", \"a[\"]\n    retention: {{keep_dayly: 3}}\nglobal_key: another-key-1234567\n"
         ));
         let text = problems(&wrong);
         for expected in [
@@ -1605,6 +1607,7 @@ mod tests {
             "storages[Disk]: named twice",
             "plans[P].storage: no storage named Nowhere",
             "plans[Q].retention.keep_dayly: not a field",
+            r#"plans[Q].excludes: exclude_invalid {"pattern":"a["}"#,
             "global_key: QuickRest has another one",
         ] {
             assert!(text.contains(expected), "{expected} not in:\n{text}");

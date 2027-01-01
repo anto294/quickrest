@@ -776,6 +776,7 @@
   "error.dump_not_all": "The dump has only the databases that its user may see: none of the others, nor the users of the server. Let that user read all of them, or write which database the plan is for.",
   "error.dump_program_missing": "The dump's program (or docker, podman) is not on this machine.",
   "error.email_invalid": "Not a valid email address.",
+  "error.exclude_invalid": "\"{pattern}\" cannot be used. A [ needs its ], with something between them, and a \\ something after it: for the character itself, write \\[ or \\\\. A pattern has 1024 characters at most.",
   "error.fewer_files": "Backed up, but with far fewer files than the last backup in the repository: are they all on this machine? None of the older backups was removed. If it is meant to be so, open the plan and save it.",
   "error.flag_not_allowed": "An option of this command is not allowed in the console, or misses its value.",
   "error.folder_silent": "The folder does not answer: the server of the share that it is on is off, perhaps, or cannot be reached. Once it is back, try again.",

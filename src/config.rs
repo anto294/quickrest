@@ -44,6 +44,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::consts::Env;
+use crate::restoring::readable;
 use crate::{containers, cron, notify, providers, random, text};
 
 /// The secret options of a REST server storage: restic reads them from its environment.
@@ -115,6 +116,8 @@ const MAX_CONTAINERS_MINUTES: i64 = 1440;
 const MAX_EXCLUDES: usize = 500;
 /// The longest exclude pattern.
 const MAX_PATTERN: usize = 1024;
+/// The problem of a pattern that cannot be one of what is left out.
+const EXCLUDE_INVALID: &str = "exclude_invalid";
 /// The groups of patterns a dry run counts apart, at most (the engine takes no more).
 const APART_NAMES: usize = 8;
 /// The patterns of such a group, at most.
@@ -2088,11 +2091,29 @@ fn patterns_of(check: &mut Checker<'_>) -> [Vec<String>; 2] {
         for raw in check.items(key, MAX_EXCLUDES) {
             match raw.as_str() {
                 Some(text_) if pattern_ok(text_) => patterns[index].push(text_.trim().to_string()),
-                _ => check.problem(key, "pattern_invalid", json!({"pattern": short(raw, 200)})),
+                _ => check.problem(key, EXCLUDE_INVALID, json!({"pattern": short(raw, 200)})),
             }
         }
     }
     patterns
+}
+
+// ---------------------------
+//   unread_patterns
+// ---------------------------
+/// The patterns of what is left out that restic cannot read, each a problem of its field: it refuses every backup for
+/// one. Said when they are written, and not at the first backup. A plan that is there already is not asked: what it
+/// does with its patterns only restic can say.
+#[must_use]
+pub fn unread_patterns(excludes: &[String], iexcludes: &[String]) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    for (field, patterns) in [("excludes", excludes), ("iexcludes", iexcludes)] {
+        for pattern in patterns.iter().filter(|pattern| !readable(pattern)) {
+            let told = json!({"pattern": text::clip(pattern, 200)});
+            problems.push(Problem::new(field, EXCLUDE_INVALID, told));
+        }
+    }
+    problems
 }
 
 // ---------------------------
@@ -2103,7 +2124,7 @@ fn patterns_of(check: &mut Checker<'_>) -> [Vec<String>; 2] {
 /// are. One that takes back what others match ("!...") says something only among all of them:
 /// it is refused.
 pub fn apart_from_json(data: &Value) -> Result<Vec<(String, Vec<String>)>, Vec<Problem>> {
-    let bad = |params: Value| vec![Problem::new("apart", "pattern_invalid", params)];
+    let bad = |params: Value| vec![Problem::new("apart", EXCLUDE_INVALID, params)];
     let groups = match data.get("apart") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Object(groups)) if groups.len() <= APART_NAMES => groups,
@@ -2118,7 +2139,9 @@ pub fn apart_from_json(data: &Value) -> Result<Vec<(String, Vec<String>)>, Vec<P
         let mut read = Vec::with_capacity(patterns.len());
         for raw in patterns {
             match raw.as_str().map(str::trim) {
-                Some(pattern) if pattern_ok(pattern) && !pattern.starts_with('!') => read.push(pattern.to_string()),
+                Some(pattern) if pattern_ok(pattern) && readable(pattern) && !pattern.starts_with('!') => {
+                    read.push(pattern.to_string());
+                }
                 _ => return Err(bad(json!({"pattern": short(raw, 200)}))),
             }
         }
@@ -2156,6 +2179,7 @@ pub fn sources_from_json(data: &Value, roots: &Roots) -> Result<Sources, Vec<Pro
     }
     let paths = folders_of(&mut check, Some(roots));
     let [excludes, iexcludes] = patterns_of(&mut check);
+    check.problems.extend(unread_patterns(&excludes, &iexcludes));
     let sources = Sources {
         paths,
         excludes,
@@ -3578,7 +3602,7 @@ mod tests {
                 "repo_path_invalid",
                 "path_outside_roots",
                 "path_invalid",
-                "pattern_invalid",
+                "exclude_invalid",
                 "tag_invalid",
                 "retention_empty",
                 "hook_unknown",
@@ -3662,8 +3686,9 @@ mod tests {
             json!("a\nb"),
             json!("x".repeat(1025)),
             json!("!keep.txt"),
+            json!("photos[2024"),
         ] {
-            assert_eq!(refused(json!({"caches": ["*.tmp", odd]})), ["apart:pattern_invalid"], "{odd}");
+            assert_eq!(refused(json!({"caches": ["*.tmp", odd]})), ["apart:exclude_invalid"], "{odd}");
         }
     }
 
@@ -3703,7 +3728,7 @@ mod tests {
         assert_eq!(refused(json!({"paths": ["/srv/../etc"]})), ["paths:path_invalid"]);
         assert_eq!(
             refused(json!({"paths": ["/srv"], "excludes": [""], "exclude_larger_than": "big"})),
-            ["excludes:pattern_invalid", "exclude_larger_than:format_invalid"]
+            ["excludes:exclude_invalid", "exclude_larger_than:format_invalid"]
         );
         // A plan of a storage's folder or of a database reads no folder of this machine.
         assert_eq!(
