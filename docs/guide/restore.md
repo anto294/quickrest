@@ -67,6 +67,8 @@ A file goes at once. For a folder, or a file larger than 1 GiB, QuickRest asks h
 
 A **ZIP** opens everywhere. A **TAR** keeps owners and permissions, and is made sooner: 2.3 GB of small files
 took 18 seconds as a tar and 41 as a zip on a test machine, and the zip was less than half as large.
+Neither has the pipes and the devices of a folder, and a file with two names (a hard link) is in it twice, as two
+files.
 
 What is ready is on the dashboard and on the plan's page, under **Ready to download**, for anyone who may
 restore from that plan: its size, who asked for it, when it is deleted, **Download** and **Delete now**. It can
