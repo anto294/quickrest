@@ -44,7 +44,15 @@ events of the scheduler (`CREATE EVENT`) are dumped too when the plan's **Schedu
 too** is on (`events: true` in a YAML file). It is off unless you turn it on, since the
 database user then needs the `EVENT` privilege, and a dump without it fails.
 
-**What the database user may not see is not in the dump, and MySQL and MariaDB say nothing of it**: without
+The rows of the past that a table of MariaDB keeps when it is made `WITH SYSTEM VERSIONING` are not in the dump: those
+of now are.
+
+The snapshot holds one file, named after the database (the page shows "In the snapshot as
+…"). To restore, download it and [load it](restore.md#restore-a-database) with `psql`, `mysql` or `mariadb`.
+
+### What the database user has to see
+
+What the database user may not see is not in the dump, and **MySQL and MariaDB say nothing of it**: without
 `TRIGGER` the triggers, without `SELECT` on all of it the other databases, the users and the routines.
 `root` sees everything, and so it is in a container. A user for the backups alone is made so:
 
@@ -55,14 +63,16 @@ GRANT SELECT, SHOW VIEW, TRIGGER, PROCESS ON *.* TO 'backup'@'localhost';
 GRANT EVENT ON *.* TO 'backup'@'localhost';
 ```
 
-A plan of every database whose user sees only some of them ends with a warning. PostgreSQL refuses the whole
-dump instead, and says what the user may not read.
+A plan of every database whose user sees only some of them ends with a warning.
 
-The rows of the past that a table of MariaDB keeps when it is made `WITH SYSTEM VERSIONING` are not in the dump: those
-of now are.
+PostgreSQL refuses the whole dump instead, and says what the user may not read. `postgres` reads everything. From
+version 14 on a role for the backups alone is made so; it does not read the large objects, nor the rows that a
+policy keeps apart (row-level security), and the dump of a database that has them fails:
 
-The snapshot holds one file, named after the database (the page shows "In the snapshot as
-…"). To restore, download it and [load it](restore.md#restore-a-database) with `psql`, `mysql` or `mariadb`.
+```sql
+CREATE ROLE backup LOGIN PASSWORD 'a long password';
+GRANT pg_read_all_data TO backup;
+```
 
 ### On this machine
 
