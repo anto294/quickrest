@@ -1858,6 +1858,39 @@ async fn a_link_where_a_folder_goes_is_told_before() {
     }
 }
 
+/// The preview of a rollback to a folder that had nothing in it says that nothing would be deleted, where there is something now.
+#[tokio::test]
+async fn a_rollback_to_nothing_is_told_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let store = &core.parts.store;
+    let at = |name: &str| dir.path().join("data").join(name);
+    std::fs::create_dir_all(at("docs/empty")).unwrap();
+    std::fs::write(at("docs/n.txt"), "then").unwrap();
+    let disk = crate::store::tests::local_storage(store, dir.path(), "disk").await;
+    let folders = json!({"paths": [at("docs")]});
+    let plan = crate::store::tests::plan_on(store, dir.path(), &disk, "main", folders)
+        .await
+        .id;
+    assert_eq!(test_and_record(&core.parts, &plan, true).await["state"], "ok");
+    let run = format!("/api/v1/plans/{plan}/run");
+    assert_eq!(call(&core.socket, "POST", &run, &[], "").await.0, 202);
+    idle(&core).await;
+    let preview = async |folder: &str| {
+        let asked = json!({"snapshot": "latest", "paths": [at(folder)], "into": "in_place", "existing": "rollback"});
+        let path = format!("/api/v1/repos/{plan}/restore/preview");
+        let (status, _, body) = call(&core.socket, "POST", &path, &[], &asked.to_string()).await;
+        (status, parsed(&body))
+    };
+    assert_eq!(preview("docs/empty").await.0, 200);
+    std::fs::write(at("docs/empty/since"), "x").unwrap();
+    let (status, told) = preview("docs/empty").await;
+    assert_eq!((status, &told["error"]), (502, &json!("restore_rollback_empty")), "{told}");
+    assert_eq!(told["problems"][0]["params"]["text"], json!(at("docs/empty")), "{told}");
+    let (status, told) = preview("docs").await;
+    assert_eq!((status, &told["delete"]), (200, &json!(1)), "{told}");
+}
+
 /// The own key of a repository that was brought back without it is asked for: one made at random would open
 /// nothing.
 #[tokio::test]

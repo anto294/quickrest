@@ -1130,6 +1130,33 @@ fn in_place(
     Ok(runs)
 }
 
+/// The page's code of a rollback to a folder that had nothing in it.
+pub const ROLLBACK_EMPTY: &str = "restore_rollback_empty";
+
+// ---------------------------
+//   was_empty
+// ---------------------------
+/// Whether a run that deletes did not do so, though there is something in its folder: of one in which the snapshot has nothing
+/// restic does not look at what is there now. passed is how many files and folders it went through, as it says. Blocking.
+#[must_use]
+pub fn was_empty(run: &Run, passed: u64) -> bool {
+    let holds_some = || std::fs::read_dir(&run.target).is_ok_and(|mut inside| inside.next().is_some());
+    run.delete && passed == 0 && holds_some()
+}
+
+// ---------------------------
+//   passed
+// ---------------------------
+/// How many files and folders restic went through, by the summary of a restore or of its dry run.
+#[must_use]
+pub fn passed(summary: &Value) -> u64 {
+    let count = |key: &str| summary[key].as_u64().unwrap_or(0);
+    ["files_restored", "files_skipped", "files_deleted"]
+        .into_iter()
+        .map(count)
+        .sum()
+}
+
 // ---------------------------
 //   themselves
 // ---------------------------

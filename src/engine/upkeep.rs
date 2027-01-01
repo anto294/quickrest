@@ -10,7 +10,7 @@ use super::{
     OpResult, Operation, PRUNE, Plan, RESTORE, RETENTION_WAITS, Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK,
     SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Shared, Signal, SubmitError, Target, VERIFY,
     VERIFY_FILES, VERIFY_MAX_SIZE, VERIFY_PART, Value, WAKE_FRESH, WARNING, config, config_mark, history, json, keys, lock,
-    maintenance_target, new_session, notify, paths, pick, progress_of, random, recovery, unchanged_source_hash,
+    look, maintenance_target, new_session, notify, paths, pick, progress_of, random, recovery, unchanged_source_hash,
 };
 use crate::alive;
 use crate::checked;
@@ -818,6 +818,8 @@ impl Engine {
         // Those with an attribute that the system gives to each where they are now; the folders that stay, counted by each run
         // that goes through them, and those of them that restic could not change.
         let (mut more, mut stayed, mut unchanged) = (0_u64, 0_u64, 0_u64);
+        // A folder to go back to that had nothing in it.
+        let mut not_gone_back = None;
         let stay: HashSet<Cow<'_, str>> = folders.iter().map(Folder::told).collect();
         for run in runs {
             let run = match self.sparing(op, request, repo, target, run).await {
@@ -843,7 +845,7 @@ impl Engine {
             };
             // restic went through all of it: it says so by its numbers, whatever it could not write. Of each file that
             // it could not make it tells again, at the end, that there is none to give an owner to.
-            let (mut through, mut again) = (false, 0_u64);
+            let (mut through, mut again, mut passed) = (false, 0_u64, 0_u64);
             let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
                 Some("status") => op.progress(progress_of(data)),
                 Some(crate::rclone::CARRIED) => op.carried(data),
@@ -858,7 +860,7 @@ impl Engine {
                     }
                 },
                 Some("summary") => {
-                    through = true;
+                    (through, passed) = (true, restoring::passed(data));
                     for (key, value) in data.as_object().into_iter().flatten() {
                         if let Some(count) = value.as_u64() {
                             let sum = totals.get(key).and_then(Value::as_u64).unwrap_or(0).saturating_add(count);
@@ -892,6 +894,10 @@ impl Engine {
                     break;
                 }
             }
+            let one = run.clone();
+            if through && look(&op.cancel, move || restoring::was_empty(&one, passed)).await? {
+                not_gone_back.get_or_insert(run.target);
+            }
         }
         unwritten.end(self, op, "restore");
         bare.end(self, op, BARE);
@@ -901,6 +907,9 @@ impl Engine {
         if let Some((code, retry)) = failed {
             let text = unwritten.words();
             return Err(OpError::Failed { code, text, retry });
+        }
+        if let Some(folder) = not_gone_back {
+            return Err(OpError::failed(restoring::ROLLBACK_EMPTY, &folder));
         }
         let count = |key: &str| totals.get(key).and_then(Value::as_u64).unwrap_or(0);
         let counted = ["files_restored", "files_skipped", "files_deleted"].map(count);

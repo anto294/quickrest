@@ -4391,6 +4391,42 @@ async fn real_engine_gives_a_folder_its_own() {
     }
 }
 
+/// A rollback to a folder that had nothing in it deletes nothing, for restic does not look there then: it is told, in the preview
+/// too, and is no success. With nothing there now it is as it was. With the engine that QUICKREST_TEST_ENGINE names, when there
+/// is one.
+#[tokio::test]
+async fn real_engine_goes_back_to_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let restic = real_restic(dir.path()).unwrap_or_else(|| fake_restic(dir.path()).0);
+    let (engine, repo, plan) = setup_by(dir.path(), store_in(dir.path()), restic).await;
+    let docs = dir.path().join("data/docs");
+    let empty = docs.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let back = async |paths: &[&std::path::Path]| {
+        let back = json!({"snapshot": "latest", "paths": paths, "into": "in_place", "existing": "rollback"});
+        run(&engine, RESTORE, &repo, None, back).await.with_log()
+    };
+    let told = back(&[&empty]).await;
+    assert_eq!(told["status"], json!(SUCCESS), "{told}");
+    std::fs::write(empty.join("since"), "x").unwrap();
+    let ended = (json!(FAILED), json!("restore_rollback_empty"));
+    std::fs::create_dir(docs.join("sub")).unwrap();
+    let told = back(&[&empty]).await;
+    assert_eq!((&told["status"], &told["error_code"]), (&ended.0, &ended.1), "{told}");
+    assert!(
+        told["error"].as_str().unwrap().ends_with("/docs/empty") && empty.join("since").exists(),
+        "{told}"
+    );
+    // In another folder that is rolled back restic looks at it.
+    let told = back(&[&docs]).await;
+    assert_eq!(told["status"], json!(SUCCESS), "{told}");
+    assert!(
+        empty.is_dir() && !empty.join("since").exists() && !docs.join("sub").exists(),
+        "{told}"
+    );
+}
+
 /// A folder that is there and stays as it is need not take what it had in the backup: that restic cannot give it that, on a disk
 /// that may only be read for example, is no failure. Of one that has just been made it is, so where all is to be as then, and so
 /// whatever else is wrong with a folder.

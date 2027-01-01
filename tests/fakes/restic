@@ -964,7 +964,8 @@ def main():
 
         if not dry:
             carry(lambda: out({"message_type": "status", "percent_done": 0.5, "total_bytes": written, "bytes_restored": written // 2}))
-        if "delete" in opts and target.is_dir():
+        # As restic: where it takes nothing of the snapshot it does not look at what is there.
+        if "delete" in opts and target.is_dir() and chosen:
             deleted = unexpected(target, base)
         out({"message_type": "summary", "files_restored": restored, "total_files": restored, "files_skipped": skipped,
              "files_deleted": deleted, "bytes_restored": written, "total_bytes": written})

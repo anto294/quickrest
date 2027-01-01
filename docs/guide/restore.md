@@ -208,6 +208,10 @@ its size limit, other filesystems when the plan stays on one. That holds whereve
 rollback starts: with the exclusion `**/.local/share/Trash`, a rollback of `.local/share`
 leaves its `Trash` alone.
 
+A folder that had nothing in it when the backup was made, or only what the plan leaves out now, cannot be rolled
+back by itself: the rollback says so, and deletes nothing. Delete by hand what is in it now, or roll back the
+folder above it.
+
 A folder made since the backup is deleted with all it holds, unless it holds something the
 plan leaves out: no backup could bring that back, so the folder is **left whole**, with
 everything in it. The preview and the operation's details name each folder kept this way;

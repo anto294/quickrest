@@ -706,6 +706,10 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
                 break;
             }
         }
+        let (folder, passed) = (run.target.clone(), seen.passed);
+        if blocking(move || restoring::was_empty(&run, passed)).await.unwrap_or(false) {
+            return restic_error(restoring::ROLLBACK_EMPTY, &folder);
+        }
     }
     let folder = std::path::PathBuf::from(runs.first().map(|r| r.target.clone()).unwrap_or_default());
     let free = blocking(move || paths::free_space(&folder)).await.ok().flatten();
@@ -741,6 +745,8 @@ struct Preview {
     same: u64,
     /// The bytes that would be written.
     bytes: u64,
+    /// The files and folders that the last one went through.
+    passed: u64,
     /// The first changes, each {action, path}.
     changes: Vec<Value>,
     /// Whether there were more changes than LS_LIMIT.
@@ -760,7 +766,10 @@ impl Preview {
     fn line(&mut self, data: &Value, target: &str) {
         let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or_default();
         match text("message_type") {
-            "summary" => self.bytes += data.get("bytes_restored").and_then(Value::as_u64).unwrap_or(0),
+            "summary" => {
+                self.bytes += data.get("bytes_restored").and_then(Value::as_u64).unwrap_or(0);
+                self.passed = restoring::passed(data);
+            }
             "verbose_status" => {
                 let item = text("item");
                 let path = if text("action") == "deleted" {
