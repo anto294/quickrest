@@ -37,7 +37,9 @@ begins with "twice" it says that there is another one with that name. With a fil
 FAKE_RCLONE_ROOT lsjson finds the server off. Of a "mega" and an "ftp" it compares the size alone, as rclone of those that
 keep no time that it could set. "copy ... --files-from-raw=FILE" brings the files named in FILE alone, with
 --ignore-times whatever is here; and "lsjson --recursive" gives each file with its size and its time, a line each,
-and fails at the end when there is a folder whose name begins with "closed". One called "untimed" is of now, each time.
+and fails at the end when there is a folder whose name begins with "closed". One called "untimed" is of now, each time. How it
+was asked for the times is in the file FAKE_RCLONE_ROOT.times: "at once" with a limit to the age, for rclone asks a server of
+FTP for them then while it lists the folders, several together; else "one by one", once they are listed.
 An "ftp" does not show what is hidden (its name begins with a dot), but for with RCLONE_FTP_FORCE_LIST_HIDDEN or its
 option force_list_hidden: sync says then that it asked for it. One whose host is "exact.lan" shows all of it, and has times
 to the minute alone when it is asked so. Asked so "odd.lan" shows nothing, "half.lan" what is hidden alone, "top.lan"
@@ -369,6 +371,8 @@ def main():
             sys.exit(1)
         is_shown, time_of, _ = shown(parser, remote)
         if root and "--recursive" in args:
+            with open(f"{root}.times", "w", encoding="utf-8") as asked:
+                asked.write("at once" if any(a.startswith("--max-age=") for a in args) else "one by one")
             print("[")
             closed = False
             for here, dirs, files in os.walk(os.path.join(root, path)):

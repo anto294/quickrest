@@ -112,6 +112,10 @@ const SYNC_LINE_LIMIT: usize = 256 * 1024;
 const SYNC_ERRORS_KEPT: usize = 10;
 /// Two times of a file that are less than so many seconds from each other are the same: a disk with FAT keeps the even ones.
 const SAME_TIME: i64 = 3;
+/// With a limit to the age of what is listed, which leaves nothing out, rclone asks for the times while it lists the folders,
+/// several of them at once, and not one after the other once they are listed. An FTP server that does not have them in its
+/// lists, as vsftpd, is asked for each file apart: ten thousand on a server that is far would take minutes at every backup.
+const OF_ANY_AGE: &str = "--max-age=200y";
 /// How many files of a listing are compared with those here at once.
 const LOOKED_AT_ONCE: usize = 4096;
 /// How many of the files that a download did not bring are kept by name; the others are counted.
@@ -1363,7 +1367,15 @@ impl Rclone {
     /// The files of a folder of a remote that are as large as what is here of them, and of another time. some_unread: some of
     /// them could not be read already, and are told or not missed; else each has to be listed.
     async fn changed_alike(&self, bringing: &Bringing<'_>, some_unread: bool) -> Result<Vec<String>, RcloneError> {
-        let args = ["lsjson", "--recursive", "--files-only", "--no-mimetype", "--", bringing.from];
+        let args = [
+            "lsjson",
+            "--recursive",
+            "--files-only",
+            "--no-mimetype",
+            OF_ANY_AGE,
+            "--",
+            bringing.from,
+        ];
         let env = self.cert_env(bringing.remote);
         let mut pairs: Vec<(&str, &str)> = bringing.env().collect();
         pairs.extend(env.iter().map(|(name, value)| (name.as_str(), value.as_str())));
@@ -2182,6 +2194,8 @@ pub mod tests {
             ["two", "two", "one", "one"]
         );
         assert_eq!(bring(&mega).await, (0, None));
+        // A server that is asked for the time of each file is asked for several together.
+        assert_eq!(std::fs::read_to_string(dir.path().join("remote.times")).unwrap(), "at once");
         // So it is beside a folder that cannot be listed, which the backup leaves out.
         std::fs::create_dir(root.join("Docs/closed")).unwrap();
         write("same", "six", 2);
