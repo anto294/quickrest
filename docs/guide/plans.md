@@ -246,6 +246,8 @@ followed too: **skip shortcuts** leaves them out.
 `.env`: vsftpd does, for one. QuickRest looks whether yours does, and asks it for them too; the log says so. A server that
 does not take the question leaves them out without a word: look that they are in the first backup, or reach it by SFTP.
 **force list hidden**, among the advanced options of the storage, has it always asked, or never.
+Nor does every FTP server say that the login may not read a folder: vsftpd shows it as an empty one, and the backup has
+nothing of it. SFTP says it.
 
 Google's own documents are downloaded as files of Office (`.docx`, `.xlsx`, `.pptx`). Its forms, sites and maps
 cannot be, and are in no backup. Nor can the notebooks of OneNote that are in a OneDrive: each backup names them among
