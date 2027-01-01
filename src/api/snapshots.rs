@@ -16,6 +16,7 @@ use super::{
 use crate::clock::younger;
 use crate::deletions::SHORT_ID;
 use crate::engine::ahead::made_at;
+use crate::engine::undo::is_one;
 use crate::restoring::{self, Request};
 
 // ---------------------------
@@ -79,6 +80,7 @@ pub(super) async fn get_snapshots(
         .map(|repo| repo.plan.clone())
         .unwrap_or_default();
     let known = parts.engine.known(&plan, None).await;
+    let undo = parts.engine.undo_times(&plan).await;
     let mut snapshots: Vec<Value> = data
         .as_array()
         .into_iter()
@@ -96,6 +98,10 @@ pub(super) async fn get_snapshots(
             // One of the plan that another QuickRest made: what the retention waits for, and somebody looks for here.
             if view["plan"] == plan && known.as_ref().is_some_and(|known| known.is_elsewhere(item)) {
                 view["elsewhere"] = json!(true);
+            }
+            // One that the retention leaves for a while, for a restore over the files to be undone.
+            if view["plan"] == plan && is_one(item, &undo) {
+                view["before_restore"] = json!(true);
             }
             view
         })
@@ -849,7 +855,7 @@ pub(super) async fn post_forget_snapshots(
                         crate::deletions::local_time(due)
                     ),
                 );
-                parts.engine.delayed(&repo, added, due);
+                parts.engine.delayed(&repo, added, due, false);
             }
             Json(json!({"delayed": added, "due": due})).into_response()
         }
@@ -981,7 +987,8 @@ pub(super) async fn get_deletions(State(app): State<App>) -> Response {
 //   post_keep_deletions
 // ---------------------------
 /// Keep the snapshots of some deletions that wait ({ids}): written to the audit log, one
-/// line each. How many were kept; not_found when none was waiting.
+/// line each, and one for each other repository of the plan where the same backup is kept with it.
+/// How many of those asked for were kept; not_found when none was waiting.
 pub(super) async fn post_keep_deletions(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
     let parts = &app.parts;
     let data = match read_json(&body) {
@@ -1001,14 +1008,14 @@ pub(super) async fn post_keep_deletions(State(app): State<App>, headers: HeaderM
         Ok(kept) if kept.is_empty() => error(404, "not_found"),
         Ok(kept) => {
             let config = parts.store.config();
-            for (repo, snapshot) in &kept {
+            for (repo, snapshot, _) in &kept {
                 let name = config.repo(repo).map_or(repo.as_str(), |r| r.name.as_str());
                 parts.logs.add(
                     SOURCE_AUDIT,
                     &format!("Snapshot {snapshot} of {name} kept by {who:?}: not deleted"),
                 );
             }
-            Json(json!({"kept": kept.len()})).into_response()
+            Json(json!({"kept": kept.iter().filter(|(_, _, asked)| *asked).count()})).into_response()
         }
         Err(err) => {
             parts.logs.add(

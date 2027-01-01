@@ -234,9 +234,10 @@ function can(need) {
 // The rclone providers (web/providers.json) and their logos (web/brands.json), read once.
 async function loadProviders() {
   if (STATE.providers) return STATE.providers;
-  const [providers, brands] = await Promise.all([fetch("/static/providers.json"), fetch("/static/brands.json")]);
-  STATE.brands = brands.ok ? await brands.json() : { backends: {}, s3: {} };
-  STATE.providers = providers.ok ? (await providers.json()).providers : [];
+  // Without the logos the page does as well.
+  const [list, brands] = await Promise.all([ownFile("/static/providers.json"), ownFile("/static/brands.json", 3)]);
+  STATE.brands = brands || { backends: {}, s3: {} };
+  STATE.providers = list.providers;
   return STATE.providers;
 }
 

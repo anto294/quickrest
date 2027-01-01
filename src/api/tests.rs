@@ -1,6 +1,7 @@
 //! Tests, and a client over a Unix socket the gateway's tests use too.
+use super::keyring::logins_of_now;
 use super::*;
-use crate::config::Roots;
+use crate::config::{Roots, Storage};
 use crate::containers::{Containers, Here};
 use crate::engine::ahead::made_at;
 use crate::procs::LogBuffer;
@@ -1436,9 +1437,14 @@ async fn repositories_plans_and_operations() {
     )
     .await;
     assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
-    // With a delay, a deletion waits: written down, listed, kept by an operator.
+    // With a delay, a deletion waits: written down, listed, told as one that a person asked for, kept by an operator.
     let delay = |hours: i64| json!({"delete_delay": hours}).to_string();
     assert_eq!(call(socket, "PUT", "/api/v1/settings", &[], &delay(2)).await.0, 200);
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&told);
+    core.parts
+        .engine
+        .set_on_delayed(Box::new(move |_, many, _, usual| seen.lock().unwrap().push((many, usual))));
     let (status, _, body) = call(
         socket,
         "POST",
@@ -1448,6 +1454,7 @@ async fn repositories_plans_and_operations() {
     )
     .await;
     assert_eq!((status, parsed(&body)["delayed"].clone()), (200, json!(1)));
+    assert_eq!(*told.lock().unwrap(), [(1, false)]);
     let viewer = [(HEADER_ROLES, "viewer")];
     let (status, _, body) = call(socket, "GET", "/api/v1/deletions", &viewer, "").await;
     let list = parsed(&body);
@@ -1662,6 +1669,33 @@ async fn repositories_plans_and_operations() {
     core.stop.cancel();
 }
 
+/// What a plan that stays on the disk of its folders leaves out is told in the count of a draft, less what it leaves out
+/// anyway; one that does not backs it up.
+#[tokio::test]
+async fn what_is_on_another_disk_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let top = std::fs::canonicalize(dir.path()).unwrap();
+    // Every machine has other filesystems in it.
+    let dev = vec!["/dev".to_string()];
+    let roots = crate::config::Roots {
+        backup: dev.clone(),
+        ..crate::config::Roots::default()
+    };
+    let core = start_on(crate::store::tests::store_with(&top, roots), &top, None, false, None).await;
+    let count = async |more: Value| {
+        let mut document = json!({"paths": dev});
+        document.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let (status, _, body) = call(&core.socket, "POST", "/api/v1/plans/dry-run", &[], &document.to_string()).await;
+        assert_eq!(status, 200, "{}", parsed(&body));
+        parsed(&body)["other_disks"].as_array().unwrap().clone()
+    };
+    let shm = json!("/dev/shm");
+    assert!(count(json!({"one_file_system": true})).await.contains(&shm));
+    assert_eq!(count(json!({"one_file_system": false})).await, [] as [Value; 0]);
+    let without = json!({"one_file_system": true, "excludes": ["/dev/shm"]});
+    assert!(!count(without).await.contains(&shm));
+}
+
 /// The repositories of this machine among the folders of a plan are told where they matter: with the plan,
 /// in the count of a draft, and before a restore, which does not go over them.
 #[tokio::test]
@@ -1707,8 +1741,8 @@ async fn the_repositories_among_the_files_are_told() {
     let (_, _, body) = call(socket, "POST", "/api/v1/plans/dry-run", &[], &document.to_string()).await;
     let counted = parsed(&body);
     assert_eq!(
-        (&counted["files"], &counted["made_up"]),
-        (&files, &json!([made_up])),
+        (&counted["files"], &counted["made_up"], &counted["other_disks"]),
+        (&files, &json!([made_up]), &json!([])),
         "{counted}"
     );
     std::fs::remove_file(&mountinfo).unwrap();
@@ -3177,6 +3211,20 @@ async fn a_kit_that_leads_nowhere_leaves_nothing() {
         why("disk", "repo_outside_roots"),
     ];
     assert_eq!(told, expected);
+    // Which folder it is, for who can open it on this machine; and how, in the terminal.
+    let answer = lost.bring_back(&elsewhere).await.1;
+    let closed = answer["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|one| one["field"] == "disk")
+        .unwrap();
+    assert_eq!(closed["params"], json!({"path": "/etc"}));
+    let said = crate::cli::error_text(&answer);
+    assert!(
+        said.ends_with("Root lets it in: sudo quickrest allow --restart --storage /etc"),
+        "{said}"
+    );
     assert_eq!(ids(), here);
     lost.core.stop.cancel();
 }
@@ -3237,6 +3285,29 @@ async fn a_storage_with_the_login_of_now_is_used_in_the_place_of_the_kits() {
         assert_eq!(ids, here);
     }
     core.stop.cancel();
+}
+
+/// The storage here that lets one in now gives its login to the one of the configuration at its place, whoever logged in
+/// there then; of two at one place, to that of the same user, and else to none.
+#[test]
+fn whose_login_is_kept() {
+    let storage = |id: &str, host: &str, user: &str| {
+        let document = json!({"name": id, "kind": "rclone", "rclone_type": "sftp", "options": {"host": host, "user": user}});
+        crate::config::storage_from_json(&document, id, None).unwrap()
+    };
+    let here = [storage("here0001", "nas.lan", "anna"), storage("here0002", "off.lan", "me")];
+    let of = |back: &[Storage]| logins_of_now(&here.iter().collect::<Vec<_>>(), &json!(back));
+    let pair = |back: &str, here: &str| (back.to_string(), here.to_string());
+    let (ann, bob) = (storage("back0001", "nas.lan", "ann"), storage("back0002", "nas.lan", "bob"));
+    let off = storage("back0003", "off.lan", "me");
+    assert_eq!(
+        of(&[ann.clone(), off.clone()]),
+        [pair("back0001", "here0001"), pair("back0003", "here0002")]
+    );
+    assert_eq!(of(&[ann.clone(), bob, off.clone()]), [pair("back0003", "here0002")]);
+    let anna = storage("back0004", "nas.lan", "anna");
+    assert_eq!(of(&[ann, anna, off])[0], pair("back0004", "here0001"));
+    assert!(of(&[storage("back0005", "nas.lan.example", "anna")]).is_empty() && of(&[]).is_empty());
 }
 
 #[tokio::test]

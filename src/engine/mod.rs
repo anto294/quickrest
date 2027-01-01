@@ -116,6 +116,7 @@ use crate::store::{KeyMissing, Store};
 use self::turns::{Exclusive, Shared, Turns};
 
 pub mod ahead;
+mod apart;
 mod archive;
 mod backup;
 pub mod elsewhere;
@@ -126,6 +127,7 @@ mod still;
 #[cfg(test)]
 mod tests;
 pub mod turns;
+pub mod undo;
 mod upkeep;
 
 pub use stands::lacks;
@@ -774,8 +776,8 @@ type FilesAlone = OwnedRwLockWriteGuard<()>;
 /// Called with each operation that ended.
 pub type OnDone = Box<dyn Fn(&Operation) + Send + Sync>;
 /// Called when snapshots of a repository start to wait to be deleted: its name, how many,
-/// and when they are due (the notification).
-pub type OnDelayed = Box<dyn Fn(&str, usize, i64) + Send + Sync>;
+/// when they are due, and whether that is a retention at work (the notification).
+pub type OnDelayed = Box<dyn Fn(&str, usize, i64, bool) + Send + Sync>;
 
 // ---------------------------
 //   Engine
@@ -1070,10 +1072,11 @@ impl Engine {
         *lock(&self.on_delayed) = Some(on_delayed);
     }
 
-    /// Say that count snapshots of a repository wait to be deleted until due.
-    pub fn delayed(&self, repo: &Repo, count: usize, due: i64) {
+    /// Say that count snapshots of a repository wait to be deleted until due; usual: by a retention at work, and not by
+    /// a person, nor by one that would remove more than it keeps.
+    pub fn delayed(&self, repo: &Repo, count: usize, due: i64, usual: bool) {
         if let Some(on_delayed) = lock(&self.on_delayed).as_ref() {
-            on_delayed(&repo.name, count, due);
+            on_delayed(&repo.name, count, due, usual);
         }
     }
 
@@ -2397,7 +2400,11 @@ struct FileErrors {
 impl FileErrors {
     /// Add the one that an object of restic's tells of, that it could not verb ("read").
     fn add(&mut self, engine: &Engine, op: &Operation, verb: &str, data: &Value) -> Option<FileError> {
-        let error = FileError::of(data)?;
+        self.tell(engine, op, verb, FileError::of(data)?)
+    }
+
+    /// Add one.
+    fn tell(&mut self, engine: &Engine, op: &Operation, verb: &str, error: FileError) -> Option<FileError> {
         if error.stored_again() {
             self.again += 1;
             if self.again <= FILE_ERRORS_LOGGED {

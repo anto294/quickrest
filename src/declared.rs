@@ -537,7 +537,10 @@ pub fn review(document: &Value, secrets: &Secrets, config: &Config, vault: Optio
     if review.exclusive {
         for plan in config.plans.iter().filter(|p| !review.plans.contains(&p.name)) {
             review.steps.push(Step::DeletePlan(plan.id.clone()));
-            review.changes.push(format!("- plan {} (its backups stay)", plan.name));
+            let gone = json!(plan);
+            let copies = gone["replicas"].as_array().into_iter().flatten();
+            let key = crate::cli::key_goes(std::iter::once(&gone).chain(copies));
+            review.changes.push(format!("- plan {} (its backups stay){key}", plan.name));
         }
         for storage in config.storages.iter().filter(|s| !review.storages.contains(&s.name)) {
             review.steps.push(Step::DeleteStorage(storage.id.clone()));
@@ -846,12 +849,11 @@ fn review_plans(
             {
                 review.problems.push(server_changed(&format!("{at}.db_password")));
             }
-            let mut changed = differences(
-                &serde_json::to_value(current).unwrap_or_default(),
-                &serde_json::to_value(&plan).unwrap_or_default(),
-                &[],
-            );
+            let (before, after) = (json!(current), json!(plan));
+            let mut changed = differences(&before, &after, &[]);
             changed.extend(secret_changes);
+            // As the page and the terminal say it: a list that is cut short names no folder.
+            changed.extend(crate::cli::comes_of(&before, &after, config.to_json()));
             if !changed.is_empty() {
                 review.changes.push(format!("~ plan {name}: {}", changed.join("; ")));
                 review.steps.push(Step::Plan {
@@ -1618,6 +1620,55 @@ mod tests {
         assert!(secret.literal);
         let exclusive = look("version: 1\nmode: exclusive\n".into());
         assert_eq!(exclusive.changes, ["- plan Docs (its backups stay)", "- storage Disk"]);
+    }
+
+    /// What comes of a change is said with it, as the page and the terminal do: a folder that no backup will have, where
+    /// the backups made until now stay, a copy that goes with its key.
+    #[tokio::test]
+    async fn says_what_comes_of_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let disk = local_storage(&store, dir.path(), "Disk").await;
+        let [films, music] = ["films", "music"].map(|name| dir.path().join("data").join(name).to_string_lossy().into_owned());
+        let copy = json!([{"storage": disk, "path": "copy", "own_key": true, "password": "a-key-of-its-own"}]);
+        let more = json!({"name": "Media", "paths": [films, music], "replicas": copy, "forget": true});
+        plan_on(&store, dir.path(), &disk, "media", more).await;
+        let changes = |path: &str, paths: &str, more: &str| {
+            let text = format!(
+                "version: 1\n{more}\nplans:\n  - name: Media\n    storage: Disk\n    path: {path}\n    paths: [{paths}]\n    forget: true\n"
+            );
+            let (config, vault) = store.config_and_vault();
+            let review = review(&parse(&text).unwrap(), &Secrets::default(), &config, Some(&vault), None);
+            assert!(review.problems.is_empty(), "{}", problems(&review));
+            review.changes.join("\n")
+        };
+        let both = format!("{films}, {music}");
+        let next = changes("media", &music, "");
+        assert!(
+            next.contains(&format!(
+                "; {films}: New snapshots will not have it, and the older ones go in time: "
+            )),
+            "{next}"
+        );
+        assert!(
+            next.contains(
+                "; The copies made so far stay in Disk / copy. No new one is made there. A key of its own opens them"
+            ),
+            "{next}"
+        );
+        let moved = changes("elsewhere", &both, "");
+        assert!(
+            moved.contains("; The backups made until now stay on Disk, in media."),
+            "{moved}"
+        );
+        assert!(!moved.contains("New snapshots will not have it"), "{moved}");
+        let (config, vault) = store.config_and_vault();
+        let empty = parse("version: 1\nmode: exclusive\n").unwrap();
+        let gone = review(&empty, &Secrets::default(), &config, Some(&vault), None).changes;
+        assert!(
+            gone[0].starts_with("- plan Media (its backups stay) A key of its own opens them, "),
+            "{gone:?}"
+        );
     }
 
     /// An SFTP key given as a file, on its lines as ssh-keygen writes it, is taken on one

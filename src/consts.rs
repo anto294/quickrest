@@ -204,6 +204,48 @@ mod tests {
         assert!(names > 20, "only {names}");
     }
 
+    /// Where a text of the page leads to is there: a tab by the name that it has, a page of the documentation by its
+    /// title or by that of a section. The README had sections that the documentation has now, and a tab had another name.
+    #[test]
+    fn the_texts_lead_somewhere() {
+        let texts: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(include_str!("../web/i18n/en.json")).unwrap();
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+        let mut titles = Vec::new();
+        for part in ["admin", "getting-started", "guide", "reference"] {
+            for file in std::fs::read_dir(folder.join(part)).unwrap().flatten() {
+                let page = std::fs::read_to_string(file.path()).unwrap();
+                let heads = page.lines().filter(|line| line.starts_with('#'));
+                titles.extend(heads.map(|line| line.trim_start_matches('#').trim().to_string()));
+            }
+        }
+        let tab = regex::Regex::new(r"([A-Z][\w-]*) tab\b").unwrap();
+        let settings = regex::Regex::new(r"Settings, ([A-Z][a-z-]*(?: and [a-z]+)?)").unwrap();
+        let guide = regex::Regex::new(r#"documentation(?: says how[^(]*\(([^)]+)\)|, under "([^"]+)")"#).unwrap();
+        let shown = |name: &str| texts.iter().any(|(key, text)| key.contains("tab_") && text == name);
+        let mut led = [0; 3];
+        for (key, text) in &texts {
+            assert!(!text.contains("README"), "{key}: the documentation is not in the README");
+            for (at, found) in [(0, &tab), (1, &settings)] {
+                for one in found.captures_iter(text) {
+                    assert!(shown(&one[1]), "{key}: the page has no {:?}", &one[1]);
+                    led[at] += 1;
+                }
+            }
+            for one in guide.captures_iter(text) {
+                // A page, or a page and a section of it: "Troubleshooting, A damaged repository".
+                let name = one.get(1).or_else(|| one.get(2)).unwrap().as_str();
+                let there = |name: &str| titles.iter().any(|title| title == name);
+                let of_page = name
+                    .split_once(", ")
+                    .is_some_and(|(page, section)| there(page) && there(section));
+                assert!(there(name) || of_page, "{key}: the documentation has no {name:?}");
+                led[2] += 1;
+            }
+        }
+        assert!(led.iter().all(|count| *count > 1), "{led:?}");
+    }
+
     /// The page's tests run in parts on GitHub, and main asks for one check alone, by its name. It answers for all the
     /// parts, also when they were stopped: there a check that was skipped counts as one that passed.
     #[test]
@@ -230,6 +272,32 @@ mod tests {
         assert_eq!(tests["env"]["INDEX"].as_str(), Some("${{ strategy.job-index }}"));
         assert_eq!(tests["env"]["PARTS"].as_str(), Some("${{ strategy.job-total }}"));
         assert!(parts["strategy"]["matrix"]["part"].as_vec().is_some_and(|all| all.len() > 1));
+    }
+
+    /// The sandbox of the packaged service leaves a restore what it needs to put the files back as they were: any owner,
+    /// and any mode. RestrictSUIDSGID refuses the whole mode of a folder that a group shares (2775), which then came back
+    /// closed to everybody but its owner. The image keeps the same capabilities. CI tries it in the sandbox itself.
+    #[test]
+    fn a_restore_may_give_back_any_mode() {
+        let unit = include_str!("../packaging/quickrest.service");
+        let set: Vec<&str> = unit.lines().filter(|line| !line.starts_with('#')).collect();
+        assert!(!set.iter().any(|line| line.starts_with("RestrictSUIDSGID")));
+        let kept = set
+            .iter()
+            .find_map(|line| line.strip_prefix("CapabilityBoundingSet="))
+            .unwrap();
+        let compose = include_str!("../packaging/docker-compose.yml");
+        let given = compose
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("cap_add: ["))
+            .unwrap();
+        for capability in ["DAC_OVERRIDE", "CHOWN", "FOWNER", "FSETID"] {
+            assert!(kept.split(' ').any(|one| one == format!("CAP_{capability}")), "{kept}");
+            assert!(
+                given.trim_end_matches(']').split(", ").any(|one| one == capability),
+                "{given}"
+            );
+        }
     }
 
     /// A new install takes no login over plain HTTP: the env file of the packages and the

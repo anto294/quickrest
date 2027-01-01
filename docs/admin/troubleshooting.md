@@ -119,12 +119,15 @@ Other common cases:
 | The storage does not show this login what is at its top | so it is with [a key for one bucket](../guide/storages.md#a-key-for-one-bucket), and with a login kept to one folder: go on, and make the plan there |
 | The test took too long | the server is there and what was asked of it goes wrong again and again: between brackets is what it said last |
 | The disk or the share its folders are on is not mounted | mount it, and back up again; the older backups are all there ([what happens](../guide/plans.md#when-a-disk-is-not-mounted)) |
-| The folder does not answer, or: backed up without some of its folders, that do not answer | it is on a share (NFS, SMB, SSHFS) whose server is off, or cannot be reached from this machine: `ls` on that folder stands still too. Start the server, and it goes on by itself at the next backup ([what happens](../guide/plans.md#when-a-share-does-not-answer)). When the share is gone for good, unmount it (`sudo umount -f -l /mnt/nas`), and take its folder out of the plan |
+| The folder does not answer, or: backed up without some of its folders, that do not answer | it is on a share (NFS, SMB, SSHFS) whose server is off, or cannot be reached from this machine: `ls` on that folder stands still too. Start the server, and it goes on by itself at the next backup ([what happens](../guide/plans.md#when-a-share-does-not-answer)). When the share is gone for good, unmount it (`sudo umount -f -l /mnt/nas`), restore what you need of it, and take its folder out of the plan ([why in this order](../guide/plans.md#when-a-disk-is-not-mounted)) |
 | The service takes this sign-in no more (Google Drive, Dropbox…) | the access was withdrawn, or it ended: **Edit** the storage, **Sign in again** ([more](../guide/cloud-drives.md#when-it-does-not-work)) |
 | The Google Drive API is off in the project of your access | [turn it on](../guide/cloud-drives.md#3-turn-on-the-google-drive-api), and test again in some minutes |
 | Its disk is not plugged in | a USB disk storage: plug it in; with "Back up when it is plugged in" the plan runs then |
 | The disk is still mounted after its backups | something looks at it so often that it is never idle, as GNOME does every minute: in its line of `/etc/fstab` write `x-systemd.idle-timeout=20s` (it was `1min` up to 0.3.14), then `sudo systemctl daemon-reload`, and restart its automount with the second command that the page gives, with `restart` in place of `start`. A monitoring agent that measures every disk has to leave that folder out |
 | The disk where the files go is full | a restore stopped halfway: choose a folder on a disk with more room; the [preview](../guide/restore.md#the-preview) says how much there is |
+| Some files could not be written. All the others are in their place | a restore met a file that it may not write, as one made immutable (`lsattr`), or a folder closed to root, as on a share of NFS: the reason names the first, the log the others. Put it right, and restore those files again |
+| The files are there, but not all that goes with them | nothing is missing of the files: the disk or the share that they went to keeps no owners, permissions or links ([more](../guide/restore.md#restore)) |
+| The folder of the storage could not be downloaded | the reason says what the storage answered. Some files that it does not give stop nothing: [they are named](../guide/plans.md#a-folder-of-a-storage) |
 | A disk of this machine is full | the one with QuickRest's working files, `/var/lib/quickrest`, the copy of a storage (`STAGING_DIR`) or a file prepared for download (`DOWNLOADS_DIR`): free some room there; the log says which folder |
 | Something of another kind stands in the way | a restore, or its preview, found a file or a link where the backup has a folder (one moved to another disk since, with a link in its place), or a folder where it has a file: the reason names it. Move it away and ask again |
 | The disk or the share where the files go is not mounted | mount it, then restore ([what happens](../guide/restore.md#when-the-disk-is-not-mounted)) |
@@ -139,6 +142,8 @@ Other common cases:
 | Waiting for a download from it to end | somebody downloads from that repository in the page, or left a download paused in the browser: a prune, a check or a deletion comes after it. The backups go on meanwhile, and a download that stands still for an hour ends by itself |
 | The repository is busy with an operation that needs it alone | a prune, a deletion or a console command is running on it: wait for its end, or stop it in Activity (a prune is made again at its next time) |
 | The hook must be root's and not writable by others | `chown root:root` and `chmod 755` the hook and its folder ([rules](../guide/databases-snapshots-hooks.md#where-hooks-come-from)) |
+| The dump has only the databases that its user may see | the plan is for every database, and its database user has rights on some of them alone: use `root`, or [a user who may read them all](../guide/databases-snapshots-hooks.md#what-the-database-user-has-to-see); or write the **Database name** in the plan |
+| Unknown table 'COLUMN_STATISTICS' in information_schema | the `mysqldump` of this machine is the one of MySQL 8, and the server is MariaDB or an older MySQL: install the dump program of the server (`mariadb-client`), or, where it runs in a container, have the dump made [there](../guide/databases-snapshots-hooks.md#in-a-container) |
 | This install cannot run a dump inside a Podman container | open Podman's socket: `sudo systemctl enable --now podman.socket` ([why](../guide/databases-snapshots-hooks.md#in-a-container)) |
 | A container that was stopped for its files does not run again | the log of the operation says which one, and what Docker answered: a port that something else took meanwhile, a network that is gone. QuickRest goes on trying, each minute at first and then each half an hour, for a day; `docker start NAME` once what was wrong is put right ends it |
 | Backed up, but some of its containers ran while their files were read | the log says why one [could not be stopped](../guide/plans.md#while-their-files-are-read): started with `--rm`, of a swarm, started by somebody in the middle, as a program that looks after them may do |
@@ -151,7 +156,7 @@ Other common cases:
 | No configuration could be read with this kit | it says why of each storage and repository. A login or a certificate that changed after the kit was saved: add that storage as it is now, and try again. A wrong password in every repository: the global key was changed since, look for a newer kit; without one, the recovery keys of this one still open the backups: [import each repository](../guide/plans.md#import-an-existing-repository) with its own. Else [go on by hand](keys-and-recovery.md#bring-a-configuration-back) |
 | The check found errors in the repository | [check it again, then repair it](#a-damaged-repository) |
 | The repository had lost parts of some files, and they were stored again | what a repair took away, or a lost index: the backup is whole. [Check the repository](#a-damaged-repository) for what else is missing |
-| The backup is not complete | files that vanished or could not be read during the backup, or folders of the plan that are not there: the reason names the first ones, the log the others. While an older backup has such a folder, the retention removes nothing ([why](../guide/plans.md#when-a-disk-is-not-mounted)) |
+| The backup is not complete | files that vanished or could not be read during the backup, or [downloaded](../guide/plans.md#a-folder-of-a-storage) from the storage that the plan backs up, or folders of the plan that are not there: the reason names the first ones, the log the others. While an older backup has such a folder, the retention removes nothing ([why](../guide/plans.md#when-a-disk-is-not-mounted)) |
 | The last backup lacks something that older ones may have, so nothing is removed | the retention was asked for while the last backup has no disk, folder or files that were there: put it right and back up again, or [say that it is so](../guide/plans.md#when-a-disk-is-not-mounted) |
 | The newest snapshot is dated later than now, so none was removed | the clock of the machine is wrong (`timedatectl`), or it was when that snapshot was made: the reason names both times. With the clock right, delete the snapshots dated so, on the plan's page or with `quickrest delete-snapshots`: until then each new backup would be older than they are, and the first to go |
 | `/config cannot be written by uid 0`, and the container does not start | where SELinux is on (Fedora, RHEL), add `label=disable` to its options ([why](../getting-started/install.md#container-docker-podman)). With another number, `user:` is in its options: give the folder to that user |
@@ -170,9 +175,10 @@ lasts, on either side.
 1. **Find the other one.** The log of the backup names the last snapshots that were not made here, with the
    machine and the number of files. The name may be the same one, on a copy.
 2. **Stop it**, or pause its plans: **Pause** in the list of its plans, or `sudo quickrest pause PLAN`.
-3. **Delete its snapshots**: on the plan's page, **Choose them** in the notice over the list takes all of them,
-   then **Delete**. There, and in `quickrest snapshots PLAN`, each says *Not made here*. To keep them instead,
-   open the plan and save it: from then on they count as its own.
+3. **Delete its snapshots**, on the machine that is to go on: on the plan's page, **Choose them** in the notice over
+   the list takes all of them, then **Delete**. There, and in `quickrest snapshots PLAN`, each says *Not made here*.
+   Both machines say it, each of the other: on the one that you stop, delete nothing, for those are the good ones. To
+   keep them instead, open the plan and save it: from then on they count as its own.
 
 The next backup applies the retention again. A machine that was brought back to an earlier day, from a backup or
 a snapshot of the whole machine, is another matter: it has made the snapshots of the days in between itself,
@@ -218,9 +224,19 @@ they add is whole, and what is damaged stays so.
    writes those snapshots again without the parts that are lost: a file of them may then be shorter, or
    empty, and the log names each one. A check after it goes well.
 
-A plan with a [copy](../guide/plans.md#where-storage-folder-key) has the same snapshots there: restore
-from the copy what is lost here, before the last step. An
-[append-only storage](safeguards.md#append-only-storages) refuses a repair from QuickRest: it is made on
+A plan with a [copy](../guide/plans.md#copies-3-2-1) has the same snapshots there, whole: restore from the copy
+what is lost here. A repair of the repository leaves the copies as they are, and what it wrote again is not copied to
+them. Up to 0.3.16 it was, beside the good ones, and the retention could then keep it in their place: with such a
+version, update QuickRest before the last step.
+
+To have every snapshot whole in both again, [let the copy take the place of the repository](#a-storage-that-is-lost)
+instead of repairing it. Then, in **Edit → Where**, take the damaged one out of the plan and **Add a copy** in another
+folder: the next backup brings everything there. It takes as long as a first copy.
+
+When it is a copy that is damaged, the steps are the same, with `--copy STORAGE` after `check` and after `restic`.
+After the last one the next backups bring there again, from the repository, the snapshots that it has whole.
+
+An [append-only storage](safeguards.md#append-only-storages) refuses a repair from QuickRest: it is made on
 its server, with restic.
 
 ### A storage that is lost

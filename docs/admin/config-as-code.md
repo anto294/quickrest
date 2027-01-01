@@ -117,7 +117,8 @@ sudo quickrest restore Documents /srv/documents --in-place
 ```
 
 A backup that runs before the files are back [ends with a warning](../guide/plans.md#when-a-disk-is-not-mounted),
-and nothing is removed.
+and nothing is removed. Its snapshot is the newest then, and lacks the files: the restore says so, and asks for the ID of
+another, among those that `sudo quickrest snapshots Documents` lists: `--snapshot 1a2b3c4d`.
 
 ### Secrets
 
@@ -220,7 +221,7 @@ homelab box and a fleet of offices.
 |---|---|
 | `quickrest config apply` | has the service apply the file now, prints what changed and what cannot be used, and exits with an error unless all of it is in force |
 | `quickrest config apply FILE` | applies a file once, on an install without `CONFIG_AS_CODE`: nothing in it stays the file's own |
-| `quickrest config check FILE` | prints what the file would change in the configuration in force; exits with an error on any problem |
+| `quickrest config check FILE` | prints what the file would change in the configuration in force, and [what comes of it](../guide/plans.md#change-a-plan): a folder that no backup will have, where the backups made until now stay; exits with an error on any problem |
 | `quickrest config export` | prints the configuration in force as such a file (no secret) |
 
 Run them as root, or as the user the core runs as. `apply` needs the service running; `check`

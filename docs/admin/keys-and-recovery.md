@@ -29,6 +29,9 @@ in it) keeps the old key as a key of its own, and the page names it; it still op
 moved to the global key later. Changing the key asks for the password, a typed phrase to
 confirm, and a few seconds' wait; save the new key at once, and the recovery kit again.
 
+What a plan that was deleted or moved [left in a storage](../guide/plans.md#the-plans-page) is no plan's any more, and
+keeps the key of then: keep the old key too, or the old kit, for as long as you want those backups.
+
 ### A repository's key
 
 On the plan's page, **Repositories → Change the key**: a new key of its own (empty generates
@@ -69,15 +72,22 @@ with its secret options. With it, the backups can be read without this install.
 - Each repository gets its recovery key when it is made, and one that has none, as a repository that was
   imported, after its next backup. The key is tried: a plan moved to another storage, or a repository
   made again where it was lost, gets a new one, and the kit is then out of date.
+- The kit has the keys of the repositories that the plans have now. With a plan that is deleted, or a copy that is
+  taken out, a key of its own goes out of the next kit: keep the kit that has it for as long as you want what is
+  left there. The page says so before.
 - Anyone with the sheet can read every backup: keep it like the keys it holds.
 
 ## The configuration in the repositories
 
-After each backup, when the configuration or the key changed, QuickRest saves it as a snapshot
-(tag `qr-config`) in every repository opened with the global key, sealed with a key derived
-from the global key. It holds the plans, the storages and their secrets, the notification and
+After each backup, when the configuration changed, and at once when the global key does, QuickRest
+saves it as a snapshot (tag `qr-config`) in every repository opened with the global key, sealed with
+a key derived from the global key. It holds the plans, the storages and their secrets, the notification and
 health check addresses; **never a key** (those come from the recovery kit). This is what
 [brings a configuration back](#bring-a-configuration-back) on a new install.
+
+A repository with a key of its own does not have it. When every one has its own the configuration is nowhere, and the
+kit opens the backups but does not bring the plans back: leave one of them on the global key, or
+[export the state](#export-to-a-file-import-from-a-file) as well.
 
 ## QuickRest's state
 
@@ -95,7 +105,8 @@ it: they belong to the install.
 A copy is also made **before every import or restore** (the newest 5 of those stay), and by
 hand with **Make a copy now** or `quickrest config copy` (kept until removed). Manual copies and those made before a
 change also hold the history. **Restore** goes back to a copy, with or without its history; a
-copy of the current state is made first, so it can be undone.
+copy of the current state is made first, so it can be undone. The sign-in to a cloud stays as it is now,
+for a storage that has not changed since: it is renewed as it is used.
 
 ### Export to a file, import from a file
 
@@ -131,9 +142,20 @@ and key is there again. A plan made after the kit was saved comes back too. It s
 taken and of when it is, and which storages could not be looked into, where a newer one may be. In the
 storages nothing is changed.
 
+**The settings of the machine do not come back**: what is in `/etc/quickrest/env`, or in the environment of the
+container, is of the machine that is lost. So are the folders that QuickRest may use. A plan or a storage whose
+folder is closed on the new machine says so, and gives [the command that lets it in](../reference/cli.md#allow-a-folder).
+Where you have changed that file, keep a copy of it beside the kit. So do with your [hooks](../guide/databases-snapshots-hooks.md#hooks),
+which are programs in `/var/lib/quickrest/hooks`: a plan that runs one fails until it is there again. The logins and the
+certificate of the page are new too.
+
 If a login, a certificate or the host key of a server changed after the kit was saved, add that storage
-first, as it is now: one that is here at the same address is used where the kit's is refused. If the address
-changed too, go on by hand.
+first, as it is now: one that is here at the same address is used where the kit's is refused, and the
+configuration that comes back goes on with its login. If the address changed too, go on by hand.
+
+So it always is with **Jottacloud** and **Box**: their sign-in is good for one use, and QuickRest gets another one
+with each, so the one of the kit was used long ago. Add the storage first, signed in to with the same account, then
+give the kit. The sign-in to Google Drive, OneDrive or Dropbox that the kit has goes on working, unless it was withdrawn.
 
 **By hand**, with a printed kit or the global key alone:
 
@@ -171,7 +193,8 @@ asked to. In the page choose the last one from before.
 
 Once, before you need it: install QuickRest in a VM, bring the configuration back with the kit and with
 the **schedules paused** (its plans would back up to the same repositories otherwise), restore a file. Then
-delete the VM.
+delete the VM. With Jottacloud or Box add the storage in the VM first, signed in to from there: one sign-in to them does
+not serve two machines, and the one of the first would have to be made again.
 
 ## Secrets at rest
 

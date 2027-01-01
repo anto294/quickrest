@@ -45,6 +45,63 @@ pub const SERVERS: &[&str] = &[
     "url",
 ];
 
+/// The backends whose files rclone compares by their time, beside their size. Of the others it gives the time and says
+/// that it is not to be compared, for it could not set it: one that changed and is as large as before is the same to it.
+const TIMED: &[&str] = &[
+    "azureblob",
+    "azurefiles",
+    "b2",
+    "box",
+    "dosya",
+    "drive",
+    "dropbox",
+    "filefabric",
+    "filen",
+    "filescom",
+    "gcs",
+    "gofile",
+    "hdfs",
+    "hidrive",
+    "iclouddrive",
+    "jottacloud",
+    "kdrive",
+    "koofr",
+    "mailru",
+    "netstorage",
+    "onedrive",
+    "oos",
+    "opendrive",
+    "pcloud",
+    "pixeldrain",
+    "protondrive",
+    "putio",
+    "quatrix",
+    "s3",
+    "sftp",
+    "sharefile",
+    "smb",
+    "storj",
+    "swift",
+    "ulozto",
+    "yandex",
+];
+/// The servers of WebDAV of which it does, by the vendor of the storage.
+const TIMED_VENDORS: &[&str] = &["fastmail", "infinitescale", "nextcloud", "owncloud", "rclone"];
+
+// ---------------------------
+//   compares_times
+// ---------------------------
+/// Whether rclone compares the files of a remote of this kind by their time too (TIMED). An FTP server may be asked for it or
+/// not: it is taken for one that is not.
+pub fn compares_times(kind: &str, options: &BTreeMap<String, String>) -> bool {
+    let option = |name: &str| options.get(name).map_or("", String::as_str);
+    match kind {
+        "webdav" => TIMED_VENDORS.contains(&option("vendor")),
+        "koofr" => option("setmtime") != "false",
+        kind => TIMED.contains(&kind),
+    }
+}
+
 // ---------------------------
 //   Setting
 // ---------------------------
@@ -195,6 +252,44 @@ pub fn obscured(kind: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Of each backend it is known whether rclone compares the times of its files: one that a new rclone brings has to be
+    /// looked up in its source (Precision, ModTimeNotSupported) and put on one side.
+    #[test]
+    fn whose_times_are_compared() {
+        const UNTIMED: &[&str] = &[
+            "drime",
+            "fichier",
+            "filelu",
+            "ftp",
+            "huaweidrive",
+            "internxt",
+            "linkbox",
+            "mega",
+            "pikpak",
+            "premiumizeme",
+            "qingstor",
+            "seafile",
+            "shade",
+            "sia",
+            "sugarsync",
+            "webdav",
+            "zoho",
+        ];
+        for kind in kinds() {
+            assert_ne!(TIMED.contains(&kind), UNTIMED.contains(&kind), "{kind}");
+        }
+        let of = |kind: &str, option: &str, value: &str| {
+            compares_times(kind, &BTreeMap::from([(option.to_string(), value.to_string())]))
+        };
+        assert!(of("webdav", "vendor", "nextcloud") && !of("webdav", "vendor", "other") && !of("webdav", "url", "x"));
+        assert!(
+            of("koofr", "email", "x")
+                && !of("koofr", "setmtime", "false")
+                && of("sftp", "host", "x")
+                && !of("ftp", "host", "x")
+        );
+    }
 
     /// What is deleted on a new storage is gone, wherever rclone can do so: in a trash it would go on taking
     /// room. And a bucket as Google's page makes it takes what rclone writes in it.

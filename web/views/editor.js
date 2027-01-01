@@ -290,6 +290,7 @@ async function savePlan(draft, id, root, say) {
   }
   const failed = Object.values(answer.data.tested || {}).filter((r) => r.state !== "ok");
   if (failed.length) toast(t("plan.saved_untested", { error: [testError(failed[0]), tooDeep(answer.data.plan, answer.data.tested)].filter(Boolean).join(" ") }), "warning");
+  else if ((answer.data.missing || []).length) toast(`${t("plan.saved", { name: answer.data.plan.name })} ${t("dry_run.missing", { paths: answer.data.missing.join(", ") })}`, "warning");
   else if ((answer.data.links || []).length) toast(`${t("plan.saved", { name: answer.data.plan.name })} ${t("dry_run.link", answer.data.links[0])}`, "warning");
   else toast(t("plan.saved", { name: answer.data.plan.name }), "ok");
   return answer;

@@ -484,12 +484,8 @@ pub(super) async fn change(
             // What it is now, as the service keeps it.
             let mut changes = fields::changes(kind, &before, &answer[kind.word()], &names);
             changes.extend(secrets);
-            if kind == Kind::Plan
-                && ["storage", "path"]
-                    .iter()
-                    .any(|field| before[*field] != answer["plan"][*field])
-            {
-                changes.push(show::left_behind(&before, &names));
+            if kind == Kind::Plan {
+                changes.extend(show::comes_of(&before, &answer["plan"], &names));
             }
             let code = saved(kind, Some(changes), &answer, names, asked, service, console).await;
             for line in &taken {
@@ -557,8 +553,8 @@ fn left(console: &mut Console<'_>) -> Halt {
 //   saved
 // ---------------------------
 /// Say what became of a plan or a storage just saved: its changes (None for a new one), what
-/// cannot be used now, the folders that are links, and when a plan runs next. A warning when
-/// something cannot be used, or would be backed up as a link.
+/// cannot be used now, the folders that are links or are not there, and when a plan runs next. A warning when
+/// something cannot be used, would be backed up as a link, or not at all.
 /// names are those of before: it is saved, whatever becomes of the questions asked after it.
 async fn saved(
     kind: Kind,
@@ -570,8 +566,8 @@ async fn saved(
     console: &mut Console<'_>,
 ) -> Step<u8> {
     let failing = failing(kind, answer);
-    let links = show::links(answer);
-    let code = if failing.is_empty() && links.is_empty() {
+    let folders = show::missing(answer) + &show::links(answer);
+    let code = if failing.is_empty() && folders.is_empty() {
         EXIT_OK
     } else {
         EXIT_WARNING
@@ -608,7 +604,7 @@ async fn saved(
     if unmade {
         told.push_str(show::CREATE_LATER);
     }
-    told.push_str(&links);
+    told.push_str(&folders);
     console.say(&told);
     Ok(code)
 }

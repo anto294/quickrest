@@ -583,6 +583,8 @@ pub struct Outcome {
     pub stdout: Vec<u8>,
     /// The last STDERR_LINES lines of stderr.
     pub stderr: Vec<String>,
+    /// What a dump gave it on its stdin.
+    pub given: crate::dbdump::Given,
 }
 
 // ---------------------------
@@ -631,6 +633,24 @@ fn plain_error(line: &str) -> String {
     words.map_or_else(|| line.to_string(), |words| without_calls(&words))
 }
 
+/// What restic could not do of a file that it restored without its owner, its permissions, its attributes or its times, in words.
+pub const BARE: &str = "restore all that goes with";
+/// How the message of a file that is not there ends.
+const NO_SUCH_FILE: &str = ": no such file or directory";
+/// Why a disk or a share does not take one of these: it has nothing of the kind (the first three, which are also those of a link),
+/// or not for who writes, or not as large.
+const NOT_KEPT: [&str; 9] = [
+    "operation not permitted",
+    "operation not supported",
+    "function not implemented",
+    "permission denied",
+    "invalid argument",
+    "value too large for defined data type",
+    "no space left on device",
+    "numerical result out of range",
+    "argument list too long",
+];
+
 // ---------------------------
 //   FileError
 // ---------------------------
@@ -655,6 +675,12 @@ impl FileError {
             return None;
         }
         let (item, message) = (text("/item"), text("/error/message"));
+        // A restore that may not make a file tries to give it other permissions, and says that there is no such file.
+        let refused = message
+            .strip_prefix("chmod ")
+            .and_then(|rest| rest.strip_suffix(NO_SUCH_FILE));
+        let refused = refused.map(|path| format!("open {path}: permission denied"));
+        let message = refused.as_deref().unwrap_or(message);
         // "open /srv/a: permission denied", of /srv/a. A restore tells of a file by its path in the
         // backup, and says where it was to go: that stays.
         let after = message.rsplit_once(&format!(" {item}: ")).filter(|_| !item.is_empty());
@@ -667,6 +693,29 @@ impl FileError {
     /// Whether who reads may not; a disk that fails, or a share that dropped, says something else.
     pub fn denied(&self) -> bool {
         ["permission denied", "operation not permitted"].contains(&self.why.as_str())
+    }
+
+    /// What could not be done of a file that is restored, when all that it holds is there: to give it back all that goes
+    /// with it (BARE), or to make a link or a device. A disk with FAT, and many shares, have nothing of the kind, or not for
+    /// who writes there. None when it is the file itself that is not there, or not whole, or that nobody can tell: a mode that
+    /// it does not take is what restic says of a file that it could not open to write, too.
+    pub fn lacking(data: &Value) -> Option<&'static str> {
+        let message = data.pointer("/error/message").and_then(Value::as_str).unwrap_or_default();
+        let why = message.rsplit(": ").next().unwrap_or_default();
+        let is = |starts: &[&str], reasons: &[&str]| {
+            starts.iter().any(|start| message.starts_with(start)) && reasons.contains(&why)
+        };
+        if is(&["lchown ", "xattr.", "failed to restore timestamp of "], &NOT_KEPT) {
+            Some(BARE)
+        } else {
+            is(&["symlink ", "mknod "], &NOT_KEPT[..3]).then_some("restore")
+        }
+    }
+
+    /// Whether it is of the owner of a restored file, and there is no such file to give it to.
+    pub fn of_no_file(data: &Value) -> bool {
+        let message = data.pointer("/error/message").and_then(Value::as_str).unwrap_or_default();
+        message.starts_with("lchown ") && message.ends_with(NO_SUCH_FILE)
     }
 
     /// Whether it is no error of the file: it was read, and stored once more, since the repository had
@@ -766,6 +815,8 @@ pub struct Scan {
     pub errors: u64,
     /// The first of them.
     pub unreadable: Vec<Unreadable>,
+    /// With --one-file-system, the folders of which nothing is taken, since what is there is on another disk.
+    pub other_disks: Vec<String>,
     /// Whether the time ran out before the end.
     pub truncated: bool,
 }
@@ -1413,9 +1464,9 @@ impl Restic {
         let dump = dump.clone();
         let mut feeder = tokio::spawn(async move {
             match crate::dbdump::feed(&dump, stdin).await {
-                Ok((_, stdin)) => {
+                Ok((given, stdin)) => {
                     drop(stdin);
-                    Ok(())
+                    Ok(given)
                 }
                 Err((err, stdin)) => {
                     // restic is stopped while its stdin is still open: it never sees an end.
@@ -1446,7 +1497,10 @@ impl Restic {
         };
         match fed {
             Err(err) if stopped_for_dump && !cancel.is_cancelled() => Err(ResticError::new(&err.text, err.code)),
-            _ => outcome,
+            fed => outcome.map(|outcome| Outcome {
+                given: fed.unwrap_or_default(),
+                ..outcome
+            }),
         }
     }
 
@@ -1572,6 +1626,7 @@ impl Restic {
             exit_code: status.code().unwrap_or(-1),
             stdout: output,
             stderr: kept.into_iter().collect(),
+            ..Outcome::default()
         })
     }
 
@@ -1688,6 +1743,8 @@ impl Restic {
                         partial = None;
                         scan.folders.push(counted);
                     }
+                } else if let Some(path) = data.get("other_disk").and_then(Value::as_str) {
+                    scan.other_disks.push(path.to_string());
                 } else if let Some(item) = data.get("item").and_then(Value::as_str) {
                     partial = None;
                     if scan.unreadable.len() < SCAN_UNREADABLE {
@@ -2052,6 +2109,7 @@ pub mod tests {
                 r#"{"message_type":"error","item":"/x"}"#.into(),
                 "{not json".into(),
             ],
+            ..Outcome::default()
         };
         let words = [
             "unable to open the cache",
@@ -2929,6 +2987,32 @@ exit 3
         assert_eq!(err.code, "dry_run_unavailable");
     }
 
+    /// What is on another disk than its folder is left out by the real engine when it stays on one, and the folder
+    /// where it is is told, whether the folder that is counted is its own or not; else nothing is.
+    async fn counts_one_disk(restic: &Restic) {
+        let count = async |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+            let counted = restic.scan(&args, Duration::from_secs(30)).await.unwrap();
+            (
+                counted.other_disks,
+                counted.folders.iter().map(|folder| folder.others).sum::<u64>(),
+            )
+        };
+        // Of every machine, and never empty: it has ptmx.
+        let pts = "/dev/pts".to_string();
+        let (told, less) = count(&["--one-file-system", "--", "/dev"]).await;
+        let (none, all) = count(&["--", "/dev"]).await;
+        assert!(
+            told.contains(&pts) && !told.contains(&"/dev".to_string()) && none.is_empty(),
+            "{told:?} {none:?}"
+        );
+        assert!(less < all, "{less} of {all}");
+        let (told, _) = count(&["--one-file-system", "--", "/dev", "/dev/pts"]).await;
+        assert!(!told.contains(&pts), "{told:?}");
+        let (told, _) = count(&["--one-file-system", "--exclude=/dev/pts", "--", "/dev"]).await;
+        assert!(!told.contains(&pts), "{told:?}");
+    }
+
     /// The groups of patterns counted apart by the real engine say what leaving out some of them
     /// leaves, as leaving them out does: whichever they are, one inside another too.
     async fn counts_apart(restic: &Restic, data: &Path) {
@@ -3426,6 +3510,7 @@ exit 3
         assert_eq!((scan.folders[0].files, scan.folders[0].bytes, scan.errors), (1, 7, 0));
         assert_eq!(scan.folders[0].apart, []);
         counts_apart(&restic, &data).await;
+        counts_one_disk(&restic).await;
         not_by_number(&restic, dir.path()).await;
         std::fs::remove_file(data.join("skipped.tmp")).unwrap();
         let cancel = CancellationToken::new();

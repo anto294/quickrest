@@ -36,17 +36,43 @@ no snapshot ever holds half a database.
 | Run the dump as | root | a user of this machine (or of the container) that the database lets in without a password, such as `postgres` |
 
 A MySQL or MariaDB dump holds the tables, the views, the routines and the triggers, read in
-one transaction (`--single-transaction`, so InnoDB tables are consistent without a lock). The
+one transaction (`--single-transaction`, so InnoDB tables are consistent without a lock), with every
+letter there is (`--default-character-set=utf8mb4`). Up to 0.3.16 this was left to the dump program:
+that of MySQL 5.7, or any where a `my.cnf` says `utf8`, wrote a `?` in the place of each emoji; and one
+held to rows of 16 MB, as Debian does, failed at a larger one ("Lost connection to server"). The
 events of the scheduler (`CREATE EVENT`) are dumped too when the plan's **Scheduled events
 too** is on (`events: true` in a YAML file). It is off unless you turn it on, since the
-database user then needs the `EVENT` privilege and a dump without it fails:
+database user then needs the `EVENT` privilege, and a dump without it fails.
+
+The rows of the past that a table of MariaDB keeps when it is made `WITH SYSTEM VERSIONING` are not in the dump: those
+of now are.
+
+The snapshot holds one file, named after the database (the page shows "In the snapshot as
+…"). To restore, download it and [load it](restore.md#restore-a-database) with `psql`, `mysql` or `mariadb`.
+
+### What the database user has to see
+
+What the database user may not see is not in the dump, and **MySQL and MariaDB say nothing of it**: without
+`TRIGGER` the triggers, without `SELECT` on all of it the other databases, the users and the routines.
+`root` sees everything, and so it is in a container. A user for the backups alone is made so:
 
 ```sql
+CREATE USER 'backup'@'localhost' IDENTIFIED BY 'a long password';
+GRANT SELECT, SHOW VIEW, TRIGGER, PROCESS ON *.* TO 'backup'@'localhost';
+-- for the scheduled events too
 GRANT EVENT ON *.* TO 'backup'@'localhost';
 ```
 
-The snapshot holds one file, named after the database (the page shows "In the snapshot as
-…"). To restore, download it and load it with `psql`, `pg_restore`, `mysql` or `mariadb`.
+A plan of every database whose user sees only some of them ends with a warning.
+
+PostgreSQL refuses the whole dump instead, and says what the user may not read. `postgres` reads everything. From
+version 14 on a role for the backups alone is made so; it does not read the large objects, nor the rows that a
+policy keeps apart (row-level security), and the dump of a database that has them fails:
+
+```sql
+CREATE ROLE backup LOGIN PASSWORD 'a long password';
+GRANT pg_read_all_data TO backup;
+```
 
 ### On this machine
 
@@ -171,6 +197,21 @@ backup, nor what a restore in place had stopped until it is asked for again.
 A hook has ended when its own program ends. What it started in the background goes on, and is not
 waited for: start a service with `systemctl start` or `docker start`, or send the output of a
 program started by hand elsewhere (`app >/dev/null 2>&1 &`), since nobody reads it any more.
+
+### In the service's sandbox
+
+Where a package or the install script put QuickRest, a hook runs in the [sandbox of the
+service](../getting-started/install.md#what-the-service-is-allowed-to-do), as root with fewer powers. It starts and stops
+services with `systemctl`, runs a command as another user (`sudo -u postgres …`), asks Docker, and writes in most
+folders. Three things that work in a terminal do not in a hook:
+
+- **`mount` and `umount`.** Have systemd do it: for `/mnt/nas`, with a line in `/etc/fstab`,
+  `systemctl start mnt-nas.mount` and `systemctl stop mnt-nas.mount`.
+- **Writing in `/etc`, `/usr` and `/boot`**, which are read-only there.
+- **Leaving a file in `/tmp` or `/var/tmp` for others**: the service has both of its own. Use another folder.
+
+A command that needs all of root's powers is started outside of it with `systemd-run --wait --pipe COMMAND`, and ends as
+that command does.
 
 ### Example: a consistent copy of an SQLite database
 

@@ -227,9 +227,9 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 
 | Method and path | Role | Does |
 |---|---|---|
-| `POST /api/v1/plans` | A | create a plan: `{"plan", "tested", "links"}`, with the test of each of its repositories, and its folders that are links, as a dry run tells them |
+| `POST /api/v1/plans` | A | create a plan: `{"plan", "tested", "links", "missing"}`, with the test of each of its repositories, and its folders that are links or are not there, as a dry run tells them |
 | `PUT /api/v1/plans/{plan}`, `DELETE` | A | change (P when it keeps fewer snapshots), delete it (its backups stay; what runs for it ends, but for a restore) |
-| `POST /api/v1/plans/dry-run` | A | count what a backup of a draft would take, folder by folder (one that is in another folder of the draft says so, `inside`, and is counted once in the total); `missing` are the folders that are not there, and `links` (`[{"path", "to"}]`) those that are links, of which a backup would have the link alone; `repositories` (`[{"path", "plan", "left_out"}]`) those of this machine that are among the folders: the draft's own is left out, with its `id`; `made_up` (paths) what is left out of [a whole machine](../guide/plans.md#the-whole-machine), and `silent` the folders that [do not answer](../guide/plans.md#when-a-share-does-not-answer), which are not counted; with `apart: {"name": ["pattern", …]}` (up to 8 names) nothing more is left out, and each folder also says how much of it those patterns match: `apart: [{names, files, bytes}]`, a file that several names match being in the one line that has them all |
+| `POST /api/v1/plans/dry-run` | A | count what a backup of a draft would take, folder by folder (one that is in another folder of the draft says so, `inside`, and is counted once in the total); `missing` are the folders that are not there, and `links` (`[{"path", "to"}]`) those that are links, of which a backup would have the link alone; `repositories` (`[{"path", "plan", "left_out"}]`) those of this machine that are among the folders: the draft's own is left out, with its `id`; `made_up` (paths) what is left out of [a whole machine](../guide/plans.md#the-whole-machine), `other_disks` (paths) what a plan with `one_file_system` leaves out, and `silent` the folders that [do not answer](../guide/plans.md#when-a-share-does-not-answer), which are not counted; with `apart: {"name": ["pattern", …]}` (up to 8 names) nothing more is left out, and each folder also says how much of it those patterns match: `apart: [{names, files, bytes}]`, a file that several names match being in the one line that has them all |
 | `POST /api/v1/plans/same-disk` | A | what the files of a draft have in common with each storage, and would take both away: `{"paths": ["/data/docs", …]}`, or `{"source": "<storage>"}` for those of a storage. The answer is `{"offsite", "storages": {"<storage>": {"same", "folders", "unknown"}}}`: `same` is `disk`, `disks` (a RAID, a pool), `server`, `storage` (the source itself), `none` or `unknown` (nobody can tell); `folders` are those of `paths` that make it so, `unknown` those of which nobody can tell; `offsite` says whether all the files are off this machine. Nothing is read of the folders. While another one is being told, or when a share does not answer in 5 seconds, `storages` is empty |
 | `GET /api/v1/plans/{plan}/written` | A | the plan to be made again elsewhere: `{"command", "yaml", "secrets"}`, the command of the terminal, a file of configuration as code with it alone, and the fields of its secrets (`password`, `db_password`, `healthcheck_url`), which are in neither |
 | `POST /api/v1/plans/{plan}/run` | O | back up now |
@@ -242,7 +242,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 
 | Method and path | Role | Does |
 |---|---|---|
-| `GET /api/v1/repos/{repo}/snapshots` | V | its snapshots; `elsewhere` is `true` for one of the plan that [another QuickRest](../admin/troubleshooting.md#two-machines-with-the-same-plans) made |
+| `GET /api/v1/repos/{repo}/snapshots` | V | its snapshots; `elsewhere` is `true` for one of the plan that [another QuickRest](../admin/troubleshooting.md#two-machines-with-the-same-plans) made, and `before_restore` for one made [before a restore over the files](../guide/restore.md#safeguards-of-a-restore-over-files), which the retention leaves for a week |
 | `POST /api/v1/repos/{repo}/test` | O | test the repository |
 | `POST /api/v1/repos/{repo}/check`, `prune`, `verify`, `stats`, `unlock` | O | check, prune, restore test, measure, unlock |
 | `POST /api/v1/repos/{repo}/use` | A | let this copy take the place of the repository of its plan: `{"keep": true}` (or nothing) keeps that one as a copy, `false` leaves it out of the plan. The two change IDs, so the plan's own repository still has the plan's, and each keeps its keys and what is known of it. The answer is that of a plan saved, `{"plan", "tested"}`. `409` when the copy does not open (with the code of why), has no snapshot of the plan (`copy_empty`), an operation of the plan is queued or runs (`plan_busy`), or the plan was changed while the copy was looked at (`changed_elsewhere`) |
@@ -275,7 +275,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `POST /api/v1/operations/remove` | A | remove operations from the history |
 | `GET /api/v1/logs?since=` | V | the last 2,000 lines of the log since QuickRest started, oldest first: `[{"seq", "time", "source", "text"}]`; with `since`, the `seq` of the last line read, only those after it. The numbers go on from one start to the next |
 | `GET /api/v1/deletions` | V | deletions waiting |
-| `POST /api/v1/deletions/keep` | O | keep snapshots waiting to be deleted |
+| `POST /api/v1/deletions/keep` | O | keep snapshots waiting to be deleted (`{"ids": [...]}`): in every repository of the plan that has the same backup, for those of a retention. `{"kept"}` counts those that were asked for |
 
 ### Keys and state
 
@@ -301,7 +301,9 @@ Both key routes answer when the change is over, with what became of each reposit
 ```
 
 - `ok`: the repository opens with the new key, and QuickRest uses it. With the code
-  `key_old_kept` the old key opens it too, since it could not be removed.
+  `key_old_kept` the old key opens it too, since it could not be removed; with `config_backup_failed`
+  the [configuration](../admin/keys-and-recovery.md#the-configuration-in-the-repositories) that is saved there is
+  still sealed with the old one, until the next backup.
 - not `ok`: the repository keeps the key it had, and `code` says why, for example
   `repo_not_free` (another operation held it for 20 seconds) or `repo_wrong_password`. In a
   change of the global key, the old one is then the repository's own key.
@@ -335,7 +337,8 @@ looked into, as problems with the name of each in `field`. After 100 seconds the
 
 With a kit, `kit_invalid` (400) is a document that is no kit; `kit_without_config` (409) one without a
 repository that the global key opens; `kit_leads_nowhere` (409) says in `problems` why nothing was found in
-each place. The storages that were added to look are then taken away again.
+each place; for a storage in a folder that is closed on this machine (`repo_outside_roots`), `params.path` is the
+folder. The storages that were added to look are then taken away again.
 
 ## Examples
 

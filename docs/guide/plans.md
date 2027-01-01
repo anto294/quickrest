@@ -65,8 +65,10 @@ and waits for **Save the changes**:
   the plan no longer shows or cleans them. The next backup starts from zero in the new place,
   unless you brought the repository there yourself: then the plan goes on with it. A backup that is
   under way ends, and begins again there;
-- **folders no longer backed up**, or another source: the snapshots that hold them keep them, new
-  ones will not have them;
+- **folders no longer backed up**, or another source: new snapshots will not have them, and the older
+  ones go in time, for the retention counts them all together: then no backup has them. To keep them,
+  leave them in the plan, or [pin](restore.md#pin-a-snapshot) a snapshot. Where nothing is ever
+  removed, the older ones stay;
 - **a copy** taken away, or moved to another folder: a backup that is copying to it ends, and begins
   again without it;
 - **no more backups, checks or restore tests by themselves**: a schedule turned off.
@@ -121,6 +123,13 @@ ends with a warning.
 or other times than at the backup before. Each snapshot has all of them all the same, and is restored
 by itself. Of a FAT or an exFAT, as most cards and USB disks are, the size and the time of the last write
 decide, when all the folders of the plan are on such disks: they keep nothing more of a file.
+
+**A first backup of many terabytes can be made in stages.** Begin with the folders that matter most and, once a
+backup is over, **add** the next ones to the plan, beside those that it has: what is backed up already is neither
+read nor sent again. Do not put them in the place of those: the [retention](schedules-and-retention.md#retention)
+counts all the snapshots of a plan together, whatever folders they have, and removes the older ones in time, with the
+folders that only they had. The page and the terminal say so when a folder is taken out of a plan. Where that is what
+you want, and its last backup is to stay, [pin the snapshot](restore.md#pin-a-snapshot).
 
 ### Containers
 
@@ -216,9 +225,31 @@ For backing up a cloud drive or a remote server (remote to local, or remote to r
    (`staging/` in the configuration folder by default);
 2. it backs up that copy to the plan's repository.
 
-**Keep the copy between backups** (on by default) downloads only what changed next time; off
-frees the space after each backup but downloads everything every time. The copy takes as much
-space as the folder: the page shows the room left there.
+**Keep the copy between backups** (on by default) downloads only what changed next time, by the size and the time of
+each file; off frees the space after each backup but downloads everything every time. The copy takes as much space as
+the folder: the page shows the room left there.
+
+What cannot be downloaded stops none of the rest: a file or a folder that the login may not read, a link that leads
+nowhere, a document of Google that is too large to be exported, the second of two with one name in the same folder,
+as Google Drive allows. The backup ends with a warning, and names them. What the copy had of them stays in it, and
+in the backups. To be told no more of one, leave it out with a [pattern](#filters), as `lost+found`. The filters are
+for the backup: what they leave out is downloaded all the same.
+
+**On a server reached by SFTP the links are followed**: what each leads to is downloaded in its place, the whole
+server for one that leads to `/`, and a folder forty times over for one that leads back to it. A pipe is waited for,
+and holds the backup for hours. **skip links**, among the advanced options of the storage (`options.skip_links=true`
+from the terminal), leaves out links, pipes and all that is neither a file nor a folder. It is for a storage that is
+backed up, not for one with repositories, where a folder may be behind a link. The shortcuts of Google Drive are
+followed too: **skip shortcuts** leaves them out.
+
+**An FTP server may leave its hidden files out of its lists**, those whose name begins with a dot, as `.htaccess` and
+`.env`: vsftpd does, for one. QuickRest looks whether yours does, and asks it for them too; the log says so. A server that
+does not take the question leaves them out without a word: look that they are in the first backup, or reach it by SFTP.
+**force list hidden**, among the advanced options of the storage, has it always asked, or never.
+
+Google's own documents are downloaded as files of Office (`.docx`, `.xlsx`, `.pptx`). Its forms, sites and maps
+cannot be, and are in no backup. Nor can the notebooks of OneNote that are in a OneDrive: each backup names them among
+what it lacks, until a pattern leaves them out. Export them from OneNote to have them.
 
 ### Filters
 
@@ -228,7 +259,7 @@ space as the folder: the page shows the room left there.
 | Leave out, by pattern | none | one restic pattern per line: `*.tmp` every .tmp file, `**/node_modules` every node_modules folder, a full path that one thing (up to 500) |
 | Leave out, by pattern, whatever the case | none | the same, `*.jpg` also matching `PHOTO.JPG` (advanced) |
 | Leave out cache folders | on | folders with a `CACHEDIR.TAG` file inside, which programs rebuild by themselves |
-| Stay on the same disk | off | another disk or share mounted inside these folders is not backed up (advanced) |
+| Stay on the same disk | off | another disk or share mounted inside these folders is not backed up. Nor is a subvolume of btrfs, as `/home` is on Fedora, or a dataset of ZFS: the count of the files names what is left out so (advanced) |
 | Leave out files larger than | none | for example `500M` or `2G` (advanced) |
 
 The chips:
@@ -334,7 +365,9 @@ have them. The count, and the log of each backup, name them.
 Look at the count before you save it:
 
 - other disks and shares that are mounted there are in it too, that of the backups included (but for the plan's
-  own repository). **Stay on the same disk**, among the filters, leaves them out;
+  own repository). **Stay on the same disk**, among the filters, leaves them out, and each subvolume of btrfs with
+  them: on Fedora that is `/home`, on others more. The count names all that it leaves out: add to **What to back up**
+  what you want of it;
 - the images and the containers of Docker, in `/var/lib/docker/overlay2`, are large, and are made again from
   their compose files: leave them out by that path (`/source/var/lib/docker/overlay2` in a container), and keep
   the [volumes](#containers), where the data is;
@@ -419,7 +452,9 @@ reads `/etc/fstab`:
   [recovery point objective](../getting-started/concepts.md#recovery-point-objective-rpo), the report and
   the metrics.
 
-When the disk is away for good, take its folder out of the plan, or leave it out. When the files are
+When the disk is away for good, first [restore](restore.md) what you need of it, or [pin](restore.md#pin-a-snapshot)
+the last snapshot that has it; then take its folder out of the plan, or leave it out. From then on the retention goes on,
+and the older backups, which are all that is left of that disk, go in time. When the files are
 few, or none, because you want it so, open the plan and save it; from a terminal, any change of it
 with `quickrest change-plan` does, and so does any change in its file for a plan of the
 [configuration as code](../admin/config-as-code.md).
@@ -440,7 +475,8 @@ most:
 
 The page and the backups of the other plans go on meanwhile. A machine that sleeps can be
 [woken before each operation](storages.md#wake-on-lan), when the storage is on it. When the share is
-away for good, unmount it, and take its folder out of the plan.
+away for good, unmount it, and take its folder out of the plan, [as for a disk](#when-a-disk-is-not-mounted): what you
+need of it is restored first.
 
 ### Runs and restarts
 
@@ -526,7 +562,7 @@ compression), whether it is restorable and when that was tested, and the actions
 | Pause / Resume | admin | turns the schedule off or on |
 | Duplicate | admin | opens a new plan with the choices of this one ([above](#duplicate-a-plan)) |
 | Copy as a command or a file | admin | the plan to be made again on another machine: the [command](../reference/cli.md#plans-and-storages) of the terminal, or a file of [configuration as code](../admin/config-as-code.md) |
-| Edit, Delete | admin | deleting the plan stops what runs for it, and leaves its backups in the storage, where they can be brought back |
+| Edit, Delete | admin | deleting the plan stops what runs for it, and leaves its backups in the storage, where they can be brought back with their key: one of its own goes out of the [recovery kit](../admin/keys-and-recovery.md#recovery-kit) |
 | Restic console | admin | restic commands on the plan's repositories ([below](#restic-console)) |
 | Change the key | admin | a new key for a repository |
 | Make it the main repository | admin | the copy [takes the place](../admin/troubleshooting.md#a-storage-that-is-lost) of the plan's repository, for a storage that is lost |
@@ -584,7 +620,7 @@ Nothing in the repository changes until the plan's first backup, after which it 
 there are not the plan's**: its retention leaves them alone, so a short retention never
 removes years of history. To let the retention count them, use **Make them the plan's** on
 the plan's page (admin, password again; not on append-only storages nor with
-`PROTECT_SNAPSHOTS`).
+`PROTECT_SNAPSHOTS`): [what comes of it](restore.md#make-imported-snapshots-the-plans) is said first.
 
 If the repository holds a QuickRest configuration and this install has no plans yet, the page
 offers to bring every plan and storage back at once instead (see

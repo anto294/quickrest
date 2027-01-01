@@ -33,7 +33,8 @@ able to use the access.
 Back in QuickRest, press **Choose the file** and pick the one just downloaded. QuickRest reads the ID and
 the secret from it.
 
-The file holds a secret: do not send it to anybody. Once the storage works you can delete it.
+The file holds a secret: do not send it to anybody. Once the storage works you can delete it: the
+[recovery kit](../admin/keys-and-recovery.md#recovery-kit) has what is in it.
 
 ### 3. Turn on the Google Drive API
 
@@ -84,6 +85,10 @@ A plan can also [take its files from a storage](plans.md#a-folder-of-a-storage),
 in Drive somewhere else. For that it has to see them: turn on **Let it see the whole Drive** before you sign
 in. Keep it off for a storage that only holds backups.
 
+The whole of it is what you find in **My Drive**. What others share with you is not in it, unless you put a shortcut
+to it there; nor is a shared drive, as companies have them. Each of those takes a storage of its own, with **shared with
+me** on, or with the ID of the drive in **team drive**, among the advanced options.
+
 ## OneDrive
 
 Nothing to prepare: a Microsoft account, and a browser.
@@ -120,6 +125,10 @@ OneDrive somewhere else. For that it has to see them: turn on **Let it see the w
 It is chosen when the storage is made, and stays so, for the two begin from different folders. Leave it off for a
 storage that only holds backups.
 
+The whole of it is what you find in **My files**. What others share with you is in it only when you added a shortcut to
+it there. rclone cannot read the **Personal Vault**, nor the notebooks of OneNote: each backup names them among what it
+lacks, until their names, among the [patterns](plans.md#filters) of the plan, leave them out.
+
 ### An account of work or school
 
 - When Microsoft says that an administrator has to approve, the company lets in only the programs that it knows. Ask
@@ -143,7 +152,9 @@ Yandex Disk.
 
 None of these was tried with a real account so far. A report of one that works, or does not, is welcome.
 
-**Jottacloud** signs in with a personal login token, made in its security settings: paste it in the form.
+**Jottacloud** signs in with a personal login token, made in its security settings: paste it in the form. What QuickRest
+sees of it is its **Archive**. To back up what is in another part, as **Sync**, add one more storage, with `Jotta` as its
+**device** and `Sync` as its **mountpoint**, among the advanced options.
 
 ## Zoho WorkDrive
 

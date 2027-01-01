@@ -15,8 +15,13 @@ chosen above the list), newest first, with its time, ID, size and what changed:
 
 - **New files**, **Changed files**: compared with the snapshot before.
 - **Pinned**: kept by every retention.
+- **Before a restore**: made just before a [restore over the files](#safeguards-of-a-restore-over-files), which can be
+  undone from it. The retention leaves it for a week.
 - **Not made here**: another QuickRest has the same plan, and the retention waits
   ([what to do](../admin/troubleshooting.md#two-machines-with-the-same-plans)).
+- **Of another plan**: made by restic alone, by another QuickRest, or by the plan that was on this repository before
+  and is no more. It is browsed and restored as the others, and the retention leaves it alone until you
+  [make it the plan's](#make-imported-snapshots-the-plans).
 
 QuickRest keeps the list and reads it again after each operation that may change it. What is
 changed from outside (another machine, restic by hand) shows within 6 hours, or at once with
@@ -114,9 +119,28 @@ Browse or Find). Then choose **where to**:
 | **A folder I choose** | writes into a folder of your choice, made if it is not there | the folder is inside `RESTORE_INPLACE_ROOTS` |
 | **Where they were** | puts the files back at the paths they were backed up from | those paths are inside `RESTORE_INPLACE_ROOTS`, and still among the folders the plan backs up |
 
-A new folder is restored at once. Ownership, permissions and times are restored as they were. The owner
-is a number (the UID, and the GID of the group): on another machine the same number may be somebody
-else's, so make its users with the numbers they had, or change the owner afterwards.
+A new folder is restored at once. Ownership, permissions and times are restored as they were, and so are ACLs,
+extended attributes, and links. The owner is a number (the UID, and the GID of the group): on another machine
+the same number may be somebody else's, so make its users with the numbers they had, or change the owner
+afterwards.
+
+Two things are not put back by the packaged service and by the container, which do not have the permission: device
+nodes, and the capabilities of a program (`setcap`). The restore ends with a warning, with all the rest in its place,
+and its log says which they are: make them again by hand. Of a socket there is nothing in a backup, since the program
+that uses it makes it. Up to 0.3.16 the packaged service could not put back the setuid and setgid bits either: the
+folders that a group shares (`chmod g+s`) came back closed to everybody but their owner.
+
+**What `chattr` set is in no backup**, since restic does not keep it: a file made immutable (`+i`), or a folder without
+copy-on-write on btrfs (`+C`, as for the disks of virtual machines), comes back without that. Set it again by hand.
+
+**Onto a stick or a share** the files are all there, but a disk with FAT or exFAT, and many shares, cannot keep
+owners, permissions and links. The restore ends with a warning, and its log says what is missing. To read the files
+that is enough; to put them to use on a machine again, restore them onto ext4 or the like. A file that has two names
+(a hard link) is there with one alone: the other is missing, and the restore is said to have failed for it. Up to
+0.3.16 any such restore was said to have failed.
+
+A file that cannot be written, one made immutable with `chattr +i` for example, stops none of the others, in no
+folder of those chosen: the restore ends as failed, says which one it is, and all the rest is in its place.
 
 **The environment decides, not the page.** A restore over existing files is closed until root
 allows it, folder by folder:
@@ -242,7 +266,9 @@ Activity says for which operation, only for:
 - **The password again**, and with [four eyes](../admin/safeguards.md) on, the approval of a
   second admin who sees where the restore writes and how.
 - **Back up first** (ticked): the plan backs up the files as they are now before anything is
-  written, so the restore itself can be undone from that snapshot. It makes no copies, since you wait:
+  written, so the restore itself can be undone from that snapshot. The list of the snapshots marks it
+  **Before a restore**, and the retention leaves it for a week, here and in the copies, whatever other
+  backups are made; to have it for longer, [pin it](#pin-a-snapshot). It makes no copies, since you wait:
   the next backup does. If that backup fails, nothing is restored: untick it when there is nothing to
   keep of the files that are there now. It is unticked by itself when the plan's own repository is
   lost, or its disk away, and you restore from a copy.
@@ -288,9 +314,27 @@ there afterwards; if the restore then writes nothing there, the file takes its n
 
 ### Restore a database
 
-A plan of a database holds one file, the dump (shown as "In the snapshot as …"). Download it,
-or restore it into a folder, then load it with the database's own tool (`psql`,
-`pg_restore`, `mysql`, `mariadb`).
+A plan of a database holds one file, the dump (shown as "In the snapshot as …"): SQL, in plain text.
+Download it, or restore it into a folder, then load it with the database's own tool, `psql`, `mysql` or
+`mariadb` (`pg_restore` is for dumps of another kind). For a database in a container see
+[below](#the-data-of-a-container).
+
+```bash
+# PostgreSQL, one database: it is made first, empty, with its owner. The roles are not in the dump
+sudo -u postgres createdb --owner=cloud nextcloud
+sudo -u postgres psql -d nextcloud < postgresql-nextcloud.sql
+# PostgreSQL, every database, with the roles
+sudo -u postgres psql -d postgres < postgresql-all-databases.sql
+# MySQL, MariaDB: the dump makes the database by itself
+sudo mariadb < mariadb-shop.sql
+# every database, with the users: the server takes them once it is told to, or started again
+sudo mariadb < mariadb-all-databases.sql && sudo mariadb -e "FLUSH PRIVILEGES"
+```
+
+Of every database PostgreSQL says that the role `postgres` exists already: that is as it should be. Load a dump into a
+server of the same major version: that of every database of MySQL or MariaDB has the tables of the server itself too.
+A `mariadb` or `mysql` that is older than the program that made the dump may stop at its first line (`Unknown command
+'\-'`): that line is for the newer ones alone, so load the file without it, `tail -n +2 mariadb-shop.sql | sudo mariadb`.
 
 ### Restore without QuickRest
 
@@ -306,6 +350,19 @@ restic restore <ID of a snapshot> --target /tmp/restore
 Take the ID of a snapshot of the plan: its tag begins with `qr-plan-`, and its folders are beside it. The
 one tagged `qr-config` is QuickRest's [own configuration](../admin/keys-and-recovery.md#the-configuration-in-the-repositories),
 sealed, and it is often the newest of all: `latest` would bring back that one file.
+
+That is all for a folder, and for a REST server without a login; the login of one is in the kit under the names of
+two more variables to export, `RESTIC_REST_USERNAME` and `RESTIC_REST_PASSWORD`. The address of any other storage begins
+with `rclone:` and eight letters and digits. restic then goes through [rclone](https://rclone.org), a recent one, and wants a
+remote of that name. The kit has in that storage the kind (`rclone_type`), the `options` and the `secrets`; write them
+one after the other:
+
+```bash
+rclone config create k3x9q2ab sftp host=nas.lan user=backup pass='the password' --obscure
+```
+
+Where the sign-in to a cloud that the kit has is not taken any more, `rclone config` makes another one, for a remote of
+the same name.
 
 To bring QuickRest itself back after losing the machine, see
 [Keys and recovery](../admin/keys-and-recovery.md#after-losing-the-machine).
@@ -336,7 +393,8 @@ other. The containers must not run meanwhile.
    ```
 
    PostgreSQL says that the role and the database that the new container made by itself exist
-   already: that is as it should be.
+   already: that is as it should be. MySQL and MariaDB take the users that were in the dump once they start
+   again: `docker compose restart db`.
 5. **Start them**: `docker compose start`.
 
 ## Restore tests
@@ -383,6 +441,14 @@ Not possible on an append-only storage or with `PROTECT_SNAPSHOTS=true`.
 
 ## Make imported snapshots the plan's
 
-On a plan made from an imported repository, **Make them the plan's** adds the plan's tag to
-the snapshots that were there, so its retention counts them (and may remove them at its next
-run) and they are copied to its copies. Admins, password again.
+On a plan made from an imported repository, or made again after a lost machine without its [recovery
+kit](../admin/keys-and-recovery.md), **Make them the plan's** adds the plan's tag to the snapshots that were there, so
+its retention counts them (and may remove them at its next run) and they are copied to its copies. A copy that has some
+of them already, from the plan of before, has them made the plan's too. Admins, password again.
+
+The [retention](schedules-and-retention.md#retention) counts them all together, whatever folders and machines they are
+of. Where several jobs wrote into one repository, each with folders of its own, it keeps the last snapshot of each day
+and not one for each job: the folders of the others are soon in no backup. So the page says first how many snapshots go
+at the next backup, and which folders of theirs this plan does not back up; the terminal names those too. Then leave the
+snapshots as they are: they are there to browse and restore for as long as you like. Or
+[pin](#pin-a-snapshot) one of each job first.

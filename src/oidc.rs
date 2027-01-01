@@ -732,7 +732,7 @@ impl Sso {
         let mut claims = verify_id_token(token, &keys, &settings.issuer, &settings.client_id, &pending.nonce, now())?;
         if pending.session.is_some() {
             // A sign-in again must be a sign-in now, not a session the provider remembered.
-            let at = claims.get("auth_time").and_then(Value::as_i64).unwrap_or(0);
+            let at = seconds(claims.get("auth_time")).unwrap_or(0);
             if at < pending.started_at - LEEWAY {
                 return Err("the provider did not ask to sign in again".into());
             }
@@ -1069,15 +1069,11 @@ pub fn verify_id_token(
     if !audience_ok {
         return Err("the ID token is for another client".into());
     }
-    let exp = claims.get("exp").and_then(Value::as_i64).ok_or("the ID token has no end")?;
-    if exp + LEEWAY < now {
+    let exp = seconds(claims.get("exp")).ok_or("the ID token has no end")?;
+    if exp.saturating_add(LEEWAY) < now {
         return Err("the ID token has ended".into());
     }
-    if claims
-        .get("iat")
-        .and_then(Value::as_i64)
-        .is_some_and(|iat| iat > now + LEEWAY)
-    {
+    if seconds(claims.get("iat")).is_some_and(|iat| iat > now + LEEWAY) {
         return Err("the ID token was made in the future: check the clocks".into());
     }
     let given = claims.get("nonce").and_then(Value::as_str).unwrap_or_default();
@@ -1089,6 +1085,18 @@ pub fn verify_id_token(
         return Err("the ID token has no subject".into());
     }
     Ok(claims)
+}
+
+// ---------------------------
+//   seconds
+// ---------------------------
+/// A time of a token, in whole seconds: the standard lets it have decimals (NumericDate, RFC 7519).
+fn seconds(claim: Option<&Value>) -> Option<i64> {
+    let claim = claim?;
+    // One that is larger than any i64 is the largest.
+    #[allow(clippy::cast_possible_truncation)]
+    let whole = |at: f64| at.floor() as i64;
+    claim.as_i64().or_else(|| claim.as_f64().map(whole))
 }
 
 // ---------------------------
@@ -1296,6 +1304,14 @@ pub(crate) mod tests {
         assert!(fails(&token, "n2", at).contains("nonce"));
         assert!(fails(&token, "", at).contains("nonce"));
         assert!(fails(&token, "n1", at + 1000).contains("ended"));
+        // The standard lets a time have decimals.
+        let mut decimals = claims(issuer, "n1", at);
+        (decimals["iat"], decimals["exp"]) = (json!(1_799_999_999.75), json!(1_800_000_300.5));
+        let halves = sign(&key, &decimals, "ES256");
+        assert!(verify_id_token(&halves, &keys, issuer, "quickrest", "n1", at).is_ok());
+        assert!(fails(&halves, "n1", at + 1000).contains("ended"));
+        decimals["iat"] = json!(1_800_000_200.5);
+        assert!(fails(&sign(&key, &decimals, "ES256"), "n1", at).contains("in the future"));
         assert!(
             verify_id_token(&token, &keys, "https://evil", "quickrest", "n1", at)
                 .unwrap_err()
@@ -1640,7 +1656,9 @@ pub(crate) mod tests {
         assert_eq!(sso.finish(&state, "c").await.unwrap_err().0, "sso_no_role");
         let (_, state) = sso.start(Some("session-token".into()), "10.0.0.1").await.unwrap();
         let nonce = lock(&sso.pending)[&state].nonce.clone();
-        *lock(&next) = claims(&issuer, &nonce, now());
+        let mut fresh = claims(&issuer, &nonce, now());
+        fresh["auth_time"] = json!(f64::from(u32::try_from(now()).unwrap()) + 0.5);
+        *lock(&next) = fresh;
         assert_eq!(
             sso.finish(&state, "c").await.unwrap().session.as_deref(),
             Some("session-token")

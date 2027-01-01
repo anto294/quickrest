@@ -37,7 +37,7 @@ use self::allow::Place;
 use self::fields::Kind;
 use self::person::Person;
 use self::show::Names;
-pub use self::show::{check_text, clean, text};
+pub use self::show::{check_text, clean, error_text, key_goes, problem_text, text};
 use self::table::{
     ALL, Asked, BACKUP_FIRST, COMMANDS, CONFIG_APPLY, CONFIG_RECOVER, COPY, CREATE, Choice, DAYS_AHEAD, DAYS_BACK, EXISTING,
     FOLLOW, IN_PLACE, JSON, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT, SOURCE, TO, WITHOUT_DISK, YES, ZIP, command_help, help,
@@ -302,6 +302,18 @@ pub fn plan_as_command(config: Value, id: &str) -> Option<(String, Vec<&'static 
     let names = Names { config };
     let plan = names.config["plans"].as_array()?.iter().find(|plan| plan["id"] == id)?;
     Some((fields::command_of(plan, &names), fields::secrets_of(plan)))
+}
+
+// ---------------------------
+//   comes_of
+// ---------------------------
+/// What comes of a change of a plan (before, now), a sentence each, as `quickrest change-plan` says it; config is the
+/// configuration that its storages have their names in.
+pub fn comes_of(before: &Value, now: &Value, config: Value) -> Vec<String> {
+    let told = show::comes_of(before, now, &Names { config });
+    told.into_iter()
+        .map(|line| line.trim_start_matches("! ").to_string())
+        .collect()
 }
 
 // ---------------------------
@@ -854,15 +866,19 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
             let path = format!("/api/v1/repos/{repo}/snapshots/forget");
             let body = json!({"snapshots": asked.words[1..]});
             if let Some(elsewhere) = show::deleted_here_alone(&names, &repo) {
-                console.progress(&elsewhere);
+                console.note(&elsewhere);
             }
             return operate(asked, service, console, stop, &names, &path, Some(&body)).await;
         }
         "adopt" => {
             let names = names(service).await?;
-            let (_, repo) = place(&names, asked)?;
-            let path = format!("/api/v1/repos/{repo}/snapshots/adopt");
-            return operate(asked, service, console, stop, &names, &path, None).await;
+            let (plan, repo) = place(&names, asked)?;
+            let path = format!("/api/v1/repos/{repo}/snapshots");
+            let all = service.ask("GET", &path, None).await?;
+            if let Some(after) = show::adopted(&plan, &all, &names) {
+                console.note(&after);
+            }
+            return operate(asked, service, console, stop, &names, &format!("{path}/adopt"), None).await;
         }
         "maintain" => return protected::maintain(asked, service, console, stop).await,
         "restic" => return protected::restic(asked, service, console, stop).await,
@@ -1025,21 +1041,30 @@ async fn service_log(asked: &Asked, service: &Service, console: &mut Console<'_>
 //   diff
 // ---------------------------
 /// Print what changed between two snapshots: unless they are given, the one before the newest
-/// and the newest.
+/// and the newest (compared).
 async fn diff(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
     let names = names(service).await?;
-    let (_, repo) = place(&names, asked)?;
+    let (plan, repo) = place(&names, asked)?;
     // Newest first.
     let list = service.ask("GET", &format!("/api/v1/repos/{repo}/snapshots"), None).await?;
-    let known = |at: usize| list[at]["id"].as_str().map(str::to_string);
+    let all = list.as_array().map(Vec::as_slice).unwrap_or_default();
+    let known = |at: usize| all[at]["id"].as_str().map(str::to_string);
     let given = |word: usize| Some(asked.word(word)).filter(|id| !id.is_empty() && *id != "latest");
-    let newest = known(0).ok_or_else(|| Halt::Failed("there is no snapshot.".into()))?;
+    let (newest, before) = compared(all, &plan).unzip();
+    let newest = newest
+        .and_then(known)
+        .ok_or_else(|| Halt::Failed("there is no snapshot.".into()))?;
     let to = given(2).map_or_else(|| newest.clone(), str::to_string);
     let from = match (given(1), asked.word(1)) {
         (Some(id), _) => id.to_string(),
-        (None, "") => {
-            known(1).ok_or_else(|| Halt::Failed("there is only one snapshot: nothing to compare it with.".into()))?
-        }
+        (None, "") => before.flatten().and_then(known).ok_or_else(|| {
+            Halt::Failed(if all.len() == 1 {
+                "there is only one snapshot: nothing to compare it with.".into()
+            } else {
+                "no older snapshot is of the same plan, or of the same folders. To compare two others: quickrest diff PLAN FROM TO"
+                    .into()
+            })
+        })?,
         (None, _) => newest,
     };
     let path = format!("/api/v1/repos/{repo}/diff?from={}&to={}", escaped(&from), escaped(&to));
@@ -1050,6 +1075,23 @@ async fn diff(asked: &Asked, service: &Service, console: &mut Console<'_>) -> St
         console.say(&show::diff(&changes, &list, &from, &to));
     }
     Ok(EXIT_OK)
+}
+
+// ---------------------------
+//   compared
+// ---------------------------
+/// Which two snapshots are compared unless they are given, by their places in the list (the newest first): the newest of
+/// the plan, or of all when it has none, and the one before it of the same plan or, for the first of a plan and for one
+/// that no plan made, of the same folders, as on the page (previous, in web/views/plan.js). Several jobs may have written
+/// into one repository, each its own.
+fn compared(list: &[Value], plan: &str) -> Option<(usize, Option<usize>)> {
+    let first = (!list.is_empty()).then_some(0);
+    let newest = list.iter().position(|one| one["plan"] == plan).or(first)?;
+    let one = &list[newest];
+    let older = || list.iter().enumerate().skip(newest + 1);
+    let of_plan = older().find(|(_, other)| one["plan"].is_string() && other["plan"] == one["plan"]);
+    let before = of_plan.or_else(|| older().find(|(_, other)| other["paths"] == one["paths"]));
+    Some((newest, before.map(|(at, _)| at)))
 }
 
 // ---------------------------

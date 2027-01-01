@@ -936,7 +936,9 @@ test("the alerts close with the last of them, and stay open while the page is re
 test("an install from the package repository, with apt, dnf or pacman, can be updated from the page", async ({ page }) => {
   let kind = "";
   let allowed = false;
+  let running = [];
   await answerWith(page, "/api/v1/status", (status) => {
+    status.operations = running;
     status.update = { ...status.update, kind, from_repository: true, newer: true, can_install: allowed, from_ui: allowed, current: "0.0.1", latest: { version: "9.9.9", url: "https://github.com/anto294/quickrest/releases/tag/v9.9.9" } };
   });
   for (const installed of ["apt", "dnf", "pacman"]) {
@@ -959,8 +961,20 @@ test("an install from the package repository, with apt, dnf or pacman, can be up
     const confirm = page.getByRole("dialog", { name: "Update to QuickRest 9.9.9" });
     await expect(confirm).toContainText("installs the new release from the package repository, checked against the repository's key");
     await expect(confirm).not.toContainText("APT");
+    await expect(confirm).not.toContainText("Under way now");
     expect(await overflows(page)).toEqual([]);
     await confirm.getByRole("button", { name: "Cancel" }).click();
+    // A backup that it would stop is named: a first one may have read for days. One that waits is not.
+    const plan = await page.evaluate(() => STATE.config.plans[0].id);
+    const op = { plan, repo: plan, trigger: "manual", queued: 1, progress: {} };
+    running = [{ ...op, id: 9001, kind: "backup", status: "running", started: 1 }, { ...op, id: 9002, kind: "check", status: "running", started: 1 }];
+    await page.reload();
+    await showAlerts(page);
+    await page.getByRole("button", { name: "Update now" }).first().click();
+    await expect(confirm.locator(".banner")).toHaveText("Under way now: Documents. If it has run for hours or days, let it end first.");
+    expect(await overflows(page)).toEqual([]);
+    await confirm.getByRole("button", { name: "Cancel" }).click();
+    running = [];
   }
 });
 
@@ -2621,6 +2635,23 @@ test("what was typed before the page asks for the first setup is not sent", asyn
   expect(sent).toEqual([]);
 });
 
+test("a provider that cannot be reached is told with the other way in, where there is one", async ({ page }) => {
+  let passwords = true;
+  await page.route("**/api/v1/auth", (route) => route.fulfill({ json: { enabled: true, source: "file", username: "", totp: false, local_login: passwords, sso: { enabled: true, name: "Keycloak" }, four_eyes: false } }));
+  const [error, password] = [page.locator("#login-error"), page.getByLabel("Password", { exact: true })];
+  await page.goto("/login?sso_error=sso_unavailable");
+  await expect(error).toHaveText("The provider cannot be reached: try again, or log in with the password.");
+  await expect(password).toBeVisible();
+  // Only the provider logs in: no password is asked for, nor told of.
+  passwords = false;
+  await page.goto("/login?sso_error=sso_unavailable&again=1");
+  await expect(error).toHaveText(/^The provider cannot be reached: try again in a moment\. .*WEBUI_LOCAL_LOGIN=true\.$/);
+  await expect(password).toBeHidden();
+  await page.goto("/login?sso_error=sso_expired");
+  await expect(error).toHaveText("The sign-in took too long, or was started elsewhere: try again.");
+  expect(await overflows(page)).toEqual([]);
+});
+
 test("a login page whose script did not come sends nothing by itself", async ({ page }) => {
   await page.route("**/static/login.js", (route) => route.abort());
   await page.goto("/login");
@@ -3471,6 +3502,26 @@ test("what a storage shares with the files follows the folders, and nothing is s
   await expect(view.locator(".rule-mark")).toHaveText(["Missing:2 of 3 copies", "Done:2 different disks", "Done:1 off this machine"]);
 });
 
+test("a storage that shows only the files that QuickRest makes says so where a plan takes its files from it", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    const cloud = (id, name, rclone_type, options) => ({ ...config.storages[0], id, name, kind: "rclone", rclone_type, options });
+    config.storages.push(cloud("driveown", "Drive", "drive", { scope: "drive.file" }), cloud("driveall", "All of Drive", "drive", { scope: "drive" }),
+      cloud("oneown00", "OneDrive", "onedrive", { access_scopes: "Files.ReadWrite.AppFolder offline_access" }), cloud("oneall00", "All of OneDrive", "onedrive", { access_scopes: "Files.ReadWrite offline_access" }), cloud("nasnasna", "NAS", "sftp", {}));
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  await view.getByRole("radio", { name: "A storage", exact: true }).click();
+  const told = view.locator(".banner", { hasText: "shows QuickRest only the files that it makes there, and none of yours." });
+  for (const [name, alone] of [["Drive", true], ["All of Drive", false], ["OneDrive", true], ["All of OneDrive", false], ["NAS", false], ["Drive", true]]) {
+    await view.getByRole("combobox", { name: "Storage", exact: true }).selectOption({ label: name });
+    await expect(told).toHaveCount(alone ? 1 : 0);
+    if (alone) await expect(told).toContainText(`${name} shows QuickRest only`);
+  }
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, "#view .banner")).toEqual([]);
+});
+
 test("a saved plan may not fit only where it goes to, and so its copies", async ({ page }) => {
   // On the small disk since ever, and copied there too: what it holds is there already.
   await threeStorages(page, () => ({ "Backup disk": ["none"], NAS: ["none"], "Disk in the drawer": ["none"] }), (config) => {
@@ -3718,6 +3769,28 @@ test("containers are chosen by name, and what they keep goes into the plan", asy
     paths: ["/srv/volumes/abc/_data", "/srv/shop/compose.yaml", "/srv/more", "/srv/volumes/shop_html/_data"],
     excludes: ["/srv/shop/config"],
   });
+});
+
+test("a file of the page's own that does not arrive is asked for again", async ({ page }) => {
+  // Each fails once, as on a phone that changes network while the page opens.
+  let failed = new Set();
+  await page.route(/\/static\/(i18n\/en|providers|brands)\.json$/, (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (failed.has(path)) return route.fallback();
+    failed.add(path);
+    return route.abort();
+  });
+  await logIn(page);
+  expect([...failed]).toEqual(["/static/i18n/en.json"]);
+  failed = new Set();
+  await page.goto("/#/storages/new");
+  await page.reload();
+  await expect(page.getByRole("dialog", { name: "New storage" }).getByRole("button", { name: /^Google Drive/ })).toBeVisible();
+  expect([...failed].sort()).toEqual(["/static/brands.json", "/static/i18n/en.json", "/static/providers.json"]);
+  // Without the logos, which something in the browser may keep out, the page does as well.
+  await page.route("**/static/brands.json", (route) => route.abort());
+  await page.reload();
+  await expect(page.getByRole("dialog", { name: "New storage" }).getByRole("button", { name: /^Google Drive/ })).toBeVisible();
 });
 
 test("the containers of a plan stand still while their files are read, when it says so", async ({ page }) => {
@@ -4437,6 +4510,172 @@ test("a storage in a folder that is not there yet is ready, and says who makes i
   await expect(card).toHaveCount(0);
 });
 
+test("the snapshot that a restore can be undone from says so in the list, and the retention leaves it", async ({ page }) => {
+  await answerWith(page, "/api/v1/repos/*/snapshots?*", (answer) => {
+    const [one] = answer.snapshots;
+    answer.snapshots = [one, { ...one, id: "d".repeat(64), short_id: "dddddddd", before_restore: true }];
+  });
+  await logIn(page);
+  await openPlan(page);
+  const mark = page.locator("tr").filter({ has: page.locator(".state", { hasText: "Before a restore" }) });
+  await expect(mark).toHaveCount(1);
+  await expect(mark).toContainText("dddddddd");
+  await expect(mark.locator(".state", { hasText: "Before a restore" })).toHaveAttribute("title", /it undoes that\. The retention leaves it for a week/);
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, "tr .state")).toEqual([]);
+  // What a retention would do counts it among those that stay.
+  const left = await page.evaluate(async () => {
+    const answer = [{ time: "2026-12-31T10:00:00Z", before_restore: true }, { time: "2026-12-31T09:00:00Z", pinned: true }, { time: "2026-12-31T08:00:00Z" }].map((snap) => ({ ...snap, plan: "x" }));
+    const real = window.api;
+    window.api = async () => ({ ok: true, data: answer });
+    const times = await snapshotTimes("x");
+    window.api = real;
+    return times.map((time) => time.pinned);
+  });
+  expect(left).toEqual([true, true, false]);
+});
+
+test("the snapshots of the plan that was here before are listed, each said to be of another", async ({ page }) => {
+  // A plan deleted, or a machine lost, and the plan made again on the repository that was there: at first all are of the one before.
+  let own = 0;
+  await answerWith(page, "/api/v1/repos/*/snapshots?*", (answer) => {
+    const [one] = answer.snapshots;
+    const made = (n, plan, paths = one.paths) => ({ ...one, id: `${n}`.repeat(64), short_id: `${n}`.repeat(8), time: new Date(Date.UTC(2026, 11, 20 + n, 3)).toISOString(), plan, paths, pinned: false });
+    answer.snapshots = [made(1, "gone0000"), made(2, "gone0000"), made(3, null, ["/srv/films"]), ...(own ? [made(4, one.plan)] : [])];
+  });
+  const compared = [];
+  await page.route("**/api/v1/repos/*/diff?*", (route) => {
+    const asked = new URL(route.request().url()).searchParams;
+    compared.push([asked.get("from"), asked.get("to")].map((id) => id[0]).join(" to "));
+    return route.fulfill({ json: { changes: [], statistics: {}, truncated: false } });
+  });
+  await logIn(page);
+  await openPlan(page);
+  for (own of [0, 1]) {
+    await page.reload();
+    const rows = page.locator("#view table.list tbody tr");
+    await expect(rows).toHaveCount(3 + own);
+    await expect(rows.locator(".state", { hasText: /^Of another plan$/ })).toHaveCount(3);
+    await expect(rows.first().locator(".state", { hasText: "Of another plan" })).toHaveCount(own ? 0 : 1);
+    await expect(page.locator("#view").getByText("3 snapshots here were not made by this plan")).toBeVisible();
+    // To browse them and to restore from them is what one is here for.
+    await expect(rows.last().getByRole("button", { name: "Browse" })).toBeEnabled();
+    expect(await overflows(page)).toEqual([]);
+    expect(await faintWords(page, "#view table.list .state")).toEqual([]);
+  }
+  // Each beside the one before it of its plan, or of the same folders; not the only one of others.
+  const changes = page.locator("#view table.list tbody tr").getByRole("button", { name: "Changes" });
+  await expect(changes).toHaveCount(2);
+  const told = page.getByRole("dialog");
+  for (const n of [0, 1]) {
+    await changes.nth(n).click();
+    // It opens once the answer is there: closed before that, it would stand over the next button.
+    await expect(told).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(told).toBeHidden();
+  }
+  expect(compared).toEqual(["2 to 4", "1 to 2"]);
+});
+
+test("the buttons beside a snapshot do not touch each other", async ({ page }) => {
+  await answerWith(page, "/api/v1/repos/*/snapshots?*", (answer) => {
+    const [one] = answer.snapshots;
+    answer.snapshots = [2, 1].map((n) => ({ ...one, id: `${n}`.repeat(64), short_id: `${n}`.repeat(8), time: new Date(Date.UTC(2026, 11, 20 + n, 3)).toISOString(), pinned: false }));
+  });
+  await logIn(page);
+  await openPlan(page);
+  const buttons = page.locator("#view table.list tbody tr").first().getByRole("button");
+  await expect(buttons).toHaveText(["Pin", "Changes", "Browse"]);
+  const rooms = await buttons.evaluateAll((all) => all.slice(1).map((button, i) => button.getBoundingClientRect().left - all[i].getBoundingClientRect().right));
+  expect(Math.min(...rooms)).toBeGreaterThan(4);
+  expect(await overflows(page)).toEqual([]);
+});
+
+test("before the snapshots of an imported repository are the plan's, it is said how many go, and which folders go with them", async ({ page }) => {
+  // Three folders, each with a snapshot a night for thirty nights, as three jobs of restic make them; the plan backs up one.
+  const day = (n, hour) => new Date(Date.UTC(2026, 11, 30 - n, hour)).toISOString();
+  let folders = ["/srv/home", "/srv/films", "/srv/photos"];
+  await answerWith(page, "/api/v1/repos/*/snapshots?*", (answer) => {
+    const [one] = answer.snapshots;
+    const others = folders.flatMap((folder, i) => Array.from({ length: 30 }, (_, n) => ({ ...one, id: `${i}${n}`.padStart(64, "a"), short_id: `${i}${n}`.padStart(8, "a"), time: day(n, 1 + i), paths: [folder], plan: null, pinned: false })));
+    answer.snapshots = [{ ...one, time: day(-1, 1), paths: ["/srv/home"], pinned: false }, ...others];
+  });
+  let forget = true;
+  await answerWith(page, "/api/v1/config", (config) => {
+    for (const plan of config.plans) Object.assign(plan, { forget, retention: { keep_last: 0, keep_hourly: 0, keep_daily: 7, keep_weekly: 4, keep_monthly: 12, keep_yearly: 0, keep_within: "" } });
+  });
+  await logIn(page);
+  await openPlan(page);
+  const dialog = page.locator("#dialog");
+  const ask = async () => {
+    await page.getByRole("button", { name: "Make them the plan's" }).click();
+    await expect(dialog).toBeVisible();
+    return (await dialog.locator("p.muted").allTextContents()).filter((text) => text);
+  };
+  const said = await ask();
+  // The numbers are those of restic for the same nights: the last of each day, week and month, and the oldest.
+  expect(said[0]).toMatch(/^The plan's retention will count these 90 snapshots as its own/);
+  expect(said[1]).toMatch(/^8\d of the 91 snapshots there are go after the next backup\.$/);
+  expect(said[2]).toBe("It counts them all together, whatever folders they have, and the older ones go in time. This plan does not back up /srv/films, /srv/photos: then no backup has that any more. To keep it, leave these snapshots as they are, or pin one that has it first.");
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, "#dialog p")).toEqual([]);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  // Many folders: some are named, the others counted.
+  folders = Array.from({ length: 8 }, (_, n) => `/srv/${n}`);
+  await page.reload();
+  expect((await ask())[2]).toContain("does not back up /srv/0, /srv/1, /srv/2, /srv/3, /srv/4 and 3 more: ");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  // A plan that keeps everything takes nothing away.
+  forget = false;
+  await page.reload();
+  expect(await ask()).toHaveLength(1);
+});
+
+test("a key of its own goes out of the recovery kit with the plan, or with the copy, and that is said", async ({ page }) => {
+  let own = true;
+  await answerWith(page, "/api/v1/config", (config) => Object.assign(config.plans[0], { own_key: own }));
+  await logIn(page);
+  await openPlan(page);
+  const dialog = page.locator("#dialog");
+  const ask = async () => {
+    await page.getByRole("button", { name: "More", exact: true }).first().click();
+    await page.getByRole("menuitem", { name: "Delete" }).click();
+    const text = await dialog.locator("p").first().textContent();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    return text;
+  };
+  const goes = "A key of its own opens them, which the next recovery kit will not have any more: keep the kit that has it, or show that key first and write it down.";
+  expect(await ask()).toBe(`The plan goes; its backups stay in the storage, and can be brought back. ${goes}`);
+  own = false;
+  await page.reload();
+  expect(await ask()).toBe("The plan goes; its backups stay in the storage, and can be brought back.");
+  const told = await page.evaluate(() => {
+    const copy = { id: "copyone1", storage: STATE.config.storages[0].id, path: "far" };
+    return [true, false].map((own_key) => planChanges({ ...STATE.config.plans[0], replicas: [{ ...copy, own_key }] }, { ...STATE.config.plans[0], replicas: [] })[0].means);
+  });
+  expect(told.map((means) => means.endsWith(goes))).toEqual([true, false]);
+  expect(told[1]).toMatch(/^The copies made so far stay in .* \/ far\. No new one is made there\.$/);
+});
+
+test("with a key of its own for each repository the kit does not bring the plans back, and that is said", async ({ page }) => {
+  let own = () => true;
+  await answerWith(page, "/api/v1/config", (config) => {
+    const [one] = config.repos;
+    config.repos = [one, { ...one, id: "another1" }].map((repo, i) => ({ ...repo, own_key: own(i) }));
+  });
+  await logIn(page);
+  await page.goto("/#/settings/keys");
+  const notice = page.locator(".banner", { hasText: "Every repository has a key of its own" });
+  await expect(notice).toContainText("Keep an export of the state too (Settings, Configuration).");
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".banner")).toEqual([]);
+  // One on the global key has it.
+  own = (i) => i === 1;
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Show the recovery kit" })).toBeVisible();
+  await expect(notice).toHaveCount(0);
+});
+
 test("a snapshot that another machine made of the same plan says so in the list", async ({ page }) => {
   let others = 1;
   await answerWith(page, "/api/v1/repos/*/snapshots?*", (answer) => {
@@ -4524,7 +4763,7 @@ test("the repositories among the folders of a plan are told, and those of others
     const body = route.request().postDataJSON();
     asked.push(body);
     const left = held.filter((repo) => repo.left_out || !body.excludes.length);
-    return route.fulfill({ json: { files: 3, dirs: 1, others: 0, bytes: 9, folders: [{ path: "/srv", files: 3, dirs: 1, others: 0, bytes: 9, inside: "", apart: [] }], missing: [], links: [], repositories: left, made_up: ["/srv/proc", "/srv/sys", "/srv/a/sys", "/srv/b/sys", "/srv/c/sys", "/srv/d/sys"], errors: 0, unreadable: [], truncated: false } });
+    return route.fulfill({ json: { files: 3, dirs: 1, others: 0, bytes: 9, folders: [{ path: "/srv", files: 3, dirs: 1, others: 0, bytes: 9, inside: "", apart: [] }], missing: [], links: [], repositories: left, made_up: ["/srv/proc", "/srv/sys", "/srv/a/sys", "/srv/b/sys", "/srv/c/sys", "/srv/d/sys"], other_disks: ["/srv/home", "/srv/nas"], errors: 0, unreadable: [], truncated: false } });
   });
   await logIn(page);
   await openPlan(page);
@@ -4535,6 +4774,7 @@ test("the repositories among the folders of a plan are told, and those of others
   await panel.getByRole("button", { name: "Count" }).click();
   await expect(panel).toContainText("Not backed up, since it would grow by itself at each backup: /srv/repos/documents");
   await expect(panel).toContainText("Left out by itself: /srv/proc, /srv/sys, /srv/a/sys, /srv/b/sys, /srv/c/sys, and 1 more. The system makes up what is there");
+  await expect(panel.locator(".banner")).toContainText(["Not backed up, since the plan stays on the same disk: /srv/home, /srv/nas. Each is another disk, a share, or a subvolume of its own."]);
   const others = panel.locator(".banner", { hasText: "The backups of other plans are in these folders, and are backed up once more: Photos" });
   expect(await faintWords(page, ".count-row, .banner")).toEqual([]);
   await others.getByRole("button", { name: "Leave them out" }).click();
@@ -5197,6 +5437,7 @@ test("a configuration comes back with the file of the recovery kit, on an instal
   let answer = { status: 409, json: { error: "kit_leads_nowhere", problems: [
     { field: "Nas", code: "storage_refused", params: { address: "nas.lan:22" } },
     { field: "Cloud/documents", code: "config_backup_missing", params: {} },
+    { field: "Disk", code: "repo_outside_roots", params: { path: "/mnt/backup" } },
   ] } };
   await page.route("**/api/v1/recovery/restore", (route) => {
     sent.push(route.request().postDataJSON());
@@ -5238,10 +5479,14 @@ test("a configuration comes back with the file of the recovery kit, on an instal
   // Why of each place, one under the other.
   const alert = dialog.getByRole("alert");
   await expect(alert).toContainText("No configuration could be read with this kit.");
-  expect((await alert.innerText()).split("\n").slice(-2)).toEqual([
+  // For a folder that is closed to QuickRest on the new machine, how root opens it.
+  const lines = (await alert.innerText()).split("\n").slice(-4);
+  expect(lines.slice(0, 3)).toEqual([
     "Nas: The server refuses the connection at nas.lan:22: nothing listens on that port, or a firewall refuses it.",
     "Cloud/documents: There is no QuickRest configuration in this repository.",
+    "Disk: Outside REPO_ROOTS.",
   ]);
+  expect(lines[3]).toMatch(/^On this machine QuickRest may not use that folder yet\. Root lets it in: REPO_ROOTS=.*:\/mnt\/backup$/);
   expect(await overflows(page)).toEqual([]);
   answer = { status: 200, json: { plans: 1, storages: 1, paused: true, problems: [], own_keys_missing: [], unread: [{ field: "Nas", code: "test_timeout", params: {} }], from: { host: "old-server", time: "2025-12-25T03:00:00.123456789+01:00", storage: "Cloud", path: "documents" } } };
   await dialog.getByRole("button", { name: "Bring it back" }).click();
@@ -5390,6 +5635,29 @@ test("every field of a plan that changes is told, and a secret only that it does
     return [to({ retention: last }), to({ retention: last, path: "elsewhere" }), to({ retention: last, forget: false })];
   });
   expect(fewer).toEqual(["35 of the 40 snapshots there are go after the next backup.", "", ""]);
+  // A folder that the plan has no more: its snapshots go in time with the others, and it is said so, unless nothing
+  // removes any or the plan leaves them where they are. One that another folder holds says nothing.
+  const gone = await page.evaluate(() => {
+    const plan = { ...STATE.config.plans[0], paths: ["/srv/films", "/srv/music"], forget: true, source: "", database: {} };
+    const says = (more) => {
+      const found = planChanges(plan, { ...plan, ...more }).find((change) => change.name === t("plan.paths"));
+      return [found.after, found.means || "", Boolean(found.warn)];
+    };
+    const next = { paths: ["/srv/photos"] };
+    const told = [says(next), says({ ...next, forget: false }), says({ ...next, path: "elsewhere" }), says({ paths: ["/srv"] }), says({ paths: [], source: "abcd1234" }), says({ paths: [], source: "abcd1234", forget: false })];
+    STATE.status.protect = true;
+    return [...told, says(next)];
+  });
+  const [go, stay] = [/^New snapshots will not have it, and the older ones go in time: .* leave it in the plan, or pin a snapshot that has it\.$/, "The snapshots that hold it keep it. New ones will not have it."];
+  expect(gone).toEqual([
+    ["/srv/photos", expect.stringMatching(go), true],
+    ["/srv/photos", stay, true],
+    ["/srv/photos", stay, true],
+    ["/srv", "", false],
+    [expect.any(String), expect.stringMatching(/^New snapshots hold this instead, and the older ones go in time: /), true],
+    [expect.any(String), "New snapshots hold this instead. Those made so far stay as they are.", true],
+    ["/srv/photos", stay, true],
+  ]);
 });
 
 test("who approves a change to a plan reads what changes in it", async ({ page }) => {
@@ -5416,14 +5684,51 @@ test("who approves a change to a plan reads what changes in it", async ({ page }
   expect(await overflows(page)).toEqual([]);
 });
 
+test("in the colors of the system what is on, or chosen, still shows", async ({ page, browserName }) => {
+  test.skip(browserName === "webkit", "it has no such colors");
+  await page.emulateMedia({ forcedColors: "active" });
+  await logIn(page);
+  const back = (node) => node.evaluate((one) => getComputedStyle(one).backgroundColor);
+  // The browser takes the backgrounds away: each of these was the same as what is beside it.
+  await page.goto("/#/plans/new");
+  const kinds = page.locator(".segmented").first().getByRole("radio");
+  await expect(kinds.first()).toBeVisible();
+  expect(await back(kinds.nth(0))).not.toBe(await back(kinds.nth(1)));
+  await kinds.nth(1).click();
+  await expect.poll(async () => (await back(kinds.nth(1))) !== (await back(kinds.nth(0)))).toBe(true);
+  await page.goto("/#/settings/safeguards");
+  const track = page.locator(".toggle .track").first();
+  await expect(track).toBeVisible();
+  const drawn = await track.evaluate((one) => [getComputedStyle(one).outlineStyle, getComputedStyle(one).backgroundColor !== getComputedStyle(one, "::after").backgroundColor]);
+  expect(drawn).toEqual(["solid", true]);
+  await page.goto("/#/dashboard");
+  const square = page.locator(".heat i.ok").first();
+  await expect(square).toBeVisible();
+  expect(await back(square)).not.toBe(await back(page.locator(".heat i:not(.ok)").first()));
+});
+
+test("nothing goes out of its box on the narrowest phone", async ({ page }) => {
+  await logIn(page);
+  await page.setViewportSize({ width: 320, height: 640 });
+  const plan = await page.evaluate(() => STATE.config.plans[0].id);
+  for (const route of ["dashboard", `plans/${plan}`, "plans/new", "storages", "activity/calendar", "settings/access", "settings/backup", "settings/keys", "settings/safeguards", "settings/notifications"]) {
+    await page.goto(`/#/${route}`);
+    await expect(page.locator("#view > *").first()).toBeVisible();
+    await expect.poll(() => overflows(page), route).toEqual([]);
+  }
+});
+
 test("the retention says what restic would do to the snapshots there are", async ({ page }) => {
   // 40 daily snapshots; how many stay is what the engine itself answers for these policies
   // (restic 0.20.0, forget --dry-run): the oldest stays too while a count is not used up, and
   // a month is as long as it is.
   const newest = Date.UTC(2026, 11, 20, 12);
-  await page.route(/\/api\/v1\/repos\/[a-z0-9]{8}\/snapshots$/, (route) => route.fulfill({
-    json: Array.from({ length: 40 }, (_, n) => ({ id: String(n).padStart(64, "0"), time: new Date(newest - n * 86_400_000).toISOString() })),
-  }));
+  // Beside those of an imported repository that the plan did not make: the retention leaves them, whatever it says.
+  await page.route(/\/api\/v1\/repos\/[a-z0-9]{8}\/snapshots$/, (route) => {
+    const plan = route.request().url().match(/repos\/([a-z0-9]{8})\//)[1];
+    const at = (n, whose) => ({ id: `${whose || "f"}${n}`.padStart(64, "0"), plan: whose, time: new Date(newest - n * 86_400_000).toISOString() });
+    return route.fulfill({ json: [...Array.from({ length: 40 }, (_, n) => at(n, plan)), ...[50, 51, 52].map((n) => at(n, null)), at(60, "zzzz9999")] });
+  });
   await logIn(page);
   await openPlan(page);
   await page.getByRole("button", { name: "Edit", exact: true }).first().click();
@@ -5695,6 +6000,55 @@ test("whether a notification says why in full is a choice, and is saved with the
   await page.reload();
   await expect(choice).not.toBeChecked();
   expect(await page.evaluate(() => settingsBody({}).notify_details)).toBe(false);
+});
+
+test("what each retention is about to delete may go without a message, where deletions wait", async ({ page }) => {
+  let now = true;
+  let delay = 24;
+  const sent = [];
+  await answerWith(page, "/api/v1/config", (config) => (config.settings.notify_deletions = now));
+  await answerWith(page, "/api/v1/status", (status) => (status.delete_delay = delay));
+  await answerWith(page, "/api/v1/deletions", (answer) => Object.assign(answer, { delay, forced: false, deletions: [] }));
+  await page.route("**/api/v1/settings", (route) => {
+    if (route.request().method() !== "PUT") return route.continue();
+    sent.push(route.request().postDataJSON());
+    now = sent.at(-1).notify_deletions;
+    return route.fulfill({ json: {} });
+  });
+  await logIn(page);
+  const shown = page.locator(".settings-body");
+  const less = "You are told only when a person deletes snapshots";
+  await page.goto("/#/settings/safeguards");
+  await expect(page.locator('[data-field="delete_delay"] option:checked')).toHaveText("1 day");
+  await expect(shown).not.toContainText(less);
+  await page.goto("/#/settings/notifications");
+  const row = page.locator('[data-field="notify_deletions"]');
+  const choice = row.getByRole("switch", { name: "Snapshots about to be deleted", exact: true });
+  await expect(choice).toBeChecked();
+  await expect(row).toContainText("Off, one still comes when a person deletes some");
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".settings-body")).toEqual([]);
+  await row.locator(".toggle").click();
+  await expect(choice).not.toBeChecked();
+  await shown.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]).toMatchObject({ notify_deletions: false, notify_details: true, notify_on: "failure" });
+  // Read again, it is as it was saved; the settings of another part leave it so, and the safeguards say it.
+  await page.reload();
+  await expect(choice).not.toBeChecked();
+  expect(await page.evaluate(() => settingsBody({}).notify_deletions)).toBe(false);
+  await page.goto("/#/settings/safeguards");
+  await expect(shown).toContainText(less);
+  expect(await overflows(page)).toEqual([]);
+  // The search leads to it, and with no delay, where nobody is told of anything, neither it nor the search has it.
+  const found = () => page.evaluate(() => settingsIndex().some(([, key]) => key === "settings.notify_deletions"));
+  expect(await found()).toBe(true);
+  delay = 0;
+  await page.goto("/#/settings/notifications");
+  await page.reload();
+  await expect(page.locator('[data-field="notify_details"]')).toBeVisible();
+  await expect(row).toHaveCount(0);
+  expect(await found()).toBe(false);
 });
 
 test("the name proposed for a folder of what is restored has no dash too many", async ({ page }) => {

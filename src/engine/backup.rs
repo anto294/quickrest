@@ -23,12 +23,24 @@ use crate::restic::{FileError, is_full};
 
 /// The meta key, before the ID of a plan, of what its backups were made of (Before).
 const BACKED_UP: &str = "backed_up:";
+/// The history's key of the storage and the folder that the local copy of a plan is of, with the plan's ID.
+const STAGED: &str = "staged:";
 /// The sets of folders kept: more than the disks of a plan that come and go.
 const SETS_KEPT: usize = 8;
 
 /// What look_at_sources gives: the folders that are there, those that are links with where they
 /// lead, what they stand on, where that can be told, and those that do not answer.
 type Sources = (Vec<String>, Vec<(String, String)>, Option<Looked>, Vec<String>);
+
+/// The copy here of a storage's folder that a plan backs up, and what of it could not be brought.
+pub(super) struct Brought {
+    /// The folder.
+    folder: PathBuf,
+    /// The files and the folders that could not be read there.
+    unread: FileErrors,
+    /// Whether it is another folder than the last backup had: how many files that one had says nothing of it.
+    other: bool,
+}
 
 /// What a backup leaves out for no file of it is on a disk, in words; None when there is nothing of it.
 fn told_made_up(places: &[MadeUp]) -> Option<String> {
@@ -40,9 +52,19 @@ fn told_made_up(places: &[MadeUp]) -> Option<String> {
     (!named.is_empty()).then(|| format!("Left out, made up by the system: {}{more}", named.join(", ")))
 }
 
+/// What is wrong with a plan, in words, with the folder that it is about.
+fn wrong(problems: &[config::Problem]) -> String {
+    let told = |problem: &config::Problem| {
+        let words = crate::cli::problem_text(&json!(problem));
+        let folder = problem.params.get("path").and_then(Value::as_str);
+        folder.map_or_else(|| words.clone(), |folder| format!("{words} {folder}"))
+    };
+    problems.iter().map(told).collect::<Vec<_>>().join("; ")
+}
+
 /// Why a backup is not whole, in words: the folders of the plan that were not there, and what could
 /// not be read.
-fn incomplete(missing: &[String], unread: &FileErrors) -> String {
+fn incomplete(missing: &[String], unread: &[&FileErrors]) -> String {
     let mut said = Vec::new();
     if !missing.is_empty() {
         let named = missing.iter().take(MISSING_NAMED).cloned().collect::<Vec<_>>().join(", ");
@@ -51,7 +73,7 @@ fn incomplete(missing: &[String], unread: &FileErrors) -> String {
             more => format!("Missing: {named} (and {more} more)"),
         });
     }
-    said.extend(Some(unread.words()).filter(|words| !words.is_empty()));
+    said.extend(unread.iter().map(|unread| unread.words()).filter(|words| !words.is_empty()));
     if said.is_empty() {
         return "Some files could not be read".into();
     }
@@ -116,8 +138,7 @@ impl Engine {
             &others,
             Some(&hooks),
         ) {
-            let text: Vec<String> = problems.iter().map(|p| format!("{}: {}", p.field, p.code)).collect();
-            return Err(OpError::failed("plan_invalid", &text.join("; ")));
+            return Err(OpError::failed("plan_invalid", &wrong(&problems)));
         }
         let (repo, mut target) = self.repo_known(&plan.id)?;
         target.low_priority = plan.low_priority;
@@ -382,6 +403,7 @@ impl Engine {
                 op.phase("backup");
                 let backed = self.backup_once(op, plan, repo, &target, copy, stands).await;
                 self.remember_made(op, plan, backed.is_ok()).await;
+                self.remember_undo(op, plan).await;
                 backed
             }
             .await;
@@ -430,8 +452,10 @@ impl Engine {
         }
     }
 
-    /// Bring the folder of the plan's source storage into its local copy: the folder restic backs up.
-    pub(super) async fn download(&self, op: &Operation, plan: &Plan) -> OpResult<PathBuf> {
+    /// Bring the folder of the plan's source storage into its local copy: the folder restic backs up. What cannot be read
+    /// there stops nothing of the rest, less what the plan leaves out anyway; but it fails when the storage does not
+    /// answer any more, for then it is not a matter of some files.
+    pub(super) async fn download(&self, op: &Operation, plan: &Plan) -> OpResult<Brought> {
         let (rclone, staging) = self
             .sources
             .get()
@@ -477,6 +501,10 @@ impl Engine {
             }
         };
         let _works = op.works_in(vec![copy.to_string_lossy().into_owned()]);
+        let (excluded, top) = (crate::held::left_out(&plan.into()), copy.to_string_lossy().into_owned());
+        let of = format!("{}:{}", plan.source, plan.source_path);
+        let was = self.staged(&plan.id, None).await;
+        let other = was.as_ref().is_some_and(|was| *was != of);
         let outcome = rclone
             .sync_into(
                 &remote,
@@ -484,13 +512,15 @@ impl Engine {
                 &copy,
                 &config::download_limit(&storage),
                 &redact,
+                &|path| excluded(&format!("{top}/{path}")),
+                other,
                 &mut on_stats,
                 &mut on_message,
                 &op.cancel,
             )
             .await;
-        match outcome {
-            Ok(()) => {}
+        let unread = match outcome {
+            Ok(unread) => unread,
             Err(err) if err.code == "cancelled" => return Err(OpError::Cancelled),
             Err(err) => {
                 return Err(OpError::Failed {
@@ -500,6 +530,28 @@ impl Engine {
                     retry: err.code != "rclone_missing",
                 });
             }
+        };
+        let mut unbrought = FileErrors::default();
+        if unread.count > 0 {
+            let answers = tokio::select! {
+                answers = rclone.test(&remote, &plan.source_path) => answers,
+                () = op.cancel.cancelled() => return Err(OpError::Cancelled),
+            };
+            if let Some(away) = answers.err().filter(crate::rclone::RcloneError::is_away) {
+                return Err(OpError::Failed {
+                    code: "download_failed".into(),
+                    text: away.text,
+                    retry: true,
+                });
+            }
+            for error in unread.items {
+                unbrought.tell(self, op, "download", error);
+            }
+            unbrought.count = unread.count;
+            unbrought.end(self, op, "download");
+        }
+        if was.as_ref() != Some(&of) {
+            self.staged(&plan.id, Some(of)).await;
         }
         let files = last.get("transfers").and_then(Value::as_u64).unwrap_or(0);
         let size = last.get("bytes").and_then(Value::as_u64).unwrap_or(0);
@@ -525,7 +577,22 @@ impl Engine {
                 retry: false,
             });
         }
-        Ok(copy)
+        Ok(Brought {
+            folder: copy,
+            unread: unbrought,
+            other,
+        })
+    }
+
+    /// Which storage and which folder of it the local copy of a plan is of, None when nobody wrote it down; now is what
+    /// it is of from now on.
+    async fn staged(&self, plan: &str, now: Option<String>) -> Option<String> {
+        let (history, key) = (Arc::clone(&self.history), format!("{STAGED}{plan}"));
+        let kept = tokio::task::spawn_blocking(move || match now {
+            Some(now) => history.set_meta(&key, &now).map(|()| None),
+            None => history.get_meta(&key),
+        });
+        kept.await.ok().and_then(Result::ok).flatten()
     }
 
     /// One run of restic backup: of the plan's folders, or of its local copy when it backs up a storage. Its
@@ -536,7 +603,7 @@ impl Engine {
         plan: &Plan,
         repo: &Repo,
         target: &Target,
-        copy: Option<PathBuf>,
+        copy: Option<Brought>,
         stands: &BTreeMap<String, Stand>,
     ) -> OpResult<()> {
         if plan.database.is_set() {
@@ -573,16 +640,22 @@ impl Engine {
         plan: &Plan,
         repo: &Repo,
         target: &Target,
-        copy: Option<PathBuf>,
+        copy: Option<Brought>,
         stands: &BTreeMap<String, Stand>,
         still: &mut Option<Stopped>,
     ) -> OpResult<()> {
+        let before = match &copy {
+            Some(copy) if copy.other => Stood::default(),
+            _ => self.compared_with(op, plan, target).await,
+        };
+        let (copy, unbrought) = copy.map(|copy| (copy.folder, copy.unread)).unzip();
+        let unbrought = unbrought.unwrap_or_default();
         // A local copy is backed up as "." from inside it: its content is at the top of the
         // snapshot, as it is in the storage, whatever STAGING_DIR is.
         let (mut present, links, looked, silent) = if copy.is_some() {
-            (vec![".".to_string()], Vec::new(), None, Vec::new())
+            let looked = Looked::by_files(before, unbrought.count == 0);
+            (vec![".".to_string()], Vec::new(), Some(looked), Vec::new())
         } else {
-            let before = self.compared_with(op, plan, target).await;
             self.look_at_sources(plan, stands, before).await?
         };
         let missing: Vec<String> = if copy.is_some() {
@@ -722,8 +795,8 @@ impl Engine {
         unread.end(self, op, "read");
         self.keep_backed_up(plan, before, &present).await;
         op.summary(|summary| {
-            if unread.count > 0 {
-                summary.insert("file_errors".into(), json!(unread.count));
+            if unread.count + unbrought.count > 0 {
+                summary.insert("file_errors".into(), json!(unread.count + unbrought.count));
             }
             if unread.again > 0 {
                 summary.insert("files_again".into(), json!(unread.again));
@@ -732,7 +805,7 @@ impl Engine {
                 summary.insert("missing_paths".into(), json!(missing.len()));
             }
         });
-        let read = exit_code != EXIT_INCOMPLETE || unread.count == 0 && unread.again > 0;
+        let read = unbrought.count == 0 && (exit_code != EXIT_INCOMPLETE || unread.count == 0 && unread.again > 0);
         let files = op.counted("total_files_processed");
         let lack = looked.as_ref().and_then(|looked| looked.lacks(files, read, &closed));
         if let Some(lack) = &lack {
@@ -750,7 +823,7 @@ impl Engine {
             op.warn(lack.code, &lack.words);
         }
         if !read || !missing.is_empty() {
-            op.warn(INCOMPLETE, &incomplete(&missing, &unread));
+            op.warn(INCOMPLETE, &incomplete(&missing, &[&unbrought, &unread]));
         }
         // What was lost of files that are still here is there again; what was lost with it, a check says.
         if unread.again > 0 {
@@ -812,7 +885,7 @@ impl Engine {
     async fn look_at_sources(&self, plan: &Plan, stands: &BTreeMap<String, Stand>, before: Stood) -> OpResult<Sources> {
         let silent = self.silent_in(plan).await;
         let own: Vec<String> = plan.paths.iter().filter(|path| !silent.contains(path)).cloned().collect();
-        let missing = incomplete(&own, &FileErrors::default());
+        let missing = incomplete(&own, &[]);
         let (plan, roots, stands) = (plan.clone(), self.store.roots.backup.clone(), stands.clone());
         let disks = self.disks.get().cloned();
         let look = move || {
@@ -905,6 +978,10 @@ impl Engine {
                 text: outcome.error_text(),
                 retry: outcome.exit_code != EXIT_NO_REPO && outcome.exit_code != EXIT_WRONG_PASSWORD,
             });
+        }
+        if db.name.is_empty() && db.kind != "postgresql" && !outcome.given.servers_own {
+            let who = if db.user.is_empty() { "its user" } else { &db.user };
+            op.warn("dump_not_all", &format!("In the dump are the databases that {who} may see"));
         }
         Ok(())
     }
@@ -1002,19 +1079,23 @@ impl Engine {
                     // dated later than now the retention would keep that, and the one just made would not
                     // be copied; it waits in the copy too. So it does with some that were not made here.
                     let chosen = forget && self.keeps_all(repo).is_some() && self.keeps_all(&replica).is_none();
-                    // With --verbose it says how many bytes there are to copy.
-                    let args = if chosen
+                    // Those that there are now: one that is made while these are copied may not be among them.
+                    let upto = self.made_last(plan).await;
+                    let wanted = if chosen
                         && self.ahead(op, plan, repo, &source).await.is_none()
                         && self.made_elsewhere(op, plan, &source).await.is_none()
                     {
-                        let kept = self.kept_by_retention(op, plan, &source).await?;
-                        let words = ["copy", "--verbose", "--"].map(str::to_string);
-                        words.into_iter().chain(kept).collect()
+                        Some(self.kept_by_retention(op, plan, &source).await?)
                     } else {
-                        vec!["copy".to_string(), "--verbose".into(), format!("--tag={}", plan.tag())]
+                        None
                     };
-                    // Those that there are now: one that is made while these are copied may not be among them.
-                    let upto = self.made_last(plan).await;
+                    let to = (&replica_target, replica.name.as_str());
+                    let which = match self.to_copy(op, plan, wanted, &source, to).await? {
+                        Some(ids) => ["--".to_string()].into_iter().chain(ids).collect(),
+                        None => vec![format!("--tag={}", plan.tag())],
+                    };
+                    // With --verbose it says how many bytes there are to copy.
+                    let args: Vec<String> = ["copy", "--verbose"].map(str::to_string).into_iter().chain(which).collect();
                     // The backup may have filled the disk that is copied from.
                     self.restic.settle_lock(&source, &op.cancel).await;
                     // Of the last copy alone, when it lacks this snapshot and no other, the time left is all there is.
@@ -1117,11 +1198,23 @@ impl Engine {
     /// cancel is an error; a failure is a warning.
     pub(super) async fn save_config(&self, op: &Operation, repo: &Repo, target: &Target) -> OpResult<()> {
         // As it is now, not when the backup started: a key change may have given it another key.
-        let on_global = || self.store.config().repo(&repo.id).is_some_and(|r| !r.own_key);
-        if !on_global() {
-            return Ok(());
-        }
-        let bundle = recovery::bundle(&self.store.config(), &self.store.vault(), &self.host);
+        let on_global = || {
+            let config = self.store.config();
+            config.repo(&repo.id).is_some_and(|r| !r.own_key).then_some(config)
+        };
+        self.save_config_of(op, repo, target, on_global).await
+    }
+
+    /// Save a configuration in a repository, the one that now gives, as long as it gives one (save_config).
+    pub(super) async fn save_config_of(
+        &self,
+        op: &Operation,
+        repo: &Repo,
+        target: &Target,
+        now: impl Fn() -> Option<Arc<config::Config>> + Send + Sync,
+    ) -> OpResult<()> {
+        let Some(config) = now() else { return Ok(()) };
+        let bundle = recovery::bundle(&config, &self.store.vault(), &self.host);
         let fingerprint = bundle["fingerprint"].as_str().unwrap_or_default().to_string();
         let mark = config_mark(&repo.id);
         let history = Arc::clone(&self.history);
@@ -1138,7 +1231,7 @@ impl Engine {
         let result = async {
             {
                 let _shared = self.shared(&[&repo.id], &op.cancel).await?;
-                if !on_global() {
+                if now().is_none() {
                     return Ok(false);
                 }
                 // Sealed with the key that opens the repository: whoever has the one has the other.

@@ -1,5 +1,6 @@
 //! What the commands print: the service's answers as text, in the words of the page.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use serde_json::Value;
@@ -7,6 +8,7 @@ use serde_json::Value;
 use super::fields::{self, Kind};
 use crate::alerts::texts;
 use crate::clock::local_text;
+use crate::config::within;
 use crate::containers::{database_name, runtime_name};
 use crate::engine::VERIFY;
 use crate::history::{CANCELLED, DONE, FAILED, INTERRUPTED, WARNING};
@@ -150,9 +152,21 @@ pub fn error_text(data: &Value) -> String {
     if !problems.iter().any(again) {
         lines.insert(0, text_of(&format!("error.{code}"), &data["params"]));
     }
+    let closed = problems.iter().filter(|problem| problem["code"] == "repo_outside_roots");
+    let closed = closed.filter_map(|problem| problem["params"]["path"].as_str());
+    let closed: Vec<String> = closed.map(|path| clean(&fields::quoted(path))).collect();
+    if !closed.is_empty() {
+        lines.push(text(
+            "bring_back.outside",
+            &[("command", format!("{LET_IN} --storage {}", closed.join(" ")))],
+        ));
+    }
     lines.extend(here(code));
     lines.join("\n")
 }
+
+/// The command by which root lets QuickRest use folders of the machine.
+const LET_IN: &str = "sudo quickrest allow --restart";
 
 /// How the command line does what the page has a button for, after the page's words on an error.
 fn here(code: &str) -> Option<String> {
@@ -173,7 +187,7 @@ fn here(code: &str) -> Option<String> {
 }
 
 /// One problem in words, with the field it is about.
-fn problem_text(problem: &Value) -> String {
+pub fn problem_text(problem: &Value) -> String {
     let field = problem["field"]
         .as_str()
         .filter(|f| !f.is_empty())
@@ -1551,6 +1565,10 @@ pub fn snapshots(snapshots: &Value, plan: &str) -> String {
                     text("snapshot.elsewhere", &[])
                 } else if snapshot["pinned"] == true {
                     "pinned".into()
+                } else if snapshot["before_restore"] == true {
+                    text("snapshot.before_restore", &[])
+                } else if snapshot["plan"] != plan {
+                    text("snapshot.other", &[])
                 } else {
                     String::new()
                 },
@@ -1889,10 +1907,107 @@ fn place(at: &Value, names: &Names) -> String {
     format!("on {}, in {}", clean(&storage), clean(&plain(&at["path"])))
 }
 
+/// What comes of a change of a plan, a line each: where the backups made until now stay, which folders no backup will
+/// have, what becomes of a copy. before is the plan as it was.
+pub fn comes_of(before: &Value, now: &Value, names: &Names) -> Vec<String> {
+    let moved = ["storage", "path"].iter().any(|field| before[*field] != now[*field]);
+    let stay = moved.then(|| left_behind(before, names));
+    let folders = no_more(before, now, names);
+    stay.into_iter()
+        .chain(folders)
+        .chain(copies_left(before, now, names))
+        .collect()
+}
+
 /// What is said of a plan whose repository is somewhere else from now on; before is the plan as
 /// it was.
-pub fn left_behind(before: &Value, names: &Names) -> String {
+fn left_behind(before: &Value, names: &Names) -> String {
     format!("The backups made until now stay {}.", place(before, names))
+}
+
+/// What is said of each copy that a plan has no more: where what was copied stays, and that its key goes out of the
+/// recovery kit when it is its own. One that is the plan's repository now is no loss.
+fn copies_left(before: &Value, now: &Value, names: &Names) -> Vec<String> {
+    let there = |at: &Value| (plain(&at["storage"]), plain(&at["path"]));
+    let still = list(&now["replicas"]);
+    let gone = |copy: &&Value| still.iter().all(|one| one["id"] != copy["id"]) && there(copy) != there(now);
+    let words = |copy: &Value| {
+        let storage = names.name("storages", &plain(&copy["storage"]));
+        let at = format!("{} / {}", clean(&storage), clean(&plain(&copy["path"])));
+        format!(
+            "! {}{}",
+            text("changes.copy_gone", &[("where", at)]),
+            key_goes([copy].into_iter())
+        )
+    };
+    list(&before["replicas"]).iter().filter(gone).map(words).collect()
+}
+
+/// That the keys of repositories that no plan has any more go out of the recovery kit, when one of them has its own; the
+/// global one stays.
+pub fn key_goes<'a>(mut repositories: impl Iterator<Item = &'a Value>) -> String {
+    if repositories.any(|one| one["own_key"] == true) {
+        format!(" {}", text("key.goes", &[]))
+    } else {
+        String::new()
+    }
+}
+
+/// The folders named when the snapshots of others become a plan's (adopted): the rest are counted.
+const FOLDERS_NAMED: usize = 5;
+
+/// What is said before the snapshots that a plan did not make become its own: which folders of theirs it does not back
+/// up, since no backup has them any more once the retention took the older ones away, as the page says (adoptMeans in
+/// web/views/plan.js). snapshots: every one of the repository, the newest first.
+pub fn adopted(plan: &str, snapshots: &Value, names: &Names) -> Option<String> {
+    let plan = list(&names.config["plans"]).iter().find(|one| one["id"] == plan)?;
+    if retention(&plan["retention"], plan["forget"] == true) == text("retention.everything", &[]) {
+        return None;
+    }
+    let folders = |one: &Value| -> Vec<String> { list(&one["paths"]).iter().map(plain).collect() };
+    let of_plan = |one: &&Value| one["plan"] == plan["id"];
+    let (own, others): (Vec<&Value>, Vec<&Value>) = list(snapshots).iter().partition(of_plan);
+    // What the plan backs up is what its own last one has; before the first, what it says.
+    let still = folders(own.first().copied().unwrap_or(plan));
+    let mut lost: Vec<String> = others
+        .into_iter()
+        .flat_map(folders)
+        .filter(|path| !within(path, &still))
+        .collect();
+    lost.sort_unstable();
+    lost.dedup();
+    let more = lost.len().saturating_sub(FOLDERS_NAMED);
+    lost.truncate(FOLDERS_NAMED);
+    if lost.is_empty() {
+        return None;
+    }
+    let mut shown = clean(&lost.join(", "));
+    if more > 0 {
+        let _ = write!(shown, " {}", text("plan.and_more", &[("count", more.to_string())]));
+    }
+    Some(text("snapshot.adopt_folders", &[("folders", shown)]))
+}
+
+/// What is said of a plan that does not back up some folder any more, or other things than before: the retention counts
+/// the snapshots that have it together with the new ones, as the page says before it saves (sourceMeans in
+/// web/changes.js). before is the plan as it was; None when it leaves nothing out.
+fn no_more(before: &Value, now: &Value, names: &Names) -> Option<String> {
+    let paths = |plan: &Value| -> Vec<String> { list(&plan["paths"]).iter().map(plain).collect() };
+    let still = paths(now);
+    let gone: Vec<String> = paths(before).into_iter().filter(|path| !within(path, &still)).collect();
+    let differs = |fields: &[&str]| fields.iter().any(|field| before[*field] != now[*field]);
+    let everything = text("retention.everything", &[]);
+    let stay = retention(&now["retention"], now["forget"] == true) == everything
+        || names.config["protect"] == true
+        || differs(&["storage", "path"]);
+    let after = if stay { "stay" } else { "go" };
+    if !gone.is_empty() {
+        let words = text(&format!("changes.folders_gone_{after}"), &[]);
+        return Some(format!("! {}: {words}", clean(&gone.join(", "))));
+    }
+    // From a folder of a storage or from a database, to something else.
+    let other = paths(before).is_empty() && differs(&["paths", "source", "source_path", "database"]);
+    other.then(|| format!("! {}", text(&format!("changes.other_source_{after}"), &[])))
 }
 
 /// What is said once a copy took the place of the repository of a plan: where the plan backs up from now
@@ -1916,11 +2031,9 @@ pub fn stays(kind: Kind, document: &Value, names: &Names) -> String {
     if kind == Kind::Storage {
         return "What is in it stays.".into();
     }
-    let places: Vec<String> = std::iter::once(document)
-        .chain(list(&document["replicas"]))
-        .map(|at| place(at, names))
-        .collect();
-    format!("Its backups stay {}.", places.join("; "))
+    let all = || std::iter::once(document).chain(list(&document["replicas"]));
+    let places: Vec<String> = all().map(|at| place(at, names)).collect();
+    format!("Its backups stay {}.{}", places.join("; "), key_goes(all()))
 }
 
 /// The changes a file of configuration as code made, one a line; "" when it was not all applied.
@@ -2053,8 +2166,8 @@ pub fn restore_name(plan: &str) -> String {
 // ---------------------------
 //   Dry run in words
 // ---------------------------
-/// How many of the folders that the system makes up are named, as in the page.
-const MADE_UP_NAMED: usize = 5;
+/// How many are named of the folders on other disks, and of those that the system makes up, as in the page.
+const LEFT_OUT_NAMED: [(&str, &str, usize); 2] = [("!", "other_disks", 10), (" ", "made_up", 5)];
 
 /// What a backup of a plan would hold. keep: the words of the command that would save the
 /// fields it was counted with, None when they are the plan's own.
@@ -2074,10 +2187,7 @@ pub fn dry_run(plan: &str, counted: &Value, keep: Option<&str>, names: &Names) -
     if cut {
         let _ = writeln!(shown, "! {}", text("dry_run.cut", &[]));
     }
-    let missing: Vec<String> = list(&counted["missing"]).iter().map(|path| clean(&plain(path))).collect();
-    if !missing.is_empty() {
-        let _ = writeln!(shown, "! {}", text("dry_run.missing", &[("paths", missing.join(", "))]));
-    }
+    shown.push_str(&missing(counted));
     let silent: Vec<String> = list(&counted["silent"]).iter().map(|path| clean(&plain(path))).collect();
     if !silent.is_empty() {
         let _ = writeln!(shown, "! {}", text("dry_run.silent", &[("paths", silent.join(", "))]));
@@ -2092,14 +2202,20 @@ pub fn dry_run(plan: &str, counted: &Value, keep: Option<&str>, names: &Names) -
     }
     shown.push_str(&links(counted));
     shown.push_str(&repositories(counted, names));
-    let all = list(&counted["made_up"]);
-    let mut made_up: Vec<String> = all.iter().take(MADE_UP_NAMED).map(|path| clean(&plain(path))).collect();
-    if all.len() > MADE_UP_NAMED {
-        let more = all.len() - MADE_UP_NAMED;
-        made_up.push(text("plan.and_more", &[("count", more.to_string())]));
-    }
-    if !made_up.is_empty() {
-        let _ = writeln!(shown, "  {}", text("dry_run.made_up", &[("paths", made_up.join(", "))]));
+    for (mark, key, most) in LEFT_OUT_NAMED {
+        let all = list(&counted[key]);
+        let mut first: Vec<String> = all.iter().take(most).map(|path| clean(&plain(path))).collect();
+        if all.len() > most {
+            let more = all.len() - most;
+            first.push(text("plan.and_more", &[("count", more.to_string())]));
+        }
+        if !first.is_empty() {
+            let _ = writeln!(
+                shown,
+                "{mark} {}",
+                text(&format!("dry_run.{key}"), &[("paths", first.join(", "))])
+            );
+        }
     }
     if counted["errors"].as_u64().is_some_and(|errors| errors > 0) {
         let errors = plain(&counted["errors"]);
@@ -2126,6 +2242,16 @@ pub fn links(told: &Value) -> String {
         let _ = writeln!(shown, "! {}", text("dry_run.link", &[("path", path), ("to", to)]));
     }
     shown
+}
+
+/// The folders of a plan that are not there, of a dry run or of a plan just saved; "" when all of them are.
+pub fn missing(told: &Value) -> String {
+    let missing = list(&told["missing"]);
+    if missing.is_empty() {
+        return String::new();
+    }
+    let paths = clean(&missing.iter().map(plain).collect::<Vec<_>>().join(", "));
+    format!("! {}\n", text("dry_run.missing", &[("paths", paths)]))
 }
 
 /// The repositories among the files of a plan, of a dry run: its own, which is left out, and those of other
@@ -2377,12 +2503,63 @@ pub fn recovered(done: &Value, names: &Names, paused: bool) -> String {
             let _ = writeln!(told, "  {}", problem_text(problem));
         }
     }
+    told.push_str(&not_allowed(names));
+    told.push_str(&hooks_missing(names));
     told.push_str(if paused {
         "The schedules are off. When the files are back: quickrest resume PLAN\n"
     } else {
         "The schedules are on: bring the files back before the next backup (quickrest calendar), or quickrest pause PLAN.\n"
     });
     told
+}
+
+/// The folders of plans and of storages that root does not let QuickRest use on this machine, a line for each of the two
+/// with the command that does; "" for none. What may be used is a setting of the machine, and no part of a configuration
+/// that comes back.
+pub fn not_allowed(names: &Names) -> String {
+    let closed = |kind: &str, code: &str| -> BTreeSet<String> {
+        let folder = |one: &Value, problem: &Value| match problem["params"]["path"].as_str() {
+            Some(path) => path.to_string(),
+            None => plain(&one["location"]),
+        };
+        let all = list(&names.config[kind]).iter();
+        let of = all.flat_map(|one| list(&one["problems"]).iter().map(move |problem| (one, problem)));
+        of.filter(|(_, problem)| problem["code"] == code)
+            .map(|(one, problem)| folder(one, problem))
+            .collect()
+    };
+    let mut told = String::new();
+    for (folders, what, how) in [
+        (closed("plans", "path_outside_roots"), "back up", ""),
+        (closed("storages", "repo_outside_roots"), "keep backups in", " --storage"),
+    ] {
+        if !folders.is_empty() {
+            let words: Vec<String> = folders.iter().map(|folder| clean(&fields::quoted(folder))).collect();
+            let _ = writeln!(
+                told,
+                "! On this machine QuickRest may not {what} {}. To let it: {LET_IN}{how} {}",
+                words.join(", "),
+                words.join(" ")
+            );
+        }
+    }
+    told
+}
+
+/// The hooks that plans run and that are not on this machine, a line with where they go; "" for none. They are programs of
+/// root's, and no part of a configuration that comes back.
+pub fn hooks_missing(names: &Names) -> String {
+    let problems = list(&names.config["plans"]).iter().flat_map(|plan| list(&plan["problems"]));
+    let missing = problems.filter(|problem| problem["code"] == "hook_unknown");
+    let hooks: BTreeSet<String> = missing.map(|problem| clean(&plain(&problem["params"]["hook"]))).collect();
+    if hooks.is_empty() {
+        return String::new();
+    }
+    format!(
+        "! These hooks are not on this machine, and the plans that run them fail without: {}. Put them in the hooks folder, \
+         /var/lib/quickrest/hooks with a package.\n",
+        hooks.into_iter().collect::<Vec<_>>().join(", ")
+    )
 }
 
 // ---------------------------

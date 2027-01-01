@@ -68,7 +68,7 @@ link, when something cannot be read, and when the count was cut.
 | `quickrest snapshots PLAN` | the snapshots of a plan, newest first |
 | `quickrest ls PLAN [PATH]` | a folder of a snapshot |
 | `quickrest find PLAN NAME` | a file by a part of its name, or a pattern in quotes (`'*.pdf'`), in every snapshot |
-| `quickrest diff PLAN [FROM [TO]]` | what changed between two snapshots; unless they are given, the one before the newest and the newest |
+| `quickrest diff PLAN [FROM [TO]]` | what changed between two snapshots; unless they are given, the newest of the plan and the one before it |
 | `quickrest cat PLAN PATH` | a file of a snapshot as it is, or a folder as an archive (tar, or `--zip`), to standard output |
 | `quickrest restore PLAN PATH...` | restores files or folders into a new folder; with `--preview`, says what it would write and writes nothing |
 | `quickrest pin PLAN SNAPSHOT` | keeps a snapshot whatever the retention says, here and in the copies |
@@ -137,7 +137,9 @@ sudo quickrest delete-plan Documents
   names: `options.host=nas.example.com`. A new one starts with the options that the page starts it with, so
   that [what a prune deletes](../guide/storages.md#what-a-prune-deletes) is gone.
 - Each one saved is tested, as in the page: what cannot be used is said, and the exit code is 3; so
-  it is for a plan with a folder that is a link, of which a backup would have the link alone.
+  it is for a plan with a folder that is not there, or that is a link, of which a backup would have the link alone.
+- **A folder taken out of a plan** is said too, with what becomes of the backups that have it:
+  [they go in time](../guide/schedules-and-retention.md#retention), as the retention removes them.
 
 **A secret is never written on the line of a command**: every user of the machine can read that
 line while the command runs, and the shell keeps it. It is refused there, also in an address
@@ -254,7 +256,7 @@ What the page asks the password again for, a command asks too, on the terminal:
 | `quickrest unpin PLAN SNAPSHOT` | lets the retention remove a pinned snapshot again |
 | `quickrest restore PLAN PATH... --in-place` | puts files back where they were, inside [`RESTORE_INPLACE_ROOTS`](../guide/restore.md); `--existing` says what to do with a file that is there (`keep` unless set, `newer`, `replace`, `rollback`), `--backup-first` backs the plan up before, `--without-disk` writes also where [the disk is not mounted](../guide/restore.md#when-the-disk-is-not-mounted). `--preview` asks nothing |
 | `quickrest restic PLAN COMMAND...` | a command of restic, as the console of the page takes it; one that only reads asks nothing |
-| `quickrest adopt PLAN` | makes the snapshots of an imported repository [the plan's](../guide/restore.md#make-imported-snapshots-the-plans) |
+| `quickrest adopt PLAN` | makes the snapshots of an imported repository [the plan's](../guide/restore.md#make-imported-snapshots-the-plans); it names first the folders that would be in no backup any more |
 | `quickrest maintain PLAN login.NAME=VALUE...` | the retention and a prune on an [append-only storage](../guide/storages.md#append-only-storages-ransomware-protection), with a login that may delete. `--address URL` names another address of the server for it; `--no-retention` and `--no-prune` leave one of the two out |
 | `quickrest key [PLAN]` | shows the global key, or that of a plan's repository |
 | `quickrest change-key [PLAN]` | makes the first global key, or with `--yes` changes the one there is; for a plan, gives its repository a key of its own, or with `--global` the global one. A key made here is shown once. For a repository [brought back without its key](../admin/keys-and-recovery.md#bring-a-configuration-back), `--new @FILE` enters it |
@@ -375,7 +377,7 @@ service, an update for example.
 | 0 | done |
 | 1 | it failed, was cancelled, interrupted or refused, the service does not answer, or the answer could not be written; the reason is on standard error |
 | 2 | the command is not written as it should be: nothing was asked |
-| 3 | done, with a warning (files that could not be read, a copy that failed, a storage just set up that does not answer, a folder that is a link, a container that keeps something no plan backs up) |
+| 3 | done, with a warning (files that could not be read, or were restored without their owner, a copy that failed, a storage just set up that does not answer, a folder that is a link, a container that keeps something no plan backs up) |
 | 130 | Ctrl+C: the command left, what it started goes on |
 
 In a script that must not go on without a backup, with or without warnings:

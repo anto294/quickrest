@@ -1,21 +1,34 @@
 //! Removing snapshots (now or after a delay), pinning them and adopting those of an
 //! imported repository.
 
+use super::ahead::made_at;
+use super::elsewhere::exactly;
+use super::undo::is_one;
 use super::{
     ADOPT_CHUNK, ARCHIVE, CONFIG_TAG, EXIT_OK, Engine, OpError, OpResult, Operation, PIN_TAG, Plan, RESTORE, RETENTION_WAITS,
     Repo, SOURCE_QUICKREST, SOURCE_RESTIC, Target, Value, config, first_id, has_tag, is_pinned, json, local_time, lock,
     now_seconds, same_snapshot, snapshot_id,
 };
+use crate::deletions::Removed;
+use std::collections::HashSet;
 
 // ---------------------------
-//   ids_in
+//   snapshots_in
 // ---------------------------
-/// The IDs of the snapshots that restic forget (with --json) says to "keep" or to "remove", of every group.
-fn ids_in(stdout: &[u8], what: &str) -> Vec<String> {
+/// The snapshots that restic forget (with --json) says to "keep" or to "remove", of every group.
+fn snapshots_in(stdout: &[u8], what: &str) -> Vec<Value> {
     let groups: Value = serde_json::from_slice(stdout).unwrap_or(Value::Null);
     let groups = groups.as_array().into_iter().flatten();
     let snapshots = groups.filter_map(|group| group.get(what).and_then(Value::as_array)).flatten();
-    let ids = snapshots.filter_map(|snapshot| snapshot.get("id").and_then(Value::as_str));
+    snapshots.cloned().collect()
+}
+
+// ---------------------------
+//   ids_of
+// ---------------------------
+/// The IDs of some snapshots, as restic lists them.
+fn ids_of(snapshots: &[Value]) -> Vec<String> {
+    let ids = snapshots.iter().filter_map(|snapshot| snapshot["id"].as_str());
     ids.map(str::to_string).collect()
 }
 
@@ -64,9 +77,10 @@ impl Engine {
     }
 
     /// restic forget with the plan's retention, on its snapshots only; how many were removed.
-    /// With deletions that wait (or some written down before), delayed_forget does it. None is, with a
-    /// warning, while the newest snapshot is dated later than now (ahead.rs), or somebody else makes snapshots of
-    /// the plan too (elsewhere.rs); nor while the plan is restored.
+    /// With deletions that wait (or some written down before), or a snapshot that is left for a restore to be
+    /// undone (undo.rs), delayed_forget does it. None is, with a warning, while the newest snapshot is dated
+    /// later than now (ahead.rs), or somebody else makes snapshots of the plan too (elsewhere.rs); nor while
+    /// the plan is restored.
     pub(super) async fn forget(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<u64> {
         if self.retention_left(op, &plan.id) {
             return Ok(0);
@@ -81,9 +95,9 @@ impl Engine {
             op.warn("made_elsewhere", &words);
             return Ok(0);
         }
-        let delay = self.delete_delay();
-        if delay > 0 || self.deletions.has(&repo.id) {
-            return self.delayed_forget(op, plan, repo, target, delay).await;
+        let (delay, undo) = (self.delete_delay(), self.undo_times(&plan.id).await);
+        if delay > 0 || self.deletions.has(&repo.id) || !undo.is_empty() {
+            return self.delayed_forget(op, plan, repo, target, (delay, &undo)).await;
         }
         let mut args = vec![
             "forget".to_string(),
@@ -130,24 +144,31 @@ impl Engine {
         if outcome.exit_code != EXIT_OK {
             return Err(OpError::failed(&outcome.code("forget_failed"), &outcome.error_text()));
         }
-        let kept = ids_in(&outcome.stdout, "keep");
+        let mut kept = snapshots_in(&outcome.stdout, "keep");
         // None would be every one of them for a copy.
         if kept.is_empty() {
             return Err(OpError::failed("no_snapshot", "the retention keeps nothing"));
         }
-        Ok(kept)
+        let undo = self.undo_times(&plan.id).await;
+        kept.extend(
+            snapshots_in(&outcome.stdout, "remove")
+                .into_iter()
+                .filter(|one| is_one(one, &undo)),
+        );
+        Ok(ids_of(&kept))
     }
 
     /// The retention when deletions wait: what restic would remove (a dry run) is written
     /// down, due delay hours from now; only what waited its time, and was not kept, is
-    /// forgotten. How many were removed; the summary says how many wait.
+    /// forgotten. How many were removed; the summary says how many wait. Those made at one of the times undo are left
+    /// (undo.rs).
     pub(super) async fn delayed_forget(
         &self,
         op: &Operation,
         plan: &Plan,
         repo: &Repo,
         target: &Target,
-        delay: i64,
+        (delay, undo): (i64, &[i64]),
     ) -> OpResult<u64> {
         let mut args = vec![
             "forget".to_string(),
@@ -163,7 +184,16 @@ impl Engine {
         if outcome.exit_code != EXIT_OK {
             return Err(OpError::failed(&outcome.code("forget_failed"), &outcome.error_text()));
         }
-        let remove = ids_in(&outcome.stdout, "remove");
+        let (left, remove): (Vec<Value>, Vec<Value>) = snapshots_in(&outcome.stdout, "remove")
+            .into_iter()
+            .partition(|one| is_one(one, undo));
+        for one in ids_of(&left) {
+            let id: String = one.chars().take(8).collect();
+            self.log(op, &format!("Left for a week, to undo a restore: {id}"), SOURCE_QUICKREST);
+        }
+        let stay = snapshots_in(&outcome.stdout, "keep").len();
+        let made = |one: &Value| Some((one["id"].as_str()?.to_string(), made_at(one).and_then(exactly)));
+        let remove: Vec<Removed> = remove.iter().filter_map(made).collect();
         let now = now_seconds();
         let marked = self
             .deletions
@@ -189,7 +219,8 @@ impl Engine {
         };
         self.log(op, &text, SOURCE_RESTIC);
         if marked.added > 0 && delay > 0 {
-            self.delayed(repo, marked.added, now + delay * 3600);
+            // One at work removes no more than it keeps: each that goes has left its place to a newer one.
+            self.delayed(repo, marked.added, now + delay * 3600, marked.added <= stay);
         }
         op.summary(|s| {
             s.insert("delayed".into(), json!(marked.waiting));
@@ -447,6 +478,9 @@ impl Engine {
     ///
     /// restic writes each again with a new ID and removes the old, so nothing is adopted
     /// where nothing may be removed. The configuration's own snapshots are no plan's.
+    ///
+    /// A copy that has some of them already, from the plan that this one takes the place of, has them made the plan's
+    /// too: else each would be copied there a second time, and the first would stay for good.
     pub(super) async fn adopt(&self, op: &Operation) -> OpResult<()> {
         if self.protect_snapshots {
             return Err(OpError::failed("snapshots_protected", ""));
@@ -455,17 +489,76 @@ impl Engine {
         if let Some(code) = self.keeps_all(&repo) {
             return Err(OpError::failed(code, ""));
         }
-        let tag = format!("{}{}", config::PLAN_TAG_PREFIX, repo.plan);
-        let _alone = self.exclusive(op, &repo.id).await?;
-        let target = self.with_key_now(&target, &repo.id);
-        self.start(op);
-        let listed = self.restic.json(&target, &["snapshots"], &op.cancel).await?;
-        let others: Vec<&Value> = listed
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|s| !has_tag(s, CONFIG_TAG) && !has_tag(s, &tag))
+        let others = {
+            let _alone = self.exclusive(op, &repo.id).await?;
+            let target = self.with_key_now(&target, &repo.id);
+            self.start(op);
+            let others = self.not_of_plan(op, &target, &repo.plan).await?;
+            self.make_of_plan(op, &target, &repo.plan, &others).await?;
+            others
+        };
+        // Also those made since the plan has backups here, as by a script that went on until today.
+        self.take_as_they_are(&repo.plan, false).await;
+        self.log(op, &format!("{} snapshots are now the plan's", others.len()), SOURCE_RESTIC);
+        op.summary(|s| {
+            s.insert("adopted".into(), json!(others.len()));
+        });
+        // What is done to a copy is of that copy alone.
+        let config = self.store.config();
+        let copies = config.repos.iter().filter(|r| r.plan == repo.plan && r.id != repo.id);
+        let copies: Vec<Repo> = copies
+            .filter(|_| repo.id == repo.plan && !others.is_empty())
+            .cloned()
             .collect();
+        for copy in copies {
+            match self.adopt_in_copy(op, &copy, &others).await {
+                Ok(0) => {}
+                Ok(count) => self.log(op, &format!("{count} of them in {} too", copy.name), SOURCE_RESTIC),
+                Err(OpError::Cancelled) => return Err(OpError::Cancelled),
+                Err(err) => {
+                    let why = format!("Not looked for in {}: {} {}", copy.name, err.code(), err.text());
+                    self.log(op, &why, SOURCE_RESTIC);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Of the snapshots of a repository that were made a plan's, those that a copy of it has make them the plan's there
+    /// too: how many. The same are of the same moment, with the same contents.
+    async fn adopt_in_copy(&self, op: &Operation, copy: &Repo, adopted: &[Value]) -> OpResult<usize> {
+        if let Some(name) = self.waits_for_disk(&copy.id) {
+            return Err(OpError::failed("disk_absent", &name));
+        }
+        // First: until it is awake, a share of its machine does not answer.
+        self.wake_repo(op, &copy.id).await;
+        let (copy, target) = self.repo(op, &copy.id).await?;
+        let _alone = self.exclusive(op, &copy.id).await?;
+        let target = self.with_key_now(&target, &copy.id);
+        let same: HashSet<_> = adopted.iter().map(|one| (made_at(one), one["tree"].as_str())).collect();
+        let mut there = self.not_of_plan(op, &target, &copy.plan).await?;
+        there.retain(|one| made_at(one).is_some() && same.contains(&(made_at(one), one["tree"].as_str())));
+        if there.is_empty() {
+            return Ok(0);
+        }
+        if let Some(code) = self.keeps_all(&copy) {
+            return Err(OpError::failed(code, ""));
+        }
+        self.make_of_plan(op, &target, &copy.plan, &there).await?;
+        Ok(there.len())
+    }
+
+    /// The snapshots of a repository that are not a plan's: another's, or of restic alone.
+    async fn not_of_plan(&self, op: &Operation, target: &Target, plan: &str) -> OpResult<Vec<Value>> {
+        let tag = format!("{}{plan}", config::PLAN_TAG_PREFIX);
+        let mut listed = self.restic.json(target, &["snapshots"], &op.cancel).await?;
+        let mut others = listed.as_array_mut().map(std::mem::take).unwrap_or_default();
+        others.retain(|s| !has_tag(s, CONFIG_TAG) && !has_tag(s, &tag));
+        Ok(others)
+    }
+
+    /// Put a plan's tag on snapshots of a repository.
+    async fn make_of_plan(&self, op: &Operation, target: &Target, plan: &str, others: &[Value]) -> OpResult<()> {
         // The tags of plans that are no more (another install's), taken away with it.
         let mut stale: Vec<&str> = others
             .iter()
@@ -478,18 +571,12 @@ impl Engine {
         stale.dedup();
         let ids: Vec<&str> = others.iter().filter_map(|s| s.get("id").and_then(Value::as_str)).collect();
         for chunk in ids.chunks(ADOPT_CHUNK) {
-            let mut args = vec!["tag".to_string(), format!("--add={tag}")];
+            let mut args = vec!["tag".to_string(), format!("--add={}{plan}", config::PLAN_TAG_PREFIX)];
             args.extend(stale.iter().map(|t| format!("--remove={t}")));
             args.push("--".into());
             args.extend(chunk.iter().map(|id| (*id).to_string()));
-            self.restic(op, &target, &args, None, None).await?;
+            self.restic(op, target, &args, None, None).await?;
         }
-        // Also those made since the plan has backups here, as by a script that went on until today.
-        self.take_as_they_are(&repo.plan, false).await;
-        self.log(op, &format!("{} snapshots are now the plan's", ids.len()), SOURCE_RESTIC);
-        op.summary(|s| {
-            s.insert("adopted".into(), json!(ids.len()));
-        });
         Ok(())
     }
 

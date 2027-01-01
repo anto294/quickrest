@@ -369,13 +369,16 @@ pub(super) async fn recover(asked: &Asked, service: &Service, console: &mut Cons
     body["paused"] = json!(paused);
     console.progress("Looking for the configuration...");
     let done = person::ask_for(asked, service, console, why(asked), "POST", RECOVERY_PATH, Some(&body)).await?;
+    let names = names(service).await?;
     let whole = ["own_keys_missing", "problems", "unread"]
         .iter()
-        .all(|left| done[*left].as_array().is_none_or(Vec::is_empty));
+        .all(|left| done[*left].as_array().is_none_or(Vec::is_empty))
+        && show::not_allowed(&names).is_empty()
+        && show::hooks_missing(&names).is_empty();
     if asked.has(&JSON) {
         console.say_json(&done);
     } else {
-        console.say(&show::recovered(&done, &names(service).await?, paused));
+        console.say(&show::recovered(&done, &names, paused));
         // Nobody can look at it in the page yet.
         let people = service.send_to_gateway(None, "GET", "/api/v1/users", None).await?.1;
         if people["owner"]["name"] == "" {

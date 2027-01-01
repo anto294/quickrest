@@ -32,7 +32,8 @@ pub(super) async fn save_new_plan(State(app): State<App>, body: Bytes) -> Respon
 /// others, bytes}], missing: the folders that are not there, links: [{path, to}], those that are
 /// links and would be backed up as such, with where they lead (paths::links_alone), repositories:
 /// [{path, plan, left_out}], those of this machine that are in the folders (held.rs), made_up: the folders
-/// in them that a backup leaves out, for the system makes up what they have (ground::made_up), errors,
+/// in them that a backup leaves out, for the system makes up what they have (ground::made_up), other_disks: the
+/// folders in them of which a plan that stays on the disk of its folders has nothing, since they are on another, errors,
 /// unreadable: [{item, error}], silent: the folders, and the shares in them, that do not answer (alive.rs) and are not
 /// counted, truncated}. A folder that is in another one of the plan says so
 /// (inside) and is not counted twice in the total.
@@ -121,7 +122,10 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
     let missing: Vec<&String> = sources.paths.iter().filter(gone).collect();
     // A share inside them is not backed up at all by a plan that stays on the disk of its folders.
     let of_it = |path: &&String| sources.paths.contains(path) || !sources.one_file_system;
-    let uncounted: Vec<&String> = silent.iter().filter(of_it).collect();
+    let (uncounted, on_others): (Vec<&String>, Vec<&String>) = silent.iter().partition(of_it);
+    let mut others: Vec<&String> = scan.other_disks.iter().chain(on_others).collect();
+    // The first ones are named: /home before /boot/grub2/x86_64-efi.
+    others.sort_by_key(|path| (path.matches('/').count(), *path));
     Json(json!({
         "files": total(|c| c.files),
         "dirs": total(|c| c.dirs),
@@ -132,6 +136,7 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
         "links": links_told(&links),
         "repositories": held,
         "made_up": made_up.iter().map(|place| &place.path).collect::<Vec<_>>(),
+        "other_disks": others,
         "errors": scan.errors,
         "unreadable": scan.unreadable,
         "silent": uncounted,
@@ -263,7 +268,7 @@ pub(super) async fn save_plan(State(app): State<App>, Path(id): Path<String>, he
 //   write_plan
 // ---------------------------
 /// Add or change a plan, then test its repositories: a new one (or one at a new address) is
-/// created when there is none. {plan, tested: by repository, links: as a dry run tells them}.
+/// created when there is none. {plan, tested: by repository, links and missing: as a dry run tells them}.
 pub(super) async fn write_plan(app: &App, id: Option<&str>, body: &Bytes, reauthenticated: bool) -> Response {
     let parts = &app.parts;
     let data = match read_json(body) {
@@ -281,17 +286,24 @@ pub(super) async fn write_plan(app: &App, id: Option<&str>, body: &Bytes, reauth
         Err(err) => return store_error(parts, err),
     };
     let tested = plan_saved(parts, &plan, &before).await;
-    let links = links_told(&links_now(&plan.paths).await);
+    let (links, missing) = looked_at_now(&plan.paths).await;
     let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
-    (status, Json(json!({"plan": plan, "tested": tested, "links": links}))).into_response()
+    let told = json!({"plan": plan, "tested": tested, "links": links_told(&links), "missing": missing});
+    (status, Json(told)).into_response()
 }
 
-/// Which of the folders of a plan just saved are links (paths::links_alone). One that does not answer is not
-/// looked at (alive.rs): the backup tells it.
-async fn links_now(paths: &[String]) -> Vec<(String, String)> {
+/// Which of the folders of a plan just saved are links (paths::links_alone), and which are not there: a name with a slip
+/// in it would be told by its first backup, at night. One that does not answer is not looked at (alive.rs): the backup
+/// tells it.
+async fn looked_at_now(paths: &[String]) -> (Vec<(String, String)>, Vec<String>) {
     let silent = alive::silent_still(paths, alive::GLANCE).await;
     let paths: Vec<String> = paths.iter().filter(|path| !silent.contains(path)).cloned().collect();
-    blocking(move || paths::links_alone(&paths)).await.unwrap_or_default()
+    let look = move || {
+        let links = paths::links_alone(&paths);
+        let missing = paths.into_iter().filter(|path| paths::nothing_at(path)).collect();
+        (links, missing)
+    };
+    blocking(look).await.unwrap_or_default()
 }
 
 // ---------------------------

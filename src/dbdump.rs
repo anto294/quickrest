@@ -19,8 +19,10 @@
 //! save say it (podman_problem), not the first backup.
 
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::Duration;
 
+use regex::bytes::Regex;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::ChildStdin;
 
@@ -40,6 +42,10 @@ const START_LIMIT: usize = 1024;
 const NOT_STARTED: [i64; 2] = [126, 127];
 /// How long a dump that wrote its last may take to end, and then what it said to be read.
 const EXIT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+/// What a dump of MySQL or MariaDB says before the tables of the server itself, where the users are.
+static SERVERS_OWN: LazyLock<Regex> = LazyLock::new(|| Regex::new("\nUSE [`\"]?mysql[`\"]?;").expect("a valid pattern"));
+/// How many bytes that is, at most.
+const SERVERS_OWN_BYTES: usize = 13;
 /// Whether this service may enter a namespace, as podman exec does: tried once.
 static ENTERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
@@ -194,6 +200,11 @@ fn dump_args(db: &Database) -> (&'static str, Vec<String>) {
         (program, args)
     } else {
         let program = if db.kind == "mariadb" { "mariadb-dump" } else { "mysqldump" };
+        // Every letter there is. Up to version 5.7 of MySQL the program reads them with three bytes at most unless it is told,
+        // as any does where an option file says utf8: a "?" for each emoji then, and not a word of it.
+        args.push("--default-character-set=utf8mb4".into());
+        // And rows as large as the server has them: the option file of Debian holds the program to 16 MB.
+        args.push("--max-allowed-packet=1G".into());
         // One consistent moment for InnoDB tables, read row by row, with the code stored in them.
         args.extend(["--single-transaction", "--quick", "--routines", "--triggers"].map(String::from));
         // The events of the scheduler only when asked: they need a privilege of their own.
@@ -340,12 +351,47 @@ pub fn dump(db: &Database, password: &str, programs: &Programs, sockets: &Socket
 }
 
 // ---------------------------
+//   Given
+// ---------------------------
+/// What a dump gave.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Given {
+    /// How many bytes.
+    pub bytes: u64,
+    /// Whether the database of the server itself is in it, as in one of every database of MySQL or MariaDB. A user who does
+    /// not see them all does not see that one either, and the dump program says nothing of what it was not shown.
+    pub servers_own: bool,
+    /// The last bytes that passed by: what is looked for may be cut in two.
+    end: Vec<u8>,
+}
+
+// ---------------------------
+//   Given impl
+// ---------------------------
+impl Given {
+    /// See a piece pass by.
+    fn see(&mut self, piece: &[u8]) {
+        self.bytes += piece.len() as u64;
+        if self.servers_own {
+            return;
+        }
+        self.end.extend_from_slice(&piece[..piece.len().min(SERVERS_OWN_BYTES)]);
+        self.servers_own = SERVERS_OWN.is_match(&self.end) || SERVERS_OWN.is_match(piece);
+        if piece.len() > SERVERS_OWN_BYTES {
+            self.end.clear();
+            self.end.extend_from_slice(&piece[piece.len() - SERVERS_OWN_BYTES..]);
+        }
+        self.end.drain(..self.end.len().saturating_sub(SERVERS_OWN_BYTES));
+    }
+}
+
+// ---------------------------
 //   feed
 // ---------------------------
-/// What comes of a dump: the bytes it gave, or its error; and restic's stdin, still open.
-type Fed = Result<(u64, ChildStdin), (DumpError, ChildStdin)>;
+/// What comes of a dump: what it gave, or its error; and restic's stdin, still open.
+type Fed = Result<(Given, ChildStdin), (DumpError, ChildStdin)>;
 
-/// Run the dump and write what it gives into stdin (restic's): the bytes written. stdin is
+/// Run the dump and write what it gives into stdin (restic's): what it was. stdin is
 /// closed (restic then saves the snapshot) only when the dump exited well; on any failure it
 /// is left open and the error returned, for the caller to stop restic first. One that gave
 /// nothing failed, whatever it exited with: of a database without tables there is a header.
@@ -355,20 +401,20 @@ pub async fn feed(dump: &Dump, stdin: ChildStdin) -> Fed {
         Dump::Asked(exec) => feed_asked(exec, stdin).await,
     };
     match fed {
-        Ok((0, stdin)) => Err((DumpError::new("dump_failed", "the dump is empty"), stdin)),
+        Ok((given, stdin)) if given.bytes == 0 => Err((DumpError::new("dump_failed", "the dump is empty"), stdin)),
         fed => fed,
     }
 }
 
-/// The error of a dump that ended with a code, by the last line of what it said.
+/// The error of a dump that ended with a code, by what it said: the last line that has one of the server's, else of the
+/// program's, else the last of all. The programs of PostgreSQL say after it what they were doing ("detail: Query was: …"), or ask
+/// whether the server runs.
 fn ended_badly(code: &str, said: &str) -> DumpError {
-    let last = said.trim().lines().last().unwrap_or_default();
-    let text = if last.is_empty() {
-        format!("the dump exited with {code}")
-    } else {
-        last.to_string()
-    };
-    DumpError::new("dump_failed", text)
+    let lines = || said.lines().map(str::trim).filter(|line| !line.is_empty());
+    let last_with = |marks: &[&str]| lines().rfind(|line| marks.iter().any(|mark| line.contains(mark)));
+    let why = last_with(&["ERROR:", "FATAL:", "PANIC:"]).or_else(|| last_with(&["error:", "failed: "]));
+    let text = why.or_else(|| lines().next_back()).map(str::to_string);
+    DumpError::new("dump_failed", text.unwrap_or_else(|| format!("the dump exited with {code}")))
 }
 
 /// The same as feed, for a dump asked of the daemon of its container.
@@ -378,7 +424,7 @@ async fn feed_asked(exec: &Exec, mut stdin: ChildStdin) -> Fed {
         Ok(running) => running,
         Err(text) => return Err((failed(format!("{}: {text}", exec.container)), stdin)),
     };
-    let (mut written, mut first, mut said) = (0, Vec::new(), Vec::new());
+    let (mut given, mut first, mut said) = (Given::default(), Vec::new(), Vec::new());
     loop {
         match running.next().await {
             Ok(Some((Output::Out, piece))) => {
@@ -387,7 +433,7 @@ async fn feed_asked(exec: &Exec, mut stdin: ChildStdin) -> Fed {
                 if let Err(err) = stdin.write_all(&piece).await {
                     return Err((failed(format!("restic stopped reading: {err}")), stdin));
                 }
-                written += piece.len() as u64;
+                given.see(&piece);
             }
             // The last of it is why it failed.
             Ok(Some((Output::Err, piece))) => {
@@ -401,7 +447,7 @@ async fn feed_asked(exec: &Exec, mut stdin: ChildStdin) -> Fed {
     match running.exit_code().await {
         Ok(0) => {
             let _ = stdin.flush().await;
-            Ok((written, stdin))
+            Ok((given, stdin))
         }
         Ok(code) => {
             let told = if said.is_empty() && NOT_STARTED.contains(&code) {
@@ -444,7 +490,7 @@ async fn feed_program(dump: &Command, stdin: ChildStdin) -> Fed {
     let mut errors =
         tokio::spawn(async move { String::from_utf8_lossy(&crate::procs::read_end(stderr, ERROR_LIMIT).await).into_owned() });
     let mut buffer = vec![0u8; CHUNK];
-    let mut written: u64 = 0;
+    let mut given = Given::default();
     let copied: Result<(), String> = loop {
         match stdout.read(&mut buffer).await {
             Ok(0) => break Ok(()),
@@ -452,7 +498,7 @@ async fn feed_program(dump: &Command, stdin: ChildStdin) -> Fed {
                 if let Err(err) = stdin.write_all(&buffer[..count]).await {
                     break Err(format!("restic stopped reading: {err}"));
                 }
-                written += count as u64;
+                given.see(&buffer[..count]);
             }
             Err(err) => break Err(format!("cannot read the dump: {err}")),
         }
@@ -476,7 +522,7 @@ async fn feed_program(dump: &Command, stdin: ChildStdin) -> Fed {
     match status {
         Ok(Ok(status)) if status.success() => {
             let _ = stdin.flush().await;
-            Ok((written, stdin))
+            Ok((given, stdin))
         }
         Ok(Ok(status)) => {
             let code = status.code().map_or_else(|| "a signal".to_string(), |c| format!("code {c}"));
@@ -560,6 +606,8 @@ pub(crate) mod tests {
                 "MYSQL_PWD",
                 "mysql-1",
                 "mysqldump",
+                "--default-character-set=utf8mb4",
+                "--max-allowed-packet=1G",
                 "--single-transaction",
                 "--quick",
                 "--routines",
@@ -711,9 +759,9 @@ pub(crate) mod tests {
         };
         fake.set(|answers| answers.output = vec![(1, b"CREATE ROLE a;\n".to_vec()), (2, b"a warning\n".to_vec())]);
         let (stdin, read, _cat) = pipe();
-        let (written, stdin) = feed(&exec("db-1"), stdin).await.unwrap();
+        let (given, stdin) = feed(&exec("db-1"), stdin).await.unwrap();
         drop(stdin);
-        assert_eq!((written, read.await.unwrap()), (15, b"CREATE ROLE a;\n".to_vec()));
+        assert_eq!((given.bytes, read.await.unwrap()), (15, b"CREATE ROLE a;\n".to_vec()));
         // Its last words when it fails; its code when it says nothing; the daemon's words, that come
         // with the dump, when it could not even start.
         for (output, code, error) in [
@@ -775,16 +823,72 @@ pub(crate) mod tests {
         assert!(err.text.contains("restic stopped reading"), "{}", err.text);
     }
 
+    /// Of what a dump program says as it fails the line that says why is told, by the words of the real ones: those of PostgreSQL
+    /// say after it what they were doing.
+    #[test]
+    fn why_a_dump_failed() {
+        let was = "pg_dump: detail: Query was: LOCK TABLE public.hidden IN ACCESS SHARE MODE";
+        let denied = "pg_dump: error: query failed: ERROR:  permission denied for table hidden";
+        let kept_apart =
+            "pg_dump: error: query failed: ERROR:  query would be affected by row-level security policy for table \"rows\"";
+        let refused = "connection to server at \"localhost\" (127.0.0.1), port 1 failed: Connection refused";
+        let asks = "\tIs the server running on that host and accepting TCP/IP connections?";
+        let view =
+            "mysqldump: Couldn't execute 'show create table `v`': SHOW VIEW command denied to user 'b'@'localhost' (1142)";
+        for (said, why) in [
+            (format!("{denied}\n{was}\n"), denied),
+            (
+                format!("{kept_apart}\n{was}\npg_dumpall: error: pg_dump failed on database \"shop\", exiting\n"),
+                kept_apart,
+            ),
+            (format!("pg_dump: error: {refused}\n{asks}\n{refused}\n{asks}\n"), refused),
+            // One of MySQL's that is no reason to stop, then the one that is.
+            (
+                format!(
+                    "mysqldump: Error: 'Access denied; you need the PROCESS privilege' when trying to dump tablespaces\n{view}"
+                ),
+                view,
+            ),
+            ("one\n  two  \n\n".into(), "two"),
+            (" \n".into(), "the dump exited with code 1"),
+        ] {
+            assert_eq!(ended_badly("code 1", &said).text, why);
+        }
+    }
+
+    /// Whether the database of the server itself is in a dump is seen as it passes by, however it is cut.
+    #[test]
+    fn the_servers_own_is_seen() {
+        let seen = |text: &str, size: usize| {
+            let mut given = Given::default();
+            for piece in text.as_bytes().chunks(size) {
+                given.see(piece);
+            }
+            assert_eq!(given.bytes, text.len() as u64);
+            given.servers_own
+        };
+        let begins = "-- Current Database: `mysql`\nCREATE DATABASE `mysql`;\n";
+        let after = "INSERT INTO `db` VALUES ('\\nUSE `mysql`;');\n";
+        for size in [1, 2, 5, 12, 13, 14, 40, 4096] {
+            assert!(seen(&format!("{begins}\nUSE `mysql`;\n{after}"), size), "{size}");
+            assert!(seen("\nUSE \"mysql\";", size) && !seen("\nUSE `mysql`", size));
+            assert!(
+                !seen(&format!("{begins}{after}\nUSE `mysql_old`;\nUSE `shop`;\n"), size),
+                "{size}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn feeds_restic() {
         // A dump that ends well: all of it, and the environment it was given only.
         let (stdin, read, _cat) = pipe();
-        let (written, stdin) = feed(&shell("echo \"-- $PGPASSWORD ${RESTIC_PASSWORD:-none}\""), stdin)
+        let (given, stdin) = feed(&shell("echo \"-- $PGPASSWORD ${RESTIC_PASSWORD:-none}\""), stdin)
             .await
             .unwrap();
         drop(stdin);
         assert_eq!(read.await.unwrap(), b"-- pw none\n");
-        assert_eq!(written, 11);
+        assert_eq!(given.bytes, 11);
         // A dump that fails after writing: its last line, and stdin left open.
         let (stdin, _read, _cat) = pipe();
         let (err, _stdin) = feed(
@@ -797,9 +901,9 @@ pub(crate) mod tests {
         // A dump that warns more than is kept is not cut: all of it, and its last line.
         let (stdin, read, _cat) = pipe();
         let noisy = "i=0; while [ $i -lt 4000 ]; do echo \"WARNING: object $i has no owner, skipped\" >&2; i=$((i+1)); done";
-        let (written, stdin) = feed(&shell(&format!("{noisy}; echo done")), stdin).await.unwrap();
+        let (given, stdin) = feed(&shell(&format!("{noisy}; echo done")), stdin).await.unwrap();
         drop(stdin);
-        assert_eq!((written, read.await.unwrap()), (5, b"done\n".to_vec()));
+        assert_eq!((given.bytes, read.await.unwrap()), (5, b"done\n".to_vec()));
         let (stdin, _read, _cat) = pipe();
         let (err, _stdin) = feed(&shell(&format!("{noisy}; echo 'FATAL: the end' >&2; exit 1")), stdin)
             .await
@@ -820,7 +924,7 @@ pub(crate) mod tests {
         // One that ended well, with something it started still there, is a dump.
         let (stdin, _read, _cat) = pipe();
         let ended = tokio::time::timeout(soon, feed(&shell("echo all; sleep 60 >&- & exit 0"), stdin)).await;
-        assert_eq!(ended.expect("not waited for").unwrap().0, 4);
+        assert_eq!(ended.expect("not waited for").unwrap().0.bytes, 4);
         let (stdin, _read, _cat) = pipe();
         let (err, _stdin) = feed(&shell("kill -9 $$"), stdin).await.unwrap_err();
         assert!(err.text.contains("a signal"), "{}", err.text);

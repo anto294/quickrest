@@ -321,7 +321,9 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
     let done = Arc::clone(&notifier);
     engine.set_on_done(Box::new(move |op| done.done(op)));
     let waiting = Arc::clone(&notifier);
-    engine.set_on_delayed(Box::new(move |repo, count, due| waiting.deletions(repo, count, due)));
+    engine.set_on_delayed(Box::new(move |repo, count, due, usual| {
+        waiting.deletions(repo, count, due, usual);
+    }));
     if let Some(hours) = forced_delay(env, logs) {
         engine.force_delete_delay(hours);
     }
@@ -826,6 +828,9 @@ mod tests {
         let said: Vec<String> = logs.since(0).into_iter().map(|line| line.text).collect();
         let words = |name: &str| format!("{} does not answer: a share whose server is off, perhaps", at(name));
         assert!(said.contains(&format!("ERROR: {}", words("nas/staging"))), "{said:?}");
+        if let Some(folder) = core.socket.as_ref().and_then(|s| s.parent()) {
+            std::fs::remove_dir_all(folder).unwrap();
+        }
         drop(core);
         // What root asks beside that: who else can change a folder that it writes in.
         let open = dir.path().join("open");

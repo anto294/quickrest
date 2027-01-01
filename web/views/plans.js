@@ -50,10 +50,11 @@ async function setEnabled(plan, enabled) {
   await refresh();
 }
 
-// Delete a plan after a confirmation (its backups stay in the storage).
+// Delete a plan after a confirmation (its backups stay in the storage, and so must their key somewhere).
 async function deletePlan(plan) {
   const runs = ((STATE.status && STATE.status.operations) || []).some((op) => op.plan === plan.id && op.kind !== "restore");
-  const text = runs ? `${t("plan.delete_text")} ${t("plan.delete_running")}` : t("plan.delete_text");
+  const ownKey = plan.own_key || (plan.replicas || []).some((replica) => replica.own_key);
+  const text = [t("plan.delete_text"), ownKey ? t("key.goes") : "", runs ? t("plan.delete_running") : ""].filter(Boolean).join(" ");
   if (!(await confirmDialog(t("plan.delete_title", { name: plan.name }), text, t("action.delete"), true))) return false;
   const answer = await api("DELETE", `/api/v1/plans/${plan.id}`);
   if (!answer.ok) {

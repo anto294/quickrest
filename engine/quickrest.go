@@ -5,7 +5,8 @@
 // counts what a backup would hold, anything else is refused. restic reaches rclone backends by running this same binary as
 // "<engine> rclone serve restic --stdio" (its rclone.program option), so nothing is looked
 // up on PATH. Only the rclone commands quickrest uses are built in: no self-update, no
-// mount, no other server. sync brings a storage's folder into a plan's local copy.
+// mount, no other server. sync brings a storage's folder into a plan's local copy, and copy
+// what changed there and is as large as before.
 //
 // With QR_ARGS_STDIN=1 in its environment, "rclone" also takes arguments from stdin, each
 // ended by a NUL byte: a secret one never shows in the command line other users can read
@@ -32,6 +33,7 @@ import (
 	_ "github.com/rclone/rclone/cmd/about"
 	_ "github.com/rclone/rclone/cmd/authorize"
 	_ "github.com/rclone/rclone/cmd/config"
+	_ "github.com/rclone/rclone/cmd/copy"
 	_ "github.com/rclone/rclone/cmd/lsd"
 	_ "github.com/rclone/rclone/cmd/lsjson"
 	_ "github.com/rclone/rclone/cmd/mkdir"
@@ -98,6 +100,9 @@ const scanErrors = 20
 // The names of patterns that scan counts apart, at most: each combination of them is told.
 const scanApart = 8
 
+// The folders on other disks that scan names, at most.
+const scanOthers = 100
+
 // How often scan says how far it is.
 const scanProgress = 300 * time.Millisecond
 
@@ -112,6 +117,9 @@ const scanProgress = 300 * time.Millisecond
 // --apart NAME=PATTERN (again for each pattern) leaves nothing out: what the patterns of a
 // name match is counted, and told apart besides ("apart", see apartCounts), so that who
 // thinks of leaving it out knows how much it is.
+//
+// With --one-file-system what is on another disk is left out, as by a backup, and the folder where it is, a mount
+// point or a subvolume of btrfs, is told: {"other_disk": path}, for the first scanOthers of them.
 //
 // One JSON line for each folder ({"path", "files", "dirs", "others", "bytes"}), one now
 // and then while it counts (the same with "progress": true), one for each of the first
@@ -144,13 +152,21 @@ func scan(args []string) int {
 		return 2
 	}
 	local := fs.NewLocal()
+	out := json.NewEncoder(os.Stdout)
+	stays := opts.ExcludeOtherFS
+	opts.ExcludeOtherFS = false
 	rejects, err := collectRejectFuncs(opts, targets, local, warnf)
+	if err == nil && stays {
+		var other archiver.RejectFunc
+		if other, err = otherDisks(targets, local, out); err == nil {
+			rejects = append(rejects, other)
+		}
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "quickrest-engine scan:", err)
 		return 2
 	}
 	keep := archiver.CombineRejectByNames(byName)
-	out := json.NewEncoder(os.Stdout)
 	failed := 0
 	for _, target := range targets {
 		var last archiver.ScanStats
@@ -196,6 +212,29 @@ func scan(args []string) int {
 	}
 	_ = out.Encode(map[string]any{"errors": failed})
 	return 0
+}
+
+// ---------------------------
+//   otherDisks
+// ---------------------------
+// otherDisks leaves out what is on another disk than the folder it is in, by restic's own rule, and tells of each
+// folder of which nothing is taken for that. An empty one is not told: it lacks nothing.
+func otherDisks(targets []string, local fs.FS, out *json.Encoder) (archiver.RejectFunc, error) {
+	other, err := archiver.RejectByDevice(targets, local)
+	if err != nil {
+		return nil, err
+	}
+	told := map[string]bool{}
+	return func(item string, fi *fs.ExtendedFileInfo, filesystem fs.FS) bool {
+		if !other(item, fi, filesystem) {
+			return false
+		}
+		if folder := filepath.Dir(item); !told[folder] && len(told) < scanOthers {
+			told[folder] = true
+			_ = out.Encode(map[string]any{"other_disk": folder})
+		}
+		return true
+	}, nil
 }
 
 // ---------------------------

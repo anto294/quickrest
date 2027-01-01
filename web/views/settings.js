@@ -371,7 +371,7 @@ function showRecoveryKit() {
 function settingsBody(changes) {
   const s = STATE.config.settings;
   return {
-    instance_name: s.instance_name || "", max_concurrent: s.max_concurrent, notify_format: s.notify_format, notify_on: s.notify_on, notify_language: s.notify_language, notify_details: s.notify_details,
+    instance_name: s.instance_name || "", max_concurrent: s.max_concurrent, notify_format: s.notify_format, notify_on: s.notify_on, notify_language: s.notify_language, notify_details: s.notify_details, notify_deletions: s.notify_deletions,
     email_host: s.email_host || "", email_port: s.email_port || 465, email_security: s.email_security || "tls",
     email_user: s.email_user || "", email_from: s.email_from || "", email_to: s.email_to || [],
     state_copy_schedule: s.state_copy_schedule ?? "15 0 * * *", state_copies: s.state_copies ?? 14, ui_mode: s.ui_mode || "",
@@ -437,6 +437,7 @@ function notificationsPane(pane) {
   let format = s.notify_format;
   const on = select(["failure", "always", "never"].map((x) => [x, t(`settings.notify_on_${x}`)]), s.notify_on);
   const details = rowSwitch(t("settings.notify_details"), s.notify_details);
+  const deletions = rowSwitch(t("settings.notify_deletions"), s.notify_deletions);
   const summary = select(summaryChoices(s.summary_schedule ?? SUMMARY_DEFAULT), s.summary_schedule ?? SUMMARY_DEFAULT);
   let url = null;
   // Telegram: the bot's token and the chat, put together into the address at save.
@@ -487,7 +488,7 @@ function notificationsPane(pane) {
   };
   draw();
   const save = async () => {
-    const changes = { notify_format: format, notify_on: on.value, notify_details: details.input.checked, summary_schedule: summary.value };
+    const changes = { notify_format: format, notify_on: on.value, notify_details: details.input.checked, notify_deletions: deletions.input.checked, summary_schedule: summary.value };
     if (format === "email") {
       Object.assign(changes, { email_host: host.value.trim(), email_port: Number(port.value) || 465, email_security: security, email_user: user.value.trim(), email_from: from.value.trim(), email_to: to.values() });
       changes.email_password = password.value_();
@@ -511,6 +512,8 @@ function notificationsPane(pane) {
     settingGroup("calendar", t("settings.notify_when"),
       settingRow(t("settings.notify_on"), "", on, "notify_on"),
       settingRow(t("settings.notify_details"), t("settings.notify_details_help"), details, "notify_details"),
+      // With deletions at once there is nothing to tell.
+      deletionsWait() ? settingRow(t("settings.notify_deletions"), t("settings.notify_deletions_help"), deletions, "notify_deletions") : null,
       settingRow(t("settings.summary_schedule"), t("settings.summary_schedule_help"), summary, "summary_schedule")),
     error,
     el("div", { class: "actions" },
@@ -818,12 +821,16 @@ function keysPane(pane) {
   }), "secondary small", "eye") : null;
   const change = button(set ? t("action.change_key") : t("action.set_key"), () => globalKeyDialog(), set ? "secondary small" : "small", "key");
   const kitState = el("span", { class: `state ${kit.state === "saved" ? "ok" : "late"}`, text: t(`kit.state_${kit.state || "unsaved"}`) });
+  // The configuration is saved in the repositories that the global key opens: with none of them a lost machine has only the keys.
+  const { repos } = STATE.config;
+  const nowhere = repos.length > 0 && repos.every((repo) => repo.own_key);
   pane.append(el("div", { class: "stack" },
     settingGroup("key", t("key.global_title"),
       settingRow(t("key.global_title"), set ? t("help.key_global_short") : t("help.global_key_first"), inline(keyState, reveal, change))),
     settingGroup("shield", t("kit.title"),
       settingRow(t("kit.title"), t("kit.help"), inline(kitState, button(t("action.show_kit"), showRecoveryKit, "secondary small", "shield"))),
-      (kit.missing_recovery_keys || []).length ? banner("warning", t("kit.missing_recovery", { names: kit.missing_recovery_keys.map(repoName).join(", ") })) : ""),
+      (kit.missing_recovery_keys || []).length ? banner("warning", t("kit.missing_recovery", { names: kit.missing_recovery_keys.map(repoName).join(", ") })) : "",
+      nowhere ? banner("warning", t("kit.no_configuration")) : ""),
     settingGroup("security", t("sealing.title"), sealingRow())));
 }
 
@@ -1099,11 +1106,18 @@ function bringBackByHand(paused) {
   ];
 }
 
+// How root lets QuickRest use the folders of the storages that could not be looked into because they are closed to it on
+// this machine: what may be used is a setting of the machine, and of a lost one it is lost too. "" when none is.
+function outsideText(problems) {
+  const closed = (problems || []).filter((problem) => problem.code === "repo_outside_roots" && problem.params.path).map((problem) => problem.params.path);
+  return closed.length ? t("bring_back.outside", { command: allowing("REPO_ROOTS", STATE.config.roots.repo, closed, "--storage") }) : "";
+}
+
 // Ask for the password, bring a configuration back from what where() says, and tell what came.
 function askToBringBack(intro, where) {
   withReauth(t("bring_back.title"), intro, t("action.bring_back"), async (headers) => {
     const answer = await api("POST", "/api/v1/recovery/restore", where(), headers);
-    if (!answer.ok) return errorText(answer.data);
+    if (!answer.ok) return [errorText(answer.data), outsideText(answer.data.problems)].filter(Boolean).join("\n");
     closeDialog();
     const result = answer.data;
     if (result.running) {
@@ -1117,7 +1131,7 @@ function askToBringBack(intro, where) {
     if (result.paused) toast(t("bring_back.paused_done"), "warning");
     if ((result.own_keys_missing || []).length) toast(t("bring_back.keys_missing", { names: result.own_keys_missing.map((id) => repoName(id)).join(", ") }), "warning");
     for (const problem of result.problems || []) toast(problemText(problem), "warning");
-    if ((result.unread || []).length) toast([t("bring_back.unread"), ...result.unread.map(problemText)].join("\n"), "warning");
+    if ((result.unread || []).length) toast([t("bring_back.unread"), ...result.unread.map(problemText), outsideText(result.unread)].filter(Boolean).join("\n"), "warning");
     await refresh();
     go("plans");
     return "";
@@ -1698,7 +1712,7 @@ function settingsTabs() {
 // to its part and lights it up (settingsPage).
 const SETTINGS_INDEX = [
   ["general", ["settings.instance_name", "mode.title", "settings.max_concurrent", "archive.setting", "settings.updates", "settings.environment"]],
-  ["notifications", ["settings.notify_format", "settings.notify_url", "settings.email_host", "settings.notify_on", "settings.notify_details", "settings.summary_schedule"]],
+  ["notifications", ["settings.notify_format", "settings.notify_url", "settings.email_host", "settings.notify_on", "settings.notify_details", "settings.notify_deletions", "settings.summary_schedule"]],
   ["backup", ["selfbackup.copies_title", "selfbackup.export_title", "selfbackup.import_title", "bring_back.title", "declared.title"]],
   ["system", ["system.programs", "system.server", "system.space"]],
   ["security", ["security.credentials", "security.totp", "density.title"]],
@@ -1711,7 +1725,8 @@ const SETTINGS_INDEX = [
 // The settings this person may open, for the search: [part, key].
 function settingsIndex() {
   const parts = new Set(settingsTabs().map(([key]) => key));
-  return SETTINGS_INDEX.filter(([part]) => parts.has(part)).flatMap(([part, keys]) => keys.map((key) => [part, key]));
+  const shown = (key) => key !== "settings.notify_deletions" || deletionsWait();
+  return SETTINGS_INDEX.filter(([part]) => parts.has(part)).flatMap(([part, keys]) => keys.filter(shown).map((key) => [part, key]));
 }
 
 // Light up the setting named words in a part drawn: its row, group or field, scrolled into

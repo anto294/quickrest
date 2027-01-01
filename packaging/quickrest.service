@@ -29,6 +29,8 @@ RestartSec=5
 # and nothing more: reading any file (DAC_READ_SEARCH), writing a restore and a local
 # repository whatever the owner (DAC_OVERRIDE, CHOWN, FOWNER, FSETID), starting the
 # gateway as its user (SETUID, SETGID) and stopping it (KILL).
+# Not RestrictSUIDSGID: a folder that a group shares has the setgid bit (chmod g+s), and
+# without leave to set it a restore could not give it back any mode at all.
 NoNewPrivileges=true
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_FSETID CAP_SETUID CAP_SETGID CAP_KILL
 ProtectSystem=full
@@ -42,7 +44,6 @@ PrivateTmp=true
 PrivateDevices=true
 RestrictNamespaces=true
 RestrictRealtime=true
-RestrictSUIDSGID=true
 LockPersonality=true
 SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

@@ -23,6 +23,8 @@ const DRIVE_WHOLE = "drive";
 // What is asked of Microsoft: the folder that a program has of its own; every file of the drive.
 const ONEDRIVE_OWN_FOLDER = "Files.ReadWrite.AppFolder offline_access";
 const ONEDRIVE_WHOLE = "Files.ReadWrite offline_access";
+// The first, as a storage that has it says, whoever wrote it.
+const OF_OWN_FOLDER = /\bfiles\.readwrite\.appfolder\b/i;
 // How often to look whether a browser on that very machine ended the sign-in by itself.
 const SIGN_IN_LOOK_MS = 2000;
 
@@ -127,7 +129,7 @@ function driveAccess(storage, isNew, onchange) {
 function oneDriveAccess(storage, isNew, onchange, written) {
   const saved = (storage.options || {}).access_scopes || "";
   const whole = toggle(t("onedrive.whole"), false, t("onedrive.whole_help"), onchange);
-  const now = el("p", { class: "muted small", text: t(/\bfiles\.readwrite\.appfolder\b/i.test(saved) ? "onedrive.own_now" : "onedrive.whole_now") });
+  const now = el("p", { class: "muted small", text: t(OF_OWN_FOLDER.test(saved) ? "onedrive.own_now" : "onedrive.whole_now") });
   // The drive of somebody else, or the library of a SharePoint, takes what rclone asks for by itself.
   const asked = () => (written("drive_id") ? "" : whole.input.checked ? ONEDRIVE_WHOLE : ONEDRIVE_OWN_FOLDER);
   return {

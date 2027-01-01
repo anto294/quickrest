@@ -2764,6 +2764,192 @@ async fn a_new_storage_starts_as_in_the_page() {
     assert!(shown.contains("options.hard_delete=true\n"), "{shown}");
 }
 
+/// The list says which snapshot was made before a restore over the files, for that to be undone.
+#[test]
+fn what_a_restore_can_be_undone_from_is_marked() {
+    let one =
+        |id: &str, more: &str| json!({"id": id.repeat(64), "plan": "main0000", "time": "2026-12-31T10:00:00Z", more: true});
+    let all = json!([one("a", "none"), one("b", "before_restore"), one("c", "pinned")]);
+    let told = show::snapshots(&all, "main0000");
+    let of = |id: &str| {
+        told.lines()
+            .find(|line| line.starts_with(&id.repeat(8)))
+            .unwrap()
+            .trim_end()
+            .to_string()
+    };
+    assert!(
+        of("b").ends_with(" Before a restore") && of("c").ends_with(" pinned"),
+        "{told}"
+    );
+    assert!(!of("a").contains("restore"), "{told}");
+}
+
+/// A folder that a plan does not back up any more goes from its backups too, in time, for the retention counts all of them
+/// together: the command that takes it out says so, and that it stays where nothing is removed.
+#[tokio::test]
+async fn a_folder_taken_out_of_a_plan_is_told() {
+    let bench = Bench::new().await;
+    let [docs, films, music] = ["docs", "films", "docs/music"].map(|name| bench.path(&format!("data/{name}")));
+    for folder in [&films, &music] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let change = |fields: &[&str]| {
+        let words: Vec<String> = ["change-plan", "Data"]
+            .iter()
+            .chain(fields)
+            .map(ToString::to_string)
+            .collect();
+        let bench = &bench;
+        async move { bench.run(&words.iter().map(String::as_str).collect::<Vec<_>>()).await }
+    };
+    let go = "New snapshots will not have it, and the older ones go in time: ";
+    let stay = "The snapshots that hold it keep it. New ones will not have it.\n";
+    let paths = |paths: &[&String]| paths.iter().map(|path| format!("paths={path}")).collect::<Vec<_>>();
+    // A part of what it has: the rest goes.
+    let (_, out, _) = change(&[&format!("paths={docs}")]).await;
+    assert!(out.contains(&format!("\n! {}: {go}", bench.path("data"))), "{out}");
+    // One more, or one that another one holds: nothing to say.
+    for now in [paths(&[&docs, &films, &music]), paths(&[&films, &docs])] {
+        let (code, out, _) = change(&now.iter().map(String::as_str).collect::<Vec<_>>()).await;
+        assert!(code == EXIT_OK && !out.contains("! "), "{out}");
+    }
+    // The next stage in the place of the first ones.
+    let (code, out, _) = change(&paths(&[&music]).iter().map(String::as_str).collect::<Vec<_>>()).await;
+    assert!(
+        code == EXIT_OK && out.contains(&format!("\n! {films}, {docs}: {go}")) && out.contains("\nData is changed."),
+        "{out}"
+    );
+    // Where the plan leaves them where they are, or nothing is removed, they stay.
+    let (_, out, _) = change(&[&format!("paths={films}"), "path=elsewhere"]).await;
+    assert!(out.contains(&format!("\n! {music}: {stay}")), "{out}");
+    let (_, out, _) = change(&[&format!("paths={docs}"), "forget=no"]).await;
+    assert!(out.contains(&format!("\n! {films}: {stay}")), "{out}");
+}
+
+/// A configuration that comes back on another machine names the folders that root has not let QuickRest use there, with the
+/// command that does.
+#[test]
+fn folders_that_are_closed_on_a_new_machine() {
+    let outside = |path: &str| json!({"code": "path_outside_roots", "field": "paths", "params": {"path": path}});
+    let config = |plans: Value, storages: Value| Names {
+        config: json!({"plans": plans, "storages": storages}),
+    };
+    let plans = json!([{"problems": [outside("/srv/my photos"), outside("/opt/app")]}, {"problems": [outside("/opt/app"), {"code": "other"}]}, {"problems": []}]);
+    let storages = json!([{"location": "/mnt/backup", "problems": [{"code": "repo_outside_roots", "field": "location", "params": {}}]}, {"location": "/srv/x", "problems": []}]);
+    assert_eq!(
+        show::not_allowed(&config(plans, storages)),
+        "! On this machine QuickRest may not back up /opt/app, '/srv/my photos'. To let it: sudo quickrest allow --restart /opt/app '/srv/my photos'\n\
+         ! On this machine QuickRest may not keep backups in /mnt/backup. To let it: sudo quickrest allow --restart --storage /mnt/backup\n"
+    );
+    let fine = config(json!([{"problems": []}]), json!([{}]));
+    assert_eq!(show::not_allowed(&fine) + &show::hooks_missing(&fine), "");
+    // Nor do the programs that its plans run come back with it.
+    let hook = |hook: &str| json!({"code": "hook_unknown", "field": "hooks.before", "params": {"hook": hook}});
+    let plans = json!([{"problems": [hook("stop-app"), hook("note")]}, {"problems": [hook("stop-app")]}]);
+    let names = config(plans, json!([]));
+    let told = show::hooks_missing(&names);
+    assert!(
+        told.starts_with("! ") && told.contains(": note, stop-app. ") && told.ends_with('\n'),
+        "{told}"
+    );
+    assert!(show::recovered(&json!({}), &names, false).contains(&told));
+}
+
+/// What a plan leaves in a storage opens with a key of its own only as long as somebody has it: the next recovery kit has not.
+#[tokio::test]
+async fn the_key_of_what_is_left_behind() {
+    let bench = Bench::new().await;
+    let far = local_storage(&bench.core.parts.store, bench.dir.path(), "far").await;
+    let goes = "A key of its own opens them, which the next recovery kit will not have any more: ";
+    let copies = json!([{"storage": far, "path": "copy", "own_key": true, "password": "a-key-of-its-own"}]);
+    for (replicas, own) in [
+        (json!([{"storage": far, "path": "copy"}]), false),
+        (json!([]), false),
+        (copies, true),
+    ] {
+        bench.change(json!({"replicas": replicas})).await;
+        let (code, _, err) = bench.run(&["delete-plan", "Data"]).await;
+        assert!(
+            code == EXIT_USAGE && err.contains("Its backups stay on disk, in main"),
+            "{err}"
+        );
+        assert_eq!(err.contains(goes), own, "{err}");
+    }
+    let (_, out, _) = bench.run(&["change-plan", "Data", "replicas="]).await;
+    let stay = "\n! The copies made so far stay in far / copy. No new one is made there. ";
+    assert!(out.contains(&format!("{stay}{goes}")), "{out}");
+    bench.ok(&["change-plan", "Data", "replicas=far:copy2"]).await;
+    let (_, out, _) = bench.run(&["change-plan", "Data", "replicas="]).await;
+    assert!(
+        out.contains("! The copies made so far stay in far / copy2. ") && !out.contains(goes),
+        "{out}"
+    );
+}
+
+/// Before the snapshots of others become a plan's, the terminal names the folders of theirs that no backup has any more once
+/// the retention took the older ones away: those that the plan does not back up.
+#[test]
+fn what_no_backup_has_once_all_are_the_plans() {
+    let one = |plan: Value, paths: &[&str]| json!({"plan": plan, "paths": paths});
+    let names = |more: Value| {
+        let mut plan = json!({"id": "p", "paths": ["/srv/docs"], "forget": true, "retention": {"keep_daily": 7}});
+        plan.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        show::Names {
+            config: json!({"plans": [plan]}),
+        }
+    };
+    let said = |snapshots: Value, more: Value| show::adopted("p", &snapshots, &names(more));
+    let others = [
+        one(Value::Null, &["/srv/docs/old", "/srv/photos"]),
+        one(json!("another"), &["/srv/films"]),
+        one(Value::Null, &["/srv/photos"]),
+    ];
+    let text = said(json!(others), json!({})).unwrap();
+    assert!(
+        text.contains("This plan does not back up /srv/films, /srv/photos: then no backup has that any more."),
+        "{text}"
+    );
+    // Of a plan that has backups, what the last one has.
+    let mine = [
+        one(json!("p"), &["/srv/photos", "/srv/films/new"]),
+        others[0].clone(),
+        others[1].clone(),
+    ];
+    assert!(
+        said(json!(mine), json!({}))
+            .unwrap()
+            .contains("does not back up /srv/docs/old, /srv/films: ")
+    );
+    // The same folders, or a plan that keeps everything: nothing goes.
+    assert_eq!(said(json!([one(Value::Null, &["/srv/docs"])]), json!({})), None);
+    for keeps_all in [json!({"forget": false}), json!({"retention": {}})] {
+        assert_eq!(said(json!(others), keeps_all), None);
+    }
+    let many: Vec<Value> = (0..8).map(|n| one(Value::Null, &[&format!("/srv/{n}")])).collect();
+    assert!(said(json!(many), json!({})).unwrap().contains("/srv/3, /srv/4 and 3 more: "));
+}
+
+/// Of a folder that is not there, a name with a slip in it perhaps, a plan says so as it is saved, and not at its first
+/// backup.
+#[tokio::test]
+async fn a_folder_that_is_not_there_is_told_at_once() {
+    let bench = Bench::new().await;
+    let docs = bench.path("data/docs");
+    let (gone, both) = (bench.path("data/gone"), format!("{docs},{docs}"));
+    let words = ["change-plan", "Data", &format!("paths+={gone}"), &format!("paths+={both}")];
+    let (code, out, _) = bench.run(&words).await;
+    let told = format!("\n! Not there now, a backup would leave them out: {gone}, {both}\n");
+    assert!(code == EXIT_WARNING && out.ends_with(&told), "{out}");
+    let answer = bench.json(&["change-plan", "Data", &format!("paths={docs}"), "--json"]).await;
+    assert_eq!((&answer["missing"], &answer["links"]), (&json!([]), &json!([])));
+    let (code, out, _) = bench.run(&["add-plan", "New", &format!("paths={gone}")]).await;
+    assert!(
+        code == EXIT_WARNING && out.ends_with(&format!(": {gone}\n")) && !out.contains("--create"),
+        "{out}"
+    );
+}
+
 /// What a command may not change, and what it says to who tries.
 #[tokio::test]
 async fn a_plan_a_command_may_not_change() {
@@ -2986,6 +3172,36 @@ async fn a_new_plan_is_the_pages() {
         (&kept["keep_daily"], &kept["keep_weekly"], &kept["keep_monthly"]),
         (&json!(7), &json!(4), &json!(12))
     );
+}
+
+/// What the last backup changed is told beside the one before it of the same plan, or of the same folders: not beside that
+/// of another job that wrote into the same repository.
+#[test]
+fn a_snapshot_is_compared_with_one_of_its_own() {
+    let of = |plan: Option<&str>, folder: &str| json!({"plan": plan, "paths": [folder]});
+    let (own, gone, alone) = (Some("aaaa0000"), Some("gone0000"), None);
+    for (list, pair) in [
+        (vec![], None),
+        (vec![of(own, "/a")], Some((0, None))),
+        // Of the plan first, whatever its folders were; films are of another job.
+        (
+            vec![of(alone, "/films"), of(own, "/a"), of(alone, "/a"), of(own, "/b")],
+            Some((1, Some(3))),
+        ),
+        // The first of a plan made again, beside the last of the one before it.
+        (
+            vec![of(own, "/a"), of(alone, "/films"), of(gone, "/a"), of(gone, "/a")],
+            Some((0, Some(2))),
+        ),
+        (vec![of(own, "/a"), of(gone, "/b")], Some((0, None))),
+        // None of the plan yet.
+        (
+            vec![of(alone, "/films"), of(alone, "/a"), of(alone, "/films")],
+            Some((0, Some(2))),
+        ),
+    ] {
+        assert_eq!(super::compared(&list, "aaaa0000"), pair, "{list:?}");
+    }
 }
 
 /// How a made up service answers a save, by its number: the status, None for never.
@@ -3620,8 +3836,11 @@ async fn a_dry_run_from_the_terminal() {
     let told = show::dry_run("Data", &far, None, &names);
     let says = "\n! Not counted, since they do not answer: /mnt/n\\u{1b}as, /mnt/b. The server of the share";
     assert!(told.contains(says), "{told}");
-    let many = json!({"files": 1, "bytes": 5, "folders": [], "made_up": ["/a", "/b", "/c", "/d", "/e", "/f", "/g"]});
+    let many = json!({"files": 1, "bytes": 5, "folders": [], "made_up": ["/a", "/b", "/c", "/d", "/e", "/f", "/g"],
+        "other_disks": ["/ho\u{1b}me", "/mnt/nas"]});
     let told = show::dry_run("Data", &many, None, &names);
+    let says = "\n! Not backed up, since the plan stays on the same disk: /ho\\u{1b}me, /mnt/nas. Each is another disk";
+    assert!(told.contains(says), "{told}");
     assert!(
         told.contains("Left out by itself: /a, /b, /c, /d, /e, and 2 more. The system"),
         "{told}"
@@ -3891,7 +4110,16 @@ async fn snapshots_and_files_with_a_password() {
     );
     bench.ok(&[&["delete-snapshots", "Data", &all[0]], &with[..]].concat()).await;
     assert_eq!(ids().await.len(), 1);
-    // The same backups in the other repositories of a plan are said to stay, or to come back.
+    // The same backups in the other repositories of a plan are said to stay, or to come back: before the password is
+    // asked, on a line that stays.
+    let far = local_storage(&bench.core.parts.store, bench.dir.path(), "far").await;
+    bench.change(json!({"replicas": [{"storage": far, "path": "copy"}]})).await;
+    let (_, _, err) = bench.run(&["delete-snapshots", "Data", &all[1]]).await;
+    assert!(
+        err.contains("keep them: Data → far. To leave none, delete them there too.\nThis deletes snapshots"),
+        "{err}"
+    );
+    bench.change(json!({"replicas": []})).await;
     let repos = json!([{"id": "main0000", "plan": "main0000", "name": "Data"}, {"id": "copy0000", "plan": "main0000", "name": "Data → Cloud"}, {"id": "alone000", "plan": "alone000", "name": "Alone"}]);
     let names = Names {
         config: json!({"repos": repos}),
@@ -4344,17 +4572,24 @@ async fn the_small_ones_from_the_terminal() {
         listed.contains("not made by this plan") && listed.ends_with("To make them the plan's: quickrest adopt PLAN\n"),
         "{listed}"
     );
+    assert!(listed.lines().nth(1).unwrap().ends_with("Of another plan"), "{listed}");
     let (code, _, err) = bench.run(&["ls", "Again"]).await;
     assert!(
         code == EXIT_FAILED && err.contains("There is no snapshot of this plan") && err.contains("then --snapshot ID"),
         "{err}"
     );
+    // Before the password: what the retention would take out of every backup, where the plan does not back it up.
+    let [data, docs] = ["data", "data/docs"].map(|path| bench.path(path));
+    bench.ok(&["change-plan", "Again", &format!("paths={docs}")]).await;
     let (code, _, err) = bench.run(&["adopt", "Again"]).await;
+    let (first, second) = err.split_once('\n').unwrap();
+    assert!(first.contains(&format!("does not back up {data}: ")), "{first}");
     assert!(
-        code == EXIT_FAILED && err.starts_with("The retention of the plan will count"),
+        code == EXIT_FAILED && second.starts_with("The retention of the plan will count"),
         "{err}"
     );
     bench.ok(&["adopt", "Again", "--password", &password]).await;
+    assert!(!bench.ok(&["snapshots", "Again"]).await.contains("Of another plan"));
 
     let ended = async || bench.json(&["operations", "--json"]).await.as_array().unwrap().len();
     let all = ended().await;

@@ -51,7 +51,7 @@ fn now_millis() -> i64 {
 //   exactly
 // ---------------------------
 /// A time in nanoseconds, as a snapshot has it; None for one of the year 2262, or later.
-fn exactly(at: Timestamp) -> Option<i64> {
+pub(super) fn exactly(at: Timestamp) -> Option<i64> {
     i64::try_from(at.as_nanosecond()).ok()
 }
 

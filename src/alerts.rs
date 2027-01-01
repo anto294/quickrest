@@ -657,10 +657,12 @@ impl Notifier {
 
     /// Snapshots of a repository wait to be deleted (delayed deletions): how many, and when.
     /// Queued unless notifications are off, whatever they are on, always urgent (someone may want to keep
-    /// them, and may not have asked for it). Never fails, never waits.
-    pub fn deletions(&self, repo: &str, count: usize, due: i64) {
+    /// them, and may not have asked for it). The usual ones, of a retention at work, come with each backup: they may be
+    /// turned off alone, and what a person asked for, or a retention that removes more than it keeps, is told all the
+    /// same. Never fails, never waits.
+    pub fn deletions(&self, repo: &str, count: usize, due: i64, usual: bool) {
         let settings = self.store.config().settings.clone();
-        if settings.notify_on == "never" {
+        if settings.notify_on == "never" || usual && !settings.notify_deletions {
             return;
         }
         let Some(target) = Target::of(&self.store) else {
@@ -965,11 +967,49 @@ mod tests {
             assert_eq!((urgent, text.contains(" is back within ")), (wrong, !wrong), "{text}");
         }
         // Somebody has to act before a time, or for another to go on.
-        notifier.deletions("Docs", 2, 0);
+        notifier.deletions("Docs", 2, 0, true);
         notifier.approval("ann", "DELETE /api/v1/plans/x", "");
         for words in [" will be deleted after ", " asks for an approval"] {
             let (_, text, urgent) = queued.try_recv().unwrap();
             assert!(urgent && text.contains(words), "{text}");
+        }
+    }
+
+    /// What a retention at work is about to delete comes with each backup, and may be turned off; what is out of the
+    /// ordinary is told all the same, unless nothing is.
+    #[tokio::test]
+    async fn the_usual_deletions_may_be_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(store_in(dir.path()));
+        let (sender, mut queued) = mpsc::channel::<Message>(QUEUE_SIZE);
+        let notifier = Notifier {
+            store: Arc::clone(&store),
+            logs: LogBuffer::new(10, false),
+            queue: Mutex::new(Some(sender)),
+            task: Mutex::new(None),
+        };
+        for (settings, usual, other) in [
+            (json!({}), true, true),
+            (json!({"notify_deletions": true, "notify_on": "always"}), true, true),
+            (json!({"notify_deletions": false}), false, true),
+            (json!({"notify_deletions": false, "notify_on": "always"}), false, true),
+            (json!({"notify_deletions": true, "notify_on": "never"}), false, false),
+        ] {
+            let mut document = json!({"notify_format": "json", "notify_url": "https://notify.invalid/hook"});
+            document
+                .as_object_mut()
+                .unwrap()
+                .extend(settings.as_object().unwrap().clone());
+            store.save_settings(&document).await.unwrap();
+            notifier.deletions("Docs", 1, 0, true);
+            let first = queued.try_recv();
+            assert_eq!(first.is_ok(), usual, "{settings}");
+            notifier.deletions("Docs", 9, 0, false);
+            let second = queued.try_recv();
+            assert_eq!(second.is_ok(), other, "{settings}");
+            if let Ok((_, text, urgent)) = second {
+                assert!(urgent && text.contains(" 9 snapshots of Docs will be deleted "), "{text}");
+            }
         }
     }
 
@@ -1324,7 +1364,7 @@ mod tests {
             days: 36,
         };
         notifier.copies(&copies);
-        notifier.deletions("Main", 2, 0);
+        notifier.deletions("Main", 2, 0, false);
         // An address on a public name that resolves nowhere: the send fails, and is logged.
         store
             .save_settings(&json!({"notify_format": "json", "notify_url": "https://notify.invalid/hook"}))
@@ -1358,7 +1398,7 @@ mod tests {
         notifier.summary(Arc::clone(&engine.history)).await;
         notifier.objective("Main", 24, &breach);
         notifier.copies(&copies);
-        notifier.deletions("Main", 2, 0);
+        notifier.deletions("Main", 2, 0, false);
         assert_eq!(notifier.name_of(&failed), "Main");
         assert_eq!(notifier.name_of(&file), "/srv (Main)");
         assert!(notifier.test().await.is_err());
@@ -1383,7 +1423,7 @@ mod tests {
         notifier.copies(&copies);
         store.save_settings(&json!({"notify_on": "never"})).await.unwrap();
         notifier.objective("Main", 24, &breach);
-        notifier.deletions("Main", 2, 0);
+        notifier.deletions("Main", 2, 0, false);
         notifier.stop().await;
     }
 }
