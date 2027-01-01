@@ -3983,6 +3983,35 @@ async fn real_fat_has_the_same_by_another_name() {
     assert_eq!(kept.count(), 2, "{told}");
 }
 
+/// A restore onto a disk that takes what it is given and loses it, as a share that is full: it fails, though restic says that all
+/// went well. QUICKREST_TEST_LOSES names a folder on such a disk (CONTRIBUTING.md).
+#[tokio::test]
+async fn real_loser_fails_a_restore() {
+    let Ok(loses) = std::env::var("QUICKREST_TEST_LOSES") else {
+        println!("QUICKREST_TEST_LOSES is not set: no disk that loses what it is given to test with");
+        return;
+    };
+    let (dir, loses) = (tempfile::tempdir().unwrap(), tempfile::tempdir_in(loses).unwrap());
+    let mut roots = store_in(dir.path()).roots;
+    roots.restore.push(loses.path().to_string_lossy().into_owned());
+    let (engine, repo, plan) = setup_with(dir.path(), store_with(dir.path(), roots)).await;
+    let docs = dir.path().join("data/docs");
+    for name in ["one", "two"] {
+        std::fs::write(docs.join(name), crate::random::bytes(20 << 20)).unwrap();
+    }
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    for (root, ended) in [(dir.path().join("restore"), SUCCESS), (loses.path().to_path_buf(), FAILED)] {
+        let params = json!({"snapshot": "latest", "paths": [docs], "root": root, "name": "back"});
+        let told = run(&engine, RESTORE, &repo, None, params).await.with_log();
+        assert_eq!(told["status"], json!(ended), "{told}");
+        if ended == FAILED {
+            let code = told["error_code"].as_str().unwrap();
+            assert!(["restore_full", "restore_lost"].contains(&code), "{told}");
+            assert!(told["error"].as_str().unwrap().contains(": "), "{told}");
+        }
+    }
+}
+
 /// Of two files whose names differ by a capital letter alone a disk with FAT keeps one. A restore onto it says which are not
 /// there; onto another disk, where both are, there is nothing to say. QUICKREST_TEST_FAT names a folder on a real one that
 /// who runs the test may write in (CONTRIBUTING.md).
@@ -5182,7 +5211,8 @@ async fn a_restore_goes_before_a_check_that_waits() {
         check.id
     );
     for (op, phase) in waiting.iter().zip(["", "restore"]) {
-        while lock(&op.state).phase == "waits_repository" {
+        // The disks have a moment of their own before it begins.
+        while ["waits_repository", "settles"].contains(&lock(&op.state).phase.as_str()) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!((op.status().as_str(), lock(&op.state).phase.as_str()), (RUNNING, phase));
@@ -7980,6 +8010,38 @@ async fn a_share_goes_off_in_the_middle() {
     assert!(told(&op).is_none() && lock(&op.state).progress.contains_key("retry_at"));
     engine.cancel(op.id).await;
     drop(silence);
+}
+
+/// So it does when it goes off while a restore that keeps what is there looks at that, before it writes anything.
+#[tokio::test]
+async fn a_share_goes_off_before_a_restore_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let top = std::fs::canonicalize(dir.path()).unwrap();
+    let (out, docs) = (top.join("inplace/nas"), top.join("data/docs"));
+    // Something of it is there.
+    let there = out.join(docs.strip_prefix("/").unwrap());
+    std::fs::create_dir_all(&there).unwrap();
+    let share = (out.to_str().unwrap(), "nfs4", "nas.lan:/x");
+    std::fs::write(&paths.mountinfo, mounted_now(&[share])).unwrap();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["paths"] = json!([docs]);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let waits = dir.path().join("ls-waits");
+    std::fs::write(&waits, "").unwrap();
+    let back = json!({"snapshot": "latest", "paths": [docs], "into": "folder", "folder": out, "existing": "keep"});
+    let op = engine.submit(RESTORE, &repo, None, "manual", back).await.unwrap();
+    until(|| !lock(&op.state).folders.is_empty()).await;
+    assert!(!there.join("a.txt").exists());
+    let silence = crate::alive::tests::Silence::of(&out);
+    until(|| lock(&op.state).extra.contains_key(SHARE_OUT)).await;
+    drop(silence);
+    std::fs::remove_file(&waits).unwrap();
+    let (status, told) = soon(&op).await;
+    assert_eq!((status.as_str(), there.join("a.txt").exists()), (SUCCESS, true), "{told}");
 }
 
 /// One that goes forward all the same is left alone, for as long as it does: restic has read already what is on that

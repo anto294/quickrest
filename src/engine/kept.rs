@@ -22,7 +22,7 @@ use jiff::Timestamp;
 use tokio_util::sync::CancellationToken;
 
 use super::merged::place_of;
-use super::{Engine, OpError, OpResult, Target, Value};
+use super::{Engine, OpError, OpResult, Target, Value, look};
 use crate::config::within;
 use crate::restoring::{Request, Run};
 
@@ -150,17 +150,6 @@ fn way_to(run: &Run, paths: &[String]) -> (Option<String>, bool) {
     // The folder itself that it starts from has no place in itself: it is there.
     let any = places.is_empty() || places.iter().any(is_there);
     (stands.map(|folder| folder.to_string_lossy().into_owned()), any)
-}
-
-// ---------------------------
-//   look
-// ---------------------------
-/// Look at the disk, away from the threads that others wait for.
-async fn look<T: Send + 'static>(cancel: &CancellationToken, work: impl FnOnce() -> T + Send + 'static) -> OpResult<T> {
-    tokio::select! {
-        seen = tokio::task::spawn_blocking(work) => seen.map_err(|err| OpError::failed("internal_error", &err.to_string())),
-        () = cancel.cancelled() => Err(OpError::Cancelled),
-    }
 }
 
 impl Engine {

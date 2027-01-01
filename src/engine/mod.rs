@@ -124,6 +124,7 @@ mod kept;
 mod merged;
 mod pace;
 mod pruning;
+mod settled;
 mod snapshots;
 mod stands;
 mod still;
@@ -2364,6 +2365,17 @@ impl Engine {
         let store = Arc::clone(&self.store);
         let (id, code) = (repo.id.clone(), code.to_string());
         let _ = tokio::task::spawn_blocking(move || store.record_test("repo", &id, ok, &code, &Value::Null, None)).await;
+    }
+}
+
+// ---------------------------
+//   look
+// ---------------------------
+/// Look at the disk, away from the threads that others wait for. A cancel is not held up by it.
+async fn look<T: Send + 'static>(cancel: &CancellationToken, work: impl FnOnce() -> T + Send + 'static) -> OpResult<T> {
+    tokio::select! {
+        seen = tokio::task::spawn_blocking(work) => seen.map_err(|err| OpError::failed("internal_error", &err.to_string())),
+        () = cancel.cancelled() => Err(OpError::Cancelled),
     }
 }
 

@@ -705,6 +705,7 @@ impl Engine {
         };
         let target = &self.with_key_now(&target, &repo.id);
         self.start(op);
+        let _works = op.works_in(self.written_by(request, plan).await);
         let first = self.keeps_what_is_there(target, &repo.plan, request, &runs, &op.cancel);
         let first = first.await?;
         for name in first.iter().flat_map(|run| &run.includes) {
@@ -712,6 +713,7 @@ impl Engine {
             self.log(op, &text, SOURCE_QUICKREST);
         }
         let runs = [first, runs].concat();
+        let disks = self.disks_written(op, request, &runs).await?;
         // Set aside last, once nothing is left to wait for: the file is away from its place
         // only while restic writes the one of the backup.
         let mut kept: Vec<(String, String)> = Vec::new();
@@ -740,8 +742,10 @@ impl Engine {
         let result = if let Some(err) = refused {
             Err(err.into())
         } else {
-            let _works = op.works_in(self.written_by(request, plan).await);
-            self.restore_restic(op, request, repo, target, &runs).await
+            match self.restore_restic(op, request, repo, target, &runs).await {
+                Ok(()) => self.settled(op, disks).await,
+                err => err,
+            }
         };
         // A restore that failed and left nothing where a file was set aside: the file goes
         // back to its place (never over what restic wrote), unless nobody answers there any more.

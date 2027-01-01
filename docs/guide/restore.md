@@ -146,6 +146,12 @@ of them: restore them into a folder on another disk. Up to 0.3.17 it was said to
 A file that cannot be written, one made immutable with `chattr +i` for example, stops none of the others, in no
 folder of those chosen: the restore ends as failed, says which one it is, and all the rest is in its place.
 
+**A restore ends once the disk has all of it.** A share says that it took a file before its server has written it, and
+a stick before it is written at all: that there was no room, or that the disk is broken, comes later. The restore waits
+for that, and has failed when a disk lost any of what it was given: some of the files there are then not whole. Free some
+room, or look at the disk, and restore them again. Up to 0.3.17 it did not ask, and a restore onto a share that was full
+was said to be a success, with files that had nothing in them.
+
 **The environment decides, not the page.** A restore over existing files is closed until root
 allows it, folder by folder:
 

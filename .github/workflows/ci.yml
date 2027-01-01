@@ -54,6 +54,16 @@ jobs:
           mkdir "$RUNNER_TEMP/fat"
           sudo mount -o "loop,uid=$(id -u),gid=$(id -g)" "$RUNNER_TEMP/fat.img" "$RUNNER_TEMP/fat"
           QUICKREST_TEST_FAT="$RUNNER_TEMP/fat" cargo test --locked real_fat
+      - name: Restore onto a disk that loses what it is given
+        # As a share that is full: it says that it took a file, and has nothing of it. A disk of 200 MB in a file with room for 20.
+        run: |
+          mkdir "$RUNNER_TEMP/small" "$RUNNER_TEMP/loses"
+          sudo mount -t tmpfs -o size=20M tmpfs "$RUNNER_TEMP/small"
+          sudo truncate -s 200M "$RUNNER_TEMP/small/disk.img"
+          sudo mkfs.ext4 -q -O ^has_journal "$RUNNER_TEMP/small/disk.img"
+          sudo mount -o loop "$RUNNER_TEMP/small/disk.img" "$RUNNER_TEMP/loses"
+          sudo chown "$(id -u)" "$RUNNER_TEMP/loses"
+          QUICKREST_TEST_LOSES="$RUNNER_TEMP/loses" cargo test --locked real_loser
 
   msrv:
     name: Oldest supported Rust

@@ -74,6 +74,16 @@ a folder on a disk with FAT that you may write in:
 QUICKREST_TEST_FAT=/mnt/stick cargo test real_fat
 ```
 
+One onto a disk that takes what it is given and loses it, as a share that is full, is tried on one made so: a disk of
+200 MB in a file that has room for 20.
+
+```bash
+mkdir small loses && sudo mount -t tmpfs -o size=20M tmpfs small
+sudo truncate -s 200M small/disk.img && sudo mkfs.ext4 -q -O ^has_journal small/disk.img
+sudo mount -o loop small/disk.img loses && sudo chown "$(id -u)" loses
+QUICKREST_TEST_LOSES=$PWD/loses cargo test real_loser
+```
+
 The tests run beside each other in one process. A program that a test writes and runs, a hook for
 example, is written with `crate::procs::tests::program`: with `std::fs::write` it fails now and
 then with "Text file busy".
