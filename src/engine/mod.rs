@@ -120,6 +120,7 @@ mod apart;
 mod archive;
 mod backup;
 pub mod elsewhere;
+mod folders;
 mod kept;
 mod merged;
 mod pace;

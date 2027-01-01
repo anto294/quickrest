@@ -35,6 +35,11 @@ def node(entry, inner):
     return {"name": told(entry.name), "type": kind, "path": told(inner), **look, "struct_type": "node"}
 
 
+def shown(snap):
+    """A snapshot as restic tells it: what its folders had is kept with it here, and is in its trees there."""
+    return {key: value for key, value in snap.items() if key != "folders"}
+
+
 def told(name):
     """A name as restic's JSON has it: U+FFFD in the place of each byte that is not UTF-8."""
     return os.fsencode(str(name)).decode("utf-8", "replace")
@@ -591,10 +596,18 @@ def main():
         # that is in them ("/*"); without it, all of them, as a version of before that asked for none.
         leaves = (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "leaves-out").exists()
         apart = tuple(f"{folder.removesuffix('/*')}/" for folder in opts.get("exclude", []) if leaves and folder.startswith("/"))
+        # What each folder has, those above them too: who may do what in it, and its time.
+        had = snap["folders"] = {}
         for source in pos:
+            for above in Path(source).parents:
+                had[str(above)] = [above.stat().st_mode & 0o7777, above.stat().st_mtime_ns] if above.is_dir() else [0o755, 0]
             # All of it before anything is copied: the repository may be among the files, and what a
             # copy writes there would be found and copied again, with no end where it is listed last.
             for root, _dirs, names in list(os.walk(source, onerror=closed.append)):
+                if not f"{root}/".startswith(apart):
+                    had[root] = [os.stat(root).st_mode & 0o7777, os.stat(root).st_mtime_ns]
+                    # Also one with nothing in it.
+                    (target / root.lstrip("/")).mkdir(parents=True, exist_ok=True)
                 for name in names:
                     path = Path(root) / name
                     if str(path).startswith(apart):
@@ -678,7 +691,7 @@ def main():
                 groups.setdefault((one["hostname"], tuple(one["paths"])), []).append(one["id"])
             last = {id for ids in groups.values() for id in ids[-int(opts["latest"][0]):]}
             found = [one for one in found if one["id"] in last]
-        out(found)
+        out([shown(snap) for snap in found])
     elif command == "ls":
         snap = find(data, pos[0], opts.get("tag", []))
         if snap is None:
@@ -686,13 +699,13 @@ def main():
             sys.exit(1)
         if len(pos) == 1:
             # The whole snapshot, every file.
-            out({**snap, "struct_type": "snapshot"})
+            out({**shown(snap), "struct_type": "snapshot"})
             root = folder / "data" / snap["id"]
             for entry in sorted(root.rglob("*")):
                 if entry.is_file():
                     out(node(entry, f"/{entry.relative_to(root)}"))
             return
-        out({**snap, "struct_type": "snapshot"})
+        out({**shown(snap), "struct_type": "snapshot"})
         # As restic does: each path itself first when the snapshot holds it (the root has no entry
         # of its own), then what a folder holds; nothing for a path that is not there.
         for wanted in pos[1:]:
@@ -857,9 +870,11 @@ def main():
                     shutil.copyfile(path, dest)
                     # With a file bare in FAKE_RESTIC_STATE each .txt is written, and then this is said of it,
                     # with {} for where it is: what goes with it, that the disk there does not take. A link
-                    # that cannot be made is not counted, nor is a folder with an attribute of its own.
+                    # that cannot be made is not there, nor counted, as a folder with an attribute of its own is not.
                     said = words_in(Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "bare")
                     if said and path.name.endswith(".txt"):
+                        if said.startswith(("symlink ", "link ")):
+                            dest.unlink()
                         restored -= said.startswith(("symlink ", "xattr.LRemove "))
                         errors += 1
                         lacks = {"message": said.format(dest)}
@@ -877,6 +892,33 @@ def main():
         for inner, words in absent:
             errors += 1
             wrong({"message_type": "error", "error": {"message": words}, "during": "restore", "item": inner})
+        # As restic, at the end, those inside another first: each folder that it went through, chosen or on the way to what is,
+        # gets what it had in the backup, also when it was there, whatever --overwrite says; and it counts as restored.
+        top = "/" + sub.strip("/")
+        had = {("/" + str(Path(at).relative_to(top))): what for at, what in snap.get("folders", {}).items() if at != top and Path(at).is_relative_to(top)}
+        chosen = [inner for inner in [*had, *("/" + str(path.relative_to(base)) for path in base.rglob("*"))] if wanted(inner) and not left_out(inner)]
+        for inner in sorted(had, reverse=True):
+            if left_out(inner) or not any(one == inner or one.startswith(f"{inner}/") for one in chosen):
+                continue
+            dest = target / inner.lstrip("/")
+            # With a file bare-folders in FAKE_RESTIC_STATE this is said of each, with {} for where it is, and it is not counted.
+            said = None if dry else words_in(Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "bare-folders")
+            if said:
+                errors += 1
+                dest.mkdir(parents=True, exist_ok=True)
+                wrong({"message_type": "error", "error": {"message": said.format(dest)}, "during": "restore", "item": inner})
+                continue
+            restored += 1
+            tell("restored", inner, 0)
+            if not dry and not any(words.startswith(f"lchown {dest}/") for _, words in absent):
+                dest.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(dest, had[inner][0])
+                    os.utime(dest, ns=(had[inner][1], had[inner][1]))
+                except PermissionError:
+                    # A disk that keeps neither owners nor permissions: of the owner it is told first.
+                    errors += 1
+                    wrong({"message_type": "error", "error": {"message": f"lchown {dest}: operation not permitted"}, "during": "restore", "item": inner})
 
         def remove(path):
             """Delete a file, or a folder with all it holds, each told (what a folder holds first): its count."""

@@ -391,6 +391,20 @@ impl Run {
         paths.iter().filter(takes).cloned().collect()
     }
 
+    /// Whether it goes through a folder, by where that is: to all that the snapshot has in it, or to some of it.
+    #[must_use]
+    pub fn goes_through(&self, folder: &str) -> bool {
+        let Some(inner) = below(folder, &self.target) else {
+            return false;
+        };
+        let inner = literal(&inner);
+        self.includes.is_empty()
+            || self
+                .includes
+                .iter()
+                .any(|one| within(&inner, &[one]) || within(one, &[&inner]))
+    }
+
     /// A run of some files of this one and of nothing else, by where they go.
     #[must_use]
     pub fn alone(&self, places: &[String]) -> Self {
@@ -1670,6 +1684,35 @@ mod tests {
         // Any case.
         let thumbs = Pattern::parse("*/THUMBS.db", true).unwrap();
         assert!(thumbs.matches("/a/Thumbs.DB") && !pattern("*/THUMBS.db").matches("/a/Thumbs.DB"));
+    }
+
+    /// A run goes through the folders on the way to what it takes, and those in it; of one that takes all, through each in the
+    /// folder that it starts from, and not through that one.
+    #[test]
+    fn the_folders_that_a_run_goes_through() {
+        let run = |includes: &[&str]| Run {
+            target: "/mnt/back".into(),
+            includes: includes.iter().map(|path| literal(path)).collect(),
+            ..Run::default()
+        };
+        let some = run(&["/srv/[a]", "/home/b"]);
+        for (folder, all, passed) in [
+            ("/mnt/back", false, false),
+            ("/mnt/back/srv", true, true),
+            ("/mnt/back/srv/[a]", true, true),
+            ("/mnt/back/srv/[a]/in it", true, true),
+            ("/mnt/back/srv/[a]b", true, false),
+            ("/mnt/back/srv/a", true, false),
+            ("/mnt/back/home/c", true, false),
+            ("/mnt/backup/home", false, false),
+            ("/home", false, false),
+        ] {
+            assert_eq!(
+                (run(&[]).goes_through(folder), some.goes_through(folder)),
+                (all, passed),
+                "{folder}"
+            );
+        }
     }
 
     /// What restic refuses a whole backup for, and what looks like it and is none: a class with all that it needs, a

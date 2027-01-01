@@ -1,13 +1,14 @@
 //! A restore that keeps what is there.
 //!
-//! Told to keep a file that is there, or one that is newer, restic leaves it as it is. Two things it does all the same.
-//! Where the backup has a folder it takes away what stands in its place, a file or a link, to make it. And of a file with more
-//! than one name (hard links), whose first name is kept, it makes the others into links to that one: they have the content
-//! that is there now and not that of the backup, and the one that was to be kept gets the owner, the mode and the time of it.
+//! Told to keep a file that is there, or one that is newer, restic leaves it as it is. Three things it does all the same. It
+//! gives the folders that are there what they had in the backup: of that is `folders`. Where the backup has a folder it
+//! takes away what stands in its place, a file or a link, to make it. And of a file with more than one name (hard links),
+//! whose first name is kept, it makes the others into links to that one: they have the content that is there now and not
+//! that of the backup, and the one that was to be kept gets the owner, the mode and the time of it.
 //!
-//! So before such a restore what the snapshot has is gone through. With the first of the two it does not begin, nor does its
-//! preview, and the place is named. The names of the second are restored by themselves before all the rest, which then finds
-//! them there.
+//! So before such a restore what the snapshot has is gone through. With something in the place of a folder it does not begin,
+//! nor does its preview, and the place is named. The names of such a file are restored by themselves before all the rest,
+//! which then finds them there.
 //!
 //! restic does not say how many names a file has. So those that have more than one are found by going through the snapshot
 //! once, and only for them it is gone through again: what is remembered of every other file is a number.
@@ -16,13 +17,14 @@ use std::collections::HashSet;
 use std::fs::Metadata;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::os::unix::fs::MetadataExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use tokio_util::sync::CancellationToken;
 
+use super::folders::Names;
 use super::merged::place_of;
-use super::{Engine, OpError, OpResult, Target, Value, look};
+use super::{Engine, OpError, OpResult, Operation, Target, Value, look};
 use crate::config::within;
 use crate::restoring::{Request, Run};
 
@@ -132,29 +134,73 @@ fn no_folder(path: &Path) -> bool {
 }
 
 // ---------------------------
-//   way_to
+//   Keeps
 // ---------------------------
-/// What stands on the way from the folder that a run starts from to what it restores, and is no folder; and whether any of
-/// what it restores is there. Blocking.
-fn way_to(run: &Run, paths: &[String]) -> (Option<String>, bool) {
-    let places = paths.iter().filter_map(|path| place_of(std::slice::from_ref(run), path));
-    let places: Vec<String> = places.collect();
-    let above = |place| {
-        Path::new(place)
-            .ancestors()
-            .skip(1)
-            .take_while(|folder| *folder != Path::new(&run.target))
-    };
-    let stands = places.iter().flat_map(above).find(|folder| no_folder(folder));
-    let is_there = |place: &String| Path::new(place).symlink_metadata().is_ok();
-    // The folder itself that it starts from has no place in itself: it is there.
-    let any = places.is_empty() || places.iter().any(is_there);
-    (stands.map(|folder| folder.to_string_lossy().into_owned()), any)
+/// What a restore that keeps what is there does besides its runs, for it to keep all of that.
+#[derive(Debug, Default)]
+pub struct Keeps {
+    /// The runs to make before its own: none for most.
+    pub first: Vec<Run>,
+    /// The folders that it goes through, where they go: of those that are there nothing is to change.
+    pub folders: Vec<PathBuf>,
+}
+
+// ---------------------------
+//   Way
+// ---------------------------
+/// What there is on the way from the folder that a run starts from to what it restores.
+#[derive(Debug, Default)]
+struct Way {
+    /// The folders.
+    folders: Vec<PathBuf>,
+    /// The first of them that is there and is no folder.
+    stands: Option<PathBuf>,
+    /// Whether any of what the run restores is there.
+    any: bool,
+}
+
+// ---------------------------
+//   Way impl
+// ---------------------------
+impl Way {
+    /// That of a run to some paths of the snapshot. Blocking.
+    fn to(run: &Run, paths: &[String]) -> Self {
+        let places = paths.iter().filter_map(|path| place_of(std::slice::from_ref(run), path));
+        let places: Vec<String> = places.collect();
+        let above = |place| {
+            Path::new(place)
+                .ancestors()
+                .skip(1)
+                .take_while(|folder| *folder != Path::new(&run.target))
+        };
+        let mut names = Names::default();
+        let folders = places.iter().flat_map(above);
+        let folders: Vec<PathBuf> = folders.flat_map(|folder| names.of(&folder.to_string_lossy())).collect();
+        let is_there = |place: &String| Path::new(place).symlink_metadata().is_ok();
+        Self {
+            stands: folders.iter().find(|folder| no_folder(folder)).cloned(),
+            folders,
+            // The folder itself that it starts from has no place in itself: it is there.
+            any: places.is_empty() || places.iter().any(is_there),
+        }
+    }
 }
 
 impl Engine {
-    /// The runs to make before those of a restore that keeps what is there, for it to keep all of that: none for most.
-    /// A restore that could not keep it is refused.
+    /// Whether any of what a restore was asked for is in its place now.
+    pub(super) async fn is_any_there(&self, op: &Operation, request: &Request, runs: &[Run]) -> OpResult<bool> {
+        let (paths, runs) = (request.paths.clone(), runs.to_vec());
+        let is_there = move || {
+            let mut names = Names::default();
+            // The folder itself that a run starts from has no place in itself: it is there.
+            let mut is_there = |place: String| names.of(&place).iter().any(|place| place.symlink_metadata().is_ok());
+            paths.iter().any(|path| place_of(&runs, path).is_none_or(&mut is_there))
+        };
+        look(&op.cancel, is_there).await
+    }
+
+    /// What a restore that keeps what is there does besides its runs: nothing for any other. One that could not keep it is
+    /// refused.
     pub async fn keeps_what_is_there(
         &self,
         target: &Target,
@@ -162,23 +208,37 @@ impl Engine {
         request: &Request,
         runs: &[Run],
         cancel: &CancellationToken,
-    ) -> OpResult<Vec<Run>> {
-        let Some(newer) = request.keeps() else { return Ok(Vec::new()) };
-        let mut first = Vec::new();
+    ) -> OpResult<Keeps> {
+        let Some(newer) = request.keeps() else {
+            return Ok(Keeps::default());
+        };
+        let mut keeps = Keeps::default();
         for run in runs {
-            let places = self.alone_in(target, (&request.snapshot, plan), &request.paths, run, newer, cancel);
+            let places = self.alone_in(
+                target,
+                (&request.snapshot, plan),
+                &request.paths,
+                run,
+                newer,
+                &mut keeps.folders,
+                cancel,
+            );
             let places = places.await?;
             if places.len() > ALONE_MAX {
                 return Err(OpError::failed(LINKED, &places[0]));
             }
             if !places.is_empty() {
-                first.push(run.alone(&places));
+                keeps.first.push(run.alone(&places));
             }
         }
-        Ok(first)
+        keeps.folders.sort_unstable();
+        keeps.folders.dedup();
+        Ok(keeps)
     }
 
-    /// Where the files go that a run would make into links to one that it keeps, and that is not as in the backup.
+    /// Where the files go that a run would make into links to one that it keeps, and that is not as in the backup; the
+    /// folders that it goes through are added to all.
+    #[allow(clippy::too_many_arguments)]
     async fn alone_in(
         &self,
         target: &Target,
@@ -186,16 +246,18 @@ impl Engine {
         paths: &[String],
         run: &Run,
         newer: bool,
+        all: &mut Vec<PathBuf>,
         cancel: &CancellationToken,
     ) -> OpResult<Vec<String>> {
-        let in_the_way = |place: &str| OpError::failed(IN_THE_WAY, place);
+        let in_the_way = |place: &Path| OpError::failed(IN_THE_WAY, &place.to_string_lossy());
         let paths = run.asked(paths);
         let (one, asked) = (run.clone(), paths.clone());
-        let (stands, any) = look(cancel, move || way_to(&one, &asked)).await?;
-        if let Some(place) = stands {
+        let way = look(cancel, move || Way::to(&one, &asked)).await?;
+        if let Some(place) = way.stands {
             return Err(in_the_way(&place));
         }
-        if !any {
+        all.extend(way.folders);
+        if !way.any {
             return Ok(Vec::new());
         }
         let (mut folders, mut seen, mut linked) = (Vec::new(), HashSet::new(), HashSet::new());
@@ -210,10 +272,17 @@ impl Engine {
         })
         .await?;
         drop(seen);
-        let stands = look(cancel, move || folders.into_iter().find(|place| no_folder(Path::new(place))));
-        if let Some(place) = stands.await? {
+        let (folders, stands) = look(cancel, move || {
+            let mut names = Names::default();
+            let folders: Vec<PathBuf> = folders.iter().flat_map(|told: &String| names.of(told)).collect();
+            let stands = folders.iter().find(|place| no_folder(place)).cloned();
+            (folders, stands)
+        })
+        .await?;
+        if let Some(place) = stands {
             return Err(in_the_way(&place));
         }
+        all.extend(folders);
         if linked.is_empty() {
             return Ok(Vec::new());
         }
@@ -340,28 +409,41 @@ mod tests {
         std::fs::write(top.join("file"), "").unwrap();
         std::os::unix::fs::symlink("folder", top.join("link")).unwrap();
         std::os::unix::fs::symlink("top", dir.path().join("linked")).unwrap();
-        for (target, asked, stands, any) in [
-            ("top", "/srv/folder/inner", None, true),
-            ("top", "/srv/folder/new", None, false),
-            ("top", "/srv/file", None, true),
-            ("top", "/srv/file/one/two", Some("top/file"), false),
-            ("top", "/srv/link/inner/new", Some("top/link"), false),
-            ("linked", "/srv/folder/inner", None, true),
-        ] {
-            let run = Run {
-                target: dir.path().join(target).to_string_lossy().into_owned(),
-                subfolder: "/srv".into(),
-                ..Run::default()
-            };
-            let stands = stands.map(|place: &str| dir.path().join(place).to_string_lossy().into_owned());
-            assert_eq!(way_to(&run, &[asked.to_string()]), (stands, any), "{target}, {asked}");
-        }
-        // The folder itself that restic starts from.
-        let run = Run {
-            target: top.to_string_lossy().into_owned(),
+        let at = |place: &str| dir.path().join(place);
+        let run = |target: &str| Run {
+            target: at(target).to_string_lossy().into_owned(),
             subfolder: "/srv".into(),
             ..Run::default()
         };
-        assert_eq!(way_to(&run, &["/srv".to_string()]), (None, true));
+        for (target, asked, folders, stands, any) in [
+            ("top", "/srv/folder/inner", &["top/folder"][..], None, true),
+            ("top", "/srv/folder/new", &["top/folder"], None, false),
+            ("top", "/srv/file", &[], None, true),
+            (
+                "top",
+                "/srv/file/one/two",
+                &["top/file/one", "top/file"],
+                Some("top/file"),
+                false,
+            ),
+            (
+                "top",
+                "/srv/link/inner/new",
+                &["top/link/inner", "top/link"],
+                Some("top/link"),
+                false,
+            ),
+            ("linked", "/srv/folder/inner", &["linked/folder"], None, true),
+            // The folder itself that restic starts from.
+            ("top", "/srv", &[], None, true),
+        ] {
+            let way = Way::to(&run(target), &[asked.to_string()]);
+            let folders: Vec<PathBuf> = folders.iter().map(|folder| at(folder)).collect();
+            assert_eq!(
+                (way.folders, way.stands, way.any),
+                (folders, stands.map(at), any),
+                "{target}, {asked}"
+            );
+        }
     }
 }

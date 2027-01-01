@@ -738,6 +738,14 @@ impl FileError {
         taken_away.is_some_and(|(of, _)| GIVEN_THERE.iter().any(|name| of.ends_with(name)))
     }
 
+    /// Whether it is of what goes with a file or a folder that is restored, its owner, its permissions, its attributes or its
+    /// times, whatever the reason.
+    pub fn of_what_goes_with(data: &Value) -> bool {
+        let message = data.pointer("/error/message").and_then(Value::as_str).unwrap_or_default();
+        let starts = ["lchown ", "chmod ", "xattr.", "failed to restore timestamp of "];
+        starts.iter().any(|start| message.starts_with(start))
+    }
+
     /// Whether it is of the owner of a restored file, and there is no such file to give it to.
     pub fn of_no_file(data: &Value) -> bool {
         let message = data.pointer("/error/message").and_then(Value::as_str).unwrap_or_default();

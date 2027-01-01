@@ -187,12 +187,17 @@ For a folder you choose and for **Where they were**:
 | **Replace the changed** | replaced when they differ from the backup (the content is compared, not only the date) | stay |
 | **Roll back** (only where they were) | replaced when they differ | **deleted** |
 
-With **Keep them** and **Replace the older** what stays is not touched in any way. Where a file or a
-link stands in the place of a folder of the backup, the restore does not begin, nor does its preview,
+With **Keep them** and **Replace the older** what stays is not touched in any way, and so it is with the
+folders that are there: they keep their owner, their permissions and their access lists. Up to 0.3.17
+they got those that they had in the backup, and one that was closed since was open again. Where a file
+or a link stands in the place of a folder of the backup, the restore does not begin, nor does its preview,
 and it says where: move that away, or restore into a new folder. A file with more than one name (hard
 links), one of which stays as it is here, comes back by its other names as it is in the backup, as a
 file of its own. Up to 0.3.17 what stood in the place of a folder was deleted, and the other names got
 the content of the one that stayed.
+
+With **Replace the changed** and **Roll back** every file and folder of the backup has the owner and the
+permissions that it had then, also those whose content did not change.
 
 A **rollback** makes the chosen folders what they were at the time of the backup, like going
 back to a snapshot of a filesystem. It deletes only inside the folders chosen, and never what

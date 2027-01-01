@@ -2082,9 +2082,12 @@ async fn a_newest_snapshot_that_lacks_something_is_not_taken_unseen() {
             .join("a.txt")
     };
     assert!(back("first").is_file() && back("second").is_file());
-    let latest = ["restore", "Data", &docs, "--to", "third", "--snapshot", "latest"];
-    let (_, _, err) = bench.run(&latest).await;
-    assert!(err.contains("what was chosen is not in this snapshot"), "{err}");
+    // Asked for, it gives what it has: the folder.
+    bench
+        .ok(&["restore", "Data", &docs, "--to", "third", "--snapshot", "latest"])
+        .await;
+    let third = back("third");
+    assert!(!third.exists() && third.parent().unwrap().is_dir());
     // Whole again, it is the one again.
     std::fs::write(bench.dir.path().join("data/docs/a.txt"), "hello").unwrap();
     bench.ok(&["backup", "Data"]).await;
@@ -2140,12 +2143,12 @@ async fn a_restore_seen_before() {
         out.contains("/docs/a.txt\n") && out.contains("/docs/b\\u{7}.txt\n"),
         "{out:?}"
     );
-    assert!(
-        out.contains("Files and folders: 2. 10 B to write, ") && out.ends_with(" free there.\n"),
-        "{out}"
-    );
+    // The two files, and the folders that they are in, from the top: all new in a folder of its own.
+    let new = 2 + docs.matches('/').count();
+    let words = format!("Files and folders: {new}. 10 B to write, ");
+    assert!(out.contains(&words) && out.ends_with(" free there.\n"), "{out}");
     let seen = bench.json(&["restore", "Data", &docs, "--preview", "--json"]).await;
-    assert_eq!((&seen["add"], &seen["bytes"]), (&json!(2), &json!(10)));
+    assert_eq!((&seen["add"], &seen["bytes"]), (&json!(new), &json!(10)));
     // One that could not be written says nothing: a failure, unlike a restore that was made.
     let (mut full, mut err) = (Full(std::io::ErrorKind::StorageFull), Vec::new());
     let mut console = Console::new(&mut full, &mut err, false);

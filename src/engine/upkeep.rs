@@ -3,6 +3,7 @@
 //! hooks and health check pings.
 
 use super::ahead::newest_first;
+use super::folders::Folder;
 use super::{
     Arc, BACKUP, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, DUMP, Duration, EXIT_OK,
     EXIT_WRONG_PASSWORD, Engine, FileErrors, FilesAlone, HOOK_LAST_WORDS, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError,
@@ -17,6 +18,8 @@ use crate::history::{Filter, Record};
 use crate::restic::{BARE, DAMAGED, FileError};
 use crate::restoring::{self, Request};
 use crate::storage::PACKS_PREFIX;
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io::Write as _;
 use tokio::io::AsyncRead;
 
@@ -712,14 +715,15 @@ impl Engine {
         let target = &self.with_key_now(&target, &repo.id);
         self.start(op);
         let _works = op.works_in(self.written_by(request, plan).await);
-        let first = self.keeps_what_is_there(target, &repo.plan, request, &runs, &op.cancel);
-        let first = first.await?;
-        for name in first.iter().flat_map(|run| &run.includes) {
+        let keeps = self.keeps_what_is_there(target, &repo.plan, request, &runs, &op.cancel);
+        let keeps = keeps.await?;
+        for name in keeps.first.iter().flat_map(|run| &run.includes) {
             let text = format!("Restored by itself, for it is another name of a file that is kept as it is here: {name}");
             self.log(op, &text, SOURCE_QUICKREST);
         }
-        let runs = [first, runs].concat();
+        let runs = [keeps.first, runs].concat();
         let disks = self.disks_written(op, request, &runs).await?;
+        let folders = self.folders_there(op, keeps.folders).await?;
         // Set aside last, once nothing is left to wait for: the file is away from its place
         // only while restic writes the one of the backup.
         let mut kept: Vec<(String, String)> = Vec::new();
@@ -748,8 +752,15 @@ impl Engine {
         let result = if let Some(err) = refused {
             Err(err.into())
         } else {
-            match self.restore_restic(op, request, repo, target, &runs).await {
-                Ok(()) => self.settled(op, disks).await,
+            let restored = self.restore_restic(op, request, (repo, target), &runs, &folders).await;
+            let lacking = self.folders_back(op, request, folders).await;
+            match restored {
+                Ok(()) => {
+                    if let Some(folder) = lacking {
+                        op.warn("restore_folders", &folder);
+                    }
+                    self.settled(op, disks).await
+                }
                 err => err,
             }
         };
@@ -788,20 +799,25 @@ impl Engine {
     /// restic does by itself, nor the folders after it, unless the disk is full. The restore failed all the
     /// same. It is a warning when all the files are there, and only something that goes with them is not
     /// (`FileError::lacking`); and nothing when they have more than in the backup (`FileError::has_more`).
+    ///
+    /// Of the folders given, which are there and stay as they are, it does not matter what restic could not change, and it
+    /// counts them as restored: they are not.
     async fn restore_restic(
         &self,
         op: &Operation,
         request: &Request,
-        repo: &Repo,
-        target: &Target,
+        (repo, target): (&Repo, &Target),
         runs: &[restoring::Run],
+        folders: &[Folder],
     ) -> OpResult<()> {
         let mut totals: Map<String, Value> = Map::new();
         // The files that are not there, or not whole, and those without something that goes with them.
         let (mut unwritten, mut bare) = (FileErrors::default(), FileErrors::default());
         let (mut failed, mut stopped) = (None, Ok(()));
-        // Those with an attribute that the system gives to each where they are now.
-        let mut more = 0_u64;
+        // Those with an attribute that the system gives to each where they are now; the folders that stay, counted by each run
+        // that goes through them, and those of them that restic could not change.
+        let (mut more, mut stayed, mut unchanged) = (0_u64, 0_u64, 0_u64);
+        let stay: HashSet<Cow<'_, str>> = folders.iter().map(Folder::told).collect();
         for run in runs {
             let run = match self.sparing(op, request, repo, target, run).await {
                 Ok(run) => run,
@@ -812,13 +828,25 @@ impl Engine {
             };
             let args = run.args(&request.snapshot, &repo.plan, false);
             op.fetches(target);
-            let told = (unwritten.count, bare.count + more);
+            let told = (unwritten.count, bare.count + more + unchanged);
+            stayed += stay.iter().filter(|folder| run.goes_through(folder)).count() as u64;
+            let stays = |data: &Value| {
+                let place = || {
+                    format!(
+                        "{}{}",
+                        run.target.trim_end_matches('/'),
+                        data["item"].as_str().unwrap_or_default()
+                    )
+                };
+                !stay.is_empty() && FileError::of_what_goes_with(data) && stay.contains(place().as_str())
+            };
             // restic went through all of it: it says so by its numbers, whatever it could not write. Of each file that
             // it could not make it tells again, at the end, that there is none to give an owner to.
             let (mut through, mut again) = (false, 0_u64);
             let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
                 Some("status") => op.progress(progress_of(data)),
                 Some(crate::rclone::CARRIED) => op.carried(data),
+                Some("error") if stays(data) => unchanged += 1,
                 Some("error") if FileError::has_more(data) => more += 1,
                 Some("error") => match (FileError::lacking(data), FileError::of_no_file(data)) {
                     (Some(verb), _) => drop(bare.add(self, op, verb, data)),
@@ -857,7 +885,7 @@ impl Engine {
                     }
                     failed.get_or_insert((code, retry));
                 }
-                Err(OpError::Failed { .. }) if through && bare.count + more > told.1 => {}
+                Err(OpError::Failed { .. }) if through && bare.count + more + unchanged > told.1 => {}
                 Err(err) => {
                     stopped = Err(err);
                     break;
@@ -874,9 +902,14 @@ impl Engine {
             return Err(OpError::Failed { code, text, retry });
         }
         let count = |key: &str| totals.get(key).and_then(Value::as_u64).unwrap_or(0);
-        let nothing = count("files_restored") + count("files_skipped") + count("files_deleted") + more == 0;
+        let counted = ["files_restored", "files_skipped", "files_deleted"].map(count);
+        let nothing = counted.iter().sum::<u64>() + more + unchanged == 0;
+        // Not among them those that it could not change.
+        let written = counted[0].saturating_sub(stayed.saturating_sub(unchanged));
+        totals.insert("files_restored".into(), json!(written));
         op.summary(|s| s.extend(totals));
-        if nothing && bare.count > 0 {
+        // A link that the disk does not take, asked for alone: what was made are the folders on the way to it.
+        if bare.count > 0 && (nothing || !self.is_any_there(op, request, runs).await?) {
             return Err(OpError::failed(UNWRITTEN, &bare.words()));
         }
         if nothing {
@@ -884,6 +917,12 @@ impl Engine {
         }
         if more > 0 {
             let text = format!("Left to each of {more} files and folders: the attribute that the system gives them there");
+            self.log(op, &text, SOURCE_QUICKREST);
+        }
+        if unchanged > 0 {
+            let text = format!(
+                "Left as they were: {unchanged} folders, of which restic could not change the owner or the permissions"
+            );
             self.log(op, &text, SOURCE_QUICKREST);
         }
         // What is not there before what goes with that which is.
