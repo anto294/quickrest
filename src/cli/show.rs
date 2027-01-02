@@ -1626,6 +1626,19 @@ pub fn snapshots(snapshots: &Value, plan: &str) -> String {
     shown
 }
 
+/// The snapshots whose files are damaged, by the first letters of their IDs, in words; None when there is none.
+pub fn damaged(ids: &Value) -> Option<String> {
+    let ids: Vec<&str> = list(ids).iter().filter_map(Value::as_str).collect();
+    let count = ids.len().to_string();
+    let said = || {
+        text(
+            "snapshot.damaged",
+            &[("count", count.clone()), ("n", count), ("ids", ids.join(", "))],
+        )
+    };
+    (!ids.is_empty()).then(|| errors::with_code(&said(), crate::restic::SNAPSHOT_DAMAGED))
+}
+
 /// The size, the time and the path of an entry: a folder has no size, and ends with a "/".
 fn entry(item: &Value, name: &str) -> [String; 3] {
     let folder = item["type"] == "dir";

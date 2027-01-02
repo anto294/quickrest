@@ -211,8 +211,13 @@ elsewhere, chosen with `SECRETS_KEY` in the service's environment (never from th
 
 The files are sealed with AES-256-GCM under a data key, itself wrapped by that key;
 `rclone.conf` is encrypted by rclone's own means with a password derived from it. A copy of the
-disk, a backup of the machine or a stolen configuration folder then holds no readable secret.
-The page shows **Sealed** or **Not sealed**, and how.
+disk, a backup of the machine or a stolen configuration folder then opens no backup, no storage and no
+database. The page shows **Sealed** or **Not sealed**, and how.
+
+What the logins to the page need is not sealed, for the part of QuickRest that answers the browser has no key: in `web/`
+are the hashes of the passwords and of the API tokens, the secrets of the second factors, the client secret of single
+sign-on when it was set in the page, and the key of QuickRest's own certificate. If such a copy got into other hands,
+make those again. [Files and paths](../reference/files.md#in-the-configuration-folder) says what each file holds.
 
 > [!WARNING]
 > First keep the recovery kit and an exported state somewhere else: if the key is lost (a TPM

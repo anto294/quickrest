@@ -720,9 +720,15 @@ mod tests {
         (engine, plan.id.clone(), plan.id)
     }
 
-    /// A local time of today as a timestamp.
+    /// A local time of today as a timestamp; of tomorrow, when the clock changes today: a time of this night may not be
+    /// there then, or be there twice.
     fn at(hour: i8, minute: i8) -> i64 {
-        crate::clock::local_stamp(&crate::clock::zone(), crate::clock::now().date(), hour, minute).unwrap()
+        use crate::clock::{day_after, local_stamp, now, zone};
+        let (zone, today) = (zone(), now().date());
+        let begins = |day| local_stamp(&zone, day, 0, 0).unwrap();
+        let changes = begins(day_after(today)) - begins(today) != 86400;
+        let day = if changes { day_after(today) } else { today };
+        local_stamp(&zone, day, hour, minute).unwrap()
     }
 
     /// The operations that an engine was given, in order: also those that are over, as one may be by the time
@@ -1228,6 +1234,10 @@ mod tests {
     async fn a_run_of_the_future_is_not_the_last_one() {
         let dir = tempfile::tempdir().unwrap();
         let (engine, repo, plan) = setup(dir.path()).await;
+        // Without the restore test: on a Saturday it is one more that is due the day after.
+        let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+        document["verify_schedule"] = json!("");
+        engine.store.save_plan(Some(&plan), &document).await.unwrap();
         let (clock, now) = clock(at(5, 0));
         let scheduler = Scheduler::new(Arc::clone(&engine), Some(clock));
         let keys = [

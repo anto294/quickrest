@@ -299,6 +299,17 @@ def words_in(file):
         return None
 
 
+def not_shown_yet(folder, data):
+    """The last snapshot, while the storage does not show it: with a file unshown in FAKE_RESTIC_STATE that is so for as
+    many looks as it says, in the repository whose path has the words after the number."""
+    unshown = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "unshown"
+    looks, _, where = (words_in(unshown) or "0").partition(" ")
+    if int(looks) == 0 or where not in str(folder) or not data["snapshots"]:
+        return None
+    unshown.write_text(f"{int(looks) - 1} {where}")
+    return data["snapshots"][-1]
+
+
 def carries(tell):
     """With a file carries in FAKE_RESTIC_STATE say how fast rclone goes by it, as restic passes its words on, and how far
     this is (tell); whether it is there."""
@@ -346,6 +357,30 @@ def find(data, ident, tags=()):
         return max(mine, key=lambda s: s["time"], default=None)
     return next((s for s in data["snapshots"] if s["id"].startswith(ident)), None)
 
+
+
+def refuse_unloaded(folder, opts, named, checks=False):
+    """As restic: with one snapshot that it cannot load, nothing works that looks at all of them (named is None), or at that
+    one. A file damaged in the folder of the repository has its ID; one gone has the ID of one that was deleted, and for how
+    many looks it is listed still."""
+    of_it = lambda ident: named is None or any(ident.startswith(one) for one in named)
+    damaged, gone = (words_in(folder / "damaged") or "").split(), (words_in(folder / "gone") or "").split()
+    said = [f"failed to load snapshot {one[:8]}: LoadRaw(<snapshot/{one[:10]}>): invalid data returned" for one in damaged if of_it(one)]
+    if gone and of_it(gone[0]):
+        said.append(f"failed to load snapshot {gone[0][:8]}: <snapshot/{gone[0][:10]}> does not exist")
+        if int(gone[1]) > 1:
+            (folder / "gone").write_text(f"{gone[0]} {int(gone[1]) - 1}")
+        else:
+            (folder / "gone").unlink()
+    if not said:
+        return
+    if checks:
+        print(f"snapshot error {damaged[0]}: {said[0]}\n\nThe repository contains damaged snapshot files.\n\nFatal: repository contains errors", file=sys.stderr)
+    elif "json" in opts:
+        wrong({"message_type": "exit_error", "code": 1, "message": said[0]})
+    else:
+        print(said[0], file=sys.stderr)
+    sys.exit(1)
 
 
 def missing(ident, tags):
@@ -534,7 +569,7 @@ def main():
         print("\n".join(readable_locks(folder)))
         return
     if command == "list" and pos == ["snapshots"]:
-        print("\n".join(snap["id"] for snap in data["snapshots"]))
+        print("\n".join([snap["id"] for snap in data["snapshots"]] + (words_in(folder / "gone") or "").split()[:1]))
         return
     if command == "cat" and pos[0] == "lock":
         lock = readable_locks(folder).get(pos[1])
@@ -562,6 +597,36 @@ def main():
     for one in locked:
         refuse_to_write(one)
         refuse_if_locked(one, command, opts)
+    # Which commands look at every snapshot, or else at those named.
+    looks = {
+        "snapshots": pos or None,
+        "forget": pos or None,
+        "tag": pos or None,
+        "find": opts.get("snapshot"),
+        "backup": opts.get("parent") or ([] if {"stdin", "force"} & set(opts) else None),
+        "repair": [] if pos[1:] or pos[:1] != ["snapshots"] else None,
+        **dict.fromkeys(("ls", "restore", "dump", "diff"), None if "latest" in pos else pos),
+        **dict.fromkeys(("check", "prune", "stats", "copy")),
+    }
+    if command in ("snapshots", "copy") and pos and "tag" in opts:
+        print("explicit snapshot ids are given", file=sys.stderr)
+        sys.exit(1)
+    if command in looks:
+        refuse_unloaded(folder, opts, looks[command], command == "check")
+    # With a file ghost-index in the folder of the repository a file of its index was deleted, and is listed for as many
+    # looks as it says: what reads the index ends there.
+    ghost = words_in(folder / "ghost-index")
+    if ghost and int(ghost) and command in ("backup", "restore", "ls", "dump", "find", "diff", "stats", "check", "prune", "copy"):
+        (folder / "ghost-index").write_text(str(int(ghost) - 1))
+        said = "<index/f72745b085> does not exist"
+        print(f"Load(<index/f72745b085>, 0, 0) failed: {said}", file=sys.stderr)
+        if command == "check":
+            print(f"error: error loading index {'f7' * 32}: {said}\n\nThe repository index is damaged and must be repaired.\n\nFatal: repository contains errors", file=sys.stderr)
+        elif "json" in opts:
+            wrong({"message_type": "exit_error", "code": 1, "message": said})
+        else:
+            print(said, file=sys.stderr)
+        sys.exit(1)
     if command == "cat":
         out({"version": 2, "id": "1234abcd"})
     elif command == "backup":
@@ -657,6 +722,9 @@ def main():
         snap["summary"] = {"total_files_processed": files, "total_bytes_processed": size}
         data["snapshots"].append(snap)
         save(folder, data)
+        # With a file damages there the snapshot of a backup of files is damaged as soon as it is there.
+        if (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "damages").exists() and "stdin" not in opts:
+            (folder / "damaged").write_text(snap["id"])
         # With a file backup-fills in FAKE_RESTIC_STATE it took the last bytes that there were (refuse_to_write).
         if (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "backup-fills").exists():
             (folder / "nothing-written").write_text("full")
@@ -683,7 +751,9 @@ def main():
             sys.exit(3)
     elif command == "snapshots":
         tags = opts.get("tag", [])
-        found = [s for s in data["snapshots"] if all(t in s["tags"] for t in tags)]
+        late = not_shown_yet(folder, data)
+        found = [s for s in data["snapshots"] if all(t in s["tags"] for t in tags) and s is not late]
+        found = [s for s in found if not pos or s["id"] in pos]
         if "latest" in opts:
             # As restic does: the last ones of each machine and set of folders.
             groups = {}
@@ -691,6 +761,9 @@ def main():
                 groups.setdefault((one["hostname"], tuple(one["paths"])), []).append(one["id"])
             last = {id for ids in groups.values() for id in ids[-int(opts["latest"][0]):]}
             found = [one for one in found if one["id"] in last]
+        elif (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "very-many").exists():
+            # With that file there the list of all of them is longer than anybody reads.
+            print(" " * (65 << 20), end="")
         out([shown(snap) for snap in found])
     elif command == "ls":
         snap = find(data, pos[0], opts.get("tag", []))
@@ -978,7 +1051,11 @@ def main():
         if fails.exists() and fails.read_text() == url:
             print("Fatal: cannot remove the snapshot", file=sys.stderr)
             sys.exit(1)
+        # With a file ghosts there the storage lists the last one of those deleted for as many looks more.
+        ghosts = words_in(Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "ghosts")
+        leave = lambda gone: ghosts and gone and (folder / "gone").write_text(f"{gone[-1]['id']} {ghosts}")
         if pos:
+            leave([s for s in data["snapshots"] if any(s["id"].startswith(p) for p in pos)])
             data["snapshots"] = [s for s in data["snapshots"] if not any(s["id"].startswith(p) for p in pos)]
             save(folder, data)
             return
@@ -993,6 +1070,7 @@ def main():
         if "dry-run" not in opts:
             data["snapshots"] = [s for s in data["snapshots"] if s not in remove]
             save(folder, data)
+            leave(remove)
         out([{"tags": None, "host": "", "paths": None, "keep": keep, "remove": remove or None, "reasons": []}])
     elif command == "copy":
         source_folder, source = load(os.environ["RESTIC_FROM_REPOSITORY"], os.environ.get("RESTIC_FROM_PASSWORD", ""))
@@ -1003,9 +1081,13 @@ def main():
         have = {first(s) for s in data["snapshots"]}
         # Those named, else those with the tags.
         chosen = lambda s: any(s["id"].startswith(p) for p in pos) if pos else all(t in s["tags"] for t in tags)
+        late = not_shown_yet(source_folder, source)
+        refuse_unloaded(source_folder, opts, pos or None)
         copied = []
         for snap in filter(chosen, source["snapshots"]):
             named = f"\nsnapshot {snap['id'][:8]} of [{' '.join(snap['paths'])}] at {snap['time']} by root@{snap['hostname']}"
+            if snap is late:
+                continue
             if first(snap) in have:
                 # It says it of each, with --verbose.
                 if "verbose" in opts:
@@ -1052,6 +1134,12 @@ def main():
         # snapshot that has one is written again without it: at the same time, under a new ID, and "original" is the one
         # that it had until now, whatever that said.
         lost, changed = words_in(Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "lost"), 0
+        # A damaged one goes when it is named.
+        damaged = (words_in(folder / "damaged") or "").split()
+        for one in [one for one in damaged if any(one.startswith(name) for name in pos[1:])]:
+            data["snapshots"] = [snap for snap in data["snapshots"] if snap["id"] != one]
+            (folder / "damaged").write_text(" ".join(other for other in damaged if other != one))
+            changed += 1
         for snap in data["snapshots"]:
             root = folder / "data" / snap["id"]
             files = [entry for entry in root.rglob("*") if entry.name == lost]

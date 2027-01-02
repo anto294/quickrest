@@ -10,6 +10,7 @@ use crate::restoring;
 use crate::store::tests::{has_recovery_key, local_storage, plan_on, store_in, store_with};
 use std::os::unix::fs::PermissionsExt;
 
+mod late;
 mod roundtrip;
 
 /// An engine on a store in dir, with a global key, one local repository and one plan of data/.
@@ -1955,6 +1956,27 @@ async fn backs_up_database_dumps() {
         "{log}"
     );
     assert!(!log.contains("db-pw-123"), "{log}");
+    // The extended log has its program, how long it took and, where it fails, all that it said; never the password.
+    let of_dump = |op: &Operation| {
+        let told = steps::tests::told(&engine.steps, op.id);
+        assert!(!told.iter().any(|(.., text)| text.contains("db-pw-123")), "{told:?}");
+        let of_it = told
+            .into_iter()
+            .filter(|(source, _, text)| source == SOURCE_QUICKREST && text.contains("dump"));
+        of_it.map(|(_, level, text)| (level, text)).collect::<Vec<_>>()
+    };
+    let told = of_dump(&op);
+    let start = format!(
+        "Start: {} -u postgres -- {} --no-password --dbname=nextcloud",
+        at("runuser"),
+        at("pg_dump")
+    );
+    assert!(told.contains(&("step", start)), "{told:?}");
+    assert!(
+        told.iter()
+            .any(|(level, text)| *level == "step" && text.starts_with("End: pg_dump ended well, after ")),
+        "{told:?}"
+    );
     let stored = |name: &str| {
         std::fs::read_dir(dir.path().join("repos/disk/db/data"))
             .unwrap()
@@ -2002,6 +2024,12 @@ async fn backs_up_database_dumps() {
             .contains("database \"broken\" does not exist")
     );
     assert!(stored("postgresql-broken.sql").is_empty());
+    let told = of_dump(&op);
+    let has = |level: &str, begins: &str| told.iter().any(|one| one.0 == level && one.1.starts_with(begins));
+    assert!(
+        has("error", "[pg_dump] ") && has("warning", "End: pg_dump failed, after "),
+        "{told:?}"
+    );
 
     // MySQL in a Docker container: every database, the password passed by name.
     document["database"] = json!({"kind": "mysql", "runtime": "docker", "container": "db-1", "user": "root"});
@@ -2375,12 +2403,21 @@ async fn snapshot_lists_kept_and_dropped() {
             .await;
     }
     engine.history.set_meta("stats:x", "{}").unwrap();
+    // Nor is a last snapshot waited for in a repository that may be another one.
+    for key in ["put:x", "put_config:x"] {
+        engine.history.set_meta(key, "1").unwrap();
+    }
     let before = engine.snapshot_list_generation();
     engine.drop_all_snapshot_lists().await;
     assert!(engine.snapshot_list_generation() > before);
     assert_eq!(engine.cached_snapshot_list(&repo).await, None);
     assert_eq!(engine.cached_snapshot_list("other000").await, None);
     assert_eq!(engine.history.get_meta("stats:x").unwrap().as_deref(), Some("{}"));
+    assert!(
+        ["put:x", "put_config:x"]
+            .iter()
+            .all(|key| engine.history.get_meta(key).unwrap().is_none())
+    );
 }
 
 #[tokio::test]
@@ -3134,6 +3171,10 @@ async fn a_storage_is_asked_why_where_restic_does_not_know() {
             "{error}"
         );
         // A check that was refused the list of the packs.
+        let target = engine.store.target(engine.store.config().repo(&on_share.id).unwrap(), None);
+        let (target, init, never) = (target.unwrap(), ["init".to_string()], CancellationToken::new());
+        let made = engine.restic.run(&target, &init, None, None, None, false, &never);
+        assert_eq!(made.await.unwrap().exit_code, 0);
         fails(
             "check",
             &format!("List(data) failed: {relayed}\nFatal: repository contains errors"),
@@ -4617,6 +4658,385 @@ async fn a_prune_without_any_snapshot_does_not_begin() {
     assert_eq!((typed.status(), typed.error_code().unwrap_or_default()), refused);
 }
 
+/// A storage may show a new file only after a while, and a prune deletes the data of a snapshot that it does not see: it waits
+/// for the last one that was put there, and does not begin without. One that was deleted here is not waited for, by whatever
+/// way it went. One that is gone without that is told by a check too; the next backup puts another one there.
+#[tokio::test]
+async fn a_prune_waits_for_the_last_snapshot_to_be_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let unshown = |looks: usize| std::fs::write(dir.path().join("unshown"), looks.to_string()).unwrap();
+    let place = PathBuf::from(&engine.store.config().repo(&repo).unwrap().url).join("repo.json");
+    let read = || -> Value { serde_json::from_slice(&std::fs::read(&place).unwrap()).unwrap() };
+    let ids = || -> Vec<String> {
+        let all = read()["snapshots"].as_array().unwrap().clone();
+        all.iter().map(|one| one["id"].as_str().unwrap().to_string()).collect()
+    };
+    let made = async |kind: &str, given: Value| {
+        let of = [BACKUP, COMMAND].contains(&kind).then_some(plan.as_str());
+        let told = run(&engine, kind, &repo, of, given).await.with_log();
+        let code = told["error_code"].as_str().unwrap_or_default().to_string();
+        (told["status"].as_str().unwrap().to_string(), code, told.to_string())
+    };
+    let well = async |kind: &str, given: Value| {
+        let (status, code, told) = made(kind, given).await;
+        assert_eq!((status.as_str(), code.as_str()), (SUCCESS, ""), "{told}");
+        told
+    };
+    let (waits, now, begins) = (
+        "does not show the snapshot of",
+        "Its list is as it should be now",
+        "still in use for",
+    );
+    let typed = json!({"args": ["prune"]});
+    // The last one is that of the configuration, and then that of the plan.
+    for _ in 0..2 {
+        well(BACKUP, Value::Null).await;
+        unshown(3);
+        let told = well(PRUNE, Value::Null).await;
+        assert!([waits, now, begins].iter().all(|words| told.contains(words)), "{told}");
+        for (kind, given) in [(PRUNE, Value::Null), (COMMAND, typed.clone())] {
+            unshown(99);
+            let (status, code, told) = made(kind, given).await;
+            assert_eq!((status.as_str(), code.as_str()), (FAILED, "prune_unseen"), "{told}");
+            assert!(told.contains(waits) && !told.contains(begins), "{told}");
+        }
+        unshown(0);
+    }
+    // Of very many the last ones are asked for.
+    std::fs::write(dir.path().join("very-many"), "").unwrap();
+    for (kind, looks, ended) in [(PRUNE, 0, SUCCESS), (CHECK, 2, SUCCESS), (PRUNE, 99, FAILED)] {
+        unshown(looks);
+        let (status, _, told) = made(kind, Value::Null).await;
+        assert_eq!((status.as_str(), told.contains(waits)), (ended, looks > 0), "{told}");
+    }
+    unshown(0);
+    std::fs::remove_file(dir.path().join("very-many")).unwrap();
+    // Another one is deleted, and the last one is still waited for.
+    well(BACKUP, Value::Null).await;
+    let old = ids().into_iter().nth(1).unwrap();
+    well(FORGET, json!({"snapshots": [old]})).await;
+    unshown(2);
+    assert!(well(PRUNE, Value::Null).await.contains(now));
+    for way in ["console", "page", "delayed"] {
+        well(BACKUP, Value::Null).await;
+        let last = ids().pop().unwrap();
+        let (kind, given) = match way {
+            "console" => (COMMAND, json!({"args": ["forget", last]})),
+            "page" => (FORGET, json!({"snapshots": [last]})),
+            _ => {
+                engine.force_delete_delay(1);
+                engine
+                    .deletions
+                    .ask(&repo, std::slice::from_ref(&last), "ann", 0, 0)
+                    .await
+                    .unwrap();
+                (FORGET, json!({"snapshots": [last], "delayed": true}))
+            }
+        };
+        well(kind, given).await;
+        assert!(!ids().contains(&last), "{way}");
+        let told = well(PRUNE, Value::Null).await;
+        assert!(!told.contains(waits) && told.contains(begins), "{way}: {told}");
+    }
+    // Somebody else took it away.
+    well(BACKUP, Value::Null).await;
+    let mut data = read();
+    data["snapshots"].as_array_mut().unwrap().pop();
+    std::fs::write(&place, data.to_string()).unwrap();
+    assert_eq!(made(PRUNE, Value::Null).await.1, "prune_unseen");
+    let (status, code, told) = made(CHECK, Value::Null).await;
+    assert_eq!((status.as_str(), code.as_str()), (WARNING, "check_unseen"), "{told}");
+    well(BACKUP, Value::Null).await;
+    for kind in [PRUNE, CHECK] {
+        assert!(!well(kind, Value::Null).await.contains(waits));
+    }
+}
+
+/// A retention may take the last one away that was put there, when those of before have a later date: the clock was some
+/// minutes ahead. With deletions that wait too. Nothing is left to wait for then.
+#[tokio::test]
+async fn a_prune_does_not_wait_for_what_the_retention_took() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let target = engine.store.target(engine.store.config().repo(&repo).unwrap(), None).unwrap();
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    let soon = crate::clock::utc_text("%Y-%m-%d %H:%M:%S", 300);
+    for _ in 0..2 {
+        let args = [
+            "backup",
+            &format!("--time={soon}"),
+            &format!("--tag=qr-plan-{plan}"),
+            "--",
+            &data,
+        ]
+        .map(str::to_string);
+        let never = CancellationToken::new();
+        let done = engine.restic.run(&target, &args, None, None, None, false, &never).await;
+        assert_eq!(done.unwrap().exit_code, 0);
+    }
+    for delayed in [false, true] {
+        let wait = async |hours: i32| engine.store.save_settings(&json!({"delete_delay": hours})).await.unwrap();
+        wait(i32::from(delayed)).await;
+        let made = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(
+            made.row().summary.unwrap()["forgot"],
+            json!(i32::from(!delayed)),
+            "{:?}",
+            made.with_log()
+        );
+        if delayed {
+            // It waits since two hours ago.
+            let last = made.row().summary.unwrap()["snapshot_id"].as_str().unwrap().to_string();
+            engine.deletions.done(&repo, std::slice::from_ref(&last)).await.unwrap();
+            let then = now_seconds() - 7200;
+            engine
+                .deletions
+                .retention(&repo, &plan, &[(last, None)], then, 1)
+                .await
+                .unwrap();
+            let asked = run(&engine, FORGET, &repo, Some(&plan), Value::Null).await;
+            assert_eq!(asked.row().summary.unwrap()["forgot"], json!(1), "{:?}", asked.with_log());
+        }
+        let told = run(&engine, PRUNE, &repo, None, Value::Null).await.with_log();
+        assert_eq!(told["status"], json!(SUCCESS), "{told}");
+        assert!(!told["log"].to_string().contains("does not show"), "{told}");
+    }
+}
+
+/// A copy waits for the snapshot that was just made, in the storage that it copies from: without it that copy was not made,
+/// and is told so. What was copied last is waited for by a prune of the copy.
+#[tokio::test]
+async fn a_copy_waits_for_what_was_just_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repos, _) = plan_with_a_copy(dir.path()).await;
+    let config = engine.store.config();
+    let place = |repo: &str| config.repo(repo).unwrap().url.clone();
+    let unshown = |looks: usize, repo: &str| {
+        std::fs::write(dir.path().join("unshown"), format!("{looks} {}", place(repo))).unwrap();
+    };
+    let held = |repo: &str| {
+        let told = std::fs::read_to_string(PathBuf::from(place(repo)).join("repo.json")).unwrap();
+        let told: Value = serde_json::from_str(&told).unwrap();
+        let all = told["snapshots"].as_array().unwrap().clone();
+        all.into_iter()
+            .filter(|one| !one["tags"].to_string().contains(CONFIG_TAG))
+            .count()
+    };
+    let backup = async || run(&engine, BACKUP, &repos[0], Some(&repos[0]), Value::Null).await.with_log();
+    // The retention and the configuration look too.
+    unshown(5, &repos[0]);
+    let told = backup().await;
+    assert_eq!(told["status"], json!(SUCCESS), "{told}");
+    assert_eq!((held(&repos[0]), held(&repos[1])), (2, 2), "{told}");
+    unshown(99, &repos[0]);
+    let told = backup().await;
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(WARNING), &json!("replica_failed")),
+        "{told}"
+    );
+    assert_eq!(
+        told["summary"]["replicas"],
+        json!([{"repo": repos[1], "ok": false, "code": "copy_unseen"}])
+    );
+    assert_eq!((held(&repos[0]), held(&repos[1])), (3, 2), "{told}");
+    // What the copy has is not waited for in vain.
+    unshown(0, &repos[0]);
+    let prune = async || run(&engine, PRUNE, &repos[1], None, Value::Null).await.with_log();
+    assert!(!prune().await.to_string().contains("does not show"));
+    assert_eq!(backup().await["status"], json!(SUCCESS));
+    assert_eq!((held(&repos[0]), held(&repos[1])), (4, 4));
+    unshown(99, &repos[1]);
+    let told = prune().await;
+    assert_eq!(told["error_code"], json!("prune_unseen"), "{told}");
+}
+
+/// A storage may list a snapshot for a while after it was deleted, and restic, which finds nothing where it is, works with none
+/// then. So it was for the copy right after a retention, which names now those that it takes. A prune and a check, which look
+/// at every one, wait for that to be over.
+#[tokio::test]
+async fn a_deleted_snapshot_may_be_listed_for_a_while() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repos, _) = plan_with_a_copy(dir.path()).await;
+    let mut document = serde_json::to_value(engine.store.config().plan(&repos[0]).unwrap()).unwrap();
+    document["retention"] = json!({"keep_last": 1, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0});
+    document["retries"] = json!(0);
+    engine.store.save_plan(Some(&repos[0]), &document).await.unwrap();
+    std::fs::write(dir.path().join("ghosts"), "99").unwrap();
+    let told = run(&engine, BACKUP, &repos[0], Some(&repos[0]), Value::Null).await.with_log();
+    assert_eq!(
+        (&told["status"], &told["summary"]["replicas"][0]["ok"]),
+        (&json!(SUCCESS), &json!(true)),
+        "{told}"
+    );
+    let waits = "The storage still lists a snapshot that was deleted: looking again";
+    assert!(!told["log"].to_string().contains(waits), "{told}");
+    let gone = PathBuf::from(&engine.store.config().repo(&repos[0]).unwrap().url).join("gone");
+    for (kind, looks, wanted) in [(PRUNE, None, FAILED), (PRUNE, Some(4), SUCCESS), (CHECK, Some(4), SUCCESS)] {
+        if let Some(looks) = looks {
+            std::fs::write(&gone, format!("{} {looks}", "a".repeat(64))).unwrap();
+        }
+        let told = run(&engine, kind, &repos[0], None, Value::Null).await.with_log();
+        assert_eq!(told["status"], json!(wanted), "{told}");
+        assert!(told["log"].to_string().contains(waits), "{told}");
+    }
+    // So may a file of the index, which a prune writes anew: all that reads it goes again. And so does a copy to a
+    // repository that lists a snapshot still.
+    let _ = std::fs::remove_file(&gone);
+    std::fs::remove_file(dir.path().join("ghosts")).unwrap();
+    let there = PathBuf::from(&engine.store.config().repo(&repos[1]).unwrap().url).join("gone");
+    std::fs::write(there, format!("{} 3", "b".repeat(64))).unwrap();
+    let index = PathBuf::from(&engine.store.config().repo(&repos[0]).unwrap().url).join("ghost-index");
+    let waits = "The storage still lists a file that was deleted: trying again";
+    for (kind, looks, wanted) in [
+        (BACKUP, 3, Value::Null),
+        (PRUNE, 3, Value::Null),
+        (CHECK, 3, Value::Null),
+        (VERIFY, 3, Value::Null),
+        (BACKUP, 99, json!("index_gone")),
+        (CHECK, 99, json!("repo_damaged")),
+    ] {
+        std::fs::write(&index, looks.to_string()).unwrap();
+        let of = (kind == BACKUP).then_some(repos[0].as_str());
+        let op = run(&engine, kind, &repos[0], of, Value::Null).await;
+        let told = op.with_log();
+        assert_eq!(told["error_code"], wanted, "{told}");
+        // In the extended log it is for each of them, in the other one where restic's own words are.
+        let steps = steps::tests::told(&engine.steps, op.id);
+        assert!(
+            looks > 3 || steps.iter().any(|(_, _, words)| words.contains(waits)),
+            "{steps:?}"
+        );
+        assert_eq!(told["log"].to_string().contains(waits), kind != VERIFY, "{told}");
+    }
+}
+
+/// One snapshot whose file is damaged, some hundred bytes, and restic lists none of the others, and begins no backup. The
+/// backups go on, each with a warning, and the copies too; the others can be listed, restored, tested, pinned and deleted.
+/// What removes by what it sees does not begin. Once that one is taken away by its name all is well. With the engine that
+/// QUICKREST_TEST_ENGINE names, when there is one.
+#[tokio::test]
+async fn real_engine_goes_on_beside_a_damaged_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = real_restic(dir.path());
+    let is_real = real.is_some();
+    let restic = real.unwrap_or_else(|| fake_restic(dir.path()).0);
+    let (engine, repos, back) = plan_with_a_copy_by(dir.path(), restic).await;
+    let docs = dir.path().join("data/docs");
+    let keep = async |for_ever: bool| {
+        let mut document = serde_json::to_value(engine.store.config().plan(&repos[0]).unwrap()).unwrap();
+        document["retention"] = json!({"keep_last": 9, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0});
+        document["forget"] = json!(!for_ever);
+        engine.store.save_plan(Some(&repos[0]), &document).await.unwrap();
+    };
+    keep(true).await;
+    let made = async |kind: &str, repo: &str, given: Value| {
+        let of = [BACKUP, COMMAND].contains(&kind).then_some(repos[0].as_str());
+        let told = run(&engine, kind, repo, of, given).await.with_log();
+        let code = told["error_code"].as_str().unwrap_or_default().to_string();
+        (told["status"].as_str().unwrap().to_string(), code, told)
+    };
+    let backup = async |name: &str| {
+        std::fs::write(docs.join(name), name).unwrap();
+        made(BACKUP, &repos[0], Value::Null).await
+    };
+    let id_of = |told: &Value| told["summary"]["snapshot_id"].as_str().unwrap().to_string();
+    let second = id_of(&backup("b.txt").await.2);
+    let damaged = back["snapshot"].as_str().unwrap().to_string();
+    let place = PathBuf::from(&engine.store.config().repo(&repos[0]).unwrap().url);
+    if is_real {
+        let file = place.join("snapshots").join(&damaged);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // As after a power cut on a disk that had not written it.
+        std::fs::write(&file, "").unwrap();
+        std::fs::remove_dir_all(dir.path().join("cache")).unwrap();
+    } else {
+        std::fs::write(place.join("damaged"), &damaged).unwrap();
+    }
+    let (status, code, told) = backup("c.txt").await;
+    assert_eq!((status.as_str(), code.as_str()), (WARNING, "snapshot_damaged"), "{told}");
+    assert!(told["error"].as_str().unwrap().contains(&damaged[..8]), "{told}");
+    let begun = format!("Begun again, compared with the snapshot {}", &second[..8]);
+    assert!(told["log"].to_string().contains(&begun), "{told}");
+    assert_eq!(told["summary"]["replicas"][0]["ok"], json!(true), "{told}");
+    let third = id_of(&told);
+    let target = |repo: &str| engine.store.target(engine.store.config().repo(repo).unwrap(), None).unwrap();
+    let never = CancellationToken::new();
+    for (repo, missing, tag) in [
+        (
+            &repos[0],
+            vec![damaged[..8].to_string()],
+            format!("--tag=qr-plan-{}", repos[0]),
+        ),
+        (&repos[1], vec![], format!("--tag=qr-plan-{}", repos[0])),
+    ] {
+        let listed = engine
+            .restic
+            .snapshots(&target(repo), &["--no-lock", &tag], &never)
+            .await
+            .unwrap();
+        assert_eq!(
+            (listed.all.len(), &listed.damaged),
+            (3 - missing.len(), &missing),
+            "{listed:?}"
+        );
+    }
+    // What is asked of one of the others, by its name.
+    std::fs::remove_file(docs.join("b.txt")).unwrap();
+    let restore = json!({"snapshot": second, "paths": [docs], "into": "in_place", "existing": "keep"});
+    for (kind, given) in [
+        (VERIFY, Value::Null),
+        (RESTORE, restore),
+        (PIN, json!({"snapshot": third, "pinned": true})),
+        (FORGET, json!({"snapshots": [second]})),
+    ] {
+        let (status, _, told) = made(kind, &repos[0], given).await;
+        assert_eq!(status, SUCCESS, "{told}");
+    }
+    assert_eq!(std::fs::read_to_string(docs.join("b.txt")).unwrap(), "b.txt");
+    for (kind, wanted) in [(PRUNE, "snapshot_damaged"), (CHECK, "repo_damaged")] {
+        let (status, code, told) = made(kind, &repos[0], Value::Null).await;
+        assert_eq!((status.as_str(), code.as_str()), (FAILED, wanted), "{told}");
+    }
+    keep(false).await;
+    if !is_real {
+        // The retention waits, and the backup is a backup. With all of them damaged it is not that there is none.
+        let (status, code, told) = backup("e.txt").await;
+        assert_eq!((status.as_str(), code.as_str()), (WARNING, "snapshot_damaged"), "{told}");
+        assert!(
+            told["log"]
+                .to_string()
+                .contains("Retention not applied: failed to load snapshot"),
+            "{told}"
+        );
+        let data: Value = serde_json::from_slice(&std::fs::read(place.join("repo.json")).unwrap()).unwrap();
+        let all = data["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|one| one["id"].as_str());
+        std::fs::write(place.join("damaged"), all.collect::<Vec<_>>().join(" ")).unwrap();
+        let (_, code, told) = made(PRUNE, &repos[0], Value::Null).await;
+        assert_eq!(code, "snapshot_damaged", "{told}");
+        // The one that was just made, as by a power cut at the end of it: the copy is without it, and is told so at once.
+        std::fs::write(dir.path().join("damages"), "").unwrap();
+        let (status, _, told) = backup("f.txt").await;
+        assert_eq!(status, WARNING, "{told}");
+        assert_eq!(told["summary"]["replicas"][0]["code"], json!("snapshot_damaged"), "{told}");
+        assert!(!told["log"].to_string().contains("looking again"), "{told}");
+        std::fs::remove_file(dir.path().join("damages")).unwrap();
+        std::fs::write(place.join("damaged"), &damaged).unwrap();
+    }
+    let repair = json!({"args": ["repair", "snapshots", "--forget", &damaged[..8]]});
+    assert_eq!(made(COMMAND, &repos[0], repair).await.0, SUCCESS);
+    assert_eq!(backup("d.txt").await.0, SUCCESS);
+    for kind in [PRUNE, CHECK] {
+        let (status, _, told) = made(kind, &repos[0], Value::Null).await;
+        assert_eq!(status, SUCCESS, "{told}");
+    }
+}
+
 /// The true engine says how many snapshots its prune goes by, in the words that are listened for.
 #[tokio::test]
 async fn real_engine_says_what_its_prune_goes_by() {
@@ -4736,7 +5156,8 @@ async fn folders_that_are_there_twice_are_put_together() {
     engine.set_sources(rclone, dir.path().join("staging"));
     let beside = |end: &str| dir.path().join(format!("cloud.{end}"));
     let joined = || std::fs::read_to_string(beside("joined")).unwrap_or_default();
-    std::fs::write(dir.path().join("says-check"), "Fatal: it is far away").unwrap();
+    // A check asks for the snapshots first.
+    std::fs::write(dir.path().join("says-snapshots"), "Fatal: it is far away").unwrap();
     for (of, twins, log) in [
         ("drive", "data/4f data/a0", "for each of these: data/4f, data/a0"),
         ("drive", "", ""),
@@ -5205,7 +5626,12 @@ async fn restores_over_the_files_in_place() {
 /// A plan of a folder with one file in it, "hello", backed up once in its repository and in a copy; what a
 /// restore of it in place is asked with.
 async fn plan_with_a_copy(dir: &std::path::Path) -> (Arc<Engine>, [String; 2], Value) {
-    let (engine, _, _) = setup(dir).await;
+    plan_with_a_copy_by(dir, fake_restic(dir).0).await
+}
+
+/// The same, with a restic of its own.
+async fn plan_with_a_copy_by(dir: &std::path::Path, restic: Restic) -> (Arc<Engine>, [String; 2], Value) {
+    let (engine, _, _) = setup_by(dir, store_in(dir), restic).await;
     let near = engine.store.config().storages[0].id.clone();
     let far = local_storage(&engine.store, dir, "far").await;
     let docs = dir.join("data/docs");
@@ -7762,6 +8188,12 @@ while [ -e {} ]; do sleep 0.05; done
     assert_eq!(left.row.status, RUNNING);
     assert!(left.log.unwrap().iter().any(|l| l.contains("Interrupted by a stop")));
     assert_eq!(left.row.summary.unwrap()[STOPPED], true);
+    let has = |engine: &Engine, op: i64, begins: &str| {
+        let told = steps::tests::told(&engine.steps, op);
+        told.iter().filter(|(.., text)| text.starts_with(begins)).count()
+    };
+    let cut = "Cut in the middle";
+    assert_eq!(has(&engine, op.id, "End: the before hook wait.sh was stopped, after "), 1);
     std::fs::remove_file(&flag).unwrap();
     drop(store);
     drop(engine);
@@ -7792,6 +8224,12 @@ while [ -e {} ]; do sleep 0.05; done
     let old = engine.history.get(op.id).unwrap().unwrap();
     assert_eq!(old.row.status, history::INTERRUPTED);
     assert_eq!(old.progress.unwrap()["phase"], "before_hook");
+    assert_eq!(has(&engine, resumed.id, "End: the before hook wait.sh ended well, after "), 1);
+    // It said itself that it was stopped.
+    assert_eq!(
+        (has(&engine, op.id, "Interrupted by a stop"), has(&engine, op.id, cut)),
+        (1, 0)
+    );
     assert!(engine.history.get(resumed.id).unwrap().unwrap().progress.is_none());
     // A second resume() finds nothing.
     engine.resume().await;
@@ -7830,6 +8268,8 @@ while [ -e {} ]; do sleep 0.05; done
         restart(dir.path())
     };
     engine.resume().await;
+    // Nobody told these two to stop: their extended logs end with that.
+    assert_eq!(two.map(|op| has(&engine, op, cut)), [1, 1]);
     let again = engine.status("");
     let told = format!("#{} is not queued again: #{} does the same", two[1], again[0]["id"]);
     assert_eq!((again.len(), &again[0]["trigger"]), (1, &json!(RESUME)));

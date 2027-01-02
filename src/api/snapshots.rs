@@ -24,7 +24,8 @@ use crate::restoring::{self, Request};
 // ---------------------------
 /// The snapshots of a repository, newest first, as a list. With "?meta=1":
 /// {"snapshots": [...], "at": when they were read from it, "cached": whether this is the
-/// list kept in history.db}. The list is kept until an operation may change it, or
+/// list kept in history.db, "damaged": the first letters of the IDs of those whose file is
+/// damaged, when there are any}. The list is kept until an operation may change it, or
 /// SNAPSHOT_LIST_MAX_AGE (for what changes it from outside); "?refresh=1" reads it from
 /// the repository again.
 pub(super) async fn get_snapshots(
@@ -67,7 +68,7 @@ pub(super) async fn get_snapshots(
             Ok(shared) => shared,
             Err(busy) => return busy,
         };
-        parts.restic.json(&target, &["snapshots"], &CancellationToken::new()).await
+        parts.restic.snapshots(&target, &[], &CancellationToken::new()).await
     };
     let data = match data {
         Ok(data) => data,
@@ -82,9 +83,8 @@ pub(super) async fn get_snapshots(
     let known = parts.engine.known(&plan, None).await;
     let undo = parts.engine.undo_times(&plan).await;
     let mut snapshots: Vec<Value> = data
-        .as_array()
-        .into_iter()
-        .flatten()
+        .all
+        .iter()
         .filter(|item| item.is_object())
         // The configuration's own snapshots (recovery.rs) are not a plan's backups.
         .filter(|item| {
@@ -107,7 +107,10 @@ pub(super) async fn get_snapshots(
         })
         .collect();
     snapshots.sort_by_cached_key(|s| std::cmp::Reverse(made_at(s)));
-    let list = json!({"snapshots": snapshots, "at": at});
+    let mut list = json!({"snapshots": snapshots, "at": at});
+    if !data.damaged.is_empty() {
+        list["damaged"] = json!(data.damaged);
+    }
     parts.engine.keep_snapshot_list(&id, generation, list.clone()).await;
     answer(list, false)
 }
@@ -1300,7 +1303,7 @@ pub(super) async fn get_find(
         Err(busy) => return busy,
     };
     let cancel = CancellationToken::new();
-    let listed = match tokio::time::timeout_at(deadline, parts.restic.json(&target, &["snapshots"], &cancel)).await {
+    let listed = match tokio::time::timeout_at(deadline, parts.restic.snapshots(&target, &[], &cancel)).await {
         Ok(Ok(listed)) => listed,
         Ok(Err(err)) => return restic_error(&err.code, &err.text),
         Err(_) => {
@@ -1309,9 +1312,8 @@ pub(super) async fn get_find(
         }
     };
     let mut snapshots: Vec<(Option<jiff::Timestamp>, String)> = listed
-        .as_array()
-        .into_iter()
-        .flatten()
+        .all
+        .iter()
         .filter(|s| !s["tags"].as_array().is_some_and(|tags| tags.iter().any(|t| t == CONFIG_TAG)))
         .filter_map(|s| Some((made_at(s), s["id"].as_str()?.to_string())))
         .collect();
@@ -1328,7 +1330,7 @@ pub(super) async fn get_find(
         let data = match tokio::time::timeout_at(deadline, parts.restic.json(&target, &args, &cancel)).await {
             Ok(Ok(data)) => data,
             // Too many matches in these snapshots, or no time left: what was found so far.
-            Ok(Err(err)) if err.code == "restic_output_too_large" => {
+            Ok(Err(err)) if err.code == crate::restic::TOO_LARGE => {
                 truncated = true;
                 break;
             }
@@ -1379,9 +1381,8 @@ pub(super) async fn get_find(
     seen.sort_unstable();
     seen.dedup();
     let mut matched: Vec<Value> = listed
-        .as_array()
-        .into_iter()
-        .flatten()
+        .all
+        .iter()
         .filter(|s| s["id"].as_str().is_some_and(|id| seen.binary_search(&id).is_ok()))
         .map(snapshot_view)
         .collect();

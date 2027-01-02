@@ -8,8 +8,7 @@
 //! is still the same (elsewhere.rs). Its retention leaves them for a week, whatever the counts say, in its repository and
 //! in the copies. After that they are as any other.
 
-use super::ahead::made_at;
-use super::elsewhere::exactly;
+use super::shown::made_of;
 use super::{Arc, Engine, Operation, Plan, SOURCE_QUICKREST, Value, json, lock, now_seconds};
 use crate::clock::younger;
 use crate::history::History;
@@ -39,8 +38,7 @@ fn left(history: &History, plan: &str, now: i64) -> Vec<i64> {
 // ---------------------------
 /// Whether a snapshot, as restic lists it, was made at one of these times.
 pub fn is_one(snapshot: &Value, times: &[i64]) -> bool {
-    let made = made_at(snapshot).and_then(exactly);
-    made.is_some_and(|made| times.contains(&made))
+    made_of(snapshot).is_some_and(|made| times.contains(&made))
 }
 
 impl Engine {
@@ -91,9 +89,7 @@ mod tests {
         assert_eq!(left(&history, "one", now), times[1..3]);
         assert!(left(&history, "other", now).is_empty());
         let snapshot = |text: &str| json!({"time": text});
-        let one = [made_at(&snapshot("2026-12-31T18:19:14.123456789+01:00"))
-            .and_then(exactly)
-            .unwrap()];
+        let one = [made_of(&snapshot("2026-12-31T18:19:14.123456789+01:00")).unwrap()];
         // The same moment, whatever zone it is written in; and no other of that second.
         assert!(is_one(&snapshot("2026-12-31T17:19:14.123456789Z"), &one));
         assert!(!is_one(&snapshot("2026-12-31T17:19:14.123456788Z"), &one) && !is_one(&snapshot("?"), &one));

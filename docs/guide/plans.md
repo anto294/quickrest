@@ -414,8 +414,15 @@ deletes anything when the storage then shows it fewer: it ends as failed, and th
 storage shows them all again. With no snapshot at all it does not begin, for all that is in the repository
 would go: to free the room of a repository that you want no more, delete its folder in the storage.
 
-Up to 0.3.17 it believed any list, which could go wrong on Google Drive: with a repository there, press
-**Check now** once. A check that goes well has found all that the snapshots need.
+Some storages show a new file only after a while: a cloud drive now and then, or a server that looks into each
+file for viruses first. A prune that begins as soon as the backup ends would not see its snapshot there, and would
+take the data of it away. So it waits until the storage shows the last snapshot that was put there, for five
+minutes at most, and does not begin without. A check waits for it too, and ends with a warning when it is not there. See
+[A storage whose lists are late](../admin/troubleshooting.md#a-storage-whose-lists-are-late).
+
+Up to 0.3.17 it believed any list, which could go wrong on Google Drive, and where new files are shown late: with
+a repository on such a storage, press **Check now** once. A check that goes well has found all that the snapshots
+need.
 
 On an append-only storage, prune and retention cannot run from here: the page says "By the
 storage's own maintenance" (see [append-only storages](storages.md#append-only-storages-ransomware-protection)).

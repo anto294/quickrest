@@ -6,7 +6,9 @@
 //!
 //! It has a database of its own, steps.db, for nothing depends on it. What is said goes to a thread that writes it, and
 //! nobody waits: a disk that is slow, or full, costs lines here, which are counted, and never a backup. One that is damaged is
-//! begun again. It cleans itself: lines older than `KEEP_DAYS` go, and past `KEEP_LINES` the oldest.
+//! begun again. It cleans itself: lines older than `KEEP_DAYS` go, and past `KEEP_LINES` the oldest. Of an operation that says
+//! very much the last lines are kept, for they say how it ended; and its requests, which are the most, take no room from its
+//! steps, nor those from what went wrong.
 //!
 //! Who starts a program does not know for which operation it does: that is kept with the task that works for it (`of`), where
 //! `say` and `started` find it. Outside of an operation they say nothing. What the operations say of themselves comes by
@@ -32,8 +34,11 @@ use crate::{history, text};
 const KEEP_DAYS: f64 = 30.0;
 /// Past this many lines, of all the operations together, the oldest are dropped.
 const KEEP_LINES: i64 = 300_000;
-/// Past this many an operation has only its warnings and errors kept, and past the second number nothing more.
-const MOST: [u64; 2] = if cfg!(test) { [50, 60] } else { [20_000, 25_000] };
+/// The lines of one operation that are kept, by their kind (`Level::kind`): the requests, the steps, what went wrong. Past
+/// them its oldest ones go.
+const MOST: [u32; 3] = if cfg!(test) { [50, 30, 20] } else { [20_000, 5_000, 5_000] };
+/// How many lines more than those there may be for a while: the oldest go so many at a time.
+const MORE: u32 = if cfg!(test) { 10 } else { 1_000 };
 /// The characters of a line that are kept, at most.
 const LINE_MAX: usize = 4_000;
 /// The lines that may wait to be written: past them they are lost, and counted.
@@ -101,6 +106,15 @@ impl Level {
             Self::Error
         } else {
             Self::Step
+        }
+    }
+
+    /// Which kind it is of, among those of `MOST`: a request, a step, something that went wrong.
+    const fn kind(self) -> usize {
+        match self {
+            Self::Detail => 0,
+            Self::Step => 1,
+            Self::Warning | Self::Error => 2,
         }
     }
 
@@ -172,6 +186,13 @@ enum Job {
         /// The words.
         text: String,
     },
+    /// To leave an operation no more lines of a kind than there may be.
+    Trim {
+        /// The operation.
+        op: i64,
+        /// The kind.
+        kind: usize,
+    },
     /// To forget all of some operations.
     Forget(Vec<i64>),
     /// To drop what is old, as of a time.
@@ -233,6 +254,12 @@ fn written(db: &mut Connection, jobs: &[Job]) -> rusqlite::Result<()> {
                 let sql = "INSERT INTO steps (op, at, source, level, text) VALUES (?1, ?2, ?3, ?4, ?5)";
                 all.prepare_cached(sql)?
                     .execute(params![op, at, source, *level as i64, text])?;
+            }
+            Job::Trim { op, kind } => {
+                let sql = "DELETE FROM steps WHERE op = ?1 AND MIN(level, 2) = ?2 AND id <= (SELECT id FROM steps \
+                           WHERE op = ?1 AND MIN(level, 2) = ?2 ORDER BY id DESC LIMIT 1 OFFSET ?3)";
+                let kind_of_all = u8::try_from(*kind).unwrap_or(0);
+                all.execute(sql, params![op, kind_of_all, MOST[*kind]])?;
             }
             Job::Forget(ops) => {
                 for op in ops {
@@ -341,8 +368,8 @@ impl Book {
             op,
             detailed,
             jobs: self.jobs.clone(),
-            said: AtomicU64::new(0),
-            left: AtomicU64::new(0),
+            said: Default::default(),
+            lost: AtomicU64::new(0),
         }))
     }
 
@@ -438,10 +465,10 @@ struct Taken {
     detailed: bool,
     /// The thread that writes them.
     jobs: SyncSender<Job>,
-    /// How many were said.
-    said: AtomicU64,
-    /// How many of them were not kept.
-    left: AtomicU64,
+    /// How many were said of each kind.
+    said: [AtomicU64; MOST.len()],
+    /// How many more there were that the thread did not take.
+    lost: AtomicU64,
 }
 
 // ---------------------------
@@ -457,11 +484,21 @@ pub struct Steps(Arc<Taken>);
 impl Steps {
     /// Add one. Safe from any thread, it never waits.
     pub fn say(&self, source: &str, level: Level, words: &str) {
-        let said = self.0.said.fetch_add(1, Ordering::Relaxed);
-        let most = MOST[usize::from(level >= Level::Warning)];
-        if said >= most || !self.told(source, level, words) {
-            self.0.left.fetch_add(1, Ordering::Relaxed);
+        if !self.told(source, level, words) {
+            self.0.lost.fetch_add(1, Ordering::Relaxed);
+            return;
         }
+        let kind = level.kind();
+        let said = self.0.said[kind].fetch_add(1, Ordering::Relaxed) + 1;
+        let over = said.saturating_sub(MOST[kind].into());
+        if over > 0 && over.is_multiple_of(MORE.into()) {
+            self.trim(kind);
+        }
+    }
+
+    /// Have the oldest of a kind go, past those that there may be.
+    fn trim(&self, kind: usize) {
+        let _ = self.0.jobs.try_send(Job::Trim { op: self.0.op, kind });
     }
 
     /// Whether the thread that writes took a line.
@@ -480,13 +517,18 @@ impl Steps {
 
     /// Say how many were not kept, when some were not.
     pub fn end(&self, source: &str) {
-        let left = self.0.left.swap(0, Ordering::Relaxed);
-        if left > 0 {
-            self.told(
-                source,
-                Level::Step,
-                &format!("{left} more lines were not kept: there were too many"),
-            );
+        let mut gone = self.0.lost.swap(0, Ordering::Relaxed);
+        for (kind, (said, most)) in self.0.said.iter().zip(MOST).enumerate() {
+            let over = said.load(Ordering::Relaxed).saturating_sub(most.into());
+            if over > 0 {
+                said.fetch_sub(over, Ordering::Relaxed);
+                self.trim(kind);
+                gone += over;
+            }
+        }
+        if gone > 0 {
+            let words = format!("{gone} lines of this log were not kept, the oldest: there were too many");
+            self.told(source, Level::Step, &words);
         }
     }
 }
@@ -577,8 +619,17 @@ pub fn started(source: &'static str, what: &str, line: &str, usual: &str) -> Opt
     if !usual.is_empty() {
         steps.say(source, Level::Detail, &format!("Told as always: {usual}"));
     }
+    drop(steps);
+    running(source, what)
+}
+
+// ---------------------------
+//   running
+// ---------------------------
+/// The same for a program whose start is said already: its end is what there is to say.
+pub fn running(source: &'static str, what: &str) -> Option<Started> {
     Some(Started {
-        steps,
+        steps: OF.try_with(Clone::clone).ok()?,
         source,
         what: what.to_string(),
         since: Instant::now(),
@@ -590,9 +641,7 @@ pub fn started(source: &'static str, what: &str, line: &str, usual: &str) -> Opt
 // ---------------------------
 impl Started {
     /// It ended by itself.
-    pub fn ended(mut self, status: ExitStatus) {
-        let after = lasted(self.since.elapsed());
-        let what = std::mem::take(&mut self.what);
+    pub fn ended(self, status: ExitStatus) {
         let (level, how) = match status.code() {
             Some(0) => (Level::Step, "ended well".to_string()),
             Some(code) => {
@@ -601,8 +650,33 @@ impl Started {
             }
             None => (Level::Warning, "was killed".to_string()),
         };
+        self.over(level, &how);
+    }
+
+    /// The same where only what came of it is known.
+    pub fn went(self, well: bool) {
+        let (level, how) = if well {
+            (Level::Step, "ended well")
+        } else {
+            (Level::Warning, "failed")
+        };
+        self.over(level, how);
+    }
+
+    /// Say how it ended.
+    fn over(mut self, level: Level, how: &str) {
+        let after = lasted(self.since.elapsed());
+        let what = std::mem::take(&mut self.what);
         self.steps
             .say(self.source, level, &format!("End: {what} {how}, after {after}"));
+    }
+
+    /// Say what it said itself, a line each.
+    pub fn said(&self, words: &str) {
+        for line in words.lines().filter(|line| !line.trim().is_empty()) {
+            self.steps
+                .say(self.source, Level::of(line), &format!("[{}] {line}", self.what));
+        }
     }
 }
 
@@ -721,26 +795,63 @@ pub mod tests {
         assert_eq!(read(all_of(8)).0, "of another");
     }
 
-    /// Of an operation that says too much its warnings and errors are kept for longer, and then nothing; how many were not
-    /// kept is said, once.
+    /// Of an operation that says too much the last lines are kept, and its requests take no room from its steps, nor those from
+    /// what went wrong: each of its programs is there, and why it failed. How many lines are gone is said, once.
     #[test]
     fn one_that_says_too_much() {
         let dir = tempfile::tempdir().unwrap();
         let book = book_in(dir.path());
-        let steps = book.of(1, false);
-        for n in 0..MOST[1] + 20 {
+        let steps = book.of(1, true);
+        steps.say(SOURCE_RESTIC, Level::Step, "Start: restic backup");
+        steps.say(SOURCE_RCLONE, Level::Warning, "tried again");
+        for n in 0..1000 {
+            steps.say(SOURCE_RCLONE, Level::Detail, &format!("request {n}"));
+        }
+        // While it goes on it has some more than it may keep.
+        let requests = |told: &[(String, &str, String)]| {
+            let those = told.iter().filter(|one| one.1 == "detail");
+            those
+                .map(|one| one.2["request ".len()..].parse().unwrap())
+                .collect::<Vec<u32>>()
+        };
+        let so_far = requests(&told(&book, 1));
+        assert!(
+            (MOST[0] as usize..(MOST[0] + MORE) as usize).contains(&so_far.len()),
+            "{}",
+            so_far.len()
+        );
+        assert_eq!(so_far.last(), Some(&999));
+        steps.say(SOURCE_RESTIC, Level::Step, "End: restic backup");
+        steps.end(SOURCE_QUICKREST);
+        steps.end(SOURCE_QUICKREST);
+        steps.say(SOURCE_QUICKREST, Level::Error, "Failed");
+        let all = told(&book, 1);
+        assert_eq!(requests(&all), (1000 - MOST[0]..1000).collect::<Vec<_>>());
+        let others: Vec<&str> = all.iter().filter(|one| one.1 != "detail").map(|one| one.2.as_str()).collect();
+        let gone = "950 lines of this log were not kept, the oldest: there were too many";
+        assert_eq!(
+            others,
+            ["Start: restic backup", "tried again", "End: restic backup", gone, "Failed"]
+        );
+        // So it is with as many steps, and as many new tries; another operation's are its own.
+        let steps = book.of(3, false);
+        book.of(4, false).say(SOURCE_RESTIC, Level::Step, "of another");
+        for n in 0..100 {
             steps.say(
                 SOURCE_RESTIC,
-                if n % 2 == 0 { Level::Step } else { Level::Error },
+                [Level::Step, Level::Warning, Level::Error, Level::Step][n % 4],
                 &n.to_string(),
             );
         }
         steps.end(SOURCE_QUICKREST);
-        steps.end(SOURCE_QUICKREST);
-        let told = told(&book, 1);
-        assert_eq!(told.len(), 50 + 5 + 1);
-        assert_eq!(told[54].2, "59");
-        assert_eq!(told[55].2, "25 more lines were not kept: there were too many");
+        let all = told(&book, 3);
+        let of = |levels: &[&str]| all.iter().filter(|one| levels.contains(&one.1)).count();
+        assert_eq!((of(&["step"]), of(&["warning", "error"])), (30 + 1, 20));
+        assert_eq!(
+            all.last().unwrap().2,
+            "50 lines of this log were not kept, the oldest: there were too many"
+        );
+        assert_eq!(told(&book, 4).len(), 1);
         // A very long line is cut, and one of many is one.
         let other = book.of(2, false);
         other.say(SOURCE_RESTIC, Level::Step, &format!("a\nb{}", "x".repeat(LINE_MAX)));

@@ -2,11 +2,14 @@
 //! then the retention, the replicas, the size measured and the configuration saved in the
 //! repository.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::ahead::older;
+use super::ahead::{newest_first, older};
+use super::elsewhere::made_by;
+use super::shown::{Need, PUT_CONFIG};
 use super::stands::{INCOMPLETE, Looked, PART_SILENT, Stood};
 use super::still::Stopped;
 use super::{
@@ -17,9 +20,10 @@ use super::{
     estimate_of_summary, history, json, lock, paths, pick, progress_of, recovery,
 };
 use crate::alive;
+use crate::fssnap::Binds;
 use crate::ground::{MadeUp, Stand};
 use crate::history::LACKS;
-use crate::restic::{FileError, is_full};
+use crate::restic::{FileError, OnJson, SNAPSHOT_DAMAGED, is_full, unloaded};
 use crate::steps::Level;
 
 /// The meta key, before the ID of a plan, of what its backups were made of (Before).
@@ -51,6 +55,17 @@ fn told_made_up(places: &[MadeUp]) -> Option<String> {
         more => format!(" (and {more} more)"),
     };
     (!named.is_empty()).then(|| format!("Left out, made up by the system: {}{more}", named.join(", ")))
+}
+
+/// The ID of the snapshot that a backup of folders is compared with: the last one of the same folders, or else the last one.
+fn last_of<'a>(snapshots: &'a [Value], folders: &[String]) -> Option<&'a str> {
+    let folders: BTreeSet<&str> = folders.iter().map(String::as_str).collect();
+    let others = |one: &Value| {
+        let of = one["paths"].as_array().into_iter().flatten().filter_map(Value::as_str);
+        of.collect::<BTreeSet<&str>>() != folders
+    };
+    let last = snapshots.iter().min_by_key(|one| (others(one), newest_first(one)));
+    last.and_then(|one| one["id"].as_str())
 }
 
 /// What is wrong with a plan, in words, with the folder that it is about.
@@ -780,8 +795,9 @@ impl Engine {
         };
         read.retain(|folder| !silent.contains(folder));
         let works = op.works_in(read);
-        let exit_code = if let Some(taken) = taken {
-            let ran = self.restic_bound(op, target, &args, &mut on_json, &taken.binds).await;
+        let (exit_code, damaged) = if let Some(taken) = taken {
+            let ran = self.restic_backup(op, plan, target, &args, (None, Some(&taken.binds)), &mut on_json);
+            let ran = ran.await;
             // Removed whatever restic did, even after a cancel.
             let failed = taken.release().await;
             if failed.is_empty() {
@@ -792,7 +808,7 @@ impl Engine {
             }
             ran?
         } else {
-            let reads = self.restic_in(op, copy.as_deref(), target, &args, Some(&mut on_json), None);
+            let reads = self.restic_backup(op, plan, target, &args, (copy.as_deref(), None), &mut on_json);
             self.read_still(op, plan, still, reads).await?
         };
         drop(works);
@@ -833,6 +849,9 @@ impl Engine {
         if unread.again > 0 {
             op.warn("backup_mended", &format!("Files stored again: {}", unread.again));
         }
+        if let Some(text) = damaged {
+            op.warn(SNAPSHOT_DAMAGED, &text);
+        }
         let gone = !missing.is_empty();
         let waits = lack.is_some() || gone && self.older_have(op, plan, target, &missing, &present).await;
         lock(&op.state).holds_old = waits;
@@ -847,6 +866,52 @@ impl Engine {
             self.remember(op, plan, looked, stood).await;
         }
         Ok(())
+    }
+
+    /// restic's backup of folders, run in folder dir or with binds over them: its exit code.
+    ///
+    /// It looks among all the snapshots for the last one, to read only what changed since, and does not begin when it cannot
+    /// load one of them. So it is run again then, with the name of the one to compare with. What it said the first time comes
+    /// too, when that was of a damaged one.
+    async fn restic_backup(
+        &self,
+        op: &Operation,
+        plan: &Plan,
+        target: &Target,
+        args: &[String],
+        (dir, binds): (Option<&Path>, Option<&Binds>),
+        on_json: OnJson<'_>,
+    ) -> OpResult<(i32, Option<String>)> {
+        let run = async |args: &[String], on_json: OnJson<'_>| match binds {
+            Some(binds) => self.restic_bound(op, target, args, on_json, binds).await,
+            None => self.restic_in(op, dir, target, args, Some(on_json), None).await,
+        };
+        let refused = match run(args, &mut *on_json).await {
+            Err(err) => err,
+            ran => return ran.map(|code| (code, None)),
+        };
+        let Some(one) = unloaded(refused.text()) else {
+            return Err(refused);
+        };
+        let tag = format!("--tag={}", plan.tag());
+        let there = self.restic.snapshots(target, &["--no-lock", &tag], &op.cancel).await?.all;
+        let folders = args.iter().position(|arg| arg == "--").map_or(&[][..], |at| &args[at + 1..]);
+        let last = last_of(&there, folders);
+        let named = last.map_or_else(|| "--force".to_string(), |id| format!("--parent={id}"));
+        let text = last.map_or("none".to_string(), |id| id.chars().take(8).collect());
+        self.log(
+            op,
+            &format!("Begun again, compared with the snapshot {text}"),
+            SOURCE_QUICKREST,
+        );
+        let args: Vec<String> = args[..1]
+            .iter()
+            .cloned()
+            .chain([named])
+            .chain(args[1..].iter().cloned())
+            .collect();
+        let code = run(&args, on_json).await?;
+        Ok((code, one.damaged.then(|| refused.text().to_string())))
     }
 
     /// What the backups of a plan were made of: nothing when nobody knows.
@@ -1016,6 +1081,11 @@ impl Engine {
                     s.insert("forgot".into(), json!(removed));
                 }),
                 Err(OpError::Cancelled) => return Err(OpError::Cancelled),
+                // The backup is there, and so is that of each night until somebody takes the damaged one away.
+                Err(err) if err.code() == SNAPSHOT_DAMAGED => {
+                    self.log(op, &format!("Retention not applied: {}", err.text()), SOURCE_QUICKREST);
+                    op.warn(SNAPSHOT_DAMAGED, err.text());
+                }
                 Err(err) => {
                     self.log(op, &format!("Retention failed: {}", err.text()), SOURCE_QUICKREST);
                     end = Err(err);
@@ -1085,6 +1155,7 @@ impl Engine {
                     let chosen = forget && self.keeps_all(repo).is_some() && self.keeps_all(&replica).is_none();
                     // Those that there are now: one that is made while these are copied may not be among them.
                     let upto = self.made_last(plan).await;
+                    let shown = self.shown(op, repo, &source, Need::Last).await?;
                     let wanted = if chosen
                         && self.ahead(op, plan, repo, &source).await.is_none()
                         && self.made_elsewhere(op, plan, &source).await.is_none()
@@ -1094,7 +1165,8 @@ impl Engine {
                         None
                     };
                     let to = (&replica_target, replica.name.as_str());
-                    let which = match self.to_copy(op, plan, wanted, &source, to).await? {
+                    let damaged = shown.listed.damaged.clone();
+                    let which = match self.to_copy(op, plan, wanted, shown.listed, to).await? {
                         Some(ids) => ["--".to_string()].into_iter().chain(ids).collect(),
                         None => vec![format!("--tag={}", plan.tag())],
                     };
@@ -1108,6 +1180,14 @@ impl Engine {
                     let mut on_count = |count: &Value| op.counts(count, whole);
                     self.restic(op, &replica_target, &args, Some(&mut on_count), Some(&source))
                         .await?;
+                    if let Some(when) = shown.lacks {
+                        let text =
+                            format!("The storage of the plan does not show the snapshot of {when}: the copy is without it");
+                        return Err(match damaged.first() {
+                            Some(id) => OpError::failed(SNAPSHOT_DAMAGED, &format!("{text}. Damaged there is {id}")),
+                            None => OpError::failed("copy_unseen", &text),
+                        });
+                    }
                     self.remember_copied(plan, &replica.id, upto).await;
                 }
                 if forget && self.keeps_all(&replica).is_none() && !self.retention_left(op, &plan.id) {
@@ -1248,12 +1328,18 @@ impl Engine {
                     "backup".to_string(),
                     "--stdin".into(),
                     format!("--stdin-filename={}", recovery::BUNDLE_FILE),
+                    "--json".into(),
                     format!("--tag={CONFIG_TAG}"),
                     format!("--host={}", self.host),
                 ];
                 let outcome = self.restic.run_input(&target, &args, sealed.into_bytes(), &op.cancel).await?;
                 if outcome.exit_code != EXIT_OK {
                     return Err(OpError::failed(&outcome.code("config_backup_failed"), &outcome.error_text()));
+                }
+                let told = outcome.stdout.split(|byte| *byte == b'\n');
+                let mut told = told.filter_map(|line| serde_json::from_slice::<Value>(line).ok());
+                if let Some(made) = told.find_map(|line| made_by(&line)) {
+                    self.remember_put(PUT_CONFIG, &repo.id, made).await;
                 }
                 // Noted before the repository is let go: a key change that comes next takes the
                 // note away, and it must find it.
@@ -1271,10 +1357,9 @@ impl Engine {
                 let target = self.with_key_now(target, &repo.id);
                 // Not by a count of restic's, which goes by the dates: those of a clock that was ahead would
                 // take the place of each new one.
-                let asked = ["snapshots", &format!("--tag={CONFIG_TAG}")];
-                let mut all = self.restic.json(&target, &asked, &op.cancel).await?;
-                let all = all.as_array_mut().map(std::mem::take).unwrap_or_default();
-                let old = older(all, CONFIG_KEEP);
+                let asked = [&*format!("--tag={CONFIG_TAG}")];
+                let all = self.restic.snapshots(&target, &asked, &op.cancel).await?;
+                let old = older(all.all, CONFIG_KEEP);
                 if !old.is_empty() {
                     let args: Vec<String> = ["forget", "--"].map(str::to_string).into_iter().chain(old).collect();
                     let outcome = self.restic.run(&target, &args, None, None, None, true, &op.cancel).await?;
@@ -1304,5 +1389,27 @@ impl Engine {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The last one of the same folders, in whatever order they are, is before a later one of others; without any, the last.
+    #[test]
+    fn what_a_backup_is_compared_with() {
+        let one = |id: &str, day: u32, paths: &[&str]| json!({"id": id, "time": format!("2026-12-{day:02}T03:00:00Z"), "paths": paths});
+        let all = [
+            one("old", 1, &["/srv", "/home"]),
+            one("last", 2, &["/home", "/srv"]),
+            one("other", 3, &["/srv"]),
+            one("older", 1, &["/srv"]),
+        ];
+        let folders = ["/srv", "/home"].map(String::from);
+        assert_eq!(last_of(&all, &folders), Some("last"));
+        assert_eq!(last_of(&all, &folders[..1]), Some("other"));
+        assert_eq!(last_of(&all, &["/opt".to_string()]), Some("other"));
+        assert_eq!(last_of(&[], &folders), None);
     }
 }

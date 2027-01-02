@@ -192,6 +192,63 @@ and nothing is said of them.
 Up to 0.3.13 nobody said it. If you have cloned or moved a machine with QuickRest, look once at the latest
 snapshots of its plans: they should have the files that you expect.
 
+### A storage whose lists are late
+
+Most storages list a file as soon as they have it, and no longer once it is deleted. Some do so only after a while,
+seconds or minutes: now and then a cloud drive, OpenStack Swift, a server that looks into each new file for viruses. For
+restic a file is there when it is in the list. QuickRest waits for such a storage, for five minutes at most, and the log
+of the operation says it:
+
+- **A new snapshot that is not shown yet** is waited for by a prune, a check and a copy. Without it a prune does not begin
+  (QR-4019), a copy is made without it (QR-4059), and a check says that it is not there (QR-4058).
+- **A file that is listed and was deleted** is waited for by all that uses the repository, the page excepted, which says
+  QR-4064 at once: try again in some minutes.
+
+If it is so every time, give the prune and the check of the plan an hour well after that of the backup, and not one right
+after the other. What stays so for an hour is another matter: the storage has lost a file. A snapshot is in the next
+backup again; of the index, `repair index` in the [restic console](../guide/plans.md#restic-console) makes another one.
+
+### A damaged snapshot
+
+A snapshot is a file of some hundred bytes in the folder `snapshots` of the repository. A power cut while the storage
+wrote it, or a disk that fails, may leave it empty or wrong. restic then works with none of the others unless it is
+told which, by name. QuickRest does so: the backups and the copies go on, each with a warning, and the other snapshots
+can be listed, restored and tested. The retention and the prune wait, for they would go by what they do not see.
+What only the damaged one had is as good as lost: it is in the repository until the next prune, but nothing says any
+more which files those are (restic's own `recover` looks for them).
+
+Take it away in the [restic console](../guide/plans.md#restic-console), with its name from the page or from the log in
+the place of `1a2b3c4d`, then press **Check now**, for other files may be damaged too:
+
+```bash
+repair snapshots --forget 1a2b3c4d
+```
+
+With [delayed deletions](safeguards.md#delayed-deletions) or [`PROTECT_SNAPSHOTS`](safeguards.md#protect_snapshots) the
+console refuses it, and so does an append-only storage. Delete that one file in the storage itself then: it is in the
+folder `snapshots` of the repository, and its name begins so.
+
+Up to 0.3.17, where restic's cache on the machine did not have that snapshot, none of the repository could be listed, and
+no backup was made there until it was repaired.
+
+### A damaged index or key
+
+Three more kinds of files stop restic when one of them is damaged, as by a power cut while the storage wrote it. QuickRest
+says which it is:
+
+- **The index** says where the data are. Nothing can be backed up nor restored until it is made again from the data, by
+  which nothing is lost: `repair index` in the [restic console](../guide/plans.md#restic-console), or
+  `sudo quickrest restic PLAN repair index`. Then press **Check now**.
+- **A key.** Each repository has more than one, each in a file of its folder `keys`: your own, and that of the
+  [recovery kit](keys-and-recovery.md#recovery-kit). One that is damaged shuts the others out. Move it out of the
+  repository, in the storage itself: of `LoadRaw(<key/1a2b3c4d5e>)` it is the file whose name begins with `1a2b3c4d5e`.
+  If it was the only one, nothing opens the repository any more.
+- **The file `config`**, which was written once, when the repository was made. Bring it back from a backup or a snapshot
+  of the storage itself. Without one the repository cannot be opened any more.
+
+What cannot be opened any more is in the [copies](../guide/plans.md#copies-3-2-1) of the plan, and
+[one of them can take its place](#a-storage-that-is-lost).
+
 ### A damaged repository
 
 A disk that fails, a server that loses files or a cable may damage what is in a storage. A backup does
@@ -207,6 +264,11 @@ to repair then, though restic's own words in the log say how. Up to 0.3.17 it wa
 Where the storage shows **no snapshot at all**, though backups were made there, the check says that, and a prune does not
 begin. The folder `snapshots` of the repository was moved, or the login may not read it any more: many storages say
 then that there is nothing. Put it right in the storage, and check again; the backups are there as they were.
+
+Where it shows some, and **not the last one that was put there**, the check ends with a warning, and a prune does not
+begin. A [storage whose lists are late](#a-storage-whose-lists-are-late) has it some minutes later: check again. Otherwise somebody deleted that
+snapshot in the storage or with restic itself, the storage was brought back to an earlier day, or it lost the file.
+Make a backup: it has all the files, and the prune goes by that one from then on.
 
 1. **Check it again**, with **Check now** on the plan's page (Repositories) or `sudo quickrest check
    PLAN`. Only errors that stay are damage. A disk with a loose cable may look the same, and so may a

@@ -6,11 +6,13 @@
 //!
 //! So the snapshots are counted first, and the prune is stopped when it goes by fewer. It says by how many it goes before it
 //! looks for what to delete. And where there is none at all it does not begin: a folder that cannot be read, as by the
-//! permissions of an FTP server, is not found for rclone, and that is an empty list too.
+//! permissions of an FTP server, is not found for rclone, and that is an empty list too. Nor does it while the last one that was
+//! put there is not among them (shown.rs).
 
 use tokio_util::sync::CancellationToken;
 
-use super::{Engine, OpError, OpResult, Operation, PRUNE, Repo, SOURCE_QUICKREST, Target, Value, ended, snapshot_id};
+use super::shown::{Need, Shown};
+use super::{Engine, OpError, OpResult, Operation, PRUNE, Repo, SOURCE_QUICKREST, Target, Value, ended};
 
 /// The page's code of a prune that was stopped, for it did not see every snapshot.
 const UNSEEN: &str = "prune_unseen";
@@ -76,30 +78,24 @@ impl Watched {
 }
 
 impl Engine {
-    /// How many snapshots the storage shows in a repository.
-    pub(super) async fn snapshots_shown(&self, op: &Operation, target: &Target) -> OpResult<usize> {
-        let mut there = 0;
-        // What it says of the storage is no snapshot.
-        let mut count = |line: &str| there += usize::from(snapshot_id(Some(line)).is_some());
-        let list = ["list", "--no-lock", "snapshots"].map(str::to_string);
-        let listed = self
-            .restic
-            .run(target, &list, None, Some(&mut count), None, false, &op.cancel);
-        ended(&listed.await?)?;
-        Ok(there)
-    }
-
     /// What a prune of a repository, held alone, is listened to with. Without any snapshot there is none: all that is in the
-    /// repository would go, as what a first backup has sent before it was interrupted.
+    /// repository would go, as what a first backup has sent before it was interrupted. Nor without the last that was put there:
+    /// what is that one's would go.
     pub(super) async fn watched(&self, op: &Operation, repo: &Repo, target: &Target) -> OpResult<Watched> {
-        let there = self.snapshots_shown(op, target).await?;
-        if there == 0 {
+        let Shown { listed, lacks } = self.shown(op, repo, target, Need::All).await?;
+        // Beside one that is damaged restic's own prune does not begin, and says which it is.
+        let (there, whole) = (listed.all.len(), listed.damaged.is_empty());
+        if there == 0 && whole {
             // Its time comes also while the first backup is made, for days perhaps.
             if op.row().trigger != "manual" && self.never_written(repo).await {
                 self.log(op, "Not made: there is no snapshot here yet", SOURCE_QUICKREST);
                 return Err(OpError::Cancelled);
             }
             return Err(OpError::failed(NONE, ""));
+        }
+        if let Some(when) = lacks.filter(|_| whole) {
+            let text = format!("It does not show the snapshot of {when}, the last one that was put there");
+            return Err(OpError::failed(UNSEEN, &text));
         }
         Ok(Watched {
             there,

@@ -83,9 +83,9 @@ back as the history goes. A day with many shows the failed ones first.
 ## The extended log
 
 The log of an operation says how it went. Its extended log says how it got there: each program that was
-started (restic, rclone) with what it was told, how it ended and after how long; each new try, of restic, of
-rclone and of QuickRest itself; what was waited for. It is for two questions: why a backup took so long, and
-what a storage answered before it failed.
+started (restic, rclone, the dump of a database, a hook) with what it was told, how it ended and after how long;
+each new try, of restic, of rclone and of QuickRest itself; what was waited for. It is for two questions: why a
+backup took so long, and what a storage answered before it failed.
 
 - **Of a plan**: **Log** on its page, with the backups, the checks, the restores and whatever else ran on its
   repositories, newest first.
@@ -115,9 +115,9 @@ it off once you know what you wanted to.
 
 ### What is kept
 
-The lines of the last 30 days, 300,000 at most, which take some 45 MB. Of one operation that says more than 20,000
-only the warnings and the errors are kept from there on, up to 25,000, and its last line says how many are not
-there. They are in a file of their own, `steps.db` in the
+The lines of the last 30 days, 300,000 at most, which take some 45 MB. Of one operation they are the last 20,000
+requests, and apart from those the last 5,000 steps and the last 5,000 lines on what went wrong: how it ended is
+always there, and a line says how many are not. They are in a file of their own, `steps.db` in the
 [configuration folder](../reference/files.md#in-the-configuration-folder), which no backup waits for: where it cannot
 be written, as on a full disk, the lines are lost and the backup goes on. No copy of QuickRest's state has it.
 

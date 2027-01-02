@@ -511,7 +511,7 @@ What a person or a token may do is decided by its roles, which an admin gives. A
 
 **users.json cannot be read: fix or remove it by hand.**
 
-web/users.json, in the folder of the configuration, has the people beside the main account. Put back a copy of it, or take it away and make them again. The main account logs in meanwhile.
+web/users.json, in the folder of the configuration, has the people beside the main account. Put back a copy of it, or take it away and make them again; either holds once QuickRest was started again. The main account logs in meanwhile.
 
 [Files and paths, In the configuration folder](files.md#in-the-configuration-folder) · `users_file_broken`
 
@@ -533,7 +533,7 @@ Who made this token kept it to some plans, and this is not one of them, or is ab
 
 **tokens.json cannot be read: fix or remove it by hand.**
 
-web/tokens.json, in the folder of the configuration, has the API tokens: none works while it cannot be read. Put back a copy of it, or take it away and make them again.
+web/tokens.json, in the folder of the configuration, has the API tokens: none works while it cannot be read. Put back a copy of it, or take it away and make them again; either holds once QuickRest was started again.
 
 [Files and paths, In the configuration folder](files.md#in-the-configuration-folder) · `tokens_file_broken`
 
@@ -1146,7 +1146,9 @@ The folder of the snapshots was moved, or the login may not read it any more: ma
 
 #### QR-4019
 
-**Stopped before it deleted anything. The storage showed it fewer snapshots than there were a moment before, and the data of the others would have gone. Look at the storage, then prune again.**
+**Stopped before it deleted anything: the storage does not show it every snapshot that there is, and the data of the others would have gone. Look at the storage, then prune again.**
+
+Some storages show a new file only after a while, as a cloud drive, or a server that looks into each file for viruses first. Wait for some minutes, and prune again. If it is so each time, give the prune an hour well after that of the backup. If the snapshot was deleted with restic itself, or the storage was brought back to an earlier day, make a backup first: the prune goes by that one then.
 
 [Troubleshooting, A damaged repository](../admin/troubleshooting.md#a-damaged-repository) · `prune_unseen`
 
@@ -1281,6 +1283,62 @@ So it is on an append-only storage, which refuses every deletion. If others may 
 **This argument is not allowed here.**
 
 [Plans, Restic console](../guide/plans.md#restic-console) · `argument_not_allowed`
+
+#### QR-4058
+
+**The check found no error in what there is, but the last snapshot that was put in this repository is not there. Look at the storage.**
+
+QuickRest put it there and did not delete it, and for five minutes the storage did not show it: that backup cannot be restored from here now. Somebody deleted it there, or with restic itself, the storage was brought back to an earlier day, or it lost the file. Make a backup now: it has all the files. Then look at who may delete in that storage.
+
+[Troubleshooting, A damaged repository](../admin/troubleshooting.md#a-damaged-repository) · `check_unseen`
+
+#### QR-4059
+
+**The storage of the plan does not show the new snapshot yet: this copy is without it, and gets it with the next backup.**
+
+The backup itself was a success. Some storages show a new file only after a while, and it was waited for it for five minutes. To have it in the copy sooner, back up again.
+
+[Plans, Copies (3-2-1)](../guide/plans.md#copies-3-2-1) · `copy_unseen`
+
+#### QR-4060
+
+**The file of one snapshot of this repository is damaged. The backups go on, and the other snapshots can be restored; but the retention and the prune wait until that one is taken away.**
+
+A disk that fails, or a power cut while the storage wrote that file, leaves it so, and restic then works with no snapshot unless it is named. Which one it is stands in what restic said: of "failed to load snapshot 1a2b3c4d" it is 1a2b3c4d. What only that one had is as good as lost. Type in the restic console, with your own in the place of 1a2b3c4d: repair snapshots --forget 1a2b3c4d. That takes it away and leaves the others. Then press Check now, for other files may be damaged too.
+
+[Troubleshooting, A damaged snapshot](../admin/troubleshooting.md#a-damaged-snapshot) · `snapshot_damaged`
+
+#### QR-4061
+
+**A file of the index of this repository is damaged. Until the index is made again, nothing can be backed up there nor restored from it. The backups themselves are there.**
+
+The index says where the data are, and restic makes it again from the data: nothing is lost by that. A disk that fails, or a power cut while the storage wrote that file, leaves it so. Type in the restic console: repair index. Then press Check now, for other files may be damaged too.
+
+[Troubleshooting, A damaged index or key](../admin/troubleshooting.md#a-damaged-index-or-key) · `index_damaged`
+
+#### QR-4062
+
+**The file of one of the keys of this repository is damaged, and restic opens it with none of the others then.**
+
+Each repository has more than one key, your own and that of the recovery kit, each in a file of its folder "keys". Of LoadRaw(&lt;key/1a2b3c4d5e>) the damaged one is the file whose name begins with 1a2b3c4d5e. If there are others beside it, move that one out of the repository in the storage itself, and try again. When it is the only one, nothing opens the repository any more: a copy of the plan has the same snapshots.
+
+[Troubleshooting, A damaged index or key](../admin/troubleshooting.md#a-damaged-index-or-key) · `key_damaged`
+
+#### QR-4063
+
+**The file "config" of this repository is damaged, and nothing opens the repository without it.**
+
+It was written once, when the repository was made, and has not changed since: bring that one file back from any backup or snapshot of the storage itself. Without one the repository cannot be opened any more: a copy of the plan has the same snapshots, and can take its place.
+
+[Troubleshooting, A damaged index or key](../admin/troubleshooting.md#a-damaged-index-or-key) · `repo_config_damaged`
+
+#### QR-4064
+
+**The storage lists a file of the index of this repository that is not there: it was deleted a moment ago, or the storage has lost it. Try again in some minutes.**
+
+Some storages list a file for a while after it was deleted, as a prune deletes the index that it has written anew. A backup, a check and a prune wait five minutes for that by themselves. If it is still so an hour later, the storage has lost that file. Nothing else is lost by it: type in the restic console repair index, which makes the index again from the data.
+
+[Troubleshooting, A storage whose lists are late](../admin/troubleshooting.md#a-storage-whose-lists-are-late) · `index_gone`
 
 The words of these say all there is to say:
 
