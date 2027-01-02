@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.18] - 2027-01-02
+
 ### Added
 
 - **An extended log of what each operation did, step by step.** The log of an operation says how it went, and not why it took four hours, or what a storage answered before it failed. This one has each program that was started, restic, rclone, the dump of a database or a hook, with what it was told, how it ended and after how long; each new try, of restic, of rclone and of QuickRest itself; and what was waited for. It is under **Log** on the page of a plan, for all that ran for it, and in the details of each operation; in a terminal `quickrest log PLAN --full`, with `--follow` while it runs. A plan whose storage goes through rclone can have each request to it there too: **Advanced → Extended log → Log every request of rclone**. It is kept for 30 days, in a file of its own that no backup waits for. See [The extended log](docs/guide/monitoring.md#the-extended-log).
@@ -879,7 +881,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.17...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.18...HEAD
+[0.3.18]: https://github.com/anto294/quickrest/compare/v0.3.17...v0.3.18
 [0.3.17]: https://github.com/anto294/quickrest/compare/v0.3.16...v0.3.17
 [0.3.16]: https://github.com/anto294/quickrest/compare/v0.3.15...v0.3.16
 [0.3.15]: https://github.com/anto294/quickrest/compare/v0.3.14...v0.3.15
