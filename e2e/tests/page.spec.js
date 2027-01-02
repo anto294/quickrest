@@ -4917,6 +4917,24 @@ test("a snapshot whose file is damaged is named over the list of the others", as
   await expect(told).toHaveCount(0);
 });
 
+test("what is said over the list of the snapshots stands apart from the list", async ({ page }) => {
+  await answerWith(page, "/api/v1/repos/*/snapshots?*", (answer) => {
+    const [one] = answer.snapshots;
+    const other = (n, more) => ({ ...one, id: `${n}`.repeat(64), short_id: `${n}`.repeat(8), pinned: false, ...more });
+    answer.damaged = ["1a2b3c4d"];
+    answer.snapshots = [other(2, {}), other(3, { plan: null }), other(4, { elsewhere: true })];
+  });
+  await logIn(page);
+  await openPlan(page);
+  await expect(page.locator(".snapshot-source ~ .banner")).toHaveCount(3);
+  await expect(page.locator("#view table.list tbody tr")).toHaveCount(3);
+  const rooms = await page.locator(".snapshot-source").evaluate((first) => {
+    const parts = [...first.parentElement.children].slice(0, 5).map((part) => part.getBoundingClientRect());
+    return parts.slice(1).map((part, i) => part.top - parts[i].bottom);
+  });
+  expect(Math.min(...rooms)).toBeGreaterThan(8);
+});
+
 test("the buttons beside a snapshot do not touch each other", async ({ page }) => {
   await answerWith(page, "/api/v1/repos/*/snapshots?*", (answer) => {
     const [one] = answer.snapshots;

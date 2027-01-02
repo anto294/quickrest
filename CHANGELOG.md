@@ -35,6 +35,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - A restore said **Files written** of a number that had the folders in it, those that were there too: after one that found nothing missing it was not 0. It says **Files and folders written**, and counts those that stay as they are no more.
 - A pattern of what is left out that restic cannot read, as `photos[2024` without its `]`, was saved with the plan, and every backup failed for it. It is told by the field now, as the files are counted and as the plan is saved, in the terminal and by `quickrest config apply` too. See [Filters](docs/guide/plans.md#filters).
 - When a storage is added, **Certificate → Get it from the server** failed where the certificate has a date that cannot be read. It is shown without that date now.
+- What is said over the list of the snapshots of a plan, as that some of them were not made by it, touched the list.
 
 ## [0.3.17] - 2027-01-01
 
